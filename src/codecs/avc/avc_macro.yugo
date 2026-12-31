@@ -1,0 +1,275 @@
+import core
+import codec_bits
+import avc_cabac
+import avc_block
+import avc_intra
+import avc_tables
+import avc_scaling
+import media_error
+
+public struct Info {
+    public var first: Int = 0
+    public var intra16_or_pcm: Bool = false
+    public var transform8: Bool = false
+    public var nonzero8: u8 = 0
+    public var cbp: Int = 0; public var chroma_mode: Int = 0
+    public var dc_coded: [Bool; 3] = [false; 3]
+    public var nonzero: [u8; 24] = [u8(0); 24]
+    public var modes: [u8; 16] = [u8(2); 16]
+    public var intra: Bool = false
+    public var direct: Bool = false
+    public var skipped: Bool = false
+}
+func cell(_ scan: Int) -> Int { return (scan&1) + ((scan&2)<<1) + ((scan&4)>>1) + (scan&8) }
+
+struct NeighborSlots {
+    let current: Int; let left: Int; let top: Int
+}
+@inline(.always) func neighbor(_ mbs: WriteSpan<Info>, _ neighbors: NeighborSlots, _ plane: Int, _ block: Int, _ above: Bool, _ mode: Bool) -> Int {
+    let width = if plane == 0 { 4 } else { 2 }
+    let base = if plane == 0 { 0 } else { 12+plane*4 }
+    var slot = neighbors.current; var k = block
+    if above {
+        if k < width { slot = neighbors.top; k += width*width }
+        k -= width
+    } else {
+        if (k & (width-1)) == 0 { slot = neighbors.left; k += width }
+        k -= 1
+    }
+    if slot < 0 { return -1 }
+    return if mode { Int(mbs[slot].modes[k]) } else { Int(mbs[slot].nonzero[base+k]) }
+}
+func context(_ mbs: WriteSpan<Info>, _ neighbors: NeighborSlots, _ plane: Int, _ block: Int) -> Int {
+    let a = neighbor(inout mbs[0..<mbs.count],neighbors,plane,block,false,false); let b = neighbor(inout mbs[0..<mbs.count],neighbors,plane,block,true,false)
+    return if a < 0 || b < 0 { core.max(0,core.max(a,b)) } else { (a+b+1)>>1 }
+}
+func small_modes(_ bits: ReadSpan<u8>, _ p: inout Int, _ mbs: WriteSpan<Info>, _ neighbors: NeighborSlots, _ entropy: inout avc_cabac.Reader) -> Result<(), i32> {
+    let current_slot = neighbors.current
+    let wide = mbs[current_slot].transform8
+    let count = if wide { 4 } else { 16 }
+    for scan in 0..<count {
+        let k = cell(if wide { scan*4 } else { scan })
+        let a = neighbor(inout mbs[0..<mbs.count],neighbors,0,k,false,true); let b = neighbor(inout mbs[0..<mbs.count],neighbors,0,k,true,true)
+        var pred = if a < 0 || b < 0 { 2 } else { core.min(a,b) }
+        let predicted = if entropy.enabled { entropy.bin(bits,&p,68)? } else { codec_bits.read(bits,&p,1)? }
+        if predicted == 0 {
+            var rem = 0
+            if entropy.enabled { for i in 0..<3 { rem |= entropy.bin(bits,&p,69)? << i } }
+            else { rem = codec_bits.read(bits,&p,3)? }
+            pred = rem + (if rem >= pred { 1 } else { 0 })
+        }
+        mbs[current_slot].modes[k] = u8(pred)
+        if wide { mbs[current_slot].modes[k+1] = u8(pred); mbs[current_slot].modes[k+4] = u8(pred); mbs[current_slot].modes[k+5] = u8(pred) }
+    }
+    return .ok(())
+}
+public func pcm(_ b: ReadSpan<u8>, _ p: inout Int, _ mb: Int, _ cols: Int, _ total: Int, _ dst: WriteSpan<u8>) -> Result<(), i32> {
+    while (p&7) != 0 { if codec_bits.read(b, &p, 1)? != 0 { return .err(media_error.invalid_input) } }
+    if p/8 > b.count-384 { return .err(media_error.invalid_input) }
+    var base = 0
+    for plane in 0..<3 {
+        let n = if plane == 0 { 16 } else { 8 }; let stride = cols*n
+        let first = base+(mb/cols)*n*stride+(mb%cols)*n
+        for row in 0..<n {
+            for x in 0..<n { dst[first+row*stride+x] = b[p/8+x] }; p += 8*n
+        }
+        base += total*n*n
+    }
+    return .ok(())
+}
+func coded_pattern(_ b: ReadSpan<u8>, _ p: inout Int, _ entropy: inout avc_cabac.Reader,
+    _ left: Int, _ above: Int) -> Result<Int,i32> {
+    var cbp = 0
+    for k in 0..<4 {
+        let a = if (k&1) != 0 { (cbp>>(k-1))&1 } else { (left>>(k+1))&1 }
+        let z = if k >= 2 { (cbp>>(k-2))&1 } else { (above>>(k+2))&1 }
+        cbp |= entropy.bin(b,&p,73+(1-a)+2*(1-z))? << k
+    }
+    let a = left>>4; let z = above>>4
+    let first = 77 + (if a > 0 { 1 } else { 0 }) + (if z > 0 { 2 } else { 0 })
+    if entropy.bin(b,&p,first)? != 0 {
+        let second = 81 + (if a == 2 { 1 } else { 0 }) + (if z == 2 { 2 } else { 0 })
+        cbp += 16*(1+entropy.bin(b,&p,second)?)
+    }
+    return .ok(cbp)
+}
+@inline(.always) func block(_ b: ReadSpan<u8>, _ p: inout Int, _ entropy: inout avc_cabac.Reader, _ mbs: WriteSpan<Info>,
+    _ neighbors: NeighborSlots, _ plane: Int, _ k: Int, _ category: Int, _ max: Int, _ coeff: inout [Int;16]) -> Result<Int,i32> {
+    let current_slot = neighbors.current
+    if !entropy.enabled {
+        let nc = if max == 4 { 0 } else { context(inout mbs[0..<mbs.count],neighbors,plane,k) }
+        return avc_block.residual(b,&p,nc,max,&coeff)
+    }
+    let intra = mbs[current_slot].intra
+    var a = intra; var z = intra
+    if category == 0 || category == 3 {
+        if neighbors.left >= 0 { a = mbs[neighbors.left].dc_coded[plane] }
+        if neighbors.top >= 0 { z = mbs[neighbors.top].dc_coded[plane] }
+    } else {
+        let left = neighbor(inout mbs[0..<mbs.count],neighbors,plane,k,false,false)
+        let top = neighbor(inout mbs[0..<mbs.count],neighbors,plane,k,true,false)
+        if left >= 0 { a = left != 0 }; if top >= 0 { z = top != 0 }
+    }
+    let ctx = (if a { 1 } else { 0 }) + (if z { 2 } else { 0 })
+    let n = entropy.residual(b,&p,category,ctx,max,inout coeff[0..<16])?
+    if category == 0 || category == 3 { mbs[current_slot].dc_coded[plane] = n > 0 }
+    return .ok(n)
+}
+func transform_flag(_ b: ReadSpan<u8>, _ p: inout Int, _ entropy: inout avc_cabac.Reader,
+    _ mbs: WriteSpan<Info>, _ neighbors: NeighborSlots) -> Result<Bool,i32> {
+    if !entropy.enabled { return .ok(codec_bits.read(b,&p,1)? != 0) }
+    let ctx = (if neighbors.left >= 0 && mbs[neighbors.left].transform8 { 1 } else { 0 }) +
+        (if neighbors.top >= 0 && mbs[neighbors.top].transform8 { 1 } else { 0 })
+    return .ok(entropy.bin(b,&p,399+ctx)? != 0)
+}
+func luma8(_ b: ReadSpan<u8>, _ p: inout Int, _ entropy: inout avc_cabac.Reader, _ mbs: WriteSpan<Info>,
+    _ neighbors: NeighborSlots, _ cols: Int, _ group: Int, _ qp: Int, _ dst: WriteSpan<u8>, _ at: Int, _ weights: ReadSpan<u8>) -> Result<(),i32> {
+    let current_slot = neighbors.current
+    var c = [0;64]; var n = 0
+    if entropy.enabled {
+        n = entropy.residual(b,&p,5,0,64,inout c[0..<64])?
+        for j in 0..<4 { mbs[current_slot].nonzero[cell(4*group+j)] = u8(n) }
+    } else {
+        for j in 0..<4 {
+            var sub = [0;16]; let k = cell(4*group+j)
+            let nc = context(inout mbs[0..<mbs.count],neighbors,0,k)
+            let used = avc_block.residual(b,&p,nc,16,&sub)?
+            mbs[current_slot].nonzero[k] = u8(used); n += used
+            for i in 0..<16 { c[Int(avc_tables.scan8[4*i+j])] = sub[Int(avc_tables.scan4[i])] }
+        }
+    }
+    if n > 0 {
+        mbs[current_slot].nonzero8 |= u8(1<<group); avc_block.add8(consume dst,at,16*cols,&c,qp,n,weights)
+    }
+    return .ok(())
+}
+public func residual_mb(_ b: ReadSpan<u8>, _ p: inout Int, _ kind: Int, _ qp: inout Int, _ chroma_offset: [Int; 2],
+    _ mb: Int, _ cols: Int, _ total: Int, _ constrained: Bool, _ allow8: Bool, _ matrix: borrowing avc_scaling.Matrix, _ entropy: inout avc_cabac.Reader, _ mbs: WriteSpan<Info>, _ dst: WriteSpan<u8>) -> Result<(), i32> {
+    let factors = avc_block.factors4(matrix.values[0..<96])
+    return residual_mb_prepared(b,&p,kind,&qp,chroma_offset,mb,cols,total,constrained,allow8,matrix,factors,&entropy,
+        consume mbs,consume dst)
+}
+package func residual_mb_prepared(_ b: ReadSpan<u8>, _ p: inout Int, _ kind: Int, _ qp: inout Int, _ chroma_offset: [Int; 2],
+    _ mb: Int, _ cols: Int, _ total: Int, _ constrained: Bool, _ allow8: Bool, _ matrix: borrowing avc_scaling.Matrix, _ factors: borrowing avc_block.Factors4, _ entropy: inout avc_cabac.Reader, _ mbs: WriteSpan<Info>, _ dst: WriteSpan<u8>) -> Result<(), i32> {
+    let current_slot = mb & (mbs.count-1)
+    let left_slot = (mb-1) & (mbs.count-1)
+    let top_slot = (mb-cols) & (mbs.count-1)
+    let upper_right_slot = (mb-cols+1) & (mbs.count-1)
+    let top_left_slot = (mb-cols-1) & (mbs.count-1)
+    let first = mbs[current_slot].first
+    let has_left = mb%cols != 0 && mb > first; let has_top = mb-cols >= first
+    let neighbors = NeighborSlots(current: current_slot,
+        left: if has_left { left_slot } else { -1 },top: if has_top { top_slot } else { -1 })
+    let above = has_top && (!constrained || mbs[top_slot].intra)
+    let side = has_left && (!constrained || mbs[left_slot].intra)
+    let corner = mb%cols != 0 && mb-cols-1 >= first && (!constrained || mbs[top_left_slot].intra)
+    let top_right = mb%cols+1 < cols && mb-cols+1 >= first && (!constrained || mbs[upper_right_slot].intra)
+    let stride = cols*16; let base = (mb/cols)*16*stride+(mb%cols)*16
+    let inter = kind < 0; let small = kind <= 0
+    let y_list = if inter { 48 } else { 0 }
+    let wide_list = if inter { 160 } else { 96 }
+    if kind == 0 && allow8 { mbs[current_slot].transform8 = transform_flag(b,&p,&entropy,inout mbs[0..<mbs.count],neighbors)? }
+    if !inter && small {
+        let modes = NeighborSlots(current: current_slot,
+            left: if side { left_slot } else { -1 },top: if above { top_slot } else { -1 })
+        small_modes(b,&p,inout mbs[0..<mbs.count],modes,&entropy)?
+    }
+    var cm = 0
+    if !inter {
+        if entropy.enabled {
+            let ctx = (if has_left && mbs[left_slot].chroma_mode > 0 { 1 } else { 0 }) +
+                (if has_top && mbs[top_slot].chroma_mode > 0 { 1 } else { 0 })
+            if entropy.bin(b,&p,64+ctx)? != 0 {
+                cm = 1; while cm < 3 && entropy.bin(b,&p,67)? != 0 { cm += 1 }
+            }
+        } else { cm = codec_bits.ue(b,&p)?; if cm > 3 { return .err(media_error.invalid_input) } }
+    }
+    mbs[current_slot].chroma_mode = cm
+    let chroma_modes = [2,1,0,3]
+    var cbp = 0
+    if small {
+        if entropy.enabled {
+            cbp = coded_pattern(b,&p,&entropy,if has_left { mbs[left_slot].cbp } else { 15 },if has_top { mbs[top_slot].cbp } else { 15 })?
+        } else {
+            let code = codec_bits.ue(b,&p)?; if code >= 48 { return .err(media_error.invalid_input) }
+            cbp = if inter { Int(avc_tables.inter_cbp[code]) } else { Int(avc_tables.intra_cbp[code]) }
+        }
+    } else {
+        cbp = ((kind-1)/12)*15 + (((kind-1)/4)%3)*16
+        avc_intra.large(inout dst[0..<dst.count],base,stride,16,(kind-1)%4,above,side,corner)?
+    }
+    if inter && allow8 && (cbp&15) != 0 { mbs[current_slot].transform8 = transform_flag(b,&p,&entropy,inout mbs[0..<mbs.count],neighbors)? }
+    if cbp != 0 || !small {
+        let delta = if entropy.enabled { entropy.qp_delta(b,&p)? } else { codec_bits.se(b,&p)? }; if delta < -26 || delta > 25 { return .err(media_error.invalid_input) }; qp = (qp+delta+52)%52
+    } else { entropy.previous_delta = false }
+    mbs[current_slot].cbp = cbp; mbs[current_slot].intra16_or_pcm = !small
+    mbs[current_slot].intra = !inter
+    if inter && cbp == 0 { return .ok(()) }
+    var dc = [0; 16]
+    if !small {
+        _ = block(b,&p,&entropy,inout mbs[0..<mbs.count],neighbors,0,0,0,16,&dc)?
+        avc_block.luma_dc(&dc,qp,matrix.values[y_list])
+    }
+    if mbs[current_slot].transform8 {
+        for group in 0..<4 {
+            let x = group&1; let y = group/2; let at = base+8*x+8*y*stride
+            if !inter {
+                let tr = if y == 0 { if x == 0 { above } else { top_right } } else { x == 0 }
+                let tl = if y == 0 { if x == 0 { corner } else { above } } else { x != 0 || side }
+                avc_intra.small(inout dst[0..<dst.count],at,stride,Int(mbs[current_slot].modes[cell(4*group)]),
+                    above || y != 0,side || x != 0,tr,tl,8)?
+            }
+            if (cbp & (1<<group)) != 0 {
+                luma8(b,&p,&entropy,inout mbs[0..<mbs.count],neighbors,cols,group,qp,inout dst[0..<dst.count],at,matrix.values[wide_list..<(wide_list+64)])?
+            }
+        }
+    } else {
+        let luma_factors = factors.list(y_list,qp)
+        for group in 0..<4 {
+            let coded = (cbp & (1<<group)) != 0
+            if inter && !coded { continue }
+            for scan in (4*group)..<(4*group+4) {
+                let k = cell(scan); let x = k%4; let y = k/4; let at = base+4*x+4*y*stride
+                if !inter && small {
+                    let tr = if y == 0 { if x == 3 { top_right } else { above } } else { x < 3 && cell((y-1)*4+x+1) < scan }
+                    let tl = if y == 0 { if x == 0 { corner } else { above } } else { x > 0 || side }
+                    avc_intra.small(inout dst[0..<dst.count],at,stride,Int(mbs[current_slot].modes[k]),above || y>0,side || x>0,tr,tl)?
+                }
+                var c = [0; 16]; c[0] = dc[k]
+                if coded {
+                    mbs[current_slot].nonzero[k] = u8(block(b,&p,&entropy,inout mbs[0..<mbs.count],neighbors,0,k,if small { 2 } else { 1 },if small { 16 } else { 15 },&c)?)
+                }
+                let count = Int(mbs[current_slot].nonzero[k])
+                if c[0] != 0 || count > 0 { avc_block.reconstruct4(inout dst[0..<dst.count],at,stride,c,qp,!small,count,luma_factors) }
+            }
+        }
+    }
+    if inter && cbp < 16 { return .ok(()) }
+    var chroma_dc = [[0; 16]; 2]
+    for plane in 0..<2 {
+        if cbp >= 16 {
+            _ = block(b,&p,&entropy,inout mbs[0..<mbs.count],neighbors,plane+1,0,3,4,&chroma_dc[plane])?
+            avc_block.chroma_dc(&chroma_dc[plane],avc_block.chroma_qp(qp,chroma_offset[plane]),matrix.values[y_list+(plane+1)*16])
+        }
+    }
+    for plane in 0..<2 {
+        let list = y_list+(plane+1)*16
+        let plane_base = total*(256+64*plane)+(mb/cols)*8*(stride/2)+(mb%cols)*8
+        if !inter { avc_intra.large(inout dst[0..<dst.count],plane_base,stride/2,8,chroma_modes[cm],above,side,corner)? }
+        if cbp < 16 { continue }
+        let chroma_qp = avc_block.chroma_qp(qp,chroma_offset[plane])
+        let chroma_factors = factors.list(list,chroma_qp)
+        for k in 0..<4 {
+            var c = [0; 16]; c[0] = chroma_dc[plane][k]
+            let idx = 16+plane*4+k
+            if cbp >= 32 {
+                mbs[current_slot].nonzero[idx] = u8(block(b,&p,&entropy,inout mbs[0..<mbs.count],neighbors,plane+1,k,4,15,&c)?)
+            }
+            let count = Int(mbs[current_slot].nonzero[idx])
+            if c[0] != 0 || count > 0 {
+                avc_block.reconstruct4(inout dst[0..<dst.count],plane_base+(k%2)*4+(k/2)*4*(stride/2),stride/2,c,chroma_qp,true,count,chroma_factors)
+            }
+        }
+    }
+    return .ok(())
+}

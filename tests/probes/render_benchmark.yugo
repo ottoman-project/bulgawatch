@@ -1,0 +1,149 @@
+import core
+import probe_status
+import io
+import platform
+import render_config
+import render_plan
+import native_io
+import lut_load
+import system
+import benchmark_config
+
+unsafe func bench(_ scenario: benchmark_config.Scenario, _ options: benchmark_config.Options, _ arguments: borrowing core.Array<core.Array<u8>>) -> Int {
+    let width = scenario.width; let height = scenario.height
+    let output_width = scenario.output_width; let output_height = scenario.output_height
+    var settings = scenario.settings
+    settings.hdr_adaptive = options.hdr_adaptive && settings.hdr
+    let hdr = settings.hdr
+    print("benchmark-start case=\(scenario.name) source=\(width)x\(height) output=\(output_width)x\(output_height) frames=\(options.frames) warmup=\(options.warmup) profile=\(options.profile)")
+    let window = platform.bw_renderer_open(i32(output_width), i32(output_height))
+    if window == nil { native_io.puts(platform.bw_window_error()); return probe_status.failure }
+    defer { platform.bw_window_close(window) }
+    if options.lut >= 0 && !lut_load.file(window, arguments[options.lut].span(), 1.0, false) { return probe_status.failure }
+    if options.profile {
+        let supported = platform.bw_window_profile(window, 1)
+        if supported < 0 { native_io.puts(platform.bw_window_error()); return probe_status.failure }
+        print("pass-counters supported=\(supported == 1)")
+        native_io.puts(platform.bw_window_profile_reason(window))
+    }
+    var plan = render_plan.create(settings)
+    switch plan.update(width, height, f64(width) / f64(height), window) {
+    case .err(_): native_io.puts(platform.bw_window_error()); return probe_status.failure
+    case .ok(_):
+    }
+    let y = width * height; let c = (width / 2) * (height / 2)
+    var storage = core.buffer<u8>(capacity: y + 2 * c)
+    for i in 0..<y { storage.append(u8(16 + (i % width + i / width) % 220)) }
+    for _ in 0..<(2 * c) { storage.append(128) }
+    let bytes = storage.span()
+    let frame = platform.BWVideoFrame(planes: [&bytes[0], &bytes[y], &bytes[y + c]],
+        strides: [i32(width), i32(width / 2), i32(width / 2)],
+        color: platform.video_Main_ColorParameters(width: width, height: height, chroma_width: width / 2, chroma_height: height / 2,
+            subsample_x: 2.0, subsample_y: 2.0, chroma_origin_x: 0.0, chroma_origin_y: 0.5,
+            luma_offset: 16.0, luma_scale: 1.0 / 219.0, chroma_scale: 1.0 / 224.0,
+            kr: if hdr { 0.2627 } else { 0.2126 }, kb: if hdr { 0.0593 } else { 0.0722 }, transfer: scenario.transfer, primaries: if hdr { 9 } else { 1 }, sample_bytes: 1, sample_mask: 255, big_endian: 0, chroma_center: 128.0, gbr: 0),
+        display_aspect: f64(width) / f64(height), hdr: platform.BWHdrMetadata(max_cll: 0.0, max_fall: 0.0, mastering_min: 0.0, mastering_max: 0.0),
+        surface: nil, left: 0, top: 0)
+    assert(plan.frame(frame, window) == 0)
+    assert(platform.bw_window_dither(window, if settings.dither == .blue_noise { 2 } else if settings.dither == .ordered { 1 } else { 0 }) == 0)
+    for i in 0..<options.warmup {
+        platform.bw_window_frame_timing(window, f64(i) / 60.0, 1, 1.0, 0)
+        if platform.bw_window_present(window, &frame) < 0 { native_io.puts(platform.bw_window_error()); return probe_status.failure } }
+    platform.bw_window_reset_render_stats(window)
+    for i in 0..<options.frames {
+        platform.bw_window_frame_timing(window, f64(i + options.warmup) / 60.0, 1, 1.0, 0)
+        if platform.bw_window_present(window, &frame) < 0 { native_io.puts(platform.bw_window_error()); return probe_status.failure } }
+    let stats = platform.bw_window_render_stats(window)
+    print("renderer-benchmark case=\(scenario.name) source=\(width)x\(height) output=\(output_width)x\(output_height) hdr=\(hdr) adaptive=\(settings.hdr_adaptive) lut=\(options.lut >= 0) profile=\(options.profile) samples=\(stats.gpu_samples) passes=\(stats.passes) bytes=\(stats.intermediate_bytes)")
+    if stats.gpu_samples > 0 { print("gpu_avg_ms=\(stats.gpu_seconds * 1000.0 / f64(stats.gpu_samples)) gpu_max_ms=\(stats.gpu_max_seconds * 1000.0)") }
+    else { print("GPU timestamps unavailable") }
+    if options.profile { report_passes(window) }
+    for _ in 0..<10 { assert(platform.bw_window_redraw(window) == 0) }
+    let redrawn = platform.bw_window_render_stats(window)
+    assert(redrawn.video_passes == stats.video_passes)
+    assert(redrawn.passes == stats.passes + 10)
+    print("cached-redraw case=\(scenario.name) draws=10 video_passes=0 passes=10")
+    if options.profile {
+        let color_before = platform.bw_window_pass_stats(window, 3).invocations
+        let deband_before = platform.bw_window_pass_stats(window, 0).invocations
+        let luma_before = platform.bw_window_pass_stats(window, 38).invocations
+        let chroma_before = platform.bw_window_pass_stats(window, 39).invocations
+        for toggle in 0..<2 {
+            let enabled = if toggle == 0 { !settings.deband } else { settings.deband }
+            assert(platform.bw_window_deband(window, if enabled { 1 } else { 0 }) == 0)
+            assert(platform.bw_window_redraw(window) == 0)
+        }
+        assert(platform.bw_window_pass_stats(window, 3).invocations == color_before + 1)
+        assert(platform.bw_window_pass_stats(window, 0).invocations == deband_before + 1)
+        let added = platform.bw_window_pass_stats(window, 38).invocations - luma_before
+        assert(added == (if settings.deband { 0 } else { 1 }))
+        for slot in 39..<41 { assert(platform.bw_window_pass_stats(window, i32(slot)).invocations == chroma_before) }
+        print("cached-source case=\(scenario.name) deband_toggles=2 unpack_passes=\(added)")
+    }
+    return 0
+}
+func pass_name(_ kind: i32) -> StaticString {
+    if kind == i32(platform.BW_PASS_LUT) { return "lut" }
+    if kind == i32(platform.BW_PASS_HDR_MEASURE) { return "hdr-measure" }
+    if kind == i32(platform.BW_PASS_HDR_REDUCE) { return "hdr-reduce" }
+    if kind == i32(platform.BW_PASS_HDR_ADAPT) { return "hdr-adapt" }
+    if kind == i32(platform.BW_PASS_HOOK) { return "shader-hook" }
+    if kind == i32(platform.BW_PASS_UNPACK_Y) { return "unpack-y" }
+    if kind == i32(platform.BW_PASS_UNPACK_CB) { return "unpack-cb" }
+    if kind == i32(platform.BW_PASS_UNPACK_CR) { return "unpack-cr" }
+    if kind == i32(platform.BW_PASS_DEBAND_COLOR) { return "deband-color" }
+    if kind == i32(platform.BW_PASS_DEBAND_CB) { return "deband-cb" }
+    if kind == i32(platform.BW_PASS_DEBAND_CR) { return "deband-cr" }
+    if kind == i32(platform.BW_PASS_COLOR) { return "color" }
+    if kind == i32(platform.BW_PASS_BILINEAR) { return "bilinear" }
+    if kind == i32(platform.BW_PASS_FILTER) { return "filter" }
+    if kind == i32(platform.BW_PASS_TONE) { return "tone-gamut" }
+    if kind == i32(platform.BW_PASS_COMPOSITION) { return "composition" }
+    if kind == i32(platform.BW_PASS_OUTPUT_BLUE) { return "output-blue" }
+    if kind == i32(platform.BW_PASS_OUTPUT_ORDERED) { return "output-ordered" }
+    return "output-none"
+}
+unsafe func report_passes(_ window: *mut platform.BWWindow) {
+    for index in 0..<Int(platform.BW_RENDER_PROFILE_SLOTS) {
+        let slot = if index < 3 { index + 38 } else if index < 5 { index - 2 }
+            else if index == 5 { 0 } else if index == 6 { 3 }
+            else if index < 11 { index + 42 } else if index < 14 { index + 43 }
+            else if index == 14 { 53 } else if index < 47 { index - 11 }
+            else if index < 55 { index - 6 } else if index == 55 { 57 } else { index - 20 }
+        let p = platform.bw_window_pass_stats(window, i32(slot))
+        if p.invocations == 0 { continue }
+        print("gpu-pass slot=\(slot) stage=\(pass_name(p.kind)) axis=\(p.axis) output=\(p.width)x\(p.height) invocations=\(p.invocations) samples=\(p.samples) missing=\(p.invocations - p.samples)")
+        if p.samples == 0 { print("gpu_pass_avg_ms=unavailable gpu_pass_max_ms=unavailable") }
+        else {
+            let divisor = f64(p.samples)
+            print("gpu_pass_avg_ms=\(p.gpu_seconds * 1000.0 / divisor) gpu_pass_max_ms=\(p.gpu_max_seconds * 1000.0) vertex_avg_ms=\(p.vertex_seconds * 1000.0 / divisor) fragment_avg_ms=\(p.fragment_seconds * 1000.0 / divisor)")
+        }
+    }
+}
+func run(_ options: benchmark_config.Options, _ arguments: borrowing core.Array<core.Array<u8>>) -> Int {
+    if options.help {
+        print("Usage: render_benchmark [--features | --case NAME] [--profile] [--hdr-adaptive] [--lut FILE.cube] [--frames 1..10000] [--warmup 0..10000] [--list]")
+        print("Default: seven preset cases, 20 warmup frames and 120 measurements. --features adds isolated effects.")
+        print("--hdr-adaptive enables GPU peak adaptation for HDR cases.")
+        print("--profile adds Metal stage counters; compare whole-frame timings with profiling disabled. Pass spans can overlap.")
+        return 0
+    }
+    for index in 0..<benchmark_config.case_count {
+        let scenario = benchmark_config.scenario(index)
+        if options.list { print("\(scenario.name) source=\(scenario.width)x\(scenario.height) output=\(scenario.output_width)x\(scenario.output_height)"); continue }
+        if options.selected >= 0 && options.selected != index { continue }
+        if options.selected < 0 && !options.features && index >= 7 { continue }
+        unsafe { if bench(scenario, options, arguments) != 0 { return probe_status.failure } }
+    }
+    return 0
+}
+func main() -> Int {
+    switch system.Environment.arguments(allocator: core.system_allocator()) {
+    case .err(_): return probe_status.usage
+    case .ok(let args):
+        switch benchmark_config.parse(args) {
+        case .err(let message): print(message); return probe_status.usage
+        case .ok(let options): return run(options, args)
+        }
+    }
+}

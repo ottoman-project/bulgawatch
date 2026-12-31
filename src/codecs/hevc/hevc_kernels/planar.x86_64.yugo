@@ -1,0 +1,71 @@
+import raw
+
+@align(32) struct Ramp { var from_zero: [i16;32] = [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31] }
+let planar_ramp: Ramp = Ramp()
+@repr("C") struct Planar { var stride: Int; var n: Int; var right: Int; var bottom: Int; var last: Int; var shift: Int }
+@target_features(.avx2) @inline(.never)
+unsafe func planar_strip<const Bytes: Bool>(_ dst: *mut u8, _ above: *u8, _ left: *u8, _ ramp: *i16, _ work: *Planar) {
+    asm {
+        var v: ymm("ymm15")
+        var v_x: xmm("xmm15")
+        var sum, fall, back, t: ymm
+        var shift: xmm
+        var to: r = dst
+        var top: r = above
+        var side: r = left
+        var rows, stride, n: r
+        mov stride, [work]
+        mov n, [work + 8]
+        mov rows, n
+        vmovq shift, [work + 40]
+        const if Bytes { vpmovzxbw v, [top] } else { vmovdqu v, [top] }
+        vpbroadcastw t, [work + 24]
+        vpsubw fall, v, t
+        vpbroadcastw back, [work + 32]
+        vpmullw sum, v, back
+        vpaddw sum, sum, t
+        vpbroadcastw t, [work + 8]
+        vpaddw sum, sum, t
+        vpsubw back, back, [ramp]
+        vpsubw t, t, back
+        vpbroadcastw v, [work + 16]
+        vpmullw v, v, t
+        vpaddw sum, sum, v
+    row:
+        const if Bytes {
+            vpbroadcastb v, [side]
+            vpsrlw v, v, #8
+            sub side, #1
+        } else {
+            vpbroadcastw v, [side]
+            sub side, #2
+        }
+        vpmullw v, v, back
+        vpaddw v, v, sum
+        vpsubw sum, sum, fall
+        vpsrlw v, v, shift
+        const if Bytes {
+            vpackuswb v, v, v
+            vpermq v, v, #0x08
+        }
+        cmp n, #8
+        je eight
+        jb four
+        const if Bytes { vmovdqu [to], v_x } else { vmovdqu [to], v }
+        jmp stored
+    eight:
+        const if Bytes { vmovq [to], v_x } else { vmovdqu [to], v_x }
+        jmp stored
+    four:
+        const if Bytes { vmovd [to], v_x } else { vmovq [to], v_x }
+    stored:
+        add to, stride
+        sub rows, #1
+        jne row
+        vzeroupper
+    }
+}
+package unsafe func planar<const Bytes: Bool>(_ dst: *mut u8, _ stride: Int, _ above: *u8, _ left: *u8, _ n: Int, _ log: Int, _ right: Int, _ bottom: Int) {
+    let work = Planar(stride: stride,n: n,right: right,bottom: bottom,last: n-1,shift: log+1); var x = 0
+    while x < n { let at = if Bytes { x } else { 2*x }; planar_strip<Bytes>(raw.offset(dst,by: at),raw.offset_const(above,by: at),left,&planar_ramp.from_zero[x],&work); x += 16 }
+}

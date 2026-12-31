@@ -1,0 +1,184 @@
+unsafe module
+import core
+import raw
+import codec_bits
+import media_error
+import vvc_aps
+import vvc_frame
+import vvc_header
+import vvc_params
+import vvc_records
+import vvc_reference
+import vvc_schedule
+
+let eos: Int = 21
+struct Light { var max: f64 = 0.0; var average: f64 = 0.0; var low: f64 = 0.0; var high: f64 = 0.0 }
+struct State {
+    var sequences: core.Buffer<vvc_params.Sequence>; var parameters: core.Buffer<vvc_params.Parameters>; var sets: core.Buffer<vvc_aps.Sets>
+    var layout: core.Buffer<vvc_header.Layout>; var header: core.Buffer<vvc_header.Picture>; var slice: core.Buffer<vvc_header.Slice>
+}
+package struct Decoder {
+    var state: State; var ends: core.Buffer<u32>; var rbsp: core.Buffer<u8>; package var store: vvc_reference.Store
+    package var frames: core.Buffer<vvc_frame.Frame>; var crew: vvc_schedule.Crew; package var slot: Int = 0
+    package var current: Int = -1; var pending: Bool = false; var active: Bool = false; var done: Bool = true; var shown: Bool = true
+    var fresh: Bool = true; var drop: Bool = false; var recovering: Bool = false; var recovered: i32 = 0
+    package var dropped: Int = 0; package var number: Int = 0
+    package var direct: Bool = false; package var jobs: Int = 0; package var prior: Bool = false
+    var light: Light = Light()
+
+    package mutating func start(_ threads: Int, _ window: Int) -> Result<(),i32> {
+        let n = if threads > 1 { core.clamp(window,lower: 1,upper: 8) } else { 1 }
+        if !self.crew.start(threads,n) { return .err(media_error.out_of_memory) }
+        while self.frames.count() < n { if case .err(_) = self.frames.try_append(vvc_frame.frame()) { return .err(media_error.out_of_memory) } }
+        return .ok(())
+    }
+    package mutating func unit(_ nal: ReadSpan<u8>) -> Result<(),i32> {
+        if nal.count < 3 { return if nal.count == 2 && Int(nal[1])>>3 == eos { self.end() } else { .ok(()) } }
+        let kind = Int(nal[1])>>3; if nal[0]&63 != 0 { return .ok(()) }
+        if kind == eos { return self.end() }
+        if kind > 10 && kind != 15 && kind != 16 && kind != 17 && kind != 18 && kind != 19 && kind != 23 { return .ok(()) }
+        if kind >= 15 && kind <= 18 { codec_bits.parameter_rbsp(nal[2..<nal.count],into: &self.rbsp)? } else { codec_bits.rbsp(nal[2..<nal.count],into: &self.rbsp)? }
+        let copy = core.replace(&self.rbsp,core.buffer<u8>(capacity: 0)); let r = self.payload(kind,Int(nal[1]&7)-1,nal,copy.span()); self.rbsp = consume copy
+        if case .err(_) = r { self.scrap() }
+        return r
+    }
+    mutating func end() -> Result<(),i32> { self.finish()?; self.fresh = true; return .ok(()) }
+    mutating func payload(_ kind: Int, _ layer: Int, _ nal: ReadSpan<u8>, _ bytes: ReadSpan<u8>) -> Result<(),i32> {
+        var id = 0; if bytes.count == 0 { return .err(media_error.invalid_input) }
+        if kind == 23 { self.messages(bytes); return .ok(()) }
+        if kind == 15 { self.finish()?; return vvc_params.sequence(bytes,&id,&self.state.sequences.at_mut(Int(bytes[0])>>4).pointee) }
+        if kind == 16 { self.finish()?; return vvc_params.picture(bytes,&id,&self.state.parameters.at_mut(Int(bytes[0])>>2).pointee) }
+        if kind == 17 || kind == 18 { _ = self.state.sets.at_mut(0).pointee.add(bytes)?; return .ok(()) }
+        var b = vvc_params.Bits(bytes: bytes); var inside = false
+        if kind <= 10 { inside = b.flag()? }
+        if kind == 19 || inside {
+            self.finish()?; self.pending = false; self.active = false
+            let p = vvc_header.picture_parameters(bytes,kind != 19)?
+            let pps = self.state.parameters.at(p); if !pps.pointee.valid { return .err(media_error.invalid_input) }
+            let sps = self.state.sequences.at(pps.pointee.sequence); if !sps.pointee.valid { return .err(media_error.invalid_input) }
+            vvc_header.layout(sps.pointee,pps.pointee,&self.state.layout.at_mut(0).pointee)?
+            vvc_header.picture(&b,sps.pointee,pps.pointee,&self.state.header.at_mut(0).pointee)?
+            self.pending = true; self.number += 1; if kind == 19 { return .ok(()) }
+        }
+        if !self.pending { return if self.active { self.data(&b,kind,layer,false,nal,bytes) } else { .ok(()) } }
+        return self.data(&b,kind,layer,inside,nal,bytes)
+    }
+    mutating func messages(_ b: ReadSpan<u8>) {
+        var at = 0
+        while at+2 < b.count {
+            var kind = 0; var size = 0
+            while at < b.count && b[at] == 255 { kind += 255; at += 1 }; if at < b.count { kind += Int(b[at]); at += 1 }
+            while at < b.count && b[at] == 255 { size += 255; at += 1 }; if at < b.count { size += Int(b[at]); at += 1 }
+            if size > b.count-at { return }
+            if kind == 144 && size >= 4 {
+                let top = word(b,at); let mean = word(b,at+2); if top > 0 && top <= 10000 && mean <= top { self.light.max = f64(top); self.light.average = f64(mean) }
+            } else if kind == 137 && size >= 24 {
+                let high = f64(word(b,at+16)*65536+word(b,at+18))/10000.0; let low = f64(word(b,at+20)*65536+word(b,at+22))/10000.0
+                if high > low && high <= 10000.0 { self.light.low = low; self.light.high = high }
+            }
+            at += size
+        }
+    }
+    mutating func data(_ b: inout vvc_params.Bits, _ kind: Int, _ layer: Int, _ inside: Bool, _ nal: ReadSpan<u8>, _ bytes: ReadSpan<u8>) -> Result<(),i32> {
+        if self.pending { self.slot = self.vacant()? }
+        let h = self.state.header.at(0); let pps = self.state.parameters.at(h.pointee.parameters); let sps = self.state.sequences.at(pps.pointee.sequence); let layout = self.state.layout.at(0)
+        if !pps.pointee.valid || !sps.pointee.valid { return .err(media_error.invalid_input) }
+        vvc_header.slice(&b,kind,sps.pointee,pps.pointee,layout.pointee,h.pointee,inside,&self.state.slice.at_mut(0).pointee,&self.ends)?
+        let q = self.state.slice.at(0); vvc_header.locate(nal[2..<nal.count],bytes.count,q.pointee.data,&self.ends)?
+        let first = self.pending; var slots = vvc_reference.Slots()
+        if first {
+            self.pending = false; let random = !pps.pointee.mixed && kind >= vvc_header.idr_radl && kind <= vvc_header.gdr; let idr = random && kind <= vvc_header.idr_lone
+            let starts = idr || (random && self.fresh)
+            if (self.fresh && !starts) || (kind == vvc_header.rasl && self.drop) { self.dropped += 1; return .ok(()) }
+            if random && kind != vvc_header.gdr { self.drop = starts && !idr; self.recovering = false }
+            let poc = self.store.order(sps.pointee,h.pointee,starts)
+            self.prior = starts && q.pointee.discard_prior
+            if starts { self.store.forget(); if q.pointee.discard_prior { self.store.discard() } else { self.store.flush() } }
+            if starts && kind == vvc_header.gdr && h.pointee.recovery_count > 0 { self.recovering = true; self.recovered = poc+i32(h.pointee.recovery_count) }
+            if self.recovering && poc >= self.recovered { self.recovering = false }
+            self.shown = h.pointee.output && !self.recovering; self.fresh = false
+            slots = self.store.lists(sps.pointee,pps.pointee,q.pointee,poc,true)?; self.store.room(sps.pointee)
+            if layer == 0 && h.pointee.reference && kind != vvc_header.rasl && kind != vvc_header.radl { self.store.anchored(poc) }
+            self.current = self.store.take(sps.pointee,pps.pointee,poc)?; let f = self.frames.at_mut(self.slot); let m = self.store.images.at_mut(self.current); m.pointee.use = .short
+            m.pointee.format.max_cll = self.light.max; m.pointee.format.max_fall = self.light.average; m.pointee.format.mastering_min = self.light.low; m.pointee.format.mastering_max = self.light.high
+            m.pointee.job = self.jobs; m.pointee.pins += 1; vvc_records.push(&f.pointee.pinned,u8(self.current))?
+            vvc_frame.prepare(&f.pointee,sps.pointee,pps.pointee,layout.pointee,h.pointee,&m.pointee)?; self.active = true; self.done = false
+        } else { slots = self.store.lists(sps.pointee,pps.pointee,q.pointee,self.store.images.at(self.current).pointee.poc,false)? }
+        var copy = core.buffer<u8>(capacity: 0); if !core.try_resize_buffer(&copy,count: bytes.count,fill: 0) { return .err(media_error.out_of_memory) }
+        raw.copy_bytes(&copy.mutable_span()[0],from: &bytes[0],count: bytes.count)
+        return vvc_frame.slice(&self.frames.at_mut(self.slot).pointee,sps.pointee,pps.pointee,layout.pointee,h.pointee,q.pointee,self.state.sets.at(0).pointee,consume copy,self.ends.span(),slots,&self.store,self.current)
+    }
+    package func decoding() -> Bool { return self.current >= 0 && (self.active || !self.done) }
+    package func hidden() -> Bool { return self.recovering }
+    package mutating func finish() -> Result<(),i32> {
+        if self.done { return .ok(()) }
+        self.done = true; self.active = false
+        guard case .ok(let p) = vvc_frame.seal(&self.frames.at_mut(self.slot).pointee) else { self.scrap(); return .err(media_error.invalid_input) }
+        if !self.crew.submit(self.slot,p,self.jobs) { self.scrap(); return .err(media_error.out_of_memory) }
+        self.jobs += 1
+        if self.direct { self.store.images.at_mut(self.current).pointee.held = self.shown } else { self.store.finished(self.current,self.shown) }
+        return .ok(())
+    }
+    package mutating func complete() -> Result<(),i32> { self.finish()?; return self.run(self.jobs-1) }
+    package mutating func flush() -> Result<(),i32> { self.finish()?; self.store.flush(); return .ok(()) }
+    package func hungry() -> Bool {
+        let at = self.store.peek(); if at >= 0 { let job = self.store.images.at(at).pointee.job; if job < 0 || !self.crew.busy(job) { return false } }
+        var n = 0; for i in 0..<self.frames.count() { if !self.crew.live(i) { n += 1 } }
+        return n > (if self.done { 0 } else { 1 })
+    }
+    package func vacancy() -> Bool {
+        for i in 0..<self.frames.count() { if !self.crew.live(i) { return true } }
+        return false
+    }
+    package mutating func settle(_ job: Int) -> Result<(),i32> { return if self.crew.busy(job) { self.run(job) } else { .ok(()) } }
+    package func busy(_ job: Int) -> Bool { return self.crew.busy(job) }
+    package mutating func next() -> Result<Optional<Int>,i32> {
+        let at = self.store.peek(); if at < 0 { return .ok(.none) }
+        let job = self.store.images.at(at).pointee.job; if job >= 0 && self.crew.busy(job) { self.run(job)? }
+        return .ok(self.store.next())
+    }
+    mutating func vacant() -> Result<Int,i32> {
+        while true {
+            self.collect()
+            for i in 0..<self.frames.count() { if !self.crew.live(i) { return .ok(i) } }
+            self.run(self.crew.oldest())?
+        }
+    }
+    mutating func run(_ goal: Int) -> Result<(),i32> {
+        let r = self.crew.run(goal)
+        self.collect()
+        if case .err(_) = r { self.reset() }
+        return r
+    }
+    mutating func collect() {
+        for i in 0..<self.frames.count() { if !self.crew.live(i) && (self.done || i != self.slot) { self.release(i) } }
+    }
+    mutating func release(_ at: Int) {
+        let f = self.frames.at_mut(at); for i in 0..<f.pointee.pinned.count() { self.store.images.at_mut(Int(f.pointee.pinned.at(i).pointee)).pointee.pins -= 1 }
+        f.pointee.pinned.clear()
+    }
+    package func area() -> Int {
+        var n = 0; for i in 0..<self.state.sequences.count() { let s = self.state.sequences.at(i); if s.pointee.valid { n = core.max(n,s.pointee.format.coded_width*s.pointee.format.coded_height) } }
+        return n
+    }
+    package mutating func scrap() {
+        self.pending = false; self.active = false; self.done = true; self.fresh = true
+        if self.frames.count() > 0 && !self.crew.live(self.slot) { self.release(self.slot) }
+    }
+    package mutating func reset() {
+        self.crew.abandon(); self.scrap(); for i in 0..<self.frames.count() { self.release(i) }
+        self.store.forget(); self.store.reset()
+    }
+}
+func word(_ b: ReadSpan<u8>, _ at: Int) -> Int { return Int(b[at])*256+Int(b[at+1]) }
+
+package func decoder(_ threads: Int, _ window: Int) -> Result<Decoder,i32> { var d = idle()?; d.start(threads,window)?; return .ok(consume d) }
+
+package func idle() -> Result<Decoder,i32> {
+    var s = State(sequences: core.buffer<vvc_params.Sequence>(capacity: 0),parameters: core.buffer<vvc_params.Parameters>(capacity: 0),sets: core.buffer<vvc_aps.Sets>(capacity: 0),
+        layout: core.buffer<vvc_header.Layout>(capacity: 0),header: core.buffer<vvc_header.Picture>(capacity: 0),slice: core.buffer<vvc_header.Slice>(capacity: 0))
+    if !core.try_resize_buffer(&s.sequences,count: 16,fill: vvc_params.Sequence()) || !core.try_resize_buffer(&s.parameters,count: 64,fill: vvc_params.Parameters()) ||
+        !core.try_resize_buffer(&s.sets,count: 1,fill: vvc_aps.Sets()) || !core.try_resize_buffer(&s.layout,count: 1,fill: vvc_header.Layout()) ||
+        !core.try_resize_buffer(&s.header,count: 1,fill: vvc_header.Picture()) || !core.try_resize_buffer(&s.slice,count: 1,fill: vvc_header.Slice()) { return .err(media_error.out_of_memory) }
+    return .ok(Decoder(state: consume s,ends: core.buffer<u32>(capacity: 0),rbsp: core.buffer<u8>(capacity: 0),store: vvc_reference.store(),frames: core.buffer<vvc_frame.Frame>(capacity: 0),crew: vvc_schedule.crew()))
+}

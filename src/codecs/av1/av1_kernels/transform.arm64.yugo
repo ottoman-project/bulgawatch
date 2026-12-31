@@ -1,0 +1,150 @@
+// Long transforms written as lane loops compile to scalar code.
+import arm64
+import simd
+
+package typealias Short = simd.Vector<i16,8>
+@inline(.always) package unsafe func rotate(_ p: Short, _ q: Short, _ c: Short, _ s: Short) -> (Short,Short) {
+    return asm -> (x: Short, y: Short) {
+        var a, b, e, f: v
+        smull a.4s, p.4h, c.4h
+        smull2 b.4s, p.8h, c.8h
+        smull e.4s, p.4h, s.4h
+        smull2 f.4s, p.8h, s.8h
+        smlsl a.4s, q.4h, s.4h
+        smlsl2 b.4s, q.8h, s.8h
+        smlal e.4s, q.4h, c.4h
+        smlal2 f.4s, q.8h, c.8h
+        rshrn x.4h, a.4s, #12
+        rshrn2 x.8h, b.4s, #12
+        rshrn y.4h, e.4s, #12
+        rshrn2 y.8h, f.4s, #12
+    }
+}
+
+@inline(.always) package func portion(_ v: Short, _ k: Short) -> Short { return arm64.sqrdmulh<i16,8>(v,k) }
+@inline(.always) package unsafe func plus(_ p: Short, _ q: Short) -> Short { return asm -> (r: Short) { add r.8h, p.8h, q.8h } }
+@inline(.always) package unsafe func minus(_ p: Short, _ q: Short) -> Short { return asm -> (r: Short) { sub r.8h, p.8h, q.8h } }
+
+asm func transform_turn(from: x, step: x, to: x, shift: x, const four: Bool) {
+    var at, out: x
+    var a0, a1, a2, a3, a4, a5, a6, a7, b0, b1, b2, b3, b4, b5, b6, b7, k: v
+    mov at, from
+    mov out, to
+    dup k.8h, shift.w
+    ldr a0.q, [at]
+    add at, at, step
+    ldr a1.q, [at]
+    add at, at, step
+    ldr a2.q, [at]
+    add at, at, step
+    ldr a3.q, [at]
+    srshl a0.8h, a0.8h, k.8h
+    srshl a1.8h, a1.8h, k.8h
+    srshl a2.8h, a2.8h, k.8h
+    srshl a3.8h, a3.8h, k.8h
+    trn1 b0.8h, a0.8h, a1.8h
+    trn2 b1.8h, a0.8h, a1.8h
+    trn1 b2.8h, a2.8h, a3.8h
+    trn2 b3.8h, a2.8h, a3.8h
+    trn1 a0.4s, b0.4s, b2.4s
+    trn2 a2.4s, b0.4s, b2.4s
+    trn1 a1.4s, b1.4s, b3.4s
+    trn2 a3.4s, b1.4s, b3.4s
+    const if four {
+        movi k.8h, #0
+        trn1 b0.2d, a0.2d, k.2d
+        trn1 b1.2d, a1.2d, k.2d
+        trn1 b2.2d, a2.2d, k.2d
+        trn1 b3.2d, a3.2d, k.2d
+        trn2 b4.2d, a0.2d, k.2d
+        trn2 b5.2d, a1.2d, k.2d
+        trn2 b6.2d, a2.2d, k.2d
+        trn2 b7.2d, a3.2d, k.2d
+    } else {
+        add at, at, step
+        ldr a4.q, [at]
+        add at, at, step
+        ldr a5.q, [at]
+        add at, at, step
+        ldr a6.q, [at]
+        add at, at, step
+        ldr a7.q, [at]
+        srshl a4.8h, a4.8h, k.8h
+        srshl a5.8h, a5.8h, k.8h
+        srshl a6.8h, a6.8h, k.8h
+        srshl a7.8h, a7.8h, k.8h
+        trn1 b4.8h, a4.8h, a5.8h
+        trn2 b5.8h, a4.8h, a5.8h
+        trn1 b6.8h, a6.8h, a7.8h
+        trn2 b7.8h, a6.8h, a7.8h
+        trn1 a4.4s, b4.4s, b6.4s
+        trn2 a6.4s, b4.4s, b6.4s
+        trn1 a5.4s, b5.4s, b7.4s
+        trn2 a7.4s, b5.4s, b7.4s
+        trn1 b0.2d, a0.2d, a4.2d
+        trn1 b1.2d, a1.2d, a5.2d
+        trn1 b2.2d, a2.2d, a6.2d
+        trn1 b3.2d, a3.2d, a7.2d
+        trn2 b4.2d, a0.2d, a4.2d
+        trn2 b5.2d, a1.2d, a5.2d
+        trn2 b6.2d, a2.2d, a6.2d
+        trn2 b7.2d, a3.2d, a7.2d
+    }
+    stp b0.q, b1.q, [out]
+    stp b2.q, b3.q, [out, #32]
+    stp b4.q, b5.q, [out, #64]
+    stp b6.q, b7.q, [out, #96]
+}
+
+package unsafe func turn<const Four: Bool>(_ from: *Short, _ step: Int, _ to: *mut Short, _ shift: Int) { asm { transform_turn(from,step,to,shift,Four) } }
+
+asm func transform_add(dst: x, stride: x, from: x, step: x, rows: x, top: x, const four: Bool, const bytes: Bool) {
+    var to, at, left: x
+    var v, p, most, zero: v
+    mov to, dst
+    mov at, from
+    mov left, rows
+    dup most.8h, top.w
+    movi zero.8h, #0
+line:
+    ldr v.q, [at]
+    add at, at, step
+    const if bytes {
+        const if four { ldr p.s, [to] } else { ldr p.d, [to] }
+        srshr v.8h, v.8h, #4
+        uaddw v.8h, v.8h, p.8b
+        sqxtun v.8b, v.8h
+        const if four { str v.s, [to] } else { str v.d, [to] }
+    } else {
+        const if four { ldr p.d, [to] } else { ldr p.q, [to] }
+        srsra p.8h, v.8h, #4
+        smax p.8h, p.8h, zero.8h
+        smin p.8h, p.8h, most.8h
+        const if four { str p.d, [to] } else { str p.q, [to] }
+    }
+    add to, to, stride
+    subs left, left, #1
+    b.ne line
+}
+
+package unsafe func add_rows<const Four: Bool, const Bytes: Bool>(_ dst: *mut u8, _ stride: Int, _ from: *Short, _ step: Int, _ rows: Int, _ top: Int) {
+    asm { transform_add(dst,stride,from,step,rows,top,Four,Bytes) }
+}
+
+asm func transform_magnitude(most: x, from: x, count: x) {
+    var at, left: x
+    var sums, v: v
+    mov at, from
+    mov left, count
+    movi sums.8h, #0
+next:
+    ldr v.q, [at], #16
+    abs v.8h, v.8h
+    uqadd sums.8h, sums.8h, v.8h
+    subs left, left, #1
+    b.ne next
+    umaxv sums.h, sums.8h
+    umov most.w, sums.h[0]
+}
+
+package unsafe func magnitude(_ from: *Short, _ count: Int) -> Int { return asm -> (most: Int) { transform_magnitude(most,from,count) } }

@@ -1,0 +1,353 @@
+import core
+import raw
+import sync
+import codec_workers
+import codec_row_progress
+import codec_picture
+import media_error
+import av1_header
+import av1_state
+import av1_tile
+import av1_block
+import av1_inter
+import av1_reconstruct
+import av1_filter
+import av1_grain
+import av1_motion
+
+package typealias Rows = codec_row_progress.Rows
+package struct Crew { var team: codec_workers.Team; var helpers: Int = 0
+    // Reserved once, because threads and tasks hold pointers to the tracks.
+    var tracks: core.Buffer<Track>; var state: State = State()
+}
+package func crew() -> Crew { return Crew(team: codec_workers.team(),tracks: core.buffer<Track>(capacity: 0)) }
+struct Queue { let next: sync.Atomic<Int>; let count: Int }
+extension Crew {
+    package mutating func start(_ lanes: Int) { self.helpers = self.team.extend(core.min(lanes,sync.available_parallelism())-1) }
+    package func lanes() -> Int { return self.helpers+1 }
+    package mutating func expect(_ n: Int, _ needs: Int) { self.state.end = n+1; self.state.needs[n%ring] = needs }
+    package mutating func forget(_ n: Int) { self.state.end = n }
+    package mutating func abandon(_ n: Int) {
+        for i in 0..<self.tracks.count() { self.tracks.at_mut(i).pointee.live = false }
+        self.state = State(opened: n,end: n)
+    }
+    package func opened() -> Int { return self.state.opened }
+    mutating func each<F: ?Owned & Call<(Int, Int) -> ()> & Sync>(_ count: Int, _ body: borrowing F) {
+        let helpers = core.min(self.helpers,count-1)
+        if helpers <= 0 { for i in 0..<count { body(i,0) }; return }
+        let queue = Queue(next: sync.atomic<Int>(0),count: count); var caller = [0]
+        let run = { [q = borrow queue,body = borrow body] (_: WriteSpan<Int>, lane: Int) -> () in
+            var i = q.pointee.next.fetch_add(1,ordering: .relaxed)
+            while i < q.pointee.count { body.pointee(i,lane); i = q.pointee.next.fetch_add(1,ordering: .relaxed) }
+        }
+        self.team.for_lanes(core.write_span(&caller),helpers: helpers,run)
+    }
+}
+
+package struct Noise {
+    package let t: *mut av1_grain.Template; package let lines: *mut i16; package let g: *av1_header.Grain; package let format: codec_picture.Format
+    package let mono: Bool; package let src: *u8; package let dst: *mut u8
+}
+unsafe extension Noise: Sync {}
+
+unsafe func grain_pairs(_ w: *Noise) -> Int { return ((*w).format.height+31)/32/2+1 }
+unsafe func grain_pair(_ w: *Noise, _ n: Int, _ lane: Int) {
+    let lines = raw.offset((*w).lines,by: lane*av1_grain.scratch_size((*w).format))
+    for i in core.max(0,2*n-1)..<core.min(2*n+1,((*w).format.height+31)/32) {
+        if (*w).format.depth == 8 { av1_grain.stripe<u8,8>(raw.as_const((*w).t),lines,(*w).g,(*w).format,(*w).src,(*w).dst,i) }
+        else { av1_grain.stripe<u16,10>(raw.as_const((*w).t),lines,(*w).g,(*w).format,(*w).src,(*w).dst,i) }
+    }
+}
+
+package struct Project {
+    package var out: *mut av1_state.Motion; package var fields: *[av1_motion.Field;8]; package var parts: Int = 0; package var late: Int = 0
+}
+package struct Picture {
+    package var f: *av1_state.Frame; package var view: *av1_inter.View; package var target: *av1_reconstruct.Picture
+    package var tiles: *mut av1_tile.Tile; package var runs: *mut av1_state.Run
+    package var segments: *mut u8
+    package var plan: *av1_filter.Plan
+    package var noise: *Noise
+    package var project: Project
+}
+package func picture() -> Picture {
+    return Picture(f: nil,view: nil,target: nil,tiles: nil,runs: nil,segments: nil,plan: nil,noise: nil,project: Project(out: nil,fields: nil))
+}
+// Deblocking waits for the row below because prediction reads unfiltered samples.
+// A picture can start once its probability source is parsed. Parsing determines
+// how many reference lines each row needs. Only change progress under the board mutex.
+package struct Track {
+    var p: Picture; var progress: Progress; var live: Bool = false; var job: Int = -1
+    var rows: core.Buffer<Rows>; var numbers: core.Buffer<Int>; var gates: *Rows; var edges: *Rows
+    var step: Int = 0; var cols: Int = 0; var tiles: Int = 0; var height: Int = 0; var lag: Int = 0; var deep: Bool = false; var pairs: Int = 0
+}
+struct Progress {
+    var part: Int = 0; var projected: Int = 0; var seen: Int = 0
+    var rebuilt: Int = 0; var edge: Int = 0; var smooth: Int = 0; var stripe: Int = 0; var finished: Int = 0
+    var closed: Int = 0; var template: Bool = false; var ready: Bool = false; var pair: Int = 0; var grained: Int = 0
+    var parsed: *mut Int; var claimed: *mut Int; var done: *mut Int; var missing: *mut Int; var clean: *mut Int; var whole: *mut Int; var reach: *mut Int; var busy: *mut Int; var cast: *mut Int; var closing: *mut Int
+    var unread: Int = 0
+}
+func progress() -> Progress { return Progress(parsed: nil,claimed: nil,done: nil,missing: nil,clean: nil,whole: nil,reach: nil,busy: nil,cast: nil,closing: nil) }
+func track() -> Track { return Track(p: picture(),progress: progress(),rows: core.buffer<Rows>(capacity: 0),numbers: core.buffer<Int>(capacity: 0),gates: nil,edges: nil) }
+extension Track {
+    package unsafe mutating func load(_ p: Picture, _ shared: Bool) -> Bool {
+        let h = (*p.f).h; let sb = if (*(*p.f).s).sb128 { 32 } else { 16 }; let height = ((*h).mi_rows+sb-1)/sb; let cols = (*h).tile_cols; let tiles = cols*(*h).tile_rows
+        let count = height*cols; let edges = if p.plan != nil { (*p.plan).rows } else { 0 }; let stripes = if p.plan != nil { (*p.plan).stripes } else { 0 }
+        let total = 4*tiles+2*height+edges+stripes+av1_state.overlap*count+p.project.parts
+        if !core.try_resize_buffer(&self.numbers,count: total,fill: 0) { return false }
+        let first: *mut Int = &self.numbers.mutable_span()[0]
+        for i in 0..<total { *raw.offset(first,by: i) = 0 }
+        var s = progress(); s.parsed = first; s.claimed = raw.offset(first,by: tiles); s.done = raw.offset(first,by: 2*tiles); s.missing = raw.offset(first,by: 3*tiles)
+        s.clean = raw.offset(s.missing,by: height); s.whole = raw.offset(s.clean,by: edges); s.reach = raw.offset(s.whole,by: stripes); s.unread = count
+        s.busy = raw.offset(s.reach,by: av1_state.overlap*count); s.closing = raw.offset(s.busy,by: tiles); s.cast = raw.offset(s.closing,by: height)
+        for i in 0..<height { *raw.offset(s.missing,by: i) = cols; *raw.offset(s.closing,by: i) = cols }
+        self.gates = nil; self.edges = nil
+        if shared {
+            while self.rows.count() < count+edges {
+                guard case .some(let r) = codec_row_progress.create() else { return false }
+                if case .err(_) = self.rows.try_append(consume r) { return false }
+            }
+            for i in 0..<(count+edges) { self.rows.at(i).pointee.reset() }
+            self.gates = &self.rows.span()[0]; self.edges = raw.offset_const(self.gates,by: count)
+        }
+        self.p = p; self.progress = s; self.step = sb; self.cols = cols; self.tiles = tiles; self.height = height
+        self.lag = if (*h).intrabc { 6 } else { 2 }; self.deep = (*(*p.f).s).depth > 8; self.pairs = if p.noise != nil { grain_pairs(p.noise) } else { 0 }
+        return true
+    }
+}
+
+package const ring = 12
+package struct Room { package let lanes: *mut av1_reconstruct.Lane; package let filters: *mut av1_filter.Lane }
+
+package struct Opener { package let context: *mut Void; package let call: unsafe (*mut Void, Int, Int, *mut Track) -> Bool }
+struct Board { let mutex: Mutex<Int>; let changed: sync.Condvar; let state: *mut State; let tracks: *mut Track; let window: Int; let goal: Int; let opener: Opener; let storage: Room }
+
+struct State { var opened: Int = 0; var end: Int = 0; var opening: Bool = false; var failed: Bool = false; var waiting: Int = 0; var needs: [Int;ring] = [-1;ring] }
+unsafe extension Board: Sync {}
+enum Work { case open(Int); case project(Int); case parse(Int); case rebuild(Int,Int); case edge(Int); case stripe(Int); case template; case grain(Int); case wait; case stop }
+
+struct Task { let work: Work; let on: Int }
+
+unsafe func find(_ w: *Board, _ job: Int) -> Int {
+    for i in 0..<(*w).window { let t = raw.offset((*w).tracks,by: i); if (*t).live && (*t).job == job { return i } }
+    return -1
+}
+unsafe func pending(_ w: *Board, _ job: Int) -> *mut Track {
+    let i = find(w,job)
+    return if i >= 0 { raw.offset((*w).tracks,by: i) } else { nil }
+}
+
+unsafe func reached(_ w: *Board) -> Bool {
+    let s = (*w).state
+    if (*s).opened <= (*w).goal || ((*s).opening && (*s).opened == (*w).goal+1) { return false }
+    for i in 0..<(*w).window { let t = raw.offset((*w).tracks,by: i); if (*t).live && (*t).job <= (*w).goal { return false } }
+    return true
+}
+
+unsafe func reachable(_ w: *Board, _ t: *mut Track, _ row: Int, _ col: Int) -> Bool {
+    if (*(*t).p.f).late == 0 { return true }
+    let reach = raw.offset((*t).progress.reach,by: av1_state.overlap*(row*(*t).cols+col))
+    for d in 1..<(*w).window {
+        let need = *raw.offset(reach,by: d)
+        if need == 0 { continue }
+        let from = pending(w,(*t).job-d)
+        if from == nil { continue }
+        let plan = (*from).p.plan
+        if plan == nil || ((*from).progress.closed < (*plan).stripes && need > 64*(*from).progress.closed-8) { return false }
+    }
+    return true
+}
+
+unsafe func parsable(_ t: *mut Track, _ i: Int) -> Bool {
+    let s: *mut Progress = &(*t).progress; let tile = raw.offset((*t).p.tiles,by: i); let row = (*tile).row0+*raw.offset((*s).parsed,by: i)*(*t).step
+    return row < (*tile).row1 && (*s).projected >= core.min((*t).p.project.parts,(row+(*t).step)>>4)
+}
+unsafe func claim_parse(_ w: *Board, _ t: *mut Track) -> Work {
+    let s: *mut Progress = &(*t).progress
+    if (*s).part < (*t).p.project.parts {
+        var ready = true
+        for d in 1..<(*w).window {
+            if ((*t).p.project.late>>d)&1 == 0 { continue }
+            let from = pending(w,(*t).job-d)
+            if from != nil && (*from).progress.seen < core.min((*from).height,(16*((*s).part+1)+(*from).step-1)/(*from).step) { ready = false }
+        }
+        if ready { (*s).part += 1; return .project((*s).part-1) }
+    }
+    if (*s).unread == 0 { return .wait }
+    for i in 0..<(*t).tiles { if *raw.offset((*s).busy,by: i) == 0 && parsable(t,i) { *raw.offset((*s).busy,by: i) = 1; return .parse(i) } }
+    return .wait
+}
+// Later stages come first, because their samples are still cached.
+unsafe func claim_rest(_ w: *Board, _ t: *mut Track) -> Work {
+    let s: *mut Progress = &(*t).progress; let plan = (*t).p.plan
+    if (*t).p.noise != nil && !(*s).template { (*s).template = true; return .template }
+    if plan != nil {
+        if (*s).ready && (*s).pair < (*t).pairs && (*s).closed >= core.min((*s).pair+1,(*plan).stripes) { (*s).pair += 1; return .grain((*s).pair-1) }
+        if (*s).stripe < (*plan).stripes && (*s).smooth >= core.min((*s).stripe+1,(*plan).rows) { (*s).stripe += 1; return .stripe((*s).stripe-1) }
+        if (*s).edge < (*plan).rows && (*s).rebuilt >= core.min((*t).height,16*((*s).edge+1)/(*t).step+1) { (*s).edge += 1; return .edge((*s).edge-1) }
+    }
+    var best = -1; var rank = 0
+    for i in 0..<(*t).tiles {
+        let next = *raw.offset((*s).claimed,by: i)
+        if next >= *raw.offset((*s).parsed,by: i) { continue }
+        let row = (*raw.offset((*t).p.tiles,by: i)).row0/(*t).step+next
+        if !reachable(w,t,row,i%(*t).cols) { continue }
+        let n = 2*row+(if *raw.offset((*s).done,by: i) == next { 0 } else { 2*(*t).height })
+        if best < 0 || n < rank { best = i; rank = n }
+    }
+    if best < 0 { return .wait }
+    let next = raw.offset((*s).claimed,by: best); *next += 1
+    return .rebuild(best,*next-1)
+}
+
+unsafe func vacant(_ w: *Board) -> Int {
+    let s = (*w).state; let job = (*s).opened; var free = -1
+    if (*s).opening || job == (*s).end { return -1 }
+    for i in 0..<(*w).window {
+        let t = raw.offset((*w).tracks,by: i)
+        if !(*t).live { if free < 0 { free = i } } else if (*t).job <= job-(*w).window { return -1 }
+    }
+    let needs = (*s).needs[job%ring]
+    if free < 0 || needs < 0 { return free }
+    let from = pending(w,needs)
+    return if from == nil || (*from).progress.unread == 0 { free } else { -1 }
+}
+
+unsafe func claim(_ w: *Board) -> Task {
+    let s = (*w).state
+    if (*s).failed || reached(w) { return Task(work: .stop,on: 0) }
+    let free = vacant(w)
+    if free >= 0 { (*s).opened += 1; (*s).opening = true; return Task(work: .open((*s).opened-1),on: free) }
+    for job in ((*s).opened-(*w).window)..<(*s).opened {
+        let on = find(w,job)
+        if on < 0 { continue }
+        let t = raw.offset((*w).tracks,by: on); var work = claim_parse(w,t)
+        if case .wait = work { work = claim_rest(w,t) }
+        if case .wait = work { continue }
+        return Task(work: work,on: on)
+    }
+    return Task(work: .wait,on: 0)
+}
+
+unsafe func publish(_ w: *Board, _ task: Task) -> Bool {
+    let lock = core.lock_mutex((*w).mutex); let all = (*w).state
+    let t = raw.offset((*w).tracks,by: task.on); let s: *mut Progress = &(*t).progress; let plan = (*t).p.plan; var keep = false
+    switch task.work {
+    case .open(let job): (*t).job = job; (*t).live = true; (*all).opening = false
+    case .project(let n):
+        *raw.offset((*s).cast,by: n) = 1
+        while (*s).projected < (*t).p.project.parts && *raw.offset((*s).cast,by: (*s).projected) != 0 { (*s).projected += 1 }
+    case .parse(let i):
+        let row = (*raw.offset((*t).p.tiles,by: i)).row0/(*t).step+*raw.offset((*s).parsed,by: i)
+        *raw.offset((*s).parsed,by: i) += 1; (*s).unread -= 1; *raw.offset((*s).closing,by: row) -= 1
+        while (*s).seen < (*t).height && *raw.offset((*s).closing,by: (*s).seen) == 0 { (*s).seen += 1 }
+        keep = parsable(t,i) && !reached(w)
+        if !keep { *raw.offset((*s).busy,by: i) = 0 }
+    case .rebuild(let i, _):
+        let row = (*raw.offset((*t).p.tiles,by: i)).row0/(*t).step+*raw.offset((*s).done,by: i)
+        *raw.offset((*s).done,by: i) += 1; *raw.offset((*s).missing,by: row) -= 1
+        while (*s).rebuilt < (*t).height && *raw.offset((*s).missing,by: (*s).rebuilt) == 0 { (*s).rebuilt += 1 }
+    case .edge(let n):
+        *raw.offset((*s).clean,by: n) = 1
+        while (*s).smooth < (*plan).rows && *raw.offset((*s).clean,by: (*s).smooth) != 0 { (*s).smooth += 1 }
+    case .stripe(let n):
+        (*s).finished += 1; *raw.offset((*s).whole,by: n) = 1
+        while (*s).closed < (*plan).stripes && *raw.offset((*s).whole,by: (*s).closed) != 0 { (*s).closed += 1 }
+    case .template: (*s).ready = true
+    case .grain(_): (*s).grained += 1
+    case .stop: (*all).failed = true
+    case .wait: return false
+    }
+    if (*t).live && (*s).rebuilt == (*t).height && (plan == nil || ((*s).finished == (*plan).stripes && (*s).grained == (*t).pairs)) { (*t).live = false }
+    lock.pointee += 1; let waiting = (*all).waiting > 0
+    drop(lock)
+    if waiting { (*w).changed.notify_all() }
+    return keep
+}
+unsafe func obtain(_ w: *Board) -> Task {
+    while true {
+        let first = core.lock_mutex((*w).mutex); let task = claim(w)
+        guard case .wait = task.work else { return task }
+        let seen = first.pointee; (*(*w).state).waiting += 1
+        drop(first)
+        var pending = { [seen] mutating (value: borrowing Int) -> Bool in return value == seen }
+        let lock = (*w).changed.wait_while(core.lock_mutex((*w).mutex),(*w).mutex,&pending)
+        (*(*w).state).waiting -= 1
+        drop(lock)
+    }
+}
+unsafe func save_segments(_ p: *Picture, _ row0: Int, _ row1: Int, _ col0: Int, _ col1: Int) {
+    let f = (*p).f; let stride = (*f).stride; let old = (*f).segments
+    for y in row0..<row1 { for x in col0..<col1 {
+        let v = if (*(*f).h).seg_map { (*(*f).at(y,x)).segment } else { if old != nil { *raw.offset_const(old,by: y*stride+x) } else { 0 } }
+        raw.write_unaligned(raw.offset((*p).segments,by: y*stride+x),value: v)
+    } }
+}
+
+unsafe func parse(_ w: *Board, _ on: Int, _ i: Int) {
+    let k = raw.offset((*w).tracks,by: on); let t = raw.offset((*k).p.tiles,by: i); let last = (*t).row1; let step = (*k).step
+    var row = (*t).row0+*raw.offset((*k).progress.parsed,by: i)*step
+    while true {
+        if !av1_block.superblock_row(&*t,row,(*k).p.runs) || (row+step >= last && (*t).r.overrun()) { _ = publish(w,Task(work: .stop,on: on)); return }
+        if (*k).p.segments != nil { save_segments(raw.as_const(&(*k).p),row,core.min(row+step,last),(*t).col0,(*t).col1) }
+        let reach = raw.offset((*k).progress.reach,by: av1_state.overlap*((row/step)*(*k).cols+i%(*k).cols))
+        for d in 1..<av1_state.overlap { *raw.offset(reach,by: d) = (*t).reach[d] }
+        // After the last row, the tile may belong to another picture.
+        row += step
+        if !publish(w,Task(work: .parse(i),on: on)) { return }
+    }
+}
+unsafe func rebuild(_ w: *Track, _ tile: Int, _ index: Int, _ l: *mut av1_reconstruct.Lane) {
+    let f = (*w).p.f; let cols = (*w).cols; let sb = (*w).step; let bits = if sb == 32 { 5 } else { 4 }
+    let t = raw.offset((*w).p.tiles,by: tile); let row = (*t).row0+index*sb; let task = (row/sb)*cols+tile%cols
+    let bounds = av1_reconstruct.Bounds(row0: (*t).row0,row1: (*t).row1,col0: (*t).col0,col1: (*t).col1)
+    let runs = raw.offset_const(raw.as_const((*w).p.runs),by: (row>>bits)*((*f).stride>>bits)); let tokens: *av1_tile.Chunks = raw.as_const(&(*t).chunks)
+    let end = (bounds.col1-bounds.col0+sb-1)/sb
+    for i in 0..<end {
+        let col = bounds.col0+i*sb
+        if (*w).gates != nil && row > bounds.row0 { let _ = (*raw.offset_const((*w).gates,by: task-cols)).read(core.min(i+(*w).lag,end)) }
+        let run = *raw.offset_const(runs,by: col>>bits)
+        if (*w).deep { av1_reconstruct.superblock<u16,10>(l,*f,*(*w).p.view,(*w).p.target,tokens,row,col,run,bounds) }
+        else { av1_reconstruct.superblock<u8,8>(l,*f,*(*w).p.view,(*w).p.target,tokens,row,col,run,bounds) }
+        if (*w).gates != nil { (*raw.offset_const((*w).gates,by: task)).signal(i+1) }
+    }
+}
+unsafe func perform(_ w: *Board, _ lane: Int) {
+    while true {
+        let task = obtain(w); let t = raw.offset((*w).tracks,by: task.on); let plan = (*t).p.plan
+        switch task.work {
+        case .open(let job): if !(*w).opener.call((*w).opener.context,job,task.on,t) { _ = publish(w,Task(work: .stop,on: 0)); continue }
+        case .project(let part): let f = (*t).p.f; av1_motion.estimate_field((*t).p.project.out,(*f).stride>>1,(*f).s,(*f).h,*(*t).p.project.fields,part)
+        case .parse(let i): parse(w,task.on,i); continue
+        case .rebuild(let i, let n): rebuild(raw.as_const(t),i,n,raw.offset((*w).storage.lanes,by: lane))
+        case .edge(let n): if (*t).deep { av1_filter.deblock<u16,10>(plan,n,(*t).edges) } else { av1_filter.deblock<u8,8>(plan,n,(*t).edges) }
+        case .stripe(let n):
+            let l = raw.offset((*w).storage.filters,by: lane)
+            if (*t).deep { av1_filter.stripe<u16,10>(plan,l,n) } else { av1_filter.stripe<u8,8>(plan,l,n) }
+        case .template: let noise = (*t).p.noise; av1_grain.prepare(&*(*noise).t,*(*noise).g,(*noise).format,(*noise).mono)
+        case .grain(let n): grain_pair((*t).p.noise,n,lane)
+        case .wait: continue
+        case .stop: return
+        }
+        _ = publish(w,task)
+    }
+}
+
+package unsafe func decode(_ c: inout Crew, _ goal: Int, _ window: Int, _ opener: Opener, _ storage: Room) -> Result<(),i32> {
+    if c.tracks.count() == 0 && !c.tracks.try_reserve(capacity: av1_state.overlap) { return .err(media_error.out_of_memory) }
+    while c.tracks.count() < window { if case .err(_) = c.tracks.try_append(track()) { return .err(media_error.out_of_memory) } }
+    guard case .ok(let mutex) = core.try_mutex(0,allocator: core.allocator()) else { return .err(media_error.out_of_memory) }
+    var s = c.state
+    let board = Board(mutex: consume mutex,changed: sync.condvar(),state: &s,tracks: &c.tracks.mutable_span()[0],window: window,goal: goal,opener: opener,storage: storage)
+    let run = { [w = borrow board] (_: Int, lane: Int) -> () in unsafe { perform(&*w,lane) } }
+    c.each(c.lanes(),run)
+    c.state = s
+    return if s.failed { .err(media_error.invalid_input) } else { .ok(()) }
+}
+
+package unsafe func grain(_ c: inout Crew, _ noise: Noise) {
+    av1_grain.prepare(&*noise.t,*noise.g,noise.format,noise.mono)
+    let run = { [w = borrow noise] (n: Int, lane: Int) -> () in unsafe { grain_pair(&*w,n,lane) } }
+    c.each(grain_pairs(&noise),run)
+}

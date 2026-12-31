@@ -1,0 +1,74 @@
+unsafe module
+import cli
+import core
+import lut_load
+import native_io
+import osd_notice
+import platform
+
+public struct State {
+    var loaded: Bool
+    var enabled: Bool
+    var strength: f32
+    public func status() -> i32 {
+        return if !self.loaded { 0 } else if self.enabled { 1 } else { 2 }
+    }
+}
+
+public func state(_ options: cli.Options) -> State {
+    return State(loaded: options.lut >= 0, enabled: true, strength: options.lut_strength)
+}
+
+public func load(
+    _ window: *mut platform.BWWindow,
+    _ options: cli.Options,
+    _ arguments: borrowing core.Array<core.Array<u8>>
+) -> Bool {
+    if options.lut < 0 {
+        return true
+    }
+    return lut_load.file(
+        window,
+        arguments[options.lut].span(),
+        options.lut_strength,
+        options.lut_linear
+    )
+}
+
+public func command(_ s: inout State, _ window: *mut platform.BWWindow, _ event: i32)
+    -> Optional<core.Buffer<u8>> {
+    if event != i32(platform.BW_EVENT_LUT_TOGGLE) && event != i32(platform.BW_EVENT_LUT_DOWN) &&
+        event != i32(platform.BW_EVENT_LUT_UP) {
+        return .none
+    }
+    if !s.loaded {
+        return .some(osd_notice.text("No LUT loaded"))
+    }
+    if event == i32(platform.BW_EVENT_LUT_TOGGLE) {
+        s.enabled = !s.enabled
+    } else {
+        s.strength = core.max<f32>(
+            0.0,
+            core.min<f32>(
+                1.0,
+                s.strength + (
+                    if event == i32(platform.BW_EVENT_LUT_DOWN) { -0.05 } else { 0.05 }
+                )
+            )
+        )
+    }
+    if platform.bw_window_lut_settings(window, if s.enabled { 1 } else { 0 }, s.strength) < 0 {
+        _ = native_io.puts(platform.bw_window_error())
+        return .some(osd_notice.text("LUT setting failed; see terminal"))
+    }
+    if !s.enabled && event == i32(platform.BW_EVENT_LUT_TOGGLE) {
+        return .some(osd_notice.text("LUT: off"))
+    }
+    return .some(
+        osd_notice.number(
+            "LUT strength: ",
+            f64(s.strength) * 100.0,
+            if s.enabled { "%" } else { "% (off)" }
+        )
+    )
+}

@@ -1,0 +1,308 @@
+import codec_kernels
+import simd
+import arm64
+import target
+import core
+import raw
+import bits
+
+package unsafe func vp9_axis_portable(_ src: ReadSpan<u8>, _ pitch: Int, _ step: Int,
+    _ dst: *mut u8, _ out_pitch: Int, _ width: Int, _ rows: Int, _ weights: ReadSpan<i16>, _ depth: Int, _ average: Bool) {
+    let bytes = (depth+7)>>3
+    for y in 0..<rows { let row = raw.write_span(raw.offset(dst,by: y*out_pitch),count: width*bytes); for x in 0..<width {
+        var sum = 64
+        for k in 0..<8 {
+            let at = y*pitch+x*bytes+k*step
+            sum += Int(weights[k])*(if depth == 8 { Int(src[at]) } else { Int(bits.from_little(raw.read_value<u16>(src,at: at))) })
+        }
+        let at = x*bytes; var v = core.clamp(sum>>7,lower: 0,upper: (1<<depth)-1)
+        if average {
+            let old = if depth == 8 { Int(row[at]) } else { Int(row[at])+256*Int(row[at+1]) }
+            v = (v+old+1)>>1
+        }
+        row[at] = u8(truncating: v); if depth != 8 { row[at+1] = u8(v>>8) }
+    } }
+}
+asm func vp9_rows(src: x, pitch: x, step: x, dst: x, out_pitch: x, width: x, rows: x, coeff: v, maximum: v, average: x, const wide: Bool, const eight: Bool, const first: Int, const last: Int) {
+    var row, out, remaining, span, dest, count, tap: x
+    var pixels, accum, high, c, result, old: v
+    mov row, src
+    mov out, dst
+    mov count, rows
+    cbz count, done
+row_loop:
+    mov remaining, width
+    mov span, row
+    mov dest, out
+group:
+    mov tap, span
+    const if first >= 2 { add tap, tap, step, lsl #1 }
+    const if first == 1 || first == 3 { add tap, tap, step }
+    movi accum.4s, #0
+    const if eight { movi high.4s, #0 }
+    const for k in first..<last {
+        const if eight {
+            const if wide { ldr pixels.q, [tap] } else { ldr pixels.d, [tap]; uxtl pixels.8h, pixels.8b }
+        } else {
+            const if wide { ldr pixels.d, [tap] } else { ldr pixels.s, [tap]; uxtl pixels.8h, pixels.8b }
+        }
+        dup c.8h, coeff.h[k]
+        smlal accum.4s, pixels.4h, c.4h
+        const if eight { smlal2 high.4s, pixels.8h, c.8h }
+        add tap, tap, step
+    }
+    sqrshrun result.4h, accum.4s, #7
+    const if eight { sqrshrun2 result.8h, high.4s, #7 }
+    umin result.8h, result.8h, maximum.8h
+    cbz average, store_row
+    const if eight {
+        const if wide { ldr old.q, [dest] } else { ldr old.d, [dest]; uxtl old.8h, old.8b }
+    } else {
+        const if wide { ldr old.d, [dest] } else { ldr old.s, [dest]; uxtl old.8h, old.8b }
+    }
+    urhadd result.8h, result.8h, old.8h
+store_row:
+    const if eight {
+        const if wide { str result.q, [dest]; add span, span, #16; add dest, dest, #16 }
+        else { xtn result.8b, result.8h; str result.d, [dest]; add span, span, #8; add dest, dest, #8 }
+        subs remaining, remaining, #8
+    } else {
+        const if wide { str result.d, [dest]; add span, span, #8; add dest, dest, #8 }
+        else { xtn result.8b, result.8h; str result.s, [dest]; add span, span, #4; add dest, dest, #4 }
+        subs remaining, remaining, #4
+    }
+    b.ne group
+    add row, row, pitch
+    add out, out, out_pitch
+    subs count, count, #1
+    b.ne row_loop
+done:
+}
+asm func vp9_axis_width(src: x, pitch: x, step: x, dst: x, out_pitch: x, width: x, rows: x, coeff: v, maximum: v, depth: x, average: x, const first: Int, const last: Int) {
+    cmp depth, #8
+    b.eq narrow
+    tst width, #7
+    b.ne wide4
+    vp9_rows(src,pitch,step,dst,out_pitch,width,rows,coeff,maximum,average,true,true,first,last)
+    b done
+wide4:
+    vp9_rows(src,pitch,step,dst,out_pitch,width,rows,coeff,maximum,average,true,false,first,last)
+    b done
+narrow:
+    tst width, #7
+    b.ne narrow4
+    vp9_rows(src,pitch,step,dst,out_pitch,width,rows,coeff,maximum,average,false,true,first,last)
+    b done
+narrow4:
+    vp9_rows(src,pitch,step,dst,out_pitch,width,rows,coeff,maximum,average,false,false,first,last)
+done:
+}
+@inline(.always) @reference(vp9_axis_portable, asm_on: target.is_arm64 || target.is_x86_64)
+package unsafe func vp9_axis(_ src: ReadSpan<u8>, _ pitch: Int, _ step: Int,
+    _ dst: *mut u8, _ out_pitch: Int, _ width: Int, _ rows: Int, _ weights: ReadSpan<i16>, _ depth: Int, _ average: Bool) {
+    const if target.is_x86_64 {
+        if codec_kernels.has_avx2() { vp9_axis_avx2(src,pitch,step,dst,out_pitch,width,rows,weights,depth,average) } else { vp9_axis_portable(src,pitch,step,dst,out_pitch,width,rows,weights,depth,average) }
+    } else {
+        let cap = (1<<depth)-1
+        let outer = weights[0] | weights[7]
+        let inner = weights[1] | weights[2] | weights[5] | weights[6]
+        const if target.is_arm64 {
+            if depth == 8 && step == pitch && rows >= 4 && (rows&3) == 0 && (outer|inner) != 0 {
+                vertical_eight_taps(src,pitch,dst,out_pitch,width,rows,weights,average)
+                return
+            }
+            if depth == 8 && step == 1 && (outer|inner) != 0 && (width == 4 || (width >= 8 && (width&7) == 0)) && rows > 0 {
+                if arm64.is_supported(.i8mm) {
+                    horizontal_mixed_dot(src,pitch,dst,out_pitch,width,rows,weights,average)
+                    return
+                }
+                if arm64.is_supported(.dotprod) {
+                    horizontal_dot(src,pitch,dst,out_pitch,width,rows,weights,average)
+                    return
+                }
+            }
+        }
+        asm {
+            var coeff, maximum: v
+            ldr coeff.q, [weights]
+            dup maximum.8h, cap.w
+            cbnz outer, full
+            cbnz inner, six
+            vp9_axis_width(src,pitch,step,dst,out_pitch,width,rows,coeff,maximum,depth,average,3,5)
+            b done
+        six:
+            vp9_axis_width(src,pitch,step,dst,out_pitch,width,rows,coeff,maximum,depth,average,1,7)
+            b done
+        full:
+            vp9_axis_width(src,pitch,step,dst,out_pitch,width,rows,coeff,maximum,depth,average,0,8)
+        done:
+        }
+    }
+}
+
+package unsafe func transpose_reference(_ rows: WriteSpan<simd.Vector<i16,8>>) {
+    for y in 0..<8 { for x in (y+1)..<8 {
+        let a = rows[y].lanes[x]; rows[y].lanes[x] = rows[x].lanes[y]; rows[x].lanes[y] = a
+    } }
+}
+@inline(.always) @reference(transpose_reference)
+package unsafe func vp9_transpose(_ rows: WriteSpan<simd.Vector<i16,8>>) {
+    assert(rows.count == 8)
+    let base: *mut simd.Vector<i16,8>
+    unsafe { base = &rows[0] }
+    asm {
+        var a,b,c,d,e,f,g,h,t0,t1,t2,t3,t4,t5,t6,t7: v
+        ldr a.q, [base,#0]
+        ldr b.q, [base,#16]
+        ldr c.q, [base,#32]
+        ldr d.q, [base,#48]
+        ldr e.q, [base,#64]
+        ldr f.q, [base,#80]
+        ldr g.q, [base,#96]
+        ldr h.q, [base,#112]
+        trn1 t0.8h, a.8h, b.8h
+        trn2 t1.8h, a.8h, b.8h
+        trn1 t2.8h, c.8h, d.8h
+        trn2 t3.8h, c.8h, d.8h
+        trn1 t4.8h, e.8h, f.8h
+        trn2 t5.8h, e.8h, f.8h
+        trn1 t6.8h, g.8h, h.8h
+        trn2 t7.8h, g.8h, h.8h
+        trn1 a.4s, t0.4s, t2.4s
+        trn1 b.4s, t1.4s, t3.4s
+        trn2 c.4s, t0.4s, t2.4s
+        trn2 d.4s, t1.4s, t3.4s
+        trn1 e.4s, t4.4s, t6.4s
+        trn1 f.4s, t5.4s, t7.4s
+        trn2 g.4s, t4.4s, t6.4s
+        trn2 h.4s, t5.4s, t7.4s
+        trn1 t0.2d, a.2d, e.2d
+        trn1 t1.2d, b.2d, f.2d
+        trn1 t2.2d, c.2d, g.2d
+        trn1 t3.2d, d.2d, h.2d
+        trn2 t4.2d, a.2d, e.2d
+        trn2 t5.2d, b.2d, f.2d
+        trn2 t6.2d, c.2d, g.2d
+        trn2 t7.2d, d.2d, h.2d
+        str t0.q, [base,#0]
+        str t1.q, [base,#16]
+        str t2.q, [base,#32]
+        str t3.q, [base,#48]
+        str t4.q, [base,#64]
+        str t5.q, [base,#80]
+        str t6.q, [base,#96]
+        str t7.q, [base,#112]
+    }
+}
+
+
+unsafe func transpose_bytes_reference(_ rows: inout [[u8;16];16]) {
+    for y in 0..<16 { for x in (y+1)..<16 {
+        let a = rows[y][x]; rows[y][x] = rows[x][y]; rows[x][y] = a
+    } }
+}
+@inline(.always) @reference(transpose_bytes_reference)
+package unsafe func vp9_transpose_bytes(_ rows: inout [[u8;16];16]) {
+    let base = &rows[0]
+    asm {
+        var a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p,t,u: v
+        ldp a.q, b.q, [base]
+        ldp c.q, d.q, [base, #32]
+        ldp e.q, f.q, [base, #64]
+        ldp g.q, h.q, [base, #96]
+        codec_kernels.transpose_8x8(a,b,c,d,e,f,g,h)
+        ldp i.q, j.q, [base, #128]
+        ldp k.q, l.q, [base, #160]
+        ldp m.q, n.q, [base, #192]
+        ldp o.q, p.q, [base, #224]
+        codec_kernels.transpose_8x8(i,j,k,l,m,n,o,p)
+        trn1 t.2d, a.2d, i.2d
+        trn1 u.2d, b.2d, j.2d
+        stp t.q, u.q, [base, #0]
+        trn2 t.2d, a.2d, i.2d
+        trn2 u.2d, b.2d, j.2d
+        stp t.q, u.q, [base, #128]
+        trn1 t.2d, c.2d, k.2d
+        trn1 u.2d, d.2d, l.2d
+        stp t.q, u.q, [base, #32]
+        trn2 t.2d, c.2d, k.2d
+        trn2 u.2d, d.2d, l.2d
+        stp t.q, u.q, [base, #160]
+        trn1 t.2d, e.2d, m.2d
+        trn1 u.2d, f.2d, n.2d
+        stp t.q, u.q, [base, #64]
+        trn2 t.2d, e.2d, m.2d
+        trn2 u.2d, f.2d, n.2d
+        stp t.q, u.q, [base, #192]
+        trn1 t.2d, g.2d, o.2d
+        trn1 u.2d, h.2d, p.2d
+        stp t.q, u.q, [base, #96]
+        trn2 t.2d, g.2d, o.2d
+        trn2 u.2d, h.2d, p.2d
+        stp t.q, u.q, [base, #224]
+    }
+}
+
+package unsafe func vp9_average_portable(_ src: ReadSpan<u8>, _ pitch: Int, _ dst: *mut u8, _ out_pitch: Int,
+    _ width: Int, _ rows: Int, _ depth: Int) {
+    let bytes = (depth+7)>>3
+    for y in 0..<rows {
+        let target = raw.write_span(raw.offset(dst,by: y*out_pitch),count: width*bytes)
+        for x in 0..<width {
+            if depth == 8 { target[x] = u8((Int(target[x])+Int(src[y*pitch+x])+1)>>1) }
+            else {
+                let p = 2*x
+                let a = Int(target[p])+256*Int(target[p+1]); let b = Int(bits.from_little(raw.read_value<u16>(src,at: y*pitch+p)))
+                let v = (a+b+1)>>1; target[p] = u8(truncating: v); target[p+1] = u8(v>>8)
+            }
+        }
+    }
+}
+asm func vp9_avg_rows(src: x, pitch: x, dst: x, out_pitch: x, width: x, rows: x, const wide: Bool, const four: Bool) {
+    var row, output, count, remaining, p, d: x
+    var a,b: v
+    mov row, src
+    mov output, dst
+    mov count, rows
+row_loop:
+    mov p, row
+    mov d, output
+    mov remaining, width
+group:
+    const if wide {
+        const if four { ldr a.d, [p]; ldr b.d, [d]; urhadd a.4h, a.4h, b.4h; str a.d, [d] }
+        else { ldr a.q, [p], #16; ldr b.q, [d]; urhadd a.8h, a.8h, b.8h; str a.q, [d], #16 }
+    } else {
+        const if four { ldr a.s, [p]; ldr b.s, [d]; urhadd a.8b, a.8b, b.8b; str a.s, [d] }
+        else { ldr a.d, [p], #8; ldr b.d, [d]; urhadd a.8b, a.8b, b.8b; str a.d, [d], #8 }
+    }
+    const if !four { subs remaining, remaining, #8; b.ne group }
+    add row, row, pitch
+    add output, output, out_pitch
+    subs count, count, #1
+    b.ne row_loop
+}
+@inline(.always) @reference(vp9_average_portable)
+package unsafe func vp9_average(_ src: ReadSpan<u8>, _ pitch: Int, _ dst: *mut u8, _ out_pitch: Int,
+    _ width: Int, _ rows: Int, _ depth: Int) {
+    assert(rows > 0 && (width == 4 || (width >= 8 && (width&7) == 0)))
+    asm {
+        cmp depth, #8
+        b.eq bytes
+        cmp width, #4
+        b.eq wide4
+        vp9_avg_rows(src,pitch,dst,out_pitch,width,rows,true,false)
+        b done
+    wide4:
+        vp9_avg_rows(src,pitch,dst,out_pitch,width,rows,true,true)
+        b done
+    bytes:
+        cmp width, #4
+        b.eq byte4
+        vp9_avg_rows(src,pitch,dst,out_pitch,width,rows,false,false)
+        b done
+    byte4:
+        vp9_avg_rows(src,pitch,dst,out_pitch,width,rows,false,true)
+    done:
+    }
+}

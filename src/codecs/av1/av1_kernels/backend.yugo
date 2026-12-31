@@ -1,0 +1,30 @@
+import codec_kernels
+import target
+
+package const has_av1 = codec_kernels.arm64_enabled
+package const has_flat = codec_kernels.x64_enabled
+package const has_survey = codec_kernels.x64_enabled
+package const has_transform = codec_kernels.arm64_enabled || codec_kernels.x64_enabled
+package const has_passes = codec_kernels.x64_enabled
+package const has_blend = codec_kernels.arm64_enabled || codec_kernels.x64_enabled
+package const has_tokens = codec_kernels.arm64_enabled || codec_kernels.x64_enabled
+package const has_marks = codec_kernels.x64_enabled
+package const has_widen = codec_kernels.x64_enabled
+package const has_line_tokens = codec_kernels.x64_enabled
+package const has_slope = codec_kernels.x64_enabled
+package const has_smooth = codec_kernels.x64_enabled
+package const has_recursive = codec_kernels.arm64_enabled || codec_kernels.x64_enabled
+package const has_grain = codec_kernels.arm64_enabled || codec_kernels.x64_enabled
+package const has_wiener = codec_kernels.arm64_enabled || codec_kernels.x64_enabled
+package const has_wiener_bytes = codec_kernels.x64_enabled
+package const has_guided = codec_kernels.arm64_enabled || codec_kernels.x64_enabled
+package const has_mix = codec_kernels.x64_enabled
+package const has_cdef = codec_kernels.arm64_enabled || codec_kernels.x64_enabled
+package const has_deblock = codec_kernels.arm64_enabled || codec_kernels.x64_enabled
+package const deblock_lanes = if codec_kernels.x64_enabled { 16 } else { 8 }
+
+package const deblock_spare = if codec_kernels.x64_enabled { 576 } else { 128 }
+
+@inline(.always) package func available() -> Bool {
+    const if target.is_x86_64 { return codec_kernels.has_avx2() } else { return true }
+}

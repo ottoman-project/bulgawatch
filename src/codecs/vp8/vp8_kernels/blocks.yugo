@@ -1,0 +1,115 @@
+import core
+import target
+import codec_kernels
+import raw
+
+package unsafe func vp8_axis_portable(_ src: ReadSpan<u8>, _ pitch: Int, _ step: Int,
+    _ dst: WriteSpan<u8>, _ out_pitch: Int, _ rows: Int, _ weights: u64) {
+    for y in 0..<rows { for x in 0..<8 {
+        var sum = 64
+        for k in 0..<6 {
+            let c = Int(i8(truncating: weights>>u64(8*k)))
+            sum += c*Int(src[y*pitch+x+k*step])
+        }
+        dst[y*out_pitch+x] = u8(core.clamp(sum>>7,lower: 0,upper: 255))
+    } }
+}
+@verify @inline(.always) @reference(vp8_axis_portable, asm_on: target.is_arm64 || target.is_x86_64)
+package unsafe func vp8_axis(_ src: ReadSpan<u8>, _ pitch: Int, _ step: Int,
+    _ dst: WriteSpan<u8>, _ out_pitch: Int, _ rows: Int, _ weights: u64)
+    requires rows >= 0 && pitch >= 0 && step >= 0 && out_pitch >= 0
+    requires rows == 0 || (MathInt(src.count) >= (MathInt(rows)-1)*MathInt(pitch)+5*MathInt(step)+8 && MathInt(dst.count) >= (MathInt(rows)-1)*MathInt(out_pitch)+8)
+    modifies dst
+{
+    const if target.is_x86_64 {
+        if codec_kernels.has_avx2() { vp8_axis_avx2(src,pitch,step,consume dst,out_pitch,rows,weights) }
+        else { vp8_axis_portable(src,pitch,step,consume dst,out_pitch,rows,weights) }
+    } else {
+        asm {
+            var packed, c0, c1, c2, c3, c4, c5, bias, pixels, sum: v
+            var source, dest, tap, left: x
+            fmov packed.d, weights
+            dup c0.8b, packed.b[0]
+            dup c1.8b, packed.b[1]
+            dup c2.8b, packed.b[2]
+            dup c3.8b, packed.b[3]
+            dup c4.8b, packed.b[4]
+            dup c5.8b, packed.b[5]
+            movi bias.8b, #128
+            mov source, src
+            mov dest, dst
+            mov left, rows
+            cbz left, done
+        row: invariant left > 0 && MathInt(left) <= MathInt(rows)
+                invariant MathInt(source) == (MathInt(rows)-MathInt(left))*MathInt(pitch)
+                invariant MathInt(dest) == (MathInt(rows)-MathInt(left))*MathInt(out_pitch)
+                decreases MathInt(left)
+            mov tap, source
+            ld1 {pixels.8b}, [tap], step
+            eor pixels.8b, pixels.8b, bias.8b
+            smull sum.8h, pixels.8b, c0.8b
+            ld1 {pixels.8b}, [tap], step
+            eor pixels.8b, pixels.8b, bias.8b
+            smlal sum.8h, pixels.8b, c1.8b
+            ld1 {pixels.8b}, [tap], step
+            eor pixels.8b, pixels.8b, bias.8b
+            smlal sum.8h, pixels.8b, c2.8b
+            ld1 {pixels.8b}, [tap], step
+            eor pixels.8b, pixels.8b, bias.8b
+            smlal sum.8h, pixels.8b, c3.8b
+            ld1 {pixels.8b}, [tap], step
+            eor pixels.8b, pixels.8b, bias.8b
+            smlal sum.8h, pixels.8b, c4.8b
+            ldr pixels.d, [tap]
+            eor pixels.8b, pixels.8b, bias.8b
+            smlal sum.8h, pixels.8b, c5.8b
+            sqrshrn pixels.8b, sum.8h, #7
+            eor pixels.8b, pixels.8b, bias.8b
+            st1 {pixels.8b}, [dest], out_pitch
+            add source, source, pitch
+            subs left, left, #1
+            b.ne row
+        done:
+        }
+    }
+}
+
+package unsafe func vp8_add4_portable(_ dst: WriteSpan<u8>, _ stride: Int, _ coeff: ReadSpan<i16>, _ dc: Int, _ full: Bool) {
+    for y in 0..<4 { for x in 0..<4 {
+        let delta = if full { Int(coeff[4*y+x]) } else { dc }
+        let i = y*stride+x
+        dst[i] = u8(core.clamp(Int(dst[i])+delta,lower: 0,upper: 255))
+    } }
+}
+@verify @inline(.always) @reference(vp8_add4_portable, asm_on: target.is_arm64 || target.is_x86_64)
+package unsafe func vp8_add4(_ dst: WriteSpan<u8>, _ stride: Int, _ coeff: ReadSpan<i16>, _ dc: Int, _ full: Bool)
+    requires stride >= 4 && MathInt(dst.count) >= 3*MathInt(stride)+4 && MathInt(coeff.count) >= 16
+    modifies dst
+{
+    const if target.is_x86_64 {
+        if full { add4_sse2(&dst[0],stride,raw.cast_const<i16,u8>(&coeff[0])) } else { add4_constant_sse2(&dst[0],stride,dc) }
+    } else {
+        asm {
+            var pixels, lo, hi, first, second: v
+            var at: x
+            mov at, dst
+            const for row in 0..<4 { ld1 {pixels.s}[row], [at], stride }
+            cbz full, constant
+            ldr first.q, [coeff]
+            ldr second.q, [coeff,#16]
+            b add_pixels
+        constant:
+            dup first.8h, dc.w
+            mov second.16b, first.16b
+        add_pixels:
+            uxtl lo.8h, pixels.8b
+            uxtl2 hi.8h, pixels.16b
+            sqadd lo.8h, lo.8h, first.8h
+            sqadd hi.8h, hi.8h, second.8h
+            sqxtun pixels.8b, lo.8h
+            sqxtun2 pixels.16b, hi.8h
+            mov at, dst
+            const for row in 0..<4 { st1 {pixels.s}[row], [at], stride }
+        }
+    }
+}

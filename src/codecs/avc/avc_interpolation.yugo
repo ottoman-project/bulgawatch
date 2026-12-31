@@ -1,0 +1,688 @@
+import core
+import simd
+import raw
+import avc_kernels
+import codec_kernels
+import target
+
+@inline(.always) unsafe func load_bytes<const N: Int>(_ src: *u8, _ at: Int) -> simd.Vector<u8,N> {
+    return simd.Vector<u8,N>(lanes: raw.read_unaligned<[u8;N]>(raw.cast_const<u8,[u8;N]>(raw.offset_const(src,by: at))))
+}
+@inline(.always) unsafe func taps<const N: Int>(_ src: *u8, _ at: Int, _ step: Int) -> simd.Vector<i16,N> {
+    let a = load_bytes<N>(src,at &- (2 &* step)); let b = load_bytes<N>(src,at &- step)
+    let c = load_bytes<N>(src,at); let d = load_bytes<N>(src,at &+ step)
+    let e = load_bytes<N>(src,at &+ (2 &* step)); let f = load_bytes<N>(src,at &+ (3 &* step))
+    var sum: simd.Vector<i16,N> = [i16(0);N]
+    for k in 0..<N {
+        let outer = i16(a.lanes[k]) &+ i16(f.lanes[k])
+        let mid = i16(b.lanes[k]) &+ i16(e.lanes[k])
+        let inner = i16(c.lanes[k]) &+ i16(d.lanes[k])
+        sum.lanes[k] = outer &- (5 &* mid) &+ (20 &* inner)
+    }
+    return sum
+}
+@inline(.always) func half<const N: Int>(_ sum: simd.Vector<i16,N>) -> simd.Vector<u8,N> {
+    var out: simd.Vector<u8,N> = [u8(0);N]
+    for k in 0..<N { out.lanes[k] = u8(truncating: core.clamp((sum.lanes[k] &+ 16) >> 5,lower: i16(0),upper: i16(255))) }
+    return out
+}
+@inline(.always) func average<const N: Int>(_ a: simd.Vector<u8,N>, _ b: simd.Vector<u8,N>) -> simd.Vector<u8,N> {
+    var out: simd.Vector<u8,N> = [u8(0);N]
+    for k in 0..<N { out.lanes[k] = u8(truncating: (u16(a.lanes[k]) &+ u16(b.lanes[k]) &+ 1) >> 1) }
+    return out
+}
+
+package struct Weights {
+    package let previous: Int = 0; package let current: Int = 1
+    package let shift: Int = 0; package let offset: Int = 0
+}
+
+unsafe func luma_block_portable(_ src: ReadSpan<u8>, _ origin: Int, _ stride: Int, _ fx: Int, _ fy: Int,
+    _ dst: WriteSpan<u8>, _ pitch: Int, _ w: Int, _ h: Int, _ average_dst: Bool) {
+    let weights = if average_dst { Weights(previous: 1,current: 1,shift: 1,offset: 0) } else { Weights() }
+    if w == 4 { filter_luma<4>(&src[origin],stride,fx,fy,&dst[0],w,h,pitch,weights,!average_dst,average_dst) }
+    else { filter_luma<8>(&src[origin],stride,fx,fy,&dst[0],w,h,pitch,weights,!average_dst,average_dst) }
+}
+asm func luma_load(s: v, at: x, const offset: Int, const width: Int) {
+    const if width == 16 { ldur s.q, [at, #offset] }
+    const if width == 8 { ldur s.d, [at, #offset] }
+    const if width == 4 { ldur s.s, [at, #offset] }
+}
+asm func luma_load_row(s: v, at: x, step: x, const width: Int) {
+    luma_load(s, at, 0, width)
+    add at, at, step
+}
+
+asm func six_taps(lo: v, hi: v, a: v, b: v, c: v, d: v, e: v, f: v, five: v, twenty: v, const width: Int) {
+    uaddl lo.8h, a.8b, f.8b
+    umlal lo.8h, c.8b, twenty.8b
+    umlal lo.8h, d.8b, twenty.8b
+    umlsl lo.8h, b.8b, five.8b
+    umlsl lo.8h, e.8b, five.8b
+    const if width == 16 {
+        uaddl2 hi.8h, a.16b, f.16b
+        umlal2 hi.8h, c.16b, twenty.16b
+        umlal2 hi.8h, d.16b, twenty.16b
+        umlsl2 hi.8h, b.16b, five.16b
+        umlsl2 hi.8h, e.16b, five.16b
+    }
+}
+asm func six_across(lo: v, hi: v, at: x, five: v, twenty: v, const width: Int) {
+    var a, b, c, d, e, f: v
+    luma_load(a, at, -2, width)
+    luma_load(b, at, -1, width)
+    luma_load(c, at, 0, width)
+    luma_load(d, at, 1, width)
+    luma_load(e, at, 2, width)
+    luma_load(f, at, 3, width)
+    six_taps(lo, hi, a, b, c, d, e, f, five, twenty, width)
+}
+asm func six_round(out: v, lo: v, hi: v, const width: Int, const shift: Int) {
+    sqrshrun out.8b, lo.8h, #shift
+    const if width == 16 { sqrshrun2 out.16b, hi.8h, #shift }
+}
+asm func luma_store(s: v, out: x, pitch: x, mix: x, const width: Int) {
+    var old: v
+    cbz mix, plain
+    luma_load(old, out, 0, width)
+    urhadd s.16b, s.16b, old.16b
+plain:
+    const if width == 16 { str s.q, [out] }
+    const if width == 8 { str s.d, [out] }
+    const if width == 4 { str s.s, [out] }
+    add out, out, pitch
+}
+// The second vertical filter works on horizontal sums. With A = a+f, B = b+e and
+// C = c+d, (A - 5*B + 20*C) >> 4 equals (((A-B) >> 2) - B + C) >> 2, plus C. Only
+// the last sum inside the parentheses can pass the halfword range. Saturation
+// there still leaves a result above the largest sample.
+asm func six_twice(out: v, a: v, b: v, c: v, d: v, e: v, f: v) {
+    var middle, inner: v
+    add out.8h, a.8h, f.8h
+    add middle.8h, b.8h, e.8h
+    add inner.8h, c.8h, d.8h
+    sub out.8h, out.8h, middle.8h
+    sshr out.8h, out.8h, #2
+    sub out.8h, out.8h, middle.8h
+    sqadd out.8h, out.8h, inner.8h
+    sshr out.8h, out.8h, #2
+    add out.8h, out.8h, inner.8h
+}
+
+asm func luma_axis(src: x, stride: x, near: x, quarter: x, dst: x, pitch: x, height: x, mix: x,
+    five: v, twenty: v, const across: Bool, const width: Int, done: label) {
+    var at, full, out, left: x
+    var a, b, c, d, e, f, lo, hi: v
+    mov out, dst
+    mov left, height
+    mov full, near
+    const if across { mov at, src } else {
+        sub at, src, stride, lsl #1
+        luma_load_row(a, at, stride, width)
+        luma_load_row(b, at, stride, width)
+        luma_load_row(c, at, stride, width)
+        luma_load_row(d, at, stride, width)
+        luma_load_row(e, at, stride, width)
+    }
+row:
+    const if across {
+        six_across(lo, hi, at, five, twenty, width)
+        add at, at, stride
+    } else {
+        luma_load_row(f, at, stride, width)
+        six_taps(lo, hi, a, b, c, d, e, f, five, twenty, width)
+        mov a.16b, b.16b
+        mov b.16b, c.16b
+        mov c.16b, d.16b
+        mov d.16b, e.16b
+        mov e.16b, f.16b
+    }
+    six_round(lo, lo, hi, width, 5)
+    cbz quarter, ready
+    luma_load(hi, full, 0, width)
+    add full, full, stride
+    urhadd lo.16b, lo.16b, hi.16b
+ready:
+    luma_store(lo, out, pitch, mix, width)
+    subs left, left, #1
+    b.ne row
+    b done
+}
+
+asm func luma_mixed(level: x, upright: x, stride: x, dst: x, pitch: x, height: x, mix: x,
+    five: v, twenty: v, const width: Int, done: label) {
+    var at, down, out, left: x
+    var a, b, c, d, e, f, lo, hi, p: v
+    mov at, level
+    mov out, dst
+    mov left, height
+    sub down, upright, stride, lsl #1
+    luma_load_row(a, down, stride, width)
+    luma_load_row(b, down, stride, width)
+    luma_load_row(c, down, stride, width)
+    luma_load_row(d, down, stride, width)
+    luma_load_row(e, down, stride, width)
+row:
+    six_across(lo, hi, at, five, twenty, width)
+    add at, at, stride
+    six_round(p, lo, hi, width, 5)
+    luma_load_row(f, down, stride, width)
+    six_taps(lo, hi, a, b, c, d, e, f, five, twenty, width)
+    six_round(lo, lo, hi, width, 5)
+    urhadd p.16b, p.16b, lo.16b
+    luma_store(p, out, pitch, mix, width)
+    mov a.16b, b.16b
+    mov b.16b, c.16b
+    mov c.16b, d.16b
+    mov d.16b, e.16b
+    mov e.16b, f.16b
+    subs left, left, #1
+    b.ne row
+    b done
+}
+
+asm func luma_center(src: x, stride: x, upright: x, fx: x, fy: x, dst: x, pitch: x, height: x, width_left: x, mix: x,
+    five: v, twenty: v, const width: Int, done: label) {
+    var first, target, column, columns, at, down, out, left: x
+    var a, b, c, d, e, f, p, q, unused: v
+    mov first, src
+    mov target, dst
+    mov column, upright
+    mov columns, width_left
+strip:
+    mov out, target
+    mov left, height
+    sub at, first, stride, lsl #1
+    six_across(a, unused, at, five, twenty, width)
+    add at, at, stride
+    six_across(b, unused, at, five, twenty, width)
+    add at, at, stride
+    six_across(c, unused, at, five, twenty, width)
+    add at, at, stride
+    six_across(d, unused, at, five, twenty, width)
+    add at, at, stride
+    six_across(e, unused, at, five, twenty, width)
+    add at, at, stride
+    sub down, column, stride, lsl #1
+row:
+    six_across(f, unused, at, five, twenty, width)
+    add at, at, stride
+    six_twice(p, a, b, c, d, e, f)
+    sqrshrun p.8b, p.8h, #6
+    cmp fy, #2
+    b.eq level
+    b.hi below
+    sqrshrun q.8b, c.8h, #5
+    b join
+below:
+    sqrshrun q.8b, d.8h, #5
+    b join
+level:
+    cmp fx, #2
+    b.eq ready
+    six_down(q, down, stride, five, twenty, width)
+join:
+    urhadd p.8b, p.8b, q.8b
+ready:
+    luma_store(p, out, pitch, mix, width)
+    mov a.16b, b.16b
+    mov b.16b, c.16b
+    mov c.16b, d.16b
+    mov d.16b, e.16b
+    mov e.16b, f.16b
+    subs left, left, #1
+    b.ne row
+    add first, first, #8
+    add column, column, #8
+    add target, target, #8
+    subs columns, columns, #8
+    b.gt strip
+    b done
+}
+
+asm func six_down(out: v, down: x, stride: x, five: v, twenty: v, const width: Int) {
+    var a, b, c, d, e, f, unused: v
+    var at: x
+    mov at, down
+    luma_load_row(a, at, stride, width)
+    luma_load_row(b, at, stride, width)
+    luma_load_row(c, at, stride, width)
+    luma_load_row(d, at, stride, width)
+    luma_load_row(e, at, stride, width)
+    luma_load(f, at, 0, width)
+    six_taps(out, unused, a, b, c, d, e, f, five, twenty, width)
+    sqrshrun out.8b, out.8h, #5
+    add down, down, stride
+}
+@inline(.always) @reference(luma_block_portable)
+unsafe func luma_block(_ src: ReadSpan<u8>, _ origin: Int, _ stride: Int, _ fx: Int, _ fy: Int,
+    _ dst: WriteSpan<u8>, _ pitch: Int, _ w: Int, _ h: Int, _ average_dst: Bool) {
+    let right = fx>>1; let below = (fy>>1) &* stride
+    asm {
+        var from, level, upright, near, quarter: x
+        var five, twenty: v
+        movi five.16b, #5
+        movi twenty.16b, #20
+        add from, src, origin
+        add level, from, below
+        add upright, from, right
+        cbz fy, across
+        cbz fx, down
+        and quarter, fx, fy
+        tbnz quarter, #0, mixed
+        cmp w, #4
+        b.eq center4
+        luma_center(from, stride, upright, fx, fy, dst, pitch, h, w, average_dst, five, twenty, 8, done)
+    center4:
+        luma_center(from, stride, upright, fx, fy, dst, pitch, h, w, average_dst, five, twenty, 4, done)
+    across:
+        and quarter, fx, #1
+        cmp w, #8
+        b.lo across4
+        b.eq across8
+        luma_axis(from, stride, upright, quarter, dst, pitch, h, average_dst, five, twenty, true, 16, done)
+    across8:
+        luma_axis(from, stride, upright, quarter, dst, pitch, h, average_dst, five, twenty, true, 8, done)
+    across4:
+        luma_axis(from, stride, upright, quarter, dst, pitch, h, average_dst, five, twenty, true, 4, done)
+    down:
+        and quarter, fy, #1
+        cmp w, #8
+        b.lo down4
+        b.eq down8
+        luma_axis(from, stride, level, quarter, dst, pitch, h, average_dst, five, twenty, false, 16, done)
+    down8:
+        luma_axis(from, stride, level, quarter, dst, pitch, h, average_dst, five, twenty, false, 8, done)
+    down4:
+        luma_axis(from, stride, level, quarter, dst, pitch, h, average_dst, five, twenty, false, 4, done)
+    mixed:
+        cmp w, #8
+        b.lo mixed4
+        b.eq mixed8
+        luma_mixed(level, upright, stride, dst, pitch, h, average_dst, five, twenty, 16, done)
+    mixed8:
+        luma_mixed(level, upright, stride, dst, pitch, h, average_dst, five, twenty, 8, done)
+    mixed4:
+        luma_mixed(level, upright, stride, dst, pitch, h, average_dst, five, twenty, 4, done)
+    done:
+    }
+}
+
+package func luma(_ src: ReadSpan<u8>, _ stride: Int, _ origin: Int, _ fx: Int, _ fy: Int,
+    _ dst: WriteSpan<u8>, _ w: Int, _ h: Int, _ pitch: Int, _ weights: Weights) {
+    // Six taps reach two samples before and three after the block on each
+    // fractional axis. Check those bytes against the actual published span.
+    assert(fx >= 0 && fx < 4 && fy >= 0 && fy < 4 && (fx | fy) != 0)
+    let left = if fx == 0 { 0 } else { 2 }; let top = if fy == 0 { 0 } else { 2 }
+    let right = if fx == 0 { 0 } else { 3 }; let bottom = if fy == 0 { 0 } else { 3 }
+    assert((w == 4 || w == 8 || w == 16) && h > 0 && h <= 16 && stride >= left+w+right)
+    assert(origin >= top*stride+left && origin+(h-1+bottom)*stride+w+right <= src.count)
+    assert(pitch >= w && (h-1)*pitch+w <= dst.count)
+    let denominator = 1 << weights.shift
+    let plain = weights.offset == 0 && weights.previous == 0 && weights.current == denominator
+    let blend = weights.offset == 0 && weights.previous == weights.current && 2*weights.current == denominator
+    if plain || blend {
+        unsafe { luma_block(src,origin,stride,fx,fy,consume dst,pitch,w,h,blend) }
+        return
+    }
+    unsafe {
+        if w == 4 { filter_luma<4>(&src[origin],stride,fx,fy,&dst[0],w,h,pitch,weights,plain,blend) }
+        else { filter_luma<8>(&src[origin],stride,fx,fy,&dst[0],w,h,pitch,weights,plain,blend) }
+    }
+}
+unsafe func filter_luma<const N: Int>(_ src: *u8, _ stride: Int, _ fx: Int, _ fy: Int,
+    _ dst: *mut u8, _ w: Int, _ h: Int, _ pitch: Int, _ weights: Weights, _ plain: Bool, _ blend: Bool) {
+    const if codec_kernels.x64_enabled {
+        if (plain || blend) && codec_kernels.has_avx2() {
+            avc_kernels.luma_avx2(src,stride,fx,fy,dst,pitch,w,h,!plain)
+            return
+        }
+    }
+    let diagonal = fx != 0 && fy != 0 && (fx == 2 || fy == 2)
+    var x = 0
+    while x < w {
+        if diagonal {
+            var a = taps<N>(src,x &- (2 &* stride),1); var b = taps<N>(src,x &- stride,1)
+            var c = taps<N>(src,x,1); var d = taps<N>(src,x &+ stride,1)
+            var e = taps<N>(src,x &+ (2 &* stride),1)
+            for j in 0..<h {
+                let at = x &+ (j &* stride)
+                let f = taps<N>(src,at &+ (3 &* stride),1)
+                var pred: simd.Vector<u8,N> = [u8(0);N]
+                for k in 0..<N {
+                    let outer = i32(a.lanes[k]) &+ i32(f.lanes[k])
+                    let mid = i32(b.lanes[k]) &+ i32(e.lanes[k])
+                    let inner = i32(c.lanes[k]) &+ i32(d.lanes[k])
+                    let sum = outer &- (5 &* mid) &+ (20 &* inner)
+                    pred.lanes[k] = u8(truncating: core.clamp((sum &+ 512)>>10,lower: i32(0),upper: i32(255)))
+                }
+                if fy != 2 { pred = average<N>(pred,half<N>(if fy == 1 { c } else { d })) }
+                else if fx != 2 { pred = average<N>(pred,half<N>(taps<N>(src,at &+ (fx>>1),stride))) }
+                store_luma<N>(raw.offset(dst,by: (j &* pitch) &+ x),pred,weights,plain,blend)
+                a = b; b = c; c = d; d = e; e = f
+            }
+        } else {
+            for j in 0..<h {
+                let at = (j &* stride) &+ x
+                var pred: simd.Vector<u8,N> = [u8(0);N]
+                if fy == 0 {
+                    pred = half<N>(taps<N>(src,at,1))
+                    if fx != 2 { pred = average<N>(pred,load_bytes<N>(src,at &+ (fx>>1))) }
+                } else if fx == 0 {
+                    pred = half<N>(taps<N>(src,at,stride))
+                    if fy != 2 { pred = average<N>(pred,load_bytes<N>(src,at &+ ((fy>>1) &* stride))) }
+                } else {
+                    let horizontal = taps<N>(src,at &+ ((fy>>1) &* stride),1)
+                    let vertical = taps<N>(src,at &+ (fx>>1),stride)
+                    pred = average<N>(half<N>(horizontal),half<N>(vertical))
+                }
+                store_luma<N>(raw.offset(dst,by: (j &* pitch) &+ x),pred,weights,plain,blend)
+            }
+        }
+        x += N
+    }
+}
+@inline(.always) unsafe func store_luma<const N: Int>(_ out: *mut u8, _ input: simd.Vector<u8,N>,
+    _ weights: Weights, _ plain: Bool, _ blend: Bool) {
+    var pred = input
+    if !plain {
+        var prior: simd.Vector<u8,N> = [u8(0);N]
+        if weights.previous != 0 { prior = load_bytes<N>(raw.as_const(out),0) }
+        if blend { pred = average<N>(prior,pred) }
+        else {
+            let a = i32(weights.previous); let b = i32(weights.current)
+            let shift = i32(weights.shift); let round = (i32(1)<<shift)>>1
+            for k in 0..<N {
+                let sum = (i32(prior.lanes[k]) &* a) &+ (i32(pred.lanes[k]) &* b) &+ round
+                pred.lanes[k] = u8(truncating: core.clamp((sum>>shift) &+ i32(weights.offset),lower: i32(0),upper: i32(255)))
+            }
+        }
+    }
+    raw.write_unaligned<[u8;N]>(raw.cast<u8,[u8;N]>(out),value: pred.lanes)
+}
+
+@inline(.always) func chroma_row<const N: Int, const Horizontal: Int>(_ src: ReadSpan<u8>, _ at: Int,
+    _ weight: u16) -> simd.Vector<u16,N> {
+    var sum: simd.Vector<u16,N> = [u16(0);N]
+    if Horizontal != 0 {
+        let row = raw.read_value<[u8;N+1]>(src,at: at)
+        for k in 0..<N { sum.lanes[k] = (u16(row[k]) &* (8 &- weight)) &+ (u16(row[k+1]) &* weight) }
+    } else {
+        let row = raw.read_value<[u8;N]>(src,at: at)
+        for k in 0..<N { sum.lanes[k] = u16(row[k])<<3 }
+    }
+    return sum
+}
+// Horizontal weights sum to 8, so an unrounded lane is at most 2040. The
+// vertical sum including its rounding offset is at most 16352 and fits in u16.
+func chroma_vertical<const N: Int, const Horizontal: Int>(_ src: ReadSpan<u8>, _ stride: Int, _ at: Int,
+    _ fx: u16, _ fy: u16, _ dst: WriteSpan<u8>, _ h: Int) {
+    var upper = chroma_row<N,Horizontal>(src,at,fx)
+    for j in 0..<h {
+        let lower = chroma_row<N,Horizontal>(src,at+(j+1)*stride,fx)
+        var pred: simd.Vector<u8,N> = [u8(0);N]
+        for k in 0..<N {
+            let value = (upper.lanes[k] &* (8 &- fy)) &+ (lower.lanes[k] &* fy)
+            pred.lanes[k] = u8(truncating: (value &+ 32)>>6)
+        }
+        simd.store<u8,N>(pred,into: inout dst[0..<dst.count],at: j*N)
+        upper = lower
+    }
+}
+func chroma<const N: Int>(_ src: ReadSpan<u8>, _ stride: Int, _ at: Int, _ fx: Int, _ fy: Int,
+    _ dst: WriteSpan<u8>, _ h: Int) {
+    if h == 0 { return }
+    assert(fx >= 0 && fx < 8 && fy >= 0 && fy < 8)
+    if fy != 0 {
+        if fx != 0 { chroma_vertical<N,1>(src,stride,at,u16(fx),u16(fy),consume dst,h) }
+        else { chroma_vertical<N,0>(src,stride,at,0,u16(fy),consume dst,h) }
+        return
+    }
+    for j in 0..<h {
+        let sum = chroma_row<N,1>(src,at+j*stride,u16(fx))
+        var pred: simd.Vector<u8,N> = [u8(0);N]
+        for k in 0..<N { pred.lanes[k] = u8(truncating: (sum.lanes[k] &+ 4)>>3) }
+        simd.store<u8,N>(pred,into: inout dst[0..<dst.count],at: j*N)
+    }
+}
+
+unsafe func chroma_block_portable(_ src: ReadSpan<u8>, _ origin: Int, _ stride: Int, _ fx: Int, _ fy: Int,
+    _ dst: WriteSpan<u8>, _ pitch: Int, _ w: Int, _ h: Int, _ average_dst: Bool) {
+    let right = if fx == 0 { 0 } else { 1 }; let below = if fy == 0 { 0 } else { stride }
+    for j in 0..<h { for i in 0..<w {
+        let at = origin+j*stride+i; let out = j*pitch+i
+        let upper = (8-fx)*Int(src[at])+fx*Int(src[at+right])
+        let lower = (8-fx)*Int(src[at+below])+fx*Int(src[at+below+right])
+        let value = ((8-fy)*upper+fy*lower+32)>>6
+        dst[out] = u8(truncating: if average_dst { (Int(dst[out])+value+1)>>1 } else { value })
+    } }
+}
+asm func chroma_load(s: v, at: x, const width: Int) {
+    const if width == 8 { ldr s.d, [at] }
+    const if width == 4 { ldr s.s, [at] }
+    const if width == 2 { ldr s.h, [at] }
+}
+// A whole-sample axis reads the same samples twice, so no tap leaves the source.
+asm func chroma_line(at: x, stride: x, right: x, below: x, out: x, pitch: x,
+    wa: v, wb: v, wc: v, wd: v, const width: Int, const mix: Bool) {
+    var a, b, c, d, sum: v
+    var side, next: x
+    add next, at, below
+    chroma_load(a, at, width)
+    chroma_load(c, next, width)
+    add side, at, right
+    add next, next, right
+    chroma_load(b, side, width)
+    chroma_load(d, next, width)
+    umull sum.8h, a.8b, wa.8b
+    umlal sum.8h, b.8b, wb.8b
+    umlal sum.8h, c.8b, wc.8b
+    umlal sum.8h, d.8b, wd.8b
+    rshrn sum.8b, sum.8h, #6
+    const if mix {
+        chroma_load(a, out, width)
+        urhadd sum.8b, sum.8b, a.8b
+    }
+    const if width == 8 { st1 {sum.8b}, [out], pitch }
+    const if width == 4 { st1 {sum.s}[0], [out], pitch }
+    const if width == 2 { st1 {sum.h}[0], [out], pitch }
+    add at, at, stride
+}
+
+typealias Bytes = simd.Vector<u8,16>
+unsafe func chroma_plain(_ src: ReadSpan<u8>, _ origin: Int, _ stride: Int, _ right: Int, _ below: Int,
+    _ wa: Bytes, _ wb: Bytes, _ wc: Bytes, _ wd: Bytes, _ dst: WriteSpan<u8>, _ pitch: Int, _ w: Int, _ h: Int, _ average: Bool) {
+    for j in 0..<h { for i in 0..<w {
+        let at = origin+j*stride+i; let out = j*pitch+i
+        let sum = Int(wa.lanes[0])*Int(src[at])+Int(wb.lanes[0])*Int(src[at+right])+
+            Int(wc.lanes[0])*Int(src[at+below])+Int(wd.lanes[0])*Int(src[at+below+right])
+        let value = (sum+32)>>6
+        dst[out] = u8(truncating: if average { (Int(dst[out])+value+1)>>1 } else { value })
+    } }
+}
+unsafe func chroma_store_portable(_ src: ReadSpan<u8>, _ origin: Int, _ stride: Int, _ right: Int, _ below: Int,
+    _ wa: Bytes, _ wb: Bytes, _ wc: Bytes, _ wd: Bytes, _ dst: WriteSpan<u8>, _ pitch: Int, _ w: Int, _ h: Int) {
+    chroma_plain(src,origin,stride,right,below,wa,wb,wc,wd,consume dst,pitch,w,h,false)
+}
+@verify @inline(.always) @reference(chroma_store_portable)
+unsafe func chroma_store(_ src: ReadSpan<u8>, _ origin: Int, _ stride: Int, _ right: Int, _ below: Int,
+    _ wa: Bytes, _ wb: Bytes, _ wc: Bytes, _ wd: Bytes, _ dst: WriteSpan<u8>, _ pitch: Int, _ w: Int, _ h: Int)
+    requires (w == 2 || w == 4 || w == 8) && h > 0 && right >= 0 && right <= 1 && (below == 0 || below == stride)
+    requires origin >= 0 && stride >= 0 && pitch >= w && MathInt(dst.count) >= (MathInt(h)-1)*MathInt(pitch)+MathInt(w)
+    requires MathInt(src.count) >= MathInt(origin)+(MathInt(h)-1)*MathInt(stride)+MathInt(w)+MathInt(right)+MathInt(below)
+    modifies dst
+{
+    asm {
+        var from, out, left: x
+        add from, src, origin
+        mov out, dst
+        mov left, h
+        cmp w, #4
+        b.lo pairs
+        b.eq fours
+    eights: invariant w == 8 && left > 0 && MathInt(left) <= MathInt(h)
+            invariant MathInt(from) == MathInt(origin)+(MathInt(h)-MathInt(left))*MathInt(stride)
+            invariant MathInt(out) == (MathInt(h)-MathInt(left))*MathInt(pitch)
+            decreases MathInt(left)
+        chroma_line(from, stride, right, below, out, pitch, wa, wb, wc, wd, 8, false)
+        subs left, left, #1
+        b.ne eights
+        b done
+    fours: invariant w == 4 && left > 0 && MathInt(left) <= MathInt(h)
+            invariant MathInt(from) == MathInt(origin)+(MathInt(h)-MathInt(left))*MathInt(stride)
+            invariant MathInt(out) == (MathInt(h)-MathInt(left))*MathInt(pitch)
+            decreases MathInt(left)
+        chroma_line(from, stride, right, below, out, pitch, wa, wb, wc, wd, 4, false)
+        subs left, left, #1
+        b.ne fours
+        b done
+    pairs: invariant w == 2 && left > 0 && MathInt(left) <= MathInt(h)
+            invariant MathInt(from) == MathInt(origin)+(MathInt(h)-MathInt(left))*MathInt(stride)
+            invariant MathInt(out) == (MathInt(h)-MathInt(left))*MathInt(pitch)
+            decreases MathInt(left)
+        chroma_line(from, stride, right, below, out, pitch, wa, wb, wc, wd, 2, false)
+        subs left, left, #1
+        b.ne pairs
+    done:
+    }
+}
+
+unsafe func chroma_average_portable(_ src: ReadSpan<u8>, _ origin: Int, _ stride: Int, _ right: Int, _ below: Int,
+    _ wa: Bytes, _ wb: Bytes, _ wc: Bytes, _ wd: Bytes, _ dst: WriteSpan<u8>, _ pitch: Int, _ w: Int, _ h: Int) {
+    chroma_plain(src,origin,stride,right,below,wa,wb,wc,wd,consume dst,pitch,w,h,true)
+}
+@verify @inline(.always) @reference(chroma_average_portable)
+unsafe func chroma_average(_ src: ReadSpan<u8>, _ origin: Int, _ stride: Int, _ right: Int, _ below: Int,
+    _ wa: Bytes, _ wb: Bytes, _ wc: Bytes, _ wd: Bytes, _ dst: WriteSpan<u8>, _ pitch: Int, _ w: Int, _ h: Int)
+    requires (w == 2 || w == 4 || w == 8) && h > 0 && right >= 0 && right <= 1 && (below == 0 || below == stride)
+    requires origin >= 0 && stride >= 0 && pitch >= w && MathInt(dst.count) >= (MathInt(h)-1)*MathInt(pitch)+MathInt(w)
+    requires MathInt(src.count) >= MathInt(origin)+(MathInt(h)-1)*MathInt(stride)+MathInt(w)+MathInt(right)+MathInt(below)
+    modifies dst
+{
+    asm {
+        var from, out, left: x
+        add from, src, origin
+        mov out, dst
+        mov left, h
+        cmp w, #4
+        b.lo pairs
+        b.eq fours
+    eights: invariant w == 8 && left > 0 && MathInt(left) <= MathInt(h)
+            invariant MathInt(from) == MathInt(origin)+(MathInt(h)-MathInt(left))*MathInt(stride)
+            invariant MathInt(out) == (MathInt(h)-MathInt(left))*MathInt(pitch)
+            decreases MathInt(left)
+        chroma_line(from, stride, right, below, out, pitch, wa, wb, wc, wd, 8, true)
+        subs left, left, #1
+        b.ne eights
+        b done
+    fours: invariant w == 4 && left > 0 && MathInt(left) <= MathInt(h)
+            invariant MathInt(from) == MathInt(origin)+(MathInt(h)-MathInt(left))*MathInt(stride)
+            invariant MathInt(out) == (MathInt(h)-MathInt(left))*MathInt(pitch)
+            decreases MathInt(left)
+        chroma_line(from, stride, right, below, out, pitch, wa, wb, wc, wd, 4, true)
+        subs left, left, #1
+        b.ne fours
+        b done
+    pairs: invariant w == 2 && left > 0 && MathInt(left) <= MathInt(h)
+            invariant MathInt(from) == MathInt(origin)+(MathInt(h)-MathInt(left))*MathInt(stride)
+            invariant MathInt(out) == (MathInt(h)-MathInt(left))*MathInt(pitch)
+            decreases MathInt(left)
+        chroma_line(from, stride, right, below, out, pitch, wa, wb, wc, wd, 2, true)
+        subs left, left, #1
+        b.ne pairs
+    done:
+    }
+}
+@verify @inline(.always) @reference(chroma_block_portable, asm_on: target.is_arm64 || target.is_x86_64)
+unsafe func chroma_block(_ src: ReadSpan<u8>, _ origin: Int, _ stride: Int, _ fx: Int, _ fy: Int,
+    _ dst: WriteSpan<u8>, _ pitch: Int, _ w: Int, _ h: Int, _ average_dst: Bool)
+    requires (w == 2 || w == 4 || w == 8) && h > 0 && fx >= 0 && fx < 8 && fy >= 0 && fy < 8
+    requires origin >= 0 && stride >= 0 && pitch >= w && MathInt(dst.count) >= (MathInt(h)-1)*MathInt(pitch)+MathInt(w)
+    requires MathInt(src.count) >= MathInt(origin)+(MathInt(h)-1)*MathInt(stride)+MathInt(w)+
+        (if fx == 0 { MathInt(0) } else { MathInt(1) })+(if fy == 0 { MathInt(0) } else { MathInt(stride) })
+    modifies dst
+{
+    const if target.is_x86_64 {
+        let right = if fx == 0 { 0 } else { 1 }; let below = if fy == 0 { 0 } else { stride }
+        let a = (8-fx)*(8-fy); let b = fx*(8-fy); let c = (8-fx)*fy; let d = fx*fy
+        if !codec_kernels.has_avx2() { chroma_block_portable(src,origin,stride,fx,fy,consume dst,pitch,w,h,average_dst); return }
+        let from: *u8 = &src[origin]; let to = &dst[0]; let weights = a|(b<<8)|(c<<16)|(d<<24)
+        if w == 8 { avc_kernels.chroma_avx2<8>(from,stride,right,below,to,pitch,h,average_dst,weights) }
+        else if w == 4 { avc_kernels.chroma_avx2<4>(from,stride,right,below,to,pitch,h,average_dst,weights) }
+        else { avc_kernels.chroma_avx2<2>(from,stride,right,below,to,pitch,h,average_dst,weights) }
+    } else {
+        let right = if fx == 0 { 0 } else { 1 }; let below = if fy == 0 { 0 } else { stride }
+        let wa: Bytes = [u8((8-fx)*(8-fy));16]; let wb: Bytes = [u8(fx*(8-fy));16]
+        let wc: Bytes = [u8((8-fx)*fy);16]; let wd: Bytes = [u8(fx*fy);16]
+        if average_dst { chroma_average(src,origin,stride,right,below,wa,wb,wc,wd,consume dst,pitch,w,h) }
+        else { chroma_store(src,origin,stride,right,below,wa,wb,wc,wd,consume dst,pitch,w,h) }
+    }
+}
+
+package func chroma_into(_ src: ReadSpan<u8>, _ stride: Int, _ rows: Int, _ x: Int, _ y: Int, _ fx: Int, _ fy: Int,
+    _ dst: WriteSpan<u8>, _ pitch: Int, _ w: Int, _ h: Int, _ average_dst: Bool) -> Bool {
+    let right = if fx == 0 { 0 } else { 1 }; let bottom = if fy == 0 { 0 } else { 1 }
+    if x < 0 || x+w+right > stride || y < 0 || y+h+bottom > rows { return false }
+    let origin = y*stride+x
+    assert(fx >= 0 && fx < 8 && fy >= 0 && fy < 8 && (w == 2 || w == 4 || w == 8) && h > 0)
+    assert(origin+(h-1+bottom)*stride+w+right <= src.count && pitch >= w && (h-1)*pitch+w <= dst.count)
+    unsafe { chroma_block(src,origin,stride,fx,fy,consume dst,pitch,w,h,average_dst) }
+    return true
+}
+
+package func chroma_pair(_ cb: ReadSpan<u8>, _ cr: ReadSpan<u8>, _ origin: Int, _ stride: Int, _ fx: Int, _ fy: Int,
+    _ first: WriteSpan<u8>, _ second: WriteSpan<u8>, _ w: Int, _ h: Int, _ average_dst: Bool) {
+    let right = if fx == 0 { 0 } else { 1 }; let bottom = if fy == 0 { 0 } else { 1 }
+    let end = origin+(h-1+bottom)*stride+w+right; let last = (h-1)*stride+w
+    assert(fx >= 0 && fx < 8 && fy >= 0 && fy < 8 && (w == 2 || w == 4 || w == 8) && h > 0 && stride >= w && origin >= 0)
+    assert(end <= cb.count && end <= cr.count && last <= first.count && last <= second.count)
+    unsafe {
+        chroma_block(cb,origin,stride,fx,fy,consume first,stride,w,h,average_dst)
+        chroma_block(cr,origin,stride,fx,fy,consume second,stride,w,h,average_dst)
+    }
+}
+func copy_or_chroma(_ src: ReadSpan<u8>, _ stride: Int, _ at: Int, _ fx: Int, _ fy: Int,
+    _ dst: WriteSpan<u8>, _ w: Int, _ h: Int) {
+    if fx == 0 && fy == 0 {
+        for j in 0..<h { let p = at+j*stride; _ = core.copy_bytes(inout dst[j*w..<(j*w+w)],from: src[p..<(p+w)]) }
+    } else if w == 2 { chroma<2>(src,stride,at,fx,fy,consume dst,h) }
+    else if w == 4 { chroma<4>(src,stride,at,fx,fy,consume dst,h) }
+    else { chroma<8>(src,stride,at,fx,fy,consume dst,h) }
+}
+public func block(_ src: ReadSpan<u8>, _ stride: Int, _ rows: Int, _ x: Int, _ y: Int, _ fx: Int, _ fy: Int,
+    _ dst: WriteSpan<u8>, _ w: Int, _ h: Int, _ y_plane: Bool) {
+    if y_plane && (fx|fy) != 0 {
+        luma_into(src,stride,rows,x,y,fx,fy,consume dst,w,w,h,Weights())
+        return
+    }
+    let right = if fx == 0 { 0 } else { 1 }; let bottom = if fy == 0 { 0 } else { 1 }
+    if x >= 0 && x+w+right <= stride && y >= 0 && y+h+bottom <= rows {
+        copy_or_chroma(src,stride,y*stride+x,fx,fy,consume dst,w,h)
+        return
+    }
+    var pad = [u8(0);256]; let pitch = w+right
+    extend(src,stride,rows,x,y,0,0,pitch,h+bottom,core.write_span(&pad))
+    copy_or_chroma(core.read_span(pad),pitch,0,fx,fy,consume dst,w,h)
+}
+func extend(_ src: ReadSpan<u8>, _ stride: Int, _ rows: Int, _ x: Int, _ y: Int,
+    _ left: Int, _ top: Int, _ pitch: Int, _ height: Int, _ pad: WriteSpan<u8>) {
+    for j in 0..<height {
+        let row = core.clamp(y-top+j,lower: 0,upper: rows-1)*stride
+        for i in 0..<pitch { pad[j*pitch+i] = src[row+core.clamp(x-left+i,lower: 0,upper: stride-1)] }
+    }
+}
+
+// Extend the picture edge before interpolation. A 16x16 partition and its
+// six-tap halo occupy at most 21 rows of 21 samples.
+package func luma_into(_ src: ReadSpan<u8>, _ stride: Int, _ rows: Int, _ x: Int, _ y: Int,
+    _ fx: Int, _ fy: Int, _ dst: WriteSpan<u8>, _ pitch: Int, _ w: Int, _ h: Int, _ weights: Weights) {
+    let left = if fx == 0 { 0 } else { 2 }; let top = if fy == 0 { 0 } else { 2 }
+    let right = if fx == 0 { 0 } else { 3 }; let bottom = if fy == 0 { 0 } else { 3 }
+    if x >= left && x+w+right <= stride && y >= top && y+h+bottom <= rows {
+        luma(src,stride,y*stride+x,fx,fy,consume dst,w,h,pitch,weights)
+        return
+    }
+    let row = left+w+right; var pad = [u8(0);441]
+    extend(src,stride,rows,x,y,left,top,row,top+h+bottom,core.write_span(&pad))
+    luma(core.read_span(pad),row,top*row+left,fx,fy,consume dst,w,h,pitch,weights)
+}

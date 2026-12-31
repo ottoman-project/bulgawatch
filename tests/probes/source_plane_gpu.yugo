@@ -1,0 +1,15 @@
+func copy_words(_ words: WriteSpan<u16>, _ bytes: ReadSpan<u8>) {
+    for i in 0..<(bytes.count / 2) { words[i] = u16(bytes[2 * i]) | (u16(bytes[2 * i + 1]) << 8) }
+}
+
+func unpack_plane_probe(_ device: gpu.Device, _ bytes: ReadSpan<u8>, _ p: ColorParameters,
+                        _ width: Int, _ height: Int) -> Result<render.Texture<render.R32Float>, gpu.Error> {
+    var output = render.texture<render.R32Float>(device, width: width, height: height)?
+    let pipeline = render.pipeline(device, vertex: video_corner, fragment: video_plane,
+        format: render.R32Float(), state: render.State.triangle_strip())?
+    var words = device.buffer<u16>(count: core.max(1, bytes.count / 2))?
+    copy_words(words.write(), bytes)
+    render.draw_and_wait(device, pipeline, into: render.clear(output.write(), to: -1.0), vertices: 4, instances: 1, (),
+        (bytes, words.read(), p, u32(width)))?
+    return .ok(consume output)
+}

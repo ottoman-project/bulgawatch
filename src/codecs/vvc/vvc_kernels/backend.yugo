@@ -1,0 +1,19 @@
+import codec_kernels
+import target
+
+package const has_inter = codec_kernels.arm64_enabled || codec_kernels.x64_enabled
+package const has_blocks = codec_kernels.arm64_enabled || codec_kernels.x64_enabled
+package const has_fetch = codec_kernels.arm64_enabled
+package const has_transform = codec_kernels.x64_enabled
+package const has_mix_both = codec_kernels.x64_enabled
+package const has_map = codec_kernels.arm64_enabled
+package const row_bytes = 272
+package const has_adaptive = codec_kernels.arm64_enabled || codec_kernels.x64_enabled
+package struct RowReach { package var y1: Int = 0; package var y2: Int = 0; package var y3: Int = 0; package var shift: Int = -7 }
+
+package const gradient_columns = 80
+package const has_deblock = codec_kernels.arm64_enabled || codec_kernels.x64_enabled
+
+@inline(.always) package func available() -> Bool {
+    const if target.is_x86_64 { return codec_kernels.has_avx2() } else { return true }
+}

@@ -1,0 +1,82 @@
+import audio_input
+import audio_session
+import media_cancel
+import media_engine
+import target
+import core
+import io
+import raw
+import system
+
+const pause_timeout = 1
+const sleep_failed = 2
+const advanced_while_paused = 3
+const playback_timeout = 4
+const wrong_end_position = 5
+const seek_timeout = 6
+const wrong_seek_position = 7
+const resume_timeout = 8
+const wrong_resumed_end = 9
+const final_pause_timeout = 10
+
+func wait_for(_ session: borrowing audio_session.Session, _ state: audio_session.State, _ generation: Int) -> Bool uses system.Clock {
+    for _ in 0..<1000 {
+        let status = session.snapshot()
+        if status.state == .failed { print(status.error); return false }
+        if status.state == state && status.generation == generation { return true }
+        switch system.Clock.sleep(seconds: 0, nanoseconds: 2000000) { case .err(_): return false case .ok(_): }
+    }
+    print("session timeout")
+    return false
+}
+unsafe func check_audio(_ engine: media_engine.Engine, _ expected: media_engine.Engine) {
+    let name = "build/fixtures/edirne-audio.wav"
+    let path = raw.read_span(raw.c_string(name), count: raw.string_count(name) + 1)
+    guard case .ok(var input) = audio_input.open(path, engine, media_cancel.token(), 0, -1) else {
+        core.panic("audio input failed")
+    }
+    assert(input.engine == expected)
+    var samples = 0
+    while case .ok(true) = input.next() {
+        samples += Int(input.source.pointee.frame().pointee.nb_samples)
+    }
+    assert(samples == 44100)
+}
+
+unsafe func run() -> Int uses system.Clock {
+    check_audio(.auto, if target.is_arm64 { .native } else { .provider })
+    check_audio(.native, .native)
+    check_audio(.provider, .provider)
+    var session = audio_session.start(raw.read_span(raw.string_bytes("build/fixtures/edirne-audio.wav"), count: raw.string_count("build/fixtures/edirne-audio.wav")))
+    session.pause(true)
+    if !wait_for(session, .paused, 0) { return pause_timeout }
+    let before = session.snapshot().position
+    switch system.Clock.sleep(seconds: 0, nanoseconds: 30000000) { case .err(_): return sleep_failed case .ok(_): }
+    if session.snapshot().position != before { return advanced_while_paused }
+    session.pause(false)
+    if !wait_for(session, .ended, 0) { return playback_timeout }
+    if core.abs(session.snapshot().position - 1.0) > 0.0001 { print(session.snapshot().position); return wrong_end_position }
+    let first_underruns = session.snapshot().underrun_total
+    assert(session.snapshot().sample_rate == 48000)
+    assert(session.snapshot().queued_seconds == 0.0)
+    session.pause(true)
+    let generation = session.seek(0.5)
+    if !wait_for(session, .paused, generation) { return seek_timeout }
+    if session.snapshot().position != 0.5 { return wrong_seek_position }
+    session.volume(0.25)
+    session.pause(false)
+    if !wait_for(session, .ended, generation) { return resume_timeout }
+    if core.abs(session.snapshot().position - 1.0) > 0.0001 { return wrong_resumed_end }
+    let second_underruns = session.snapshot().underrun_total
+    assert(second_underruns >= first_underruns)
+    for _ in 0..<10 { let _ = session.seek(0.1); let _ = session.seek(0.7) }
+    let final_generation = session.seek(0.25)
+    session.pause(true)
+    if !wait_for(session, .paused, final_generation) { return final_pause_timeout }
+    session.stop()
+    assert(session.snapshot().underrun_total >= second_underruns)
+    io.print_line("audio-underruns first=\(first_underruns) second=\(second_underruns) final=\(session.snapshot().underrun_total)")
+    print("audio pause, drain, seek generations and worker shutdown passed")
+    return 0
+}
+func main() -> Int { unsafe { return run() } }

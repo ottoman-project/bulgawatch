@@ -1,0 +1,194 @@
+import audio_tracks
+import core
+import media_cancel
+import raw
+import subtitle_input
+import sync
+import system
+import media_error
+
+public enum State: core.Equatable {
+    case loading
+    case ready
+    case finished
+    case failed
+    case cancelled
+}
+
+public struct Snapshot {
+    public var state: State
+    public var error: i32
+}
+
+public struct Header {
+    public let bytes: core.Buffer<u8>
+    public let fonts: core.Buffer<subtitle_input.Font>
+    public let stream: Int
+    public let external: Bool
+    public let label: audio_tracks.Track
+}
+
+struct SharedState {
+    var snapshot: Snapshot
+    var header: core.Buffer<Header>
+    var events: core.Buffer<subtitle_input.Event>
+    var wanted: f64
+    var held: Bool
+}
+
+struct Job {
+    let path: core.Buffer<u8>
+    let languages: core.Buffer<u8>
+    let stream: Int
+    let origin: f64
+    let cancel: media_cancel.Token
+    let shared: sync.Shared<Mutex<SharedState>>
+}
+
+public struct Session {
+    private let cancel_: media_cancel.Token
+    private let shared_: sync.Shared<Mutex<SharedState>>
+    private var workers_: core.Buffer<Thread<Int>>
+    public func snapshot() -> Snapshot {
+        return core.lock_mutex(self.shared_.pointee).pointee.snapshot
+    }
+    public func take_header() -> Optional<Header> {
+        return core.lock_mutex(self.shared_.pointee).pointee.header.pop()
+    }
+    public func take_events() -> core.Buffer<subtitle_input.Event> {
+        let shared = core.lock_mutex(self.shared_.pointee)
+        return core.replace(&shared.pointee.events, core.buffer<subtitle_input.Event>(capacity: 0))
+    }
+    public func seek(_ seconds: f64) {
+        core.lock_mutex(self.shared_.pointee).pointee.wanted = core.max(0.0, seconds)
+    }
+    public func hold(_ held: Bool) {
+        core.lock_mutex(self.shared_.pointee).pointee.held = held
+    }
+    public func request_stop() {
+        self.cancel_.stop()
+    }
+    public mutating func stop() {
+        self.request_stop()
+        while let worker = self.workers_.pop() {
+            let _ = core.join(consume worker)
+        }
+    }
+    deinit {
+        self.stop()
+    }
+}
+
+public func start(
+    _ path: ReadSpan<u8>,
+    stream: Int,
+    origin: f64,
+    begin: f64 = 0.0,
+    languages: Optional<ReadSpan<u8>> = .none
+) -> Session {
+    var bytes = core.buffer<u8>(capacity: path.count + 1)
+    let _ = core.try_append_bytes(&bytes, path)
+    bytes.append(0)
+    var preferred = core.buffer<u8>(capacity: 32)
+    if let list = languages {
+        let _ = core.try_append_bytes(&preferred, list)
+    }
+    let cancel = media_cancel.token()
+    let shared = sync.shared(
+        core.mutex(
+            SharedState(
+                snapshot: Snapshot(state: .loading, error: 0),
+                header: core.buffer<Header>(capacity: 1),
+                events: core.buffer<subtitle_input.Event>(capacity: 0),
+                wanted: if begin > 0.0 { begin } else { -1.0 },
+                held: false
+            )
+        )
+    )
+    var workers = core.buffer<Thread<Int>>(capacity: 1)
+    let job = Job(
+        path: consume bytes,
+        languages: consume preferred,
+        stream: stream,
+        origin: origin,
+        cancel: cancel,
+        shared: shared
+    )
+    switch core.try_spawn(work, consume job) {
+        case .ok(let worker):
+            workers.append(consume worker)
+        case .err(_):
+            core.lock_mutex(shared.pointee).pointee.snapshot = Snapshot(
+                state: .failed,
+                error: media_error.out_of_memory
+            )
+    }
+    return Session(cancel_: cancel, shared_: shared, workers_: consume workers)
+}
+
+unsafe func load(_ job: borrowing Job) -> Result<(), i32> {
+    let path = job.path.span()
+    let clock = system.os_clock()
+    var reader = subtitle_input.open(
+        raw.cast_const<u8, i8>(&path[0]),
+        cancel: job.cancel,
+        stream_index: job.stream,
+        origin: job.origin,
+        languages: .some(job.languages.span())
+    )?
+    let header = Header(
+        bytes: reader.header()?,
+        fonts: reader.fonts()?,
+        stream: reader.stream(),
+        external: reader.external,
+        label: reader.label
+    )
+    {
+        let shared = core.lock_mutex(job.shared.pointee)
+        shared.pointee.header.append(consume header)
+        shared.pointee.snapshot.state = .ready
+    }
+    var step: subtitle_input.Step = .skipped
+    while step != .finished && !job.cancel.stopped() {
+        var wanted = -1.0
+        var held = false
+        {
+            let shared = core.lock_mutex(job.shared.pointee)
+            wanted = shared.pointee.wanted
+            held = shared.pointee.held
+            if !held {
+                shared.pointee.wanted = -1.0
+            }
+        }
+        if held {
+            let _ = clock.sleep(seconds: 0, nanoseconds: 5000000)
+            continue
+        }
+        if wanted >= 0.0 {
+            reader.request(wanted)?
+        }
+        step = reader.read()?
+        let shared = core.lock_mutex(job.shared.pointee)
+        reader.decode(step, &shared.pointee.events)?
+    }
+    return .ok(())
+}
+
+func work(_ job: Job) -> Int {
+    unsafe {
+        let result = load(job)
+        let shared = core.lock_mutex(job.shared.pointee)
+        if job.cancel.stopped() {
+            shared.pointee.snapshot.state = .cancelled
+            return 0
+        }
+        switch result {
+            case .err(let code):
+                shared.pointee.snapshot = Snapshot(state: .failed, error: code)
+                return Int(code)
+            case .ok(_):
+                shared.pointee.snapshot.state = .finished
+        }
+    }
+    return 0
+}

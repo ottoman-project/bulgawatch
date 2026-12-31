@@ -1,0 +1,47 @@
+import core
+import system
+import target
+
+public func variable(_ name: StaticString) -> Result<core.Buffer<u8>, system.Error> uses system.Environment {
+    let key = core.string_bytes(name)
+    var value = core.buffer<u8>(capacity: 256)
+    let variables = system.Environment.variables(allocator: core.system_allocator())?
+    for i in 0..<variables.count() {
+        let row = variables[i].span()
+        if row.count > key.count && row[key.count] == 61 && core.bytes_equal(row[0..<key.count], key) {
+            for byte in row[key.count + 1..<row.count] {
+                value.append(byte)
+            }
+            break
+        }
+    }
+    return .ok(consume value)
+}
+
+func append(_ out: inout core.Buffer<u8>, _ text: StaticString) {
+    for byte in core.string_bytes(text) {
+        out.append(byte)
+    }
+}
+
+public func path() -> Result<core.Buffer<u8>, system.Error> uses system.Environment {
+    var result = variable("BULGAWATCH_STATE_DIR")?
+    if result.count() == 0 {
+        const if target.is_linux {
+            result = variable("XDG_CONFIG_HOME")?
+        }
+        let given = result.count() > 0
+        if !given {
+            result = variable("HOME")?
+        }
+        const if target.is_linux {
+            append(&result, if given { "/BulgaWatch" } else { "/.config/BulgaWatch" })
+        } else {
+            append(&result, "/Library/Application Support/BulgaWatch")
+        }
+    }
+    if result.count() == 0 || result[0] != 47 {
+        return .err(system.Error(kind: .not_found, native_code: 0))
+    }
+    return .ok(consume result)
+}

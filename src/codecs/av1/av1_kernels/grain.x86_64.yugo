@@ -1,0 +1,103 @@
+asm func grain_look(k: xmm, index: xmm, table: r, a: r, b: r, const high: Int) {
+    const if high == 0 { vmovq b, index } else { vpextrq b, index, #1 }
+    movzx a.d, b.w
+    vpinsrb k, k, [table + a], #(2*high)
+    shr b, #16
+    movzx a.d, b.w
+    vpinsrb k, k, [table + a], #(2*high+2)
+    shr b, #16
+    movzx a.d, b.w
+    vpinsrb k, k, [table + a], #(2*high+4)
+    shr b, #16
+    vpinsrb k, k, [table + b], #(2*high+6)
+}
+
+@target_features(.avx2) @inline(.never)
+package unsafe func grain<const Chroma: Bool, const Halved: Bool, const Mixed: Bool, const Bytes: Bool>(
+    _ dst: *mut u8, _ src: *u8, _ light: *u8, _ noise: *i16, _ table: *u8, _ count: Int, _ values: *i16) {
+    asm {
+        var s, k, n, t, up, floor, top, weights, offset, last, zero, ones: xmm
+        var to: r = dst
+        var from: r = src
+        var luma: r = light
+        var random: r = noise
+        var left: r = count
+        var a, b: r
+        movzx a.d, [values].w
+        vmovd up, a.d
+        vpbroadcastw floor, [values + 2]
+        vpbroadcastw top, [values + 4]
+        vpxor zero, zero, zero
+        const if Mixed {
+            vpbroadcastd weights, [values + 6]
+            vpbroadcastw offset, [values + 10]
+            vpbroadcastw last, [values + 12]
+        }
+        const if Halved {
+            vpcmpeqw ones, ones, ones
+            const if Bytes { vpabsb ones, ones } else { vpabsw ones, ones }
+        }
+    line:
+        const if Bytes {
+            vpmovzxbw s, [from]
+            add from, #8
+        } else {
+            vmovdqu s, [from]
+            add from, #16
+        }
+        const if Chroma {
+            const if Halved {
+                const if Bytes {
+                    vmovdqu k, [luma]
+                    vpmaddubsw k, k, ones
+                    add luma, #16
+                } else {
+                    vpmaddwd k, ones, [luma]
+                    vpmaddwd n, ones, [luma + 16]
+                    vpackssdw k, k, n
+                    add luma, #32
+                }
+                vpavgw k, k, zero
+            } else {
+                const if Bytes {
+                    vpmovzxbw k, [luma]
+                    add luma, #8
+                } else {
+                    vmovdqu k, [luma]
+                    add luma, #16
+                }
+            }
+            const if Mixed {
+                vpunpcklwd t, k, s
+                vpunpckhwd k, k, s
+                vpmaddwd t, t, weights
+                vpmaddwd k, k, weights
+                vpsrad t, t, #6
+                vpsrad k, k, #6
+                vpackssdw k, t, k
+                vpaddsw k, k, offset
+                vpmaxsw k, k, zero
+                vpminsw k, k, last
+            }
+        } else { vmovdqa k, s }
+        vpxor n, n, n
+        grain_look(n,k,table,a,b,0)
+        grain_look(n,k,table,a,b,4)
+        vpsllw n, n, up
+        vpmulhrsw n, n, [random]
+        add random, #16
+        vpaddw s, s, n
+        vpmaxsw s, s, floor
+        vpminsw s, s, top
+        const if Bytes {
+            vpackuswb s, s, s
+            vmovq [to], s
+            add to, #8
+        } else {
+            vmovdqu [to], s
+            add to, #16
+        }
+        sub left, #8
+        jne line
+    }
+}

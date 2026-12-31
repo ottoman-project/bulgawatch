@@ -1,0 +1,42 @@
+unsafe module
+import core
+import raw
+import av1_tables
+import av1_storage
+import av1_transform
+
+struct Random { var state: u64 = 0x9e3779b97f4a7c15 }
+extension Random {
+    mutating func next(_ n: Int) -> Int { self.state ^= self.state<<13; self.state ^= self.state>>7; self.state ^= self.state<<17; return Int((self.state>>20)%u64(n)) }
+}
+func block<T: core.UnsignedInteger, const Depth: Int>(_ r: inout Random, _ tx: Int, _ kind: Int, _ s: *mut av1_transform.Scratch) -> Bool {
+    let lw = Int(av1_tables.tx_width_log2[tx]); let lh = Int(av1_tables.tx_height_log2[tx]); let w = 1<<lw; let h = 1<<lh; let bwl = core.min(lw,5)
+    let across = 1+r.next(1<<core.min(bwl,1+r.next(5))); let down = 1+r.next(1<<core.min(core.min(lh,5),1+r.next(5))); let span = [20,300,3000,30000][r.next(4)]
+    var tokens = [u32(0);64]; var count = 0; var places = [false;1024]
+    for _ in 0..<(1+r.next(core.min(40,across*down))) {
+        let pos = (r.next(down)<<bwl)+r.next(across); if places[pos] { continue }
+        places[pos] = true; tokens[count] = (u32(truncating: r.next(2*span)-span)<<12) | u32(pos); count += 1
+    }
+    let stride = w+3; let size = stride*(h-1)+w; var a = core.buffer_repeating(T(0),count: size); var b = core.buffer_repeating(T(0),count: size); let p: *mut T = &a.mutable_span()[0]; let q: *mut T = &b.mutable_span()[0]
+    for i in 0..<size { let v = T(truncating: r.next(1<<Depth)); *raw.offset(p,by: i) = v; *raw.offset(q,by: i) = v }
+    av1_transform.add<T,Depth>(p,stride,tx,kind,raw.as_const(&tokens[0]),count,false,s)
+    av1_transform.long<T,Depth>(q,stride,tx,kind,raw.as_const(&tokens[0]),count,s,0)
+    for i in 0..<size { if *raw.offset(p,by: i) != *raw.offset(q,by: i) { return false } }
+    return true
+}
+
+const byte_transform_mismatch = 1
+const word_transform_mismatch = 2
+const allocation_failed = 9
+
+func main() -> Int {
+    var storage = av1_storage.zeroed<av1_transform.Scratch>(); if !storage.reserve(1) { return allocation_failed }
+    var r = Random(); let s = storage.pointer()
+    for _ in 0..<4 { for tx in 0..<19 { for kind in 0..<16 {
+        let lw = Int(av1_tables.tx_width_log2[tx]); let lh = Int(av1_tables.tx_height_log2[tx]); let largest = core.max(lw,lh)
+        if largest > 5 && kind > 0 || largest == 5 && kind != 0 && kind != 9 { continue }
+        if !block<u8,8>(&r,tx,kind,s) { return byte_transform_mismatch }
+        if !block<u16,10>(&r,tx,kind,s) { return word_transform_mismatch }
+    } } }
+    return 0
+}

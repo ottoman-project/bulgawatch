@@ -1,0 +1,125 @@
+import core
+import math
+
+struct Transform {
+    let size: Int
+    var reverse: core.Buffer<Int>
+    var rotations: core.Buffer<f32>
+    var window: core.Buffer<f32>
+}
+func transform(_ size: Int) -> Result<Transform, i32> {
+    let count = size / 4
+    var t = Transform(
+        size: size,
+        reverse: storage(count, 0)?,
+        rotations: storage(6 * count, f32(0))?,
+        window: storage(size / 2, f32(0))?
+    )
+    let rot = t.rotations.mutable_span()
+    let rev = t.reverse.mutable_span()
+    var index = 0
+    for k in 0..<count {
+        rev[k] = index
+        var bit = count / 2
+        while (index & bit) != 0 {
+            index ^= bit
+            bit >>= 1
+        }
+        index ^= bit
+        let before = 2.0 * pi * f64(k) / f64(size)
+        let after = 2.0 * pi * (f64(k) + 0.25) / f64(size)
+        rot[2 * count + 2 * k] = f32(math.cos(before))
+        rot[2 * count + 2 * k + 1] = f32(math.sin(before))
+        rot[4 * count + 2 * k] = f32(math.cos(after))
+        rot[4 * count + 2 * k + 1] = f32(math.sin(after))
+    }
+    var half = 1
+    while half < count {
+        for k in 0..<half {
+            let angle = pi * f64(k) / f64(half)
+            rot[2 * (half - 1 + k)] = f32(math.cos(angle))
+            rot[2 * (half - 1 + k) + 1] = f32(math.sin(angle))
+        }
+        half *= 2
+    }
+    let win = t.window.mutable_span()
+    for i in 0..<(size / 2) {
+        let s = math.sin(pi * (f64(i) + 0.5) / f64(size))
+        win[i] = f32(math.sin(0.5 * pi * s * s))
+    }
+    return .ok(consume t)
+}
+func fold(_ out: WriteSpan<f32>, _ n: Int, _ k: Int, _ v: f32) {
+    out[3 * n / 2 - 1 - k] = -v
+    if k >= n / 2 {
+        out[k - n / 2] = v
+    } else {
+        out[3 * n / 2 + k] = -v
+    }
+}
+func inverse(
+    _ t: borrowing Transform,
+    _ coefficients: ReadSpan<f32>,
+    _ fft: WriteSpan<f32>,
+    _ out: WriteSpan<f32>
+) {
+    let n = t.size / 2
+    let count = n / 2
+    let rot = t.rotations.span()
+    let rev = t.reverse.span()
+    for k in 0..<count {
+        let c = rot[2 * count + 2 * k]
+        let s = rot[2 * count + 2 * k + 1]
+        let a = coefficients[2 * k]
+        let b = coefficients[n - 1 - 2 * k]
+        fft[2 * rev[k]] = a * c + b * s
+        fft[2 * rev[k] + 1] = a * s - b * c
+    }
+    var half = 1
+    while half < count {
+        var base = 0
+        while base < count {
+            for j in 0..<half {
+                let a = 2 * (base + j)
+                let b = a + 2 * half
+                let c = rot[2 * (half - 1 + j)]
+                let s = rot[2 * (half - 1 + j) + 1]
+                let real = fft[b] * c - fft[b + 1] * s
+                let imag = fft[b] * s + fft[b + 1] * c
+                fft[b] = fft[a] - real
+                fft[b + 1] = fft[a + 1] - imag
+                fft[a] += real
+                fft[a + 1] += imag
+            }
+            base += 2 * half
+        }
+        half *= 2
+    }
+    for k in 0..<count {
+        let c = rot[4 * count + 2 * k]
+        let s = rot[4 * count + 2 * k + 1]
+        fold(inout out[0..<out.count], n, 2 * k, fft[2 * k] * c - fft[2 * k + 1] * s)
+        fold(inout out[0..<out.count], n, n - 1 - 2 * k, fft[2 * k] * s + fft[2 * k + 1] * c)
+    }
+}
+func apply_window(
+    _ block: WriteSpan<f32>,
+    _ size: Int,
+    _ left: ReadSpan<f32>,
+    _ right: ReadSpan<f32>
+) {
+    let begin = size / 4 - left.count / 2
+    let end = 3 * size / 4 + right.count / 2
+    for i in 0..<begin {
+        block[i] = 0
+    }
+    for i in 0..<left.count {
+        block[begin + i] *= left[i]
+    }
+    for i in 0..<right.count {
+        block[end - 1 - i] *= right[i]
+    }
+    for i in end..<size {
+        block[i] = 0
+    }
+}

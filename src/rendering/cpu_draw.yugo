@@ -1,0 +1,213 @@
+unsafe module
+import core
+import math
+import media_error
+import platform
+import raw
+import scale_curve
+import scale_filter
+import scale_format
+import scaler
+
+struct Painter {
+    var scaler: Optional<scaler.Scaler>
+    var half: Optional<scaler.Scaler>
+    var small: core.Buffer<u8>
+    var curves: scale_curve.Curves
+    var input: Int
+    var output: Int
+    var light: [f32; 256]
+    var code: [u8; 4096]
+}
+
+func to_light(_ x: f32) -> f32 {
+    return if x <= 0.04045 { x / 12.92 } else { math.fast_pow((x + 0.055) / 1.055, 2.4) }
+}
+func to_code(_ x: f32) -> f32 {
+    return if x <= 0.0031308 { x * 12.92 } else { 1.055 * math.fast_pow(x, 1.0 / 2.4) - 0.055 }
+}
+
+@export("C", name: "bw_draw_open")
+public unsafe func open() -> *mut Void {
+    guard let place = raw.allocate<Painter>(count: 1, allocator: raw.system_allocator()) else { return nil }
+    var painter = Painter(scaler: .none, half: .none, small: core.buffer<u8>(capacity: 0), curves: scale_curve.curves(), input: 0, output: 0, light: [0.0; 256], code: [0; 4096])
+    for i in 0..<256 { painter.light[i] = to_light(f32(i) / 255.0) }
+    for i in 0..<4096 { painter.code[i] = u8(core.min<f32>(255.0, to_code(f32(i) / 4095.0) * 255.0 + 0.5)) }
+    raw.initialize(place, to: consume painter)
+    return raw.erase(place)
+}
+@export("C", name: "bw_draw_close")
+public unsafe func close(_ handle: *mut Void) {
+    if handle == nil { return }
+    let place = raw.from_void<Painter>(handle)
+    let _ = raw.take(place)
+    raw.deallocate(place, count: 1, allocator: raw.system_allocator())
+}
+
+func source(_ c: platform.video_Main_ColorParameters) -> Result<scale_format.Image, i32> {
+    var depth = 0
+    while depth < 16 && (c.sample_mask >> u32(depth)) != 0 { depth += 1 }
+    let x = Int(c.subsample_x); let y = Int(c.subsample_y); let rgb = c.gbr != 0
+    guard case .some(var format) = if rgb { scale_format.planar_gbr(depth) } else { scale_format.planar_yuv(x, y, depth) } else {
+        return .err(media_error.unsupported)
+    }
+    format.big = c.sample_bytes == 2 && c.big_endian != 0
+    let matrix = if rgb { 0 } else if c.kr > 0.29 { 6 } else if c.kr > 0.25 { 9 } else if c.kr > 0.2123 { 1 } else { 7 }
+    let row = if c.chroma_origin_y == 0.0 { 0 } else if c.chroma_origin_y < 1.0 { 1 } else { 2 }
+    let places: [Int; 6] = [3, 1, 5, 4, 2, 6]
+    let color = scale_format.Color(
+        primaries: Int(c.primaries), transfer: Int(c.transfer), matrix: matrix,
+        range: if c.luma_offset == 0.0 { .full } else { .limited },
+        chroma: if y == 1 { if c.chroma_origin_x == 0.0 { 1 } else { 2 } } else { places[row + (if c.chroma_origin_x == 0.0 { 0 } else { 3 })] }
+    )
+    return .ok(scale_format.tight(format, c.width, c.height, color: color))
+}
+
+@export("C", name: "bw_draw_prepare")
+public unsafe func prepare(
+    _ handle: *mut Void, _ color: *platform.video_Main_ColorParameters, _ tone: *platform.video_Main_ToneParameters,
+    _ width: i32, _ height: i32, _ stride: i32, _ filter: i32, _ dither: i32, _ threads: i32
+) -> i32 {
+    let painter = raw.from_void<Painter>(handle)
+    painter.pointee.scaler = .none
+    painter.pointee.half = .none
+    guard case .ok(var from) = source(color.pointee) else { return media_error.failed }
+    guard case .ok(let input) = from.extent() else { return media_error.failed }
+    let workers = core.clamp(Int(threads), lower: 1, upper: 8)
+    guard let format = scale_format.named(core.string_bytes("bgr0")) else { return media_error.failed }
+    var to = scale_format.tight(format, Int(width), Int(height),
+        color: scale_format.Color(primaries: 1, transfer: 13, matrix: 0, range: .full))
+    to.planes[0].stride = Int(stride)
+    let options = scaler.Options(
+        filter: if filter == 0 { .bilinear } else { scale_filter.lanczos3 },
+        dither: if dither == 0 { .none } else { .ordered },
+        linear: true,
+        tone: if tone.pointee.curve == 1 { .reinhard } else if tone.pointee.curve == 2 { .linear } else if tone.pointee.curve == 3 { .clip } else { .bt2390 },
+        peak: if tone.pointee.hdr != 0 { f64(tone.pointee.peak) } else { 0.0 },
+        compress: tone.pointee.compress != 0,
+        threads: workers
+    )
+    // Converting colours costs far more than scaling whole numbers. Halving before
+    // it is not in linear light, which --scale lanczos3 keeps.
+    if filter == 0 && from.width >= 2 * Int(width) && from.height >= 2 * Int(height) {
+        let small = scale_format.tight(from.format, (from.width + 3) / 4 * 2, (from.height + 3) / 4 * 2, color: from.color)
+        if case .ok(let bytes) = small.extent() {
+            if case .ok(let ready) = scaler.create(from, small, scaler.Options(filter: .bilinear, dither: .none, threads: workers)) {
+                if !core.try_resize_buffer(&painter.pointee.small, count: bytes, fill: u8(0)) { return media_error.failed }
+                painter.pointee.half = .some(consume ready)
+                from = small
+            }
+        }
+    }
+    guard case .ok(let output) = to.extent() else { return media_error.failed }
+    switch scaler.create_again(from, to, options, &painter.pointee.curves) {
+        case .err(let code):
+            return code
+        case .ok(let ready):
+            painter.pointee.scaler = .some(consume ready)
+            painter.pointee.input = input
+            painter.pointee.output = output
+            return 0
+    }
+}
+@export("C", name: "bw_draw_video")
+public unsafe func video(_ handle: *mut Void, _ pixels: *u8, _ target: *mut u8) -> i32 {
+    let painter = raw.from_void<Painter>(handle)
+    var input = raw.read_span(pixels, count: painter.pointee.input)
+    switch inout painter.pointee.half {
+        case .none: {}
+        case .some(let s):
+            if case .err(let code) = s.pointee.scale(input, painter.pointee.small.mutable_span()) { return code }
+            input = raw.read_span(&painter.pointee.small.span()[0], count: painter.pointee.small.count())
+    }
+    let output = raw.write_span(target, count: painter.pointee.output)
+    switch inout painter.pointee.scaler {
+        case .none:
+            return media_error.failed
+        case .some(let s):
+            if case .err(let code) = s.pointee.scale(input, consume output) { return code }
+            return 0
+    }
+}
+
+// Blend in light, so that text keeps its weight on any background.
+@inline(.always)
+unsafe func blend(_ painter: *mut Painter, _ pixel: *mut u8, _ ink: [f32; 3], _ alpha: f32) {
+    for c in 0..<3 {
+        let place = raw.offset(pixel, by: c)
+        let old = painter.pointee.light[Int(place.pointee)]
+        let mixed = old + (ink[c] - old) * alpha
+        place.pointee = painter.pointee.code[Int(core.clamp<f32>(mixed, lower: 0.0, upper: 1.0) * 4095.0 + 0.5)]
+    }
+}
+
+unsafe func ink(_ painter: *mut Painter, _ color: u32) -> [f32; 3] {
+    return [painter.pointee.light[Int((color >> 8) & 255)], painter.pointee.light[Int((color >> 16) & 255)],
+            painter.pointee.light[Int((color >> 24) & 255)]]
+}
+
+@export("C", name: "bw_draw_masks")
+public unsafe func masks(
+    _ handle: *mut Void, _ target: *mut u8, _ stride: i32, _ width: i32, _ height: i32,
+    _ images: *platform.BWOverlayImage, _ count: i32, _ opacity: f32
+) {
+    let painter = raw.from_void<Painter>(handle)
+    for i in 0..<Int(count) {
+        let image = raw.offset_const(images, by: i).pointee
+        let color = ink(painter, image.color)
+        let strength = (1.0 - f32(image.color & 255) / 255.0) * opacity / 255.0
+        let left = core.max(0, Int(image.x)); let right = core.min(Int(width), Int(image.x) + Int(image.width))
+        let top = core.max(0, Int(image.y)); let bottom = core.min(Int(height), Int(image.y) + Int(image.height))
+        for y in top..<core.max(top, bottom) {
+            let mask = raw.offset_const(image.mask, by: (y - Int(image.y)) * Int(image.stride) - Int(image.x))
+            let row = raw.offset(target, by: y * Int(stride))
+            for x in left..<core.max(left, right) {
+                let coverage = raw.offset_const(mask, by: x).pointee
+                if coverage != 0 { blend(painter, raw.offset(row, by: 4 * x), color, f32(coverage) * strength) }
+            }
+        }
+    }
+}
+
+func coverage(_ u: f32, _ v: f32, _ p: platform.video_Main_OsdParameters) -> f32 {
+    if p.kind == 4 {
+        let ramp = v * v * (3.0 - 2.0 * v)
+        return ramp * (2.0 - ramp)
+    }
+    var distance: f32 = -1.0
+    let small = core.min(p.width, p.height)
+    if p.kind == 2 {
+        let x = u * 2.0 - 1.0; let y = v * 2.0 - 1.0
+        distance = (core.sqrt(x * x + y * y) - 1.0) * small * 0.5
+    } else if p.kind == 1 || p.kind == 3 {
+        distance = ((if p.kind == 1 { u } else { 1.0 - u }) + core.abs(v * 2.0 - 1.0) - 1.0) * small * 0.5
+    } else {
+        let radius = core.min(p.radius, small * 0.5)
+        let x = core.abs((u - 0.5) * p.width) - p.width * 0.5 + radius
+        let y = core.abs((v - 0.5) * p.height) - p.height * 0.5 + radius
+        let a = core.max<f32>(x, 0.0); let b = core.max<f32>(y, 0.0)
+        distance = core.sqrt(a * a + b * b) + core.min<f32>(core.max(x, y), 0.0) - radius
+    }
+    return core.clamp<f32>(0.5 - distance, lower: 0.0, upper: 1.0)
+}
+@export("C", name: "bw_draw_shapes")
+public unsafe func shapes(
+    _ handle: *mut Void, _ target: *mut u8, _ stride: i32, _ width: i32, _ height: i32,
+    _ items: *platform.BWOsdPrimitive, _ count: i32, _ opacity: f32
+) {
+    let painter = raw.from_void<Painter>(handle)
+    for i in 0..<Int(count) {
+        let p = raw.offset_const(items, by: i).pointee.p
+        let color = ink(painter, p.color)
+        let strength = (1.0 - f32(p.color & 255) / 255.0) * opacity
+        let left = core.max(0, Int(core.ceil(p.x - 0.5))); let right = core.min(Int(width), Int(core.ceil(p.x + p.width - 0.5)))
+        let top = core.max(0, Int(core.ceil(p.y - 0.5))); let bottom = core.min(Int(height), Int(core.ceil(p.y + p.height - 0.5)))
+        for y in top..<core.max(top, bottom) {
+            let row = raw.offset(target, by: y * Int(stride)); let v = (f32(y) + 0.5 - p.y) / p.height
+            for x in left..<core.max(left, right) {
+                let alpha = coverage((f32(x) + 0.5 - p.x) / p.width, v, p) * strength
+                if alpha > 0.0 { blend(painter, raw.offset(row, by: 4 * x), color, alpha) }
+            }
+        }
+    }
+}

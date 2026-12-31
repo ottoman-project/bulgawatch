@@ -1,0 +1,40 @@
+// A constructor can put two copies of a large buffer on a worker's small stack.
+unsafe module
+import core
+import raw
+import simd
+import codec_kernels
+
+typealias Block = simd.Vector<u8,16>
+// T must be plain data for which all-zero bytes are a valid value.
+package struct Zeroed<T> {
+    var blocks: core.Buffer<Block>; var first: *mut T; var ready: Int = 0
+    package mutating func reserve(_ n: Int) -> Bool {
+        if n <= self.ready { return true }
+        let count = (n*raw.size_of<T>()+15)/16
+        self.blocks.clear()
+        if !core.try_resize_buffer(&self.blocks,count: count,fill: [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]) { self.ready = 0; return false }
+        self.first = raw.cast<Block,T>(&self.blocks.mutable_span()[0]); self.ready = n
+        return true
+    }
+    package func pointer() -> *mut T { return self.first }
+}
+package func zeroed<T>() -> Zeroed<T> { return Zeroed<T>(blocks: core.buffer<Block>(capacity: 0),first: nil) }
+// Resize a buffer whose old contents no longer matter. New memory reads as
+// zeros. It is not touched here, so that the threads that fill it share the
+// cost of its first use.
+package func renew<T: Copyable & ZeroValid>(_ b: inout core.Buffer<T>, _ count: Int, _ zero: T) -> Bool {
+    if b.capacity() < count {
+        b = core.buffer<T>(capacity: 0)
+        guard case .some(let fresh) = core.try_buffer_zeroed<T>(count: count,allocator: core.allocator()) else { return false }
+        b = consume fresh
+    }
+    return core.try_resize_buffer(&b,count: count,fill: zero)
+}
+
+package func renew_dense<T: Copyable & ZeroValid>(_ b: inout core.Buffer<T>, _ count: Int, _ zero: T) -> Bool {
+    let fresh = b.capacity() < count
+    if !renew(&b,count,zero) { return false }
+    if fresh && count > 0 { codec_kernels.large_pages(raw.cast<T,u8>(&b.mutable_span()[0]),count*raw.size_of<T>()) }
+    return true
+}

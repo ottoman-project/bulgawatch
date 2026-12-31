@@ -1,0 +1,35 @@
+// Read codes through a 64-bit view of the stream at any bit position. Bits past
+// the end are zero, so callers check the position once per block of codes.
+import bits
+import codec_bits
+import core
+import raw
+import media_error
+
+@inline(.always) public func window(_ b: ReadSpan<u8>, _ p: Int) -> u64 {
+    let at = p>>3
+    if at <= b.count-8 { return bits.from_big(raw.read_value<u64>(b,at: at)) << u64(p&7) }
+    var word = u64(0)
+    var i = at
+    while i < b.count { word |= u64(b[i]) << u64(56-8*(i-at)); i += 1 }
+    return word << u64(p&7)
+}
+
+@inline(.always) public func top(_ word: u64, _ n: Int) -> Int { return Int((word>>1)>>u64(63-n)) }
+@inline(.always) public func signed(_ value: Int, _ width: Int) -> Int { return (value<<(64-width))>>(64-width) }
+public func read_signed(_ b: ReadSpan<u8>, _ p: inout Int, _ width: Int) -> Result<Int,i32> {
+    if width == 0 { return .ok(0) }
+    if width <= 32 { return .ok(signed(codec_bits.read(b,&p,width)?,width)) }
+    let high = codec_bits.read(b,&p,width-32)?; let low = codec_bits.read(b,&p,32)?
+    return .ok(signed(high<<32 | low,width))
+}
+
+public func zeros(_ b: ReadSpan<u8>, _ p: inout Int) -> Result<Int,i32> {
+    var total = 0
+    while p < b.count*8 {
+        let w = window(b,p)
+        if w != 0 { let n = core.leading_zeros(w); p += n+1; return if p <= b.count*8 { .ok(total+n) } else { .err(media_error.invalid_input) } }
+        p += 56; total += 56
+    }
+    return .err(media_error.invalid_input)
+}

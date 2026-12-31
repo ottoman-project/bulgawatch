@@ -1,0 +1,78 @@
+import core
+import mpeg2
+import raw
+import system
+
+func check(_ input: borrowing [Int;64], _ wide: Bool, _ stride: Int) {
+    var residual = input
+    mpeg2.idct(&residual)
+    for intra in [true,false] {
+        var pixels = [u8(0);240]
+        for i in 0..<240 { pixels[i] = u8(truncating: 73*i+17) }
+        var expected = pixels
+        for y in 0..<8 { for x in 0..<8 {
+            let at = 3+y*stride+x
+            let prediction = if intra { 0 } else { Int(expected[at]) }
+            expected[at] = u8(core.clamp(residual[y*8+x]+prediction,lower: 0,upper: 255))
+        } }
+        var a = input
+        mpeg2.reconstruct_block(&a,wide,inout pixels[3..<(3+7*stride+8)],stride,intra)
+        assert(core.bytes_equal(core.read_span(pixels),core.read_span(expected)))
+    }
+}
+
+// The interpreter lacks indexed NEON multiplies. Put every row against
+// inaccessible memory to catch overreads as well as writes past the edge.
+func check_row_bounds() -> Result<(),system.Error> {
+    let page = system.page_size()
+    let stride = 2*page
+    var mapping = system.map_anonymous(size: 17*page,protection: .read_write)?
+    unsafe {
+        for i in 0..<9 { mapping.protect_range(offset: i*stride,size: page,protection: .none)? }
+        for offset in [page,2*page-8] { for intra in [true,false] {
+            let dst = raw.write_span(raw.offset(mapping.data(),by: offset),count: 7*stride+8)
+            for y in 0..<8 { for x in 0..<8 { dst[y*stride+x] = 23 } }
+            var a = [0;64]
+            a[0] = 256
+            mpeg2.reconstruct_block(&a,false,inout dst[0..<dst.count],stride,intra)
+            for y in 0..<8 { for x in 0..<8 {
+                assert(dst[y*stride+x] == (if intra { u8(32) } else { u8(55) }))
+            } }
+        } }
+    }
+    return .ok(())
+}
+
+func main() {
+    guard case .ok(_) = check_row_bounds() else { core.panic("could not map MPEG-2 transform test pages") }
+    for dc in [-2048,-12,-4,0,4,12,1028,2047] {
+        var a = [0;64]
+        a[0] = dc
+        check(a,false,13)
+        a[63] = 1
+        check(a,false,13)
+    }
+    for level in [-2048,-513,-512,511,512,2047] {
+        var a = [level;64]
+        a[0] = if level < 0 { -2048 } else { 2047 }
+        check(a,level < -512 || level > 511,31)
+    }
+    for i in 0..<64 {
+        for level in [-512,511] {
+            var a = [0;64]
+            a[0] = 1024
+            a[i] = level
+            check(a,false,8)
+        }
+    }
+    var seed = u32(93)
+    for n in 0..<128 {
+        var a = [0;64]
+        for i in 0..<64 {
+            seed = seed &* 1664525 &+ 1013904223
+            a[i] = if n%2 == 0 { Int(seed >> 27)-16 } else { Int(seed >> 22)-512 }
+        }
+        a[0] = if n%2 == 0 { 1024 } else { Int(seed >> 20)-2048 }
+        check(a,false,13)
+    }
+}

@@ -1,0 +1,13 @@
+import gpu
+
+struct Parameters {
+    var width: Int
+    var scale: f32
+}
+
+@kernel
+func fill(_ t: gpu.ThreadInfo, _ p: Parameters, _ out: gpu.GridWrite<f32>) {
+    out.write(t.global_index, p.scale)
+}
+
+func main() -> Int { return 0 }

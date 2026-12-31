@@ -1,0 +1,31 @@
+import core
+import raw
+
+public noncopyable struct Rows<T> {
+    private let first: *mut T
+    public let pitch: Int
+    public let width: Int
+    public let height: Int
+
+    @inline(.always) public func read(_ y: Int) -> ReadSpan<T> from self {
+        assert(y >= 0 && y < self.height)
+        unsafe { return raw.anchored_read_span<T,Rows<T>>(raw.offset_const(raw.as_const(self.first),by: y*self.pitch),anchor: self,count: self.width) }
+    }
+    @inline(.always) public mutating func row(_ y: Int) -> WriteSpan<T> from self {
+        assert(y >= 0 && y < self.height)
+        let width = self.width
+        unsafe { return raw.anchored_write_span<T,Rows<T>>(raw.offset(self.first,by: y*self.pitch),anchor: &self,count: width) }
+    }
+    package unsafe func rectangle(_ x: Int, _ y: Int, _ w: Int, _ h: Int) -> *mut T {
+        assert(x >= 0 && y >= 0 && w > 0 && h > 0 && x+w <= self.width && y+h <= self.height)
+        return raw.offset(self.first,by: y*self.pitch+x)
+    }
+}
+// Only the synchronous tile dispatch constructs these views. The backing buffers
+// stay exclusively borrowed and fixed in size until all workers have joined.
+package unsafe func strip<T>(_ first: *mut T, _ capacity: Int, _ base: Int, _ pitch: Int,
+    _ left: Int, _ width: Int, _ height: Int) -> Rows<T> {
+    assert(base >= 0 && height > 0 && left >= 0 && width > 0 && left+width <= pitch)
+    assert(base+pitch*height <= capacity)
+    return Rows<T>(first: raw.offset(first,by: base+left),pitch: pitch,width: width,height: height)
+}

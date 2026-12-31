@@ -1,0 +1,174 @@
+import raw
+
+asm func smooth_load(v: ymm, at: r, const bytes: Bool) {
+    const if bytes { vpmovzxbw v, [at] } else { vmovdqu v, [at] }
+}
+
+asm func smooth_store(v: ymm, v_x: xmm, to: r, width: r, const bytes: Bool, stored: label) {
+    const if bytes {
+        vpackuswb v, v, v
+        vpermq v, v, #0x08
+    }
+    cmp width, #8
+    je eight
+    jb four
+    const if bytes { vmovdqu [to], v_x } else { vmovdqu [to], v }
+    jmp stored
+eight:
+    const if bytes { vmovq [to], v_x } else { vmovdqu [to], v_x }
+    jmp stored
+four:
+    const if bytes { vmovd [to], v_x } else { vmovq [to], v_x }
+}
+asm func smooth_spread(v: ymm, v_x: xmm, value: r, const pair: Bool) {
+    vmovd v_x, value.d
+    const if pair { vpbroadcastd v, v_x } else { vpbroadcastw v, v_x }
+}
+package const smooth_both = 0
+package const smooth_down = 1
+package const smooth_across = 2
+@repr("C") struct Smooth { var stride: Int; var width: Int; var rows: Int; var right: Int; var bottom: Int }
+@target_features(.avx2) @inline(.never)
+unsafe func smooth_strip<const Bytes: Bool, const Kind: Int>(_ dst: *mut u8, _ above: *u8, _ left: *u8, _ across: *u8, _ down: *u8, _ work: *Smooth) {
+    asm {
+        var x: ymm("ymm15")
+        var x_x: xmm("xmm15")
+        var s: ymm("ymm14")
+        var s_x: xmm("xmm14")
+        var y, t, u, k, l, m, n, round: ymm
+        var to: r = dst
+        var side: r = left
+        var weight: r = down
+        var p: r = above
+        var q: r = across
+        var width, rows, v: r
+        mov width, [work + 8]
+        mov rows, [work + 16]
+        vpcmpeqd round, round, round
+        vpsrld round, round, #31
+        vpslld round, round, #(if Kind == 0 { 8 } else { 7 })
+        const if Kind != 2 {
+            smooth_load(x,p,Bytes)
+            vpbroadcastw y, [work + 32]
+            vpunpcklwd k, x, y
+            vpunpckhwd l, x, y
+        }
+        const if Kind != 1 {
+            cmp width, #8
+            ja sixteen
+            je eight
+            vmovd x_x, [q]
+            jmp loaded
+        eight:
+            vmovq x_x, [q]
+            jmp loaded
+        sixteen:
+            vmovdqu x_x, [q]
+        loaded:
+            vpmovzxbw x, x_x
+            vpcmpeqw y, y, y
+            vpsrlw y, y, #15
+            vpsllw y, y, #8
+            vpsubw y, y, x
+            vpunpcklwd m, x, y
+            vpunpckhwd n, x, y
+        }
+    line:
+        const if Kind != 2 {
+            movzx v.d, [weight].b
+            add weight, #1
+            imul v.d, v.d, #-65535
+            add v.d, #0x1000000
+            smooth_spread(s,s_x,v,true)
+            vpmaddwd x, k, s
+            vpmaddwd y, l, s
+        }
+        const if Kind != 1 {
+            const if Bytes {
+                movzx v.d, [side].b
+                add side, #1
+            } else {
+                movzx v.d, [side].w
+                add side, #2
+            }
+            smooth_spread(s,s_x,v,false)
+            vpbroadcastw t, [work + 24]
+            vpblendw s, s, t, #0xaa
+            const if Kind == 0 {
+                vpmaddwd t, m, s
+                vpmaddwd u, n, s
+                vpaddd x, x, t
+                vpaddd y, y, u
+            } else {
+                vpmaddwd x, m, s
+                vpmaddwd y, n, s
+            }
+        }
+        vpaddd x, x, round
+        vpaddd y, y, round
+        vpsrld x, x, #(if Kind == 0 { 9 } else { 8 })
+        vpsrld y, y, #(if Kind == 0 { 9 } else { 8 })
+        vpackusdw x, x, y
+        smooth_store(x,x_x,to,width,Bytes,stored)
+    stored:
+        add to, [work]
+        sub rows, #1
+        jne line
+        vzeroupper
+    }
+}
+@repr("C") struct Paeth { var stride: Int; var width: Int; var rows: Int; var corner: Int }
+@target_features(.avx2) @inline(.never)
+unsafe func paeth_strip<const Bytes: Bool>(_ dst: *mut u8, _ above: *u8, _ left: *u8, _ work: *Paeth) {
+    asm {
+        var a: ymm("ymm15")
+        var a_x: xmm("xmm15")
+        var up, corner, rise, gap, near, far, both, t: ymm
+        var to: r = dst
+        var side: r = left
+        var p: r = above
+        var width, rows: r
+        mov width, [work + 8]
+        mov rows, [work + 16]
+        vpbroadcastw corner, [work + 24]
+        smooth_load(up,p,Bytes)
+        vpsubw rise, up, corner
+        vpabsw near, rise
+    line:
+        const if Bytes {
+            vpbroadcastb t, [side]
+            vpsrlw t, t, #8
+        } else { vpbroadcastw t, [side] }
+        add side, #(if Bytes { 1 } else { 2 })
+        vpsubw gap, t, corner
+        vpabsw far, gap
+        vpaddw both, gap, rise
+        vpabsw both, both
+        vpcmpgtw a, far, both
+        vpblendvb a, up, corner, a
+        vpminsw both, both, far
+        vpcmpgtw both, near, both
+        vpblendvb a, t, a, both
+        smooth_store(a,a_x,to,width,Bytes,stored)
+    stored:
+        add to, [work]
+        sub rows, #1
+        jne line
+        vzeroupper
+    }
+}
+
+package unsafe func smooth<const Bytes: Bool, const Kind: Int>(_ dst: *mut u8, _ stride: Int, _ above: *u8, _ left: *u8, _ across: *u8, _ down: *u8, _ w: Int, _ h: Int, _ right: Int, _ bottom: Int) {
+    let n = if Bytes { 1 } else { 2 }; var x = 0
+    while x < w {
+        let work = Smooth(stride: stride,width: if w < 16 { w } else { 16 },rows: h,right: right,bottom: bottom)
+        smooth_strip<Bytes,Kind>(raw.offset(dst,by: n*x),raw.offset_const(above,by: n*x),left,raw.offset_const(across,by: x),down,&work); x += 16
+    }
+}
+package unsafe func paeth<const Bytes: Bool>(_ dst: *mut u8, _ stride: Int, _ above: *u8, _ left: *u8, _ w: Int, _ h: Int, _ corner: Int) {
+    let n = if Bytes { 1 } else { 2 }; var x = 0
+    while x < w {
+        let work = Paeth(stride: stride,width: if w < 16 { w } else { 16 },rows: h,corner: corner)
+        paeth_strip<Bytes>(raw.offset(dst,by: n*x),raw.offset_const(above,by: n*x),left,&work); x += 16
+    }
+}

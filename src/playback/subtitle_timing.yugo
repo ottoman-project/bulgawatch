@@ -1,0 +1,23 @@
+import core
+
+// Millisecond offsets avoid drift from repeated keyboard adjustments.
+public func clamp(_ milliseconds: Int) -> Int {
+    if milliseconds < -3600000 {
+        return -3600000
+    }
+    if milliseconds > 3600000 {
+        return 3600000
+    }
+    return milliseconds
+}
+
+public func parse_seconds(_ text: ReadSpan<u8>) -> Optional<Int> {
+    if let seconds = core.parse_float64(text) {
+        if !core.is_finite(seconds) || core.abs(seconds) > 3600.0 {
+            return .none
+        }
+        let milliseconds = Int(core.floor(core.abs(seconds) * 1000.0 + 0.5))
+        return .some(if seconds < 0.0 { -milliseconds } else { milliseconds })
+    }
+    return .none
+}

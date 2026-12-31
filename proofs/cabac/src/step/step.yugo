@@ -1,0 +1,105 @@
+import codec_kernels
+import core
+
+public func decode_bin_ref(_ range: inout u64, _ gap: inout u64, _ used: inout u64, _ index: Int, _ model: u64, _ states: WriteSpan<u8>) -> u64 {
+    let slot = Int(truncating: (range>>58)&24)
+    let cut = core.rotate_right(model,by: slot) & 0x7f80000000000000
+    let mps = gap >= cut
+    let narrowed = if mps { range &- cut } else { cut }
+    let offset = if mps { gap &- cut } else { gap }
+    let picked = core.rotate_right(model,by: if mps { 23 } else { 31 })
+    states[index] = u8(truncating: picked)
+    let shift = core.leading_zeros(narrowed)
+    range = narrowed<<u64(shift)
+    gap = offset<<u64(shift)
+    used = used &+ u64(shift)
+    return picked
+}
+@verify @reference(decode_bin_ref)
+public func decode_bin(_ range: inout u64, _ gap: inout u64, _ used: inout u64, _ index: Int, _ model: u64, _ states: WriteSpan<u8>) -> u64
+    requires range >= 0x8000000000000000
+    requires index >= 0 && index < states.count
+    modifies states
+{
+    unsafe {
+        let a = range; let b = gap; let c = used
+        let (r,g,u,p) = asm -> (r: u64, g: u64, u: u64, p: u64) {
+            let to: x = states
+            mov r, a
+            mov g, b
+            mov u, c
+            codec_kernels.decode_bin(r, g, u, index, model, to, p)
+        }
+        range = r; gap = g; used = u
+        return p
+    }
+}
+
+public func reserve_ref(_ gap: inout u64, _ used: inout u64, _ cursor: inout u64, _ input: ReadSpan<u8>, _ limit: u64) {
+    if used <= limit { return }
+    let start = cursor &+ used
+    let word = core.load_be<u64>(input,at: Int(truncating: start>>3))<<(start&7)
+    gap = (gap & 0xff80000000000000) | ((~word)>>9)
+    cursor = start
+    used = 0
+}
+public func reserve_27_ref(_ gap: inout u64, _ used: inout u64, _ cursor: inout u64, _ input: ReadSpan<u8>) {
+    reserve_ref(&gap,&used,&cursor,input,27)
+}
+@verify @reference(reserve_27_ref)
+public func reserve_27(_ gap: inout u64, _ used: inout u64, _ cursor: inout u64, _ input: ReadSpan<u8>)
+    requires used <= 55 && cursor <= 0x0fffffffffffffff
+    requires used <= 27 || MathInt(cursor) + MathInt(used) + 56 < 8*MathInt(input.count)
+{
+    unsafe {
+        let a = gap; let b = used; let c = cursor
+        let (g,u,p) = asm -> (g: u64, u: u64, p: u64) {
+            let from: x = input
+            mov g, a
+            mov u, b
+            mov p, c
+            codec_kernels.reserve_bits(g, u, p, from, 27)
+        }
+        gap = g; used = u; cursor = p
+    }
+}
+public func reserve_41_ref(_ gap: inout u64, _ used: inout u64, _ cursor: inout u64, _ input: ReadSpan<u8>) {
+    reserve_ref(&gap,&used,&cursor,input,41)
+}
+@verify @reference(reserve_41_ref)
+public func reserve_41(_ gap: inout u64, _ used: inout u64, _ cursor: inout u64, _ input: ReadSpan<u8>)
+    requires used <= 55 && cursor <= 0x0fffffffffffffff
+    requires used <= 41 || MathInt(cursor) + MathInt(used) + 56 < 8*MathInt(input.count)
+{
+    unsafe {
+        let a = gap; let b = used; let c = cursor
+        let (g,u,p) = asm -> (g: u64, u: u64, p: u64) {
+            let from: x = input
+            mov g, a
+            mov u, b
+            mov p, c
+            codec_kernels.reserve_bits(g, u, p, from, 41)
+        }
+        gap = g; used = u; cursor = p
+    }
+}
+public func reserve_48_ref(_ gap: inout u64, _ used: inout u64, _ cursor: inout u64, _ input: ReadSpan<u8>) {
+    reserve_ref(&gap,&used,&cursor,input,48)
+}
+@verify @reference(reserve_48_ref)
+public func reserve_48(_ gap: inout u64, _ used: inout u64, _ cursor: inout u64, _ input: ReadSpan<u8>)
+    requires used <= 55 && cursor <= 0x0fffffffffffffff
+    requires used <= 48 || MathInt(cursor) + MathInt(used) + 56 < 8*MathInt(input.count)
+{
+    unsafe {
+        let a = gap; let b = used; let c = cursor
+        let (g,u,p) = asm -> (g: u64, u: u64, p: u64) {
+            let from: x = input
+            mov g, a
+            mov u, b
+            mov p, c
+            codec_kernels.reserve_bits(g, u, p, from, 48)
+        }
+        gap = g; used = u; cursor = p
+    }
+}

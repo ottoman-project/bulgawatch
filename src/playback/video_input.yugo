@@ -1,0 +1,636 @@
+unsafe module
+import codec_image
+import codec_picture
+import container_file
+import container_probe
+import matroska
+import matroska_feed
+import matroska_video
+import mpeg_video
+import mpeg_file
+import sample_cursor
+import sample_video
+import core
+import video_source
+import provider
+import hardware_video
+import image
+import isobmff
+import media
+import media_cancel
+import media_engine
+import media_file
+import mp4
+import mp4_cursor
+import platform
+import raw
+import video_planes
+import media_error
+
+public typealias Input = video_source.Input
+
+struct Native: video_source.Source {
+    var stream: sample_video.Stream
+    var generation: Int
+    let cancel: media_cancel.Token
+    func device() -> StaticString {
+        return ""
+    }
+    func timestamp() -> f64 {
+        return f64(self.stream.pts) / f64(self.stream.cursor.timescale())
+    }
+    func frame_duration() -> f64 {
+        return f64(self.stream.duration) / f64(self.stream.cursor.timescale())
+    }
+    mutating func seek(_ seconds: f64, generation: Int) -> Result<(), i32> {
+        self.generation = generation
+        if self.cancel.interrupted(generation) {
+            return .err(provider.interrupted)
+        }
+        self.stream.seek(Int(seconds * f64(self.stream.cursor.timescale())))
+        return .ok(())
+    }
+    mutating func next() -> Result<Bool, i32> {
+        while !self.cancel.interrupted(self.generation) {
+            switch self.stream.step()? {
+                case .frame:
+                    return .ok(true)
+                case .end:
+                    return .ok(false)
+                case .again:
+            }
+        }
+        return .err(provider.interrupted)
+    }
+    func view(_ hdr: Bool) -> Result<platform.BWVideoFrame, i32> {
+        return describe(self.stream.format, self.stream.pixels(), hdr)
+    }
+}
+
+func describe(_ f: codec_picture.Format, _ plane: ReadSpan<u8>, _ hdr: Bool)
+    -> Result<platform.BWVideoFrame, i32> {
+    let y = f.plane(0)
+    let cb = f.plane(1)
+    let cr = f.plane(2)
+    return describe_at(
+        f,
+        [&plane[y.offset], &plane[cb.offset], &plane[cr.offset]],
+        [i32(y.stride), i32(cb.stride), i32(cr.stride)],
+        hdr
+    )
+}
+
+func describe_at(_ f: codec_picture.Format, _ planes: [*u8; 3], _ strides: [i32; 3], _ hdr: Bool)
+    -> Result<platform.BWVideoFrame, i32> {
+    var light = video_planes.empty_hdr()
+    light.max_cll = f.max_cll
+    light.max_fall = f.max_fall
+    light.mastering_min = f.mastering_min
+    light.mastering_max = f.mastering_max
+    return video_planes.describe_planes(
+        f.width,
+        f.height,
+        video_planes.Layout(
+            sub_x: f.sub_x,
+            sub_y: f.sub_y,
+            gbr: f.gbr,
+            depth: f.depth,
+            sample_bytes: u32(f.sample_bytes()),
+            big_endian: 0
+        ),
+        if f.full { video_planes.range_full } else { video_planes.range_limited },
+        false,
+        u32(f.matrix),
+        u32(f.primaries),
+        u32(f.transfer),
+        u32(f.chroma),
+        f.sar_num,
+        f.sar_den,
+        planes,
+        strides,
+        light,
+        hdr
+    )
+}
+
+struct NativeOptions {
+    let batch_hevc: Bool
+    let playback: Bool
+    let direct: Bool
+    let hardware: media_engine.Hardware
+    let native_software: Bool
+
+    func without_hardware() -> NativeOptions {
+        return NativeOptions(batch_hevc: self.batch_hevc, playback: self.playback, direct: false, hardware: .off, native_software: self.native_software)
+    }
+}
+
+struct Assisted: video_source.Source {
+    var stream: hardware_video.Stream
+    var processor: Optional<Input>
+    let path: core.Buffer<u8>
+    let options: NativeOptions
+    let origin: f64
+    var generation: Int
+    let cancel: media_cancel.Token
+    var last: f64
+    var from: f64
+    var passing: Bool
+    func device() -> StaticString {
+        if case .some(_) = borrow self.processor { return "" }
+        return if media.bw_hardware_decoder_needs_headers() != 0 { "vulkan" } else { "videotoolbox" }
+    }
+    func timestamp() -> f64 {
+        if case .some(let p) = borrow self.processor { return p.pointee.timestamp() + self.origin }
+        return f64(self.stream.pts) / f64(self.stream.cursor.timescale())
+    }
+    func frame_duration() -> f64 {
+        if case .some(let p) = borrow self.processor { return p.pointee.source.pointee.frame_duration() }
+        return f64(self.stream.duration) / f64(self.stream.cursor.timescale())
+    }
+    mutating func seek(_ seconds: f64, generation: Int) -> Result<(), i32> {
+        self.generation = generation
+        if self.cancel.interrupted(generation) {
+            return .err(provider.interrupted)
+        }
+        self.processor = .none
+        self.last = -1.0
+        self.from = seconds
+        self.passing = false
+        self.stream.seek(Int(seconds * f64(self.stream.cursor.timescale())))
+        return .ok(())
+    }
+    mutating func leave_hardware() -> Result<(), i32> {
+        let path = self.path.span()
+        var input = if self.options.native_software {
+            open_native(path[0..<(path.count - 1)], self.cancel, self.generation, self.options.without_hardware())?
+        } else {
+            provider.open_video(path, self.cancel, self.generation, .off, false)?
+        }
+        let at = if self.last >= 0.0 { self.last } else { self.from }
+        if at > self.origin {
+            input.seek(at - self.origin, generation: self.generation)?
+        }
+        self.passing = self.last >= 0.0
+        self.processor = .some(consume input)
+        return .ok(())
+    }
+    mutating func next() -> Result<Bool, i32> {
+        while !self.cancel.interrupted(self.generation) {
+            if case .some(let p) = inout self.processor {
+                if !p.pointee.next()? {
+                    return .ok(false)
+                }
+                if self.passing && p.pointee.timestamp() + self.origin <= self.last {
+                    continue
+                }
+                self.passing = false
+                return .ok(true)
+            }
+            switch self.stream.step() {
+                case .err(_):
+                    self.leave_hardware()?
+                case .ok(let step):
+                    switch step {
+                        case .frame:
+                            if !self.options.direct {
+                                self.stream.unpack()?
+                            }
+                            self.last = self.timestamp()
+                            return .ok(true)
+                        case .end:
+                            return .ok(false)
+                        case .again:
+                    }
+            }
+        }
+        return .err(provider.interrupted)
+    }
+    func view(_ hdr: Bool) -> Result<platform.BWVideoFrame, i32> {
+        if case .some(let p) = borrow self.processor {
+            return p.pointee.source.pointee.view(hdr)
+        }
+        let format = self.stream.format
+        if self.options.direct {
+            let picture = self.stream.picture()
+            var view = describe_at(format, [nil, nil, nil], [0, 0, 0], hdr)?
+            view.surface = picture.pointee.surface
+            let (left, top) = self.stream.origin()
+            view.left = i32(left)
+            view.top = i32(top)
+
+            if format.depth > 8 {
+                view.color.big_endian = 2
+            }
+            return .ok(view)
+        }
+        let p = self.stream.planes
+        let pixels = self.stream.pixels()
+        return describe_at(format, [&pixels[0], &pixels[p.cb], &pixels[p.cr]], [i32(p.luma), i32(p.chroma), i32(p.chroma)], hdr)
+    }
+}
+
+struct Matroska: video_source.Source {
+    var stream: matroska_video.Stream
+    var generation: Int
+    let cancel: media_cancel.Token
+    func device() -> StaticString {
+        return ""
+    }
+    func timestamp() -> f64 {
+        return f64(self.stream.pts) / 1e9
+    }
+    func frame_duration() -> f64 {
+        return f64(self.stream.duration) * 1e-9
+    }
+    mutating func seek(_ seconds: f64, generation: Int) -> Result<(), i32> {
+        self.generation = generation
+        if self.cancel.interrupted(generation) {
+            return .err(provider.interrupted)
+        }
+        return self.stream.seek(seconds)
+    }
+    mutating func next() -> Result<Bool, i32> {
+        while !self.cancel.interrupted(self.generation) {
+            switch self.stream.step()? {
+                case .frame:
+                    return .ok(true)
+                case .end:
+                    return .ok(false)
+                case .again:
+            }
+        }
+        return .err(provider.interrupted)
+    }
+    func view(_ hdr: Bool) -> Result<platform.BWVideoFrame, i32> {
+        return describe(self.stream.format, self.stream.pixels(), hdr)
+    }
+}
+
+struct MPEG2: video_source.Source {
+    var file: mpeg_file.Cursor
+    var stream: mpeg_video.Stream
+    var generation: Int
+    let cancel: media_cancel.Token
+    func device() -> StaticString {
+        return ""
+    }
+    func timestamp() -> f64 {
+        return f64(self.stream.pts) * 1e-9
+    }
+    func frame_duration() -> f64 {
+        return f64(self.stream.duration) * 1e-9
+    }
+    mutating func seek(_ seconds: f64, generation: Int) -> Result<(), i32> {
+        self.generation = generation
+        if self.cancel.interrupted(generation) {
+            return .err(provider.interrupted)
+        }
+        return self.stream.seek(seconds)
+    }
+    mutating func next() -> Result<Bool, i32> {
+        while !self.cancel.interrupted(self.generation) {
+            switch self.stream.step_file(&self.file)? {
+                case .frame:
+                    return .ok(true)
+                case .end:
+                    return .ok(false)
+                case .again:
+            }
+        }
+        return .err(provider.interrupted)
+    }
+    func view(_ hdr: Bool) -> Result<platform.BWVideoFrame, i32> {
+        return describe(self.stream.format, self.stream.pixels(), hdr)
+    }
+}
+
+struct MPEG2Samples: video_source.Source {
+    var cursor: sample_cursor.Cursor
+    var stream: mpeg_video.Stream
+    var generation: Int
+    let cancel: media_cancel.Token
+    func device() -> StaticString {
+        return ""
+    }
+    func timestamp() -> f64 {
+        return f64(self.stream.pts) * 1e-9
+    }
+    func frame_duration() -> f64 {
+        return f64(self.stream.duration) * 1e-9
+    }
+    mutating func seek(_ seconds: f64, generation: Int) -> Result<(), i32> {
+        self.generation = generation
+        if self.cancel.interrupted(generation) {
+            return .err(provider.interrupted)
+        }
+        return self.stream.seek_samples(&self.cursor, seconds)
+    }
+    mutating func next() -> Result<Bool, i32> {
+        while !self.cancel.interrupted(self.generation) {
+            switch self.stream.step_samples(&self.cursor)? {
+                case .frame:
+                    return .ok(true)
+                case .end:
+                    return .ok(false)
+                case .again:
+            }
+        }
+        return .err(provider.interrupted)
+    }
+    func view(_ hdr: Bool) -> Result<platform.BWVideoFrame, i32> {
+        return describe(self.stream.format, self.stream.pixels(), hdr)
+    }
+}
+
+struct Still: video_source.Source {
+    let image: codec_image.Image
+    var at: f64
+    var shown: Bool
+    mutating func next() -> Result<Bool, i32> {
+        let first = !self.shown
+        self.shown = true
+        return .ok(first)
+    }
+    mutating func seek(_ seconds: f64, generation: Int) -> Result<(), i32> {
+        self.at = seconds
+        self.shown = false
+        return .ok(())
+    }
+    func device() -> StaticString {
+        return ""
+    }
+    func timestamp() -> f64 {
+        return self.at
+    }
+    func frame_duration() -> f64 {
+        return 0.0
+    }
+    func view(_ hdr: Bool) -> Result<platform.BWVideoFrame, i32> {
+        return describe(self.image.format, self.image.pixels.span(), hdr)
+    }
+}
+
+public func still(_ picture: codec_image.Image, _ duration: f64) -> Input {
+    return Input(
+        source: Unique<any video_source.Source>(core.unique(Still(image: consume picture, at: 0.0, shown: false))),
+        duration: duration,
+        origin: 0.0
+    )
+}
+
+public unsafe func is_image(_ path: ReadSpan<u8>) -> Bool {
+    guard case .ok(var file) = media_file.open(path) else {
+        return false
+    }
+    guard case .ok(let kind) = image.matches(&file) else {
+        return false
+    }
+    return kind != .none
+}
+
+public func open(
+    _ path: ReadSpan<u8>,
+    _ engine: media_engine.Engine,
+    _ cancel: media_cancel.Token,
+    _ generation: Int,
+    batch_hevc: Bool = true,
+    playback: Bool = false,
+    hardware: media_engine.Hardware = .auto,
+    direct: Bool = false
+) -> Result<Input, i32> {
+    if !provider.enabled && engine == .provider { return .err(media_error.unsupported) }
+    if path.count == 0 || path[path.count - 1] != 0 {
+        return .err(media_error.invalid_input)
+    }
+    if cancel.interrupted(generation) { return .err(provider.interrupted) }
+    let name = path[0..<(path.count - 1)]
+    if is_image(name) {
+        return .ok(still(image.load(media_file.open(name)?)?, 0.0))
+    }
+    let options = NativeOptions(
+        batch_hevc: batch_hevc, playback: playback, direct: direct,
+        hardware: engine.acceleration(hardware), native_software: !provider.enabled || engine.prefers_native()
+    )
+    if engine == .native || !provider.enabled { return open_native(name, cancel, generation, options) }
+    if engine == .auto && (options.native_software || options.hardware != .off) {
+        if case .ok(let selected) = automatic(path, cancel, generation, options) {
+            return .ok(consume selected)
+        }
+        if cancel.interrupted(generation) { return .err(provider.interrupted) }
+    }
+    return provider.open_video(path, cancel, generation, options.hardware, direct)
+}
+
+func automatic(
+    _ path: ReadSpan<u8>, _ cancel: media_cancel.Token, _ generation: Int, _ options: NativeOptions
+) -> Result<Input, i32> {
+    var own = open_native(path[0..<(path.count - 1)], cancel, generation, options)?
+    if own.accelerated() {
+        if !own.prime()? { return .err(media_error.unsupported) }
+        if own.accelerated() { return .ok(consume own) }
+        if !options.native_software { return .err(media_error.unsupported) }
+    }
+    if options.hardware != .off && own.try_provider_hardware {
+        if case .ok(var candidate) = provider.open_video(path, cancel, generation, options.hardware, options.direct) {
+            // A provider can accept the device request and still return software frames.
+            if case .ok(true) = candidate.prime() {
+                if candidate.accelerated() { return .ok(consume candidate) }
+                if case .ok(true) = own.prime() { return .ok(consume own) }
+                if cancel.interrupted(generation) { return .err(provider.interrupted) }
+                return .ok(consume candidate)
+            }
+        }
+    }
+    if own.prime()? { return .ok(consume own) }
+    return .err(media_error.unsupported)
+}
+
+// Each source is built in a function of its own. Workers have small stacks,
+// and one function with every decoder in it overflows them.
+func open_native(
+    _ path: ReadSpan<u8>,
+    _ cancel: media_cancel.Token,
+    _ generation: Int,
+    _ options: NativeOptions
+) -> Result<Input, i32> {
+    let container = container_probe.detect(path)?
+    if container == .matroska {
+        return open_matroska(path, cancel, generation, options)
+    }
+    if container == .mpeg {
+        if !options.native_software { return .err(media_error.unsupported) }
+        return open_mpeg(path, cancel, generation)
+    }
+    let cursor = if container_file.supports(container) {
+        container_file.select(path, container, .video)?
+    } else { mp4_cursor.select(mp4.open(path)?, isobmff.tag("vide"))? }
+    if cursor.coding(1) == isobmff.tag("mp2v") {
+        if !options.native_software { return .err(media_error.unsupported) }
+        return mpeg2_samples(consume cursor, cancel, generation)
+    }
+    return native(consume cursor, path, cancel, generation, options)
+}
+
+func open_matroska(
+    _ path: ReadSpan<u8>,
+    _ cancel: media_cancel.Token,
+    _ generation: Int,
+    _ options: NativeOptions
+) -> Result<Input, i32> {
+    var cursor = matroska.open(path, resilient: true)?
+    let origin = cursor.playback_origin()?
+    let codec = matroska_video.select(&cursor)?
+    if codec == .h264 || codec == .hevc || codec == .vvc || codec == .mjpeg {
+        let index = cursor.selected()
+        let samples = matroska_feed.select(consume cursor, index)?
+        return native(consume samples, path, cancel, generation, options, origin)
+    }
+    if codec == .vp9 && hardware_video.takes_vp9(options.hardware) {
+        let index = cursor.selected()
+        if case .ok(let samples) = matroska_feed.select(consume cursor, index) {
+            let duration = core.max(0.0, samples.duration() - origin)
+            var offered: Optional<sample_cursor.Cursor> = .some(consume samples)
+            if let stream = hardware_video.open(&offered, options.hardware)? {
+                return assisted(consume stream, path, cancel, generation, options, duration, origin)
+            }
+        }
+        if !options.native_software { return .err(media_error.unsupported) }
+        return open_matroska(path, cancel, generation, options.without_hardware())
+    }
+    if !options.native_software { return .err(media_error.unsupported) }
+    return matroska_source(consume cursor, cancel, generation, codec == .vp9, origin)
+}
+
+func matroska_source(
+    _ cursor: matroska.Cursor,
+    _ cancel: media_cancel.Token,
+    _ generation: Int,
+    _ vp9: Bool,
+    _ origin: f64
+) -> Result<Input, i32> {
+    let duration = core.max(0.0, cursor.duration - origin)
+    let source = Matroska(
+        stream: matroska_video.open(consume cursor, resilient: true)?,
+        generation: generation,
+        cancel: cancel
+    )
+    return .ok(
+        Input(
+            source: Unique<any video_source.Source>(core.unique(consume source)),
+            duration: duration,
+            origin: origin,
+            try_provider_hardware: vp9
+        )
+    )
+}
+
+func open_mpeg(
+    _ path: ReadSpan<u8>,
+    _ cancel: media_cancel.Token,
+    _ generation: Int
+) -> Result<Input, i32> {
+    let source = MPEG2(
+        file: mpeg_file.open(path)?,
+        stream: mpeg_video.create(resilient: true),
+        generation: generation,
+        cancel: cancel
+    )
+    return .ok(
+        Input(
+            source: Unique<any video_source.Source>(core.unique(consume source)),
+            duration: 0.0,
+            origin: 0.0
+        )
+    )
+}
+
+func mpeg2_samples(
+    _ cursor: sample_cursor.Cursor,
+    _ cancel: media_cancel.Token,
+    _ generation: Int
+) -> Result<Input, i32> {
+    let duration = cursor.duration()
+    let source = MPEG2Samples(
+        cursor: consume cursor,
+        stream: mpeg_video.create(resilient: true),
+        generation: generation,
+        cancel: cancel
+    )
+    return .ok(
+        Input(
+            source: Unique<any video_source.Source>(core.unique(consume source)),
+            duration: duration,
+            origin: 0.0
+        )
+    )
+}
+
+func native(
+    _ cursor: sample_cursor.Cursor,
+    _ path: ReadSpan<u8>,
+    _ cancel: media_cancel.Token,
+    _ generation: Int,
+    _ options: NativeOptions,
+    _ origin: f64 = 0.0
+) -> Result<Input, i32> {
+    let duration = core.max(0.0, cursor.duration() - origin)
+    var offered: Optional<sample_cursor.Cursor> = .some(consume cursor)
+    if let stream = hardware_video.open(&offered, options.hardware)? {
+        return assisted(consume stream, path, cancel, generation, options, duration, origin)
+    }
+    if !options.native_software { return .err(media_error.unsupported) }
+    guard let samples = consume offered else {
+        core.panic("missing cursor")
+    }
+    let accelerated = hardware_video.supported(samples)
+    let source = Native(
+        stream: sample_video.open(consume samples, batch_hevc: options.batch_hevc, playback: options.playback, resilient: true)?,
+        generation: generation,
+        cancel: cancel
+    )
+    return .ok(
+        Input(
+            source: Unique<any video_source.Source>(core.unique(consume source)),
+            duration: duration,
+            origin: origin,
+            try_provider_hardware: accelerated
+        )
+    )
+}
+
+func assisted(
+    _ stream: hardware_video.Stream,
+    _ path: ReadSpan<u8>,
+    _ cancel: media_cancel.Token,
+    _ generation: Int,
+    _ options: NativeOptions,
+    _ duration: f64,
+    _ origin: f64
+) -> Result<Input, i32> {
+    var name = core.buffer<u8>(capacity: 0)
+    if !core.try_append_bytes(&name, path) {
+        return .err(media_error.out_of_memory)
+    }
+    name.append(0)
+    let source = Assisted(
+        stream: consume stream,
+        processor: .none,
+        path: consume name,
+        options: options,
+        origin: origin,
+        generation: generation,
+        cancel: cancel,
+        last: -1.0,
+        from: 0.0,
+        passing: false
+    )
+    return .ok(
+        Input(
+            source: Unique<any video_source.Source>(core.unique(consume source)),
+            duration: duration,
+            origin: origin,
+            try_provider_hardware: true
+        )
+    )
+}

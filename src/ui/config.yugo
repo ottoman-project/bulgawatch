@@ -1,0 +1,255 @@
+import cli
+import core
+import io
+import state_folder
+import system
+
+struct Setting {
+    let line: Int
+    let key: core.Array<u8>
+    let value: core.Array<u8>
+}
+
+func bytes(_ parts: [ReadSpan<u8>; 2]) -> core.Array<u8> {
+    var out = core.buffer<u8>(capacity: parts[0].count + parts[1].count)
+    for part in parts {
+        for byte in part {
+            out.append(byte)
+        }
+    }
+    return core.freeze(consume out)
+}
+
+func trimmed(_ text: ReadSpan<u8>) -> ReadSpan<u8> from text {
+    var start = 0
+    var end = text.count
+    while start < end && (text[start] == 32 || text[start] == 9) {
+        start += 1
+    }
+    while end > start && (text[end - 1] == 32 || text[end - 1] == 9 || text[end - 1] == 13) {
+        end -= 1
+    }
+    return text[start..<end]
+}
+
+func is_key(_ setting: borrowing Setting, _ key: StaticString) -> Bool {
+    return core.bytes_equal(setting.key.span(), core.string_bytes(key))
+}
+
+func resolved(_ value: ReadSpan<u8>, _ folder: ReadSpan<u8>, _ home: ReadSpan<u8>) -> core.Array<u8> {
+    if value.count >= 2 && value[0] == 126 && value[1] == 47 {
+        return bytes([home, value[1..<value.count]])
+    }
+    let empty = value[0..<0]
+    return if value.count == 0 || value[0] == 47 { bytes([empty, value]) } else { bytes([folder, value]) }
+}
+
+func read(_ text: ReadSpan<u8>, _ folder: ReadSpan<u8>, _ home: ReadSpan<u8>) -> core.Buffer<Setting> {
+    var settings = core.buffer<Setting>(capacity: 16)
+    var checker = cli.checker()
+    var start = 0
+    var line = 0
+    for i in 0...text.count {
+        if i < text.count && text[i] != 10 {
+            continue
+        }
+        let row = trimmed(text[start..<i])
+        start = i + 1
+        line += 1
+        if row.count == 0 || row[0] == 35 {
+            continue
+        }
+        var middle = 0
+        while middle < row.count && row[middle] != 61 {
+            middle += 1
+        }
+        if middle == row.count {
+            print("Configuration line \(line): expected NAME = VALUE")
+            continue
+        }
+        let key = bytes([core.string_bytes("--"), trimmed(row[0..<middle])])
+        let value = trimmed(row[middle + 1..<row.count])
+        if !cli.configurable(key.span()) {
+            print("Configuration line \(line): not a setting that can be saved")
+            continue
+        }
+        let path = core.bytes_equal(key.span(), core.string_bytes("--lut")) ||
+            core.bytes_equal(key.span(), core.string_bytes("--shader")) ||
+            core.bytes_equal(key.span(), core.string_bytes("--screenshot-folder"))
+        let final = if path { resolved(value, folder, home) } else { bytes([value[0..<0], value]) }
+        switch checker.accept(key.span(), final.span()) {
+            case .err(let message):
+                print("Configuration line \(line): \(message)")
+            case .ok(_):
+                settings.append(Setting(line: line, key: key, value: final))
+        }
+    }
+    return consume settings
+}
+
+func combine(
+    _ given: borrowing core.Array<core.Array<u8>>,
+    _ settings: borrowing core.Buffer<Setting>,
+    _ used: borrowing core.Buffer<Bool>
+) -> core.Array<core.Array<u8>> {
+    var out = core.buffer<core.Array<u8>>(capacity: given.count() + 2 * settings.count())
+    for i in 0..<given.count() {
+        out.append(given[i])
+        if i == 0 {
+            for n in 0..<settings.count() {
+                if used[n] {
+                    out.append(settings[n].key)
+                    out.append(settings[n].value)
+                }
+            }
+        }
+    }
+    return core.freeze(consume out)
+}
+
+func accepted(_ arguments: borrowing core.Array<core.Array<u8>>) -> Bool {
+    if case .ok(_) = cli.parse(arguments) {
+        return true
+    }
+    return false
+}
+
+func applicable(
+    _ given: borrowing core.Array<core.Array<u8>>,
+    _ settings: borrowing core.Buffer<Setting>
+) -> core.Buffer<Bool> {
+    var candidate = core.buffer<Bool>(capacity: settings.count())
+    var used = core.buffer<Bool>(capacity: settings.count())
+    let shaders = cli.index_of(given, "--shader") >= 0
+    for i in 0..<settings.count() {
+        let own = shaders && is_key(settings[i], "--shader-params")
+        candidate.append(!own && cli.index_of_bytes(given, settings[i].key.span()) < 0)
+        used.append(false)
+    }
+    if !accepted(given) && !accepted(combine(given, settings, candidate)) {
+        var needed = -1
+        for i in 0..<settings.count() {
+            if candidate[i] && needed < 0 {
+                used[i] = true
+                if accepted(combine(given, settings, used)) {
+                    needed = i
+                } else {
+                    used[i] = false
+                }
+            }
+        }
+        if needed < 0 {
+            return consume used
+        }
+    } else if !accepted(given) {
+        return consume candidate
+    }
+    // Some settings need others, so repeat until nothing more fits.
+    var changed = true
+    while changed {
+        changed = false
+        for i in 0..<settings.count() {
+            if candidate[i] && !used[i] {
+                used[i] = true
+                if accepted(combine(given, settings, used)) {
+                    changed = true
+                } else {
+                    used[i] = false
+                }
+            }
+        }
+    }
+    return consume used
+}
+
+func contents(_ path: ReadSpan<u8>) -> Result<core.Array<u8>, system.Error> uses system.Files {
+    var file = system.Files.open_with(
+        path,
+        options: system.OpenOptions(nonblocking: true),
+        allocator: core.system_allocator()
+    )?
+    let size = file.info()?.size
+    if size > 65536 {
+        return .err(system.Error(kind: .overflow, native_code: 0))
+    }
+    var block: [u8; 4096] = [0; 4096]
+    var out = core.buffer<u8>(capacity: size)
+    while out.count() < 65536 {
+        let count = file.read(core.write_span(&block))?
+        if count == 0 {
+            break
+        }
+        let view = core.read_span(block)
+        for byte in view[0..<count] {
+            out.append(byte)
+        }
+    }
+    return .ok(core.freeze(consume out))
+}
+
+public func apply(_ given: borrowing core.Array<core.Array<u8>>)
+    -> Result<core.Array<core.Array<u8>>, StaticString> uses system.Files, system.Environment {
+    let none = core.buffer<Setting>(capacity: 0)
+    let unused = core.buffer<Bool>(capacity: 0)
+    let choice = cli.index_of(given, "--config")
+    if given.count() <= 1 || cli.help_requested(given) || choice + 1 >= given.count() {
+        return .ok(combine(given, none, unused))
+    }
+    var path = core.buffer<u8>(capacity: 256)
+    if choice >= 0 {
+        let value = given[choice + 1].span()
+        if core.bytes_equal(value, core.string_bytes("no")) {
+            return .ok(combine(given, none, unused))
+        }
+        for byte in value {
+            path.append(byte)
+        }
+    } else {
+        switch state_folder.path() {
+            case .err(_):
+                return .ok(combine(given, none, unused))
+            case .ok(let folder):
+                for byte in folder.span() {
+                    path.append(byte)
+                }
+        }
+        for byte in core.string_bytes("/config.txt") {
+            path.append(byte)
+        }
+    }
+    let whole = path.span()
+    var slash = whole.count
+    while slash > 0 && whole[slash - 1] != 47 {
+        slash -= 1
+    }
+    switch contents(whole) {
+        case .err(let error):
+            if choice >= 0 {
+                return .err("Could not read the --config file")
+            }
+            if error.kind != .not_found {
+                print("Could not read the configuration file (\(error.native_code))")
+            }
+            return .ok(combine(given, none, unused))
+        case .ok(let text):
+            var home = core.buffer<u8>(capacity: 0)
+            if case .ok(let value) = state_folder.variable("HOME") {
+                home = consume value
+            }
+            let settings = read(text.span(), whole[0..<slash], home.span())
+            let used = applicable(given, settings)
+            report(settings, used)
+            return .ok(combine(given, settings, used))
+    }
+}
+
+func report(_ settings: borrowing core.Buffer<Setting>, _ used: borrowing core.Buffer<Bool>) {
+    let plain = core.freeze(core.buffer_from([bytes([core.string_bytes("bulgawatch"), core.string_bytes("")]),
+        bytes([core.string_bytes("video"), core.string_bytes("")])]))
+    let usable = applicable(plain, settings)
+    for i in 0..<settings.count() {
+        if !used[i] && !usable[i] {
+            print("Configuration line \(settings[i].line): conflicts with another setting or needs one that is missing")
+        }
+    }
+}

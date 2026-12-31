@@ -1,0 +1,415 @@
+import av1
+import av1_header
+import codec_picture
+import matroska
+import matroska_tracks
+import mpeg_video
+import media_file
+import vp8
+import vp9
+import vp9_header
+import vp8_header
+import core
+import media_error
+
+public enum VideoCodec: core.Equatable {
+    case unknown
+    case mpeg2
+    case vp8
+    case vp9
+    case av1
+    case h264
+    case hevc
+    case vvc
+    case mjpeg
+}
+
+public typealias Step = mpeg_video.Step
+
+func inspect_vp8(_ file: inout media_file.File, _ offset: Int, _ size: Int)
+    -> Result<matroska.FrameFlags, i32> {
+    var bytes = [u8(0); 10]
+    let count = core.min(size, 10)
+    for i in 0..<count {
+        bytes[i] = u8(file.byte(offset + i)?)
+    }
+    let tag = vp8_header.prefix(bytes[0..<count], size)?
+    return .ok(matroska.FrameFlags(key: tag.key, show: tag.show))
+}
+
+func inspect_vp9(_ file: inout media_file.File, _ offset: Int, _ size: Int)
+    -> Result<matroska.FrameFlags, i32> {
+    var tail = [u8(0); 34]
+    let n = core.min(34, size)
+    for i in 0..<n {
+        tail[i] = u8(file.byte(offset + size - n + i)?)
+    }
+    let parts = vp9_header.index(tail[0..<n], size)?
+    var key = false
+    var show = false
+    for i in 0..<parts.count {
+        let start = parts.start(i)
+        var prefix = [u8(0); 2]
+        let count = core.min(2, parts.ends[i] - start)
+        for j in 0..<count {
+            prefix[j] = u8(file.byte(offset + start + j)?)
+        }
+        let t = vp9_header.prefix(prefix[0..<count])?
+        key = key || t.key
+        show = show || t.show
+    }
+    return .ok(matroska.FrameFlags(key: key, show: show))
+}
+
+func inspect_av1(_ file: inout media_file.File, _ offset: Int, _ size: Int)
+    -> Result<matroska.FrameFlags, i32> {
+    var tag = av1_header.Access()
+    var at = 0
+    while at < size {
+        var prefix = [u8(0); 12]
+        let count = core.min(12, size - at)
+        for i in 0..<count {
+            prefix[i] = u8(file.byte(offset + at + i)?)
+        }
+        at += av1_header.peek(prefix[0..<count], size - at, &tag)?
+    }
+    return .ok(matroska.FrameFlags(key: tag.key, show: tag.show))
+}
+
+enum Decoder {
+    case mpeg2(mpeg_video.Stream)
+    case vp8(vp8.Decoder)
+    case vp9(vp9.Decoder)
+    case av1(av1.Decoder)
+    func pixels() -> ReadSpan<u8> from self {
+        switch borrow self {
+            case .mpeg2(let d): return d.pointee.pixels()
+            case .vp8(let d):
+                return d.pointee.pixels()
+            case .vp9(let d):
+                return d.pointee.pixels()
+            case .av1(let d):
+                return d.pointee.pixels()
+        }
+    }
+    mutating func flush() {
+        switch inout self {
+            case .mpeg2(_): return
+            case .vp8(let d):
+                d.pointee.flush()
+            case .vp9(let d):
+                d.pointee.flush()
+            case .av1(let d):
+                d.pointee.flush()
+        }
+    }
+    mutating func decode(_ bytes: ReadSpan<u8>) -> Result<codec_picture.Decoded, i32> {
+        switch inout self {
+            case .mpeg2(_): return .err(media_error.invalid_input)
+            case .vp8(let d):
+                return d.pointee.decode(bytes)
+            case .vp9(let d):
+                return d.pointee.decode(bytes)
+            case .av1(let d):
+                return d.pointee.decode(bytes)
+        }
+    }
+}
+
+public struct Stream {
+    public var cursor: matroska.Cursor
+    private var decoder: Decoder
+    private let codec: VideoCodec
+    private let inspect: matroska.Inspect
+    public var format: codec_picture.Format
+    public var pts: Int = 0
+    public var duration: Int = 0
+    private var seeking_: Bool = false
+    private var packet: matroska.VideoPacket = matroska.VideoPacket(pts: 0)
+    private var parts: vp9_header.Index = vp9_header.Index(count: 0)
+    private var part: Int = 0
+    private var visible: Int = 0
+    private var shown: Int = 0
+    private var queued: [matroska.VideoPacket;12] = [matroska.VideoPacket(pts: 0);12]
+    private var keys: [Bool;12] = [false;12]
+    private var first: Int = 0; private var count: Int = 0; private var ended: Bool = false; private var fault: i32 = 0
+    private let resilient: Bool
+    private var began: Bool = false; private var taken: Bool = false; private var skipping: Bool = false
+    private var attempts: Int = 0; private var torn: Bool = false
+    private var lost: i32 = 0; private var seeked: Bool = false
+    public func pixels() -> ReadSpan<u8> from self {
+        return self.decoder.pixels()
+    }
+    public mutating func seek(_ seconds: f64) -> Result<(), i32> {
+        if case .mpeg2(let d) = inout self.decoder { return d.pointee.seek(seconds) }
+        self.cursor.seek(seconds, verify_cues: self.codec == .vp9 || self.codec == .av1)?
+        self.decoder.flush()
+        self.seeking_ = true
+        self.duration = 0
+        self.parts.count = 0
+        self.part = 0
+        self.count = 0; self.ended = false; self.fault = 0
+        self.skipping = false; self.torn = false
+        self.seeked = true; self.lost = 0
+        return .ok(())
+    }
+    public mutating func step() -> Result<Step, i32> {
+        self.taken = false
+        switch self.advance() {
+            case .err(let e):
+                if !self.resilient || !(self.began || self.seeked) || !self.taken {
+                    return .err(e)
+                }
+                if !self.skipping {
+                    if !media_error.passable(e, self.attempts) {
+                        return .err(e)
+                    }
+                    self.attempts += 1
+                    if self.lost == 0 {
+                        self.lost = e
+                    }
+                    self.skipping = true
+                }
+                if self.codec != .av1 {
+                    self.decoder.flush()
+                    self.parts.count = 0
+                    self.part = 0
+                }
+                return .ok(.again)
+            case .ok(let step):
+                if case .end = step {
+                    if !self.began && self.lost != 0 {
+                        return .err(self.lost)
+                    }
+                }
+                return .ok(step)
+        }
+    }
+    mutating func advance() -> Result<Step, i32> {
+        if case .mpeg2(let d) = inout self.decoder {
+            let step = d.pointee.step_mkv(&self.cursor)?
+            if case .frame = step {
+                self.pts = d.pointee.pts
+                self.duration = d.pointee.duration
+                self.format = d.pointee.format
+            }
+            return .ok(step)
+        }
+        if self.seeking_ {
+            if self.cursor.seeking(self.inspect)? {
+                return .ok(.again)
+            }
+            if (self.codec == .vp9 || self.codec == .av1) && self.cursor.at_start() {
+                self.seeking_ = false
+            }
+        }
+        if self.codec == .av1 {
+            return self.step_av1()
+        }
+        if self.part >= self.parts.count {
+            guard let packet = self.cursor.next_video(self.inspect)? else {
+                return .ok(.end)
+            }
+            self.packet = packet
+            self.taken = true
+            if packet.fault != 0 {
+                return .err(packet.fault)
+            }
+            self.part = 0
+            self.shown = 0
+            self.visible = 1
+            let bytes = self.cursor.bytes.span()
+            if self.codec == .vp9 {
+                self.parts = vp9_header.index(bytes, bytes.count)?
+                self.visible = 0
+                for i in 0..<self.parts.count {
+                    if vp9_header.prefix(bytes[self.parts.start(i)..<self.parts.ends[i]])?.show {
+                        self.visible += 1
+                    }
+                }
+            } else {
+                self.parts.count = 1
+                self.parts.ends[0] = bytes.count
+            }
+        }
+        let i = self.part
+        self.part += 1
+        self.taken = true
+        let payload = self.cursor.bytes.span()
+        let bytes = payload[self.parts.start(i)..<self.parts.ends[i]]
+        if self.seeking_ || self.skipping {
+            if self.codec == .vp9 {
+                let tag = vp9_header.prefix(bytes)?
+                if !tag.key {
+                    if tag.show {
+                        self.shown += 1
+                    }
+                    return .ok(.again)
+                }
+            } else if !vp8_header.tag(bytes)?.key {
+                return .ok(.again)
+            }
+            self.seeking_ = false
+            self.skipping = false
+        }
+        let frame = self.decoder.decode(bytes)?
+        self.began = true
+        self.attempts = 0
+        return self.publish(frame)
+    }
+    mutating func step_av1() -> Result<Step, i32> {
+        guard case .av1(let d) = inout self.decoder else { return .err(media_error.invalid_input) }
+        while !self.ended && self.fault == 0 && self.count < 12 && d.pointee.hungry() {
+            switch self.cursor.next_video(self.inspect) {
+                case .err(let e):
+                    self.fault = e
+                case .ok(let next):
+                    guard let packet = next else {
+                        self.ended = true
+                        break
+                    }
+                    if packet.fault != 0 {
+                        self.fault = packet.fault
+                        self.torn = true
+                        break
+                    }
+                    let bytes = self.cursor.bytes.span()
+                    if self.seeking_ {
+                        if !av1_header.access(bytes)?.key {
+                            return .ok(.again)
+                        }
+                        self.seeking_ = false
+                    }
+                    d.pointee.queue(bytes)?
+                    self.queued[(self.first + self.count) % 12] = packet
+                    self.keys[(self.first + self.count) % 12] = if case .ok(let tag) = av1_header.access(bytes) { tag.key } else { false }
+                    self.count += 1
+            }
+        }
+        if self.count == 0 {
+            let e = self.fault
+            self.fault = 0
+            self.taken = self.torn
+            self.torn = false
+            return if e != 0 { .err(e) } else { .ok(.end) }
+        }
+        self.packet = self.queued[self.first]
+        let key = self.keys[self.first]
+        self.taken = true
+        self.first = (self.first + 1) % 12
+        self.count -= 1
+        self.visible = 1
+        self.shown = 0
+        let frame = d.pointee.next()?
+        if self.skipping {
+            if !key {
+                return .ok(.again)
+            }
+            self.skipping = false
+        }
+        self.began = true
+        self.attempts = 0
+        return self.publish(frame)
+    }
+    mutating func publish(_ frame: codec_picture.Decoded) -> Result<Step, i32> {
+        if !frame.show || self.packet.invisible {
+            return .ok(.again)
+        }
+        self.format = frame.format
+        let t = self.cursor.tracks.at(self.cursor.selected()).pointee
+        matroska_tracks.metadata(t,&self.format)
+        let unit = self.packet.duration / self.visible
+        let remainder = self.packet.duration % self.visible
+        let from = self.shown * unit + self.shown * remainder / self.visible
+        self.shown += 1
+        if self.packet.pts > Int.max_value - from {
+            return .err(media_error.too_large)
+        }
+        self.pts = self.packet.pts + from
+        self.duration = self.shown * unit + self.shown * remainder / self.visible - from
+        return .ok(.frame)
+    }
+}
+
+package func select(_ cursor: inout matroska.Cursor, _ wanted: VideoCodec = .unknown) -> Result<VideoCodec,i32> {
+    var codec: VideoCodec = .unknown
+    var index = -1
+    for i in 0..<cursor.tracks.count() {
+        let t = cursor.tracks.at(i).pointee
+        if t.kind != 1 || !t.enabled || t.encoded() || t.alpha {
+            continue
+        }
+        let candidate: VideoCodec = if t.is_codec("vp8") {
+            .vp8
+        } else if t.is_codec("mpeg2video") && core.bytes_equal(core.string_bytes(cursor.profile),core.string_bytes("matroska")) {
+            .mpeg2
+        } else if t.is_codec("vp9") {
+            .vp9
+        } else if t.is_codec("av1") {
+            .av1
+        } else { if t.is_codec("h264") { .h264 } else { if t.is_codec("hevc") { .hevc } else { if t.is_codec("vvc") { .vvc } else if t.is_codec("mjpeg") { .mjpeg } else { .unknown } } } }
+        if candidate != .unknown && (wanted == .unknown || wanted == candidate) {
+            if core.max(t.width, core.max(t.height, core.max(t.display_w, t.display_h))) > 65535 ||
+                core.max(t.primaries, core.max(t.matrix, t.transfer)) > 255 {
+                continue
+            }
+            if index == -1 || t.default_track {
+                index = i
+                codec = candidate
+            }
+            if t.default_track {
+                break
+            }
+        }
+    }
+    if index < 0 {
+        return .err(media_error.unsupported)
+    }
+    cursor.select_track(index)?
+    return .ok(codec)
+}
+
+func create_av1(_ cursor: inout matroska.Cursor, _ parallel: Bool) -> Result<av1.Decoder, i32> {
+    var decoder = av1.create(parallel: parallel)?
+    if let e = cursor.tracks.at(cursor.selected()).pointee.private_data {
+        let size = e.end - e.body
+        if size > 4 && size <= 65536 {
+            var config = core.buffer<u8>(capacity: 0)
+            if !core.try_resize_buffer(&config, count: size, fill: u8(0)) {
+                return .err(media_error.out_of_memory)
+            }
+            cursor.read_data(e, config.mutable_span())?
+            decoder.configure(config.span())?
+        }
+    }
+    return .ok(consume decoder)
+}
+
+public func open(_ input: matroska.Cursor, _ wanted: VideoCodec = .unknown, parallel: Bool = true, resilient: Bool = false)
+    -> Result<Stream, i32> {
+    var cursor = consume input
+    let codec = select(&cursor,wanted)?
+    if codec == .h264 || codec == .hevc || codec == .vvc || codec == .mjpeg {
+        return .err(media_error.unsupported)
+    }
+    let d: Decoder = if codec == .mpeg2 {
+        .mpeg2(mpeg_video.create(parallel: parallel,resilient: resilient))
+    } else if codec == .vp9 {
+        .vp9(vp9.create(parallel: parallel)?)
+    } else if codec == .av1 {
+        .av1(create_av1(&cursor, parallel)?)
+    } else { .vp8(vp8.create(parallel: parallel)?) }
+    let inspect: matroska.Inspect = if codec == .vp9 {
+        inspect_vp9
+    } else { if codec == .av1 { inspect_av1 } else { inspect_vp8 } }
+    return .ok(
+        Stream(
+            cursor: consume cursor,
+            decoder: consume d,
+            codec: codec,
+            inspect: inspect,
+            format: codec_picture.Format(width: 0, height: 0),
+            resilient: resilient
+        )
+    )
+}

@@ -1,0 +1,20 @@
+public const failed: i32 = -1
+public const io_error: i32 = -5
+public const too_large: i32 = -7
+public const would_block: i32 = -11
+public const out_of_memory: i32 = -12
+public const invalid_input: i32 = -22
+public const limit_exceeded: i32 = -27
+public const unsupported: i32 = -38
+public const cancelled: i32 = -125
+
+// Whether an error can come from a damaged picture. Damage can look like a
+// feature that is not supported, so a stream that has changed to a format like
+// that is only given up after a few attempts without a picture between them.
+public func passable(_ error: i32, _ attempts: Int, limit: Int = 4) -> Bool {
+    return error == invalid_input || error == unsupported && attempts < limit
+}
+
+public const sound_attempts = 64
+
+public const stream_not_found: i32 = -1381258232

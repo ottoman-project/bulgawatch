@@ -1,0 +1,66 @@
+package asm func transpose_8x8(a: v, b: v, c: v, d: v, e: v, f: v, g: v, h: v) {
+    var t0,t1,t2,t3,t4,t5,t6,t7: v
+    trn1 t0.16b, a.16b, b.16b
+    trn2 t1.16b, a.16b, b.16b
+    trn1 t2.16b, c.16b, d.16b
+    trn2 t3.16b, c.16b, d.16b
+    trn1 t4.16b, e.16b, f.16b
+    trn2 t5.16b, e.16b, f.16b
+    trn1 t6.16b, g.16b, h.16b
+    trn2 t7.16b, g.16b, h.16b
+    trn1 a.8h, t0.8h, t2.8h
+    trn1 b.8h, t1.8h, t3.8h
+    trn2 c.8h, t0.8h, t2.8h
+    trn2 d.8h, t1.8h, t3.8h
+    trn1 e.8h, t4.8h, t6.8h
+    trn1 f.8h, t5.8h, t7.8h
+    trn2 g.8h, t4.8h, t6.8h
+    trn2 h.8h, t5.8h, t7.8h
+    trn2 t0.4s, a.4s, e.4s
+    trn2 t1.4s, b.4s, f.4s
+    trn2 t2.4s, c.4s, g.4s
+    trn2 t3.4s, d.4s, h.4s
+    trn1 a.4s, a.4s, e.4s
+    trn1 b.4s, b.4s, f.4s
+    trn1 c.4s, c.4s, g.4s
+    trn1 d.4s, d.4s, h.4s
+    mov e.16b, t0.16b
+    mov f.16b, t1.16b
+    mov g.16b, t2.16b
+    mov h.16b, t3.16b
+}
+
+asm func load_tile_row(row: v, cursor: x, stride: x, const wide: Bool, const upper: Bool) {
+    const if upper { ld1 {row.d}[1], [cursor], stride }
+    else { const if wide { ld1 {row.16b}, [cursor], stride } else { ld1 {row.8b}, [cursor], stride } }
+}
+package asm func load_tile_rows(p3: v, p2: v, p1: v, p0: v, q0: v, q1: v, q2: v, q3: v,
+    cursor: x, stride: x, const wide: Bool, const upper: Bool) {
+    load_tile_row(p3,cursor,stride,wide,upper)
+    load_tile_row(p2,cursor,stride,wide,upper)
+    load_tile_row(p1,cursor,stride,wide,upper)
+    load_tile_row(p0,cursor,stride,wide,upper)
+    load_tile_row(q0,cursor,stride,wide,upper)
+    load_tile_row(q1,cursor,stride,wide,upper)
+    load_tile_row(q2,cursor,stride,wide,upper)
+    load_tile_row(q3,cursor,stride,wide,upper)
+}
+package asm func store_tile_row(row: v, cursor: x, stride: x, const wide: Bool, const upper: Bool) {
+    const if upper { st1 {row.d}[1], [cursor], stride }
+    else { const if wide { st1 {row.16b}, [cursor], stride } else { st1 {row.8b}, [cursor], stride } }
+}
+package asm func store_middle_rows(p2: v, p1: v, p0: v, q0: v, q1: v, q2: v,
+    cursor: x, stride: x, const wide: Bool, const upper: Bool) {
+    store_tile_row(p2,cursor,stride,wide,upper)
+    store_tile_row(p1,cursor,stride,wide,upper)
+    store_tile_row(p0,cursor,stride,wide,upper)
+    store_tile_row(q0,cursor,stride,wide,upper)
+    store_tile_row(q1,cursor,stride,wide,upper)
+    store_tile_row(q2,cursor,stride,wide,upper)
+}
+package asm func store_tile_columns(p3: v, p2: v, p1: v, p0: v, q0: v, q1: v, q2: v, q3: v,
+    cursor: x, stride: x, const upper: Bool) {
+    store_tile_row(p3,cursor,stride,false,upper)
+    store_middle_rows(p2,p1,p0,q0,q1,q2,cursor,stride,false,upper)
+    store_tile_row(q3,cursor,stride,false,upper)
+}

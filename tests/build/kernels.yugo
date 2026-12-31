@@ -1,0 +1,56 @@
+import build
+import core
+import text
+
+func bounds(_ compiler: borrowing text.String, _ name: StaticString, _ x64: Bool, _ imports: borrowing core.Buffer<text.String>) -> build.Test {
+    let prefix = if x64 { "kernel_bounds_x86_64_" } else { "kernel_bounds_" }
+    var check = build.test("\(prefix)\(name)", compiler).arg("--validation-cache=off").all_args(imports)
+    if x64 {
+        check = check.args(["--target=x86_64-macos", "--cpu-features=+avx2", "-I", "{root}/tests/probes"])
+    }
+    return check.arg_pair("-I", "scale_forms={root}/tests/probes/scale_forms_checked")
+        .args(["--interpret", "--system=host", "--steps", "4000000000"])
+        .arg("{root}/tests/probes/\(name).yugo").label("bounds").timeout(seconds: 1200)
+}
+
+func proof<const N: Int>(_ compiler: borrowing text.String, _ name: StaticString, _ probe: StaticString, _ claims: [StaticString; N],
+                         _ solver: borrowing text.String, _ imports: borrowing core.Buffer<text.String>) -> build.Test {
+    var check = build.test(name, compiler).arg("--validation-cache=off").all_args(imports)
+        .arg("--verify").arg_pair("--verify-solver", solver)
+    for claim in claims { check = check.arg_pair("--verify-only", claim) }
+    return check.arg("{root}/tests/probes/\(probe).yugo").label("proofs")
+}
+
+public func kernels(_ b: inout build.Builder, _ compiler: borrowing text.String,
+                    _ imports: borrowing core.Buffer<text.String>, _ portable: Bool) {
+    for name in ["mp3", "opus", "vp8", "image", "vp9", "av1", "vvc", "native_video", "scale"] {
+        let source = if text.equal(text.literal(name), text.literal("native_video")) { build.text_of("native_video_yuv") }
+            else if text.equal(text.literal(name), text.literal("scale")) { build.text_of("scale_video") }
+            else { build.text_of("\(name)_decode") }
+        b.add_test(build.test("\(name)_x86_64_codegen", compiler)
+            .args(["--validation-cache=off", "--target=x86_64-linux", "-O2"]).all_args(imports)
+            .args(["-I", "{root}/tests/probes", "-c", "-o"]).arg("{build}/\(name)_x86_64.o")
+            .arg("{root}/tests/probes/\(source).yugo").label("codegen").timeout(seconds: 1200))
+    }
+    if portable { return }
+    for name in ["avc_residual_kernel", "avc_deblock_kernel", "avc_blend_kernel", "vp8_kernel", "scale_kernel"] {
+        b.add_test(bounds(compiler, name, false, imports))
+    }
+    for name in ["avc_deblock_kernel", "avc_blend_kernel", "avc_row_reference", "vp8_kernel", "vp9_kernel",
+                 "hevc_inter_bounds", "hevc_sao_kernel", "hevc_deblock_kernel", "hevc_transform_kernel",
+                 "hevc_intra_kernel", "hevc_cabac_residual", "vvc_kernel", "vvc_transform_kernel", "av1_kernel",
+                 "av1_line_kernel", "av1_transform_kernel", "mpeg2_transform_kernel", "scale_kernel"] {
+        b.add_test(bounds(compiler, name, true, imports))
+    }
+    if let z3 = b.find_program_in("z3", hints: ["/opt/homebrew/bin"]) {
+        b.add_test(proof(compiler, "kernel_proofs", "avc_deblock_kernel",
+            ["avc_kernels.angular4", "avc_block.transform4", "avc_kernels.deblock8", "avc_kernels.deblock16"], z3, imports))
+        b.add_test(proof(compiler, "kernel_proofs_rows", "avc_deblock_kernel",
+            ["codec_kernels.copy_rows", "avc_interpolation.chroma_block"], z3, imports))
+        b.add_test(proof(compiler, "kernel_proofs_blend", "avc_blend_kernel",
+            ["avc_kernels.blend_rows", "avc_kernels.blend_run"], z3, imports))
+        b.add_test(proof(compiler, "kernel_proofs_vp8", "vp8_kernel",
+            ["vp8_kernels.vp8_add4", "vp8_kernels.vp8_axis", "vp8_kernels.vp8_edge8",
+             "vp8_kernels.vp8_edge16", "vp8_kernels.vp8_interior"], z3, imports))
+    }
+}

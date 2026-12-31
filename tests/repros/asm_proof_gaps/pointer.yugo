@@ -1,0 +1,9 @@
+// yugoc --verify: a raw pointer parameter has no way to state its extent.
+@verify unsafe func store(_ dst: *mut u8, _ v: u64) {
+    asm {
+        var x: v
+        dup x.16b, v
+        str x.q, [dst]
+    }
+}
+func main() { }

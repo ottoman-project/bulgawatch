@@ -1,0 +1,175 @@
+import core
+import avc_cabac_scan
+import cabac
+import codec_bits
+import avc_tables
+import media_error
+
+public struct Reader {
+    public var enabled: Bool = false
+    public var engine: cabac.Engine
+    private var states_: [u8; 436] = [u8(0); 436]
+    public var previous_delta: Bool = false
+    public mutating func start(_ b: ReadSpan<u8>, _ p: inout Int, _ mode: Int, _ qp: Int) -> Result<(), i32> {
+        while (p & 7) != 0 { if codec_bits.read(b,&p,1)? != 1 { return .err(media_error.invalid_input) } }
+        for i in 0..<313 {
+            let at = 2*(313*mode+i)
+            let pre = core.clamp(((Int(avc_tables.cabac_init[at])*qp)>>4)+Int(avc_tables.cabac_init[at+1]),lower: 1,upper: 126)
+            self.states_[if i < 276 { i } else { i+123 }] = u8(if pre < 64 { 2*(63-pre) } else { 2*(pre-64)+1 })
+        }
+        self.enabled = true; return self.engine.start(b,&p)
+    }
+    @inline(.always) public mutating func bin(_ b: ReadSpan<u8>, _ p: inout Int, _ ctx: Int) -> Result<Int, i32> {
+        return self.engine.decision(b,&p,&self.states_[ctx])
+    }
+    public mutating func mb_type(_ b: ReadSpan<u8>, _ p: inout Int, _ inter: Bool, _ bidir: Bool, _ ctx: Int) -> Result<Int, i32> {
+        if bidir {
+            if self.bin(b,&p,27+ctx)? == 0 { return .ok(-23) }
+            if self.bin(b,&p,30)? == 0 { return .ok(self.bin(b,&p,32)?-22) }
+            var n = self.bin(b,&p,31)?
+            for _ in 0..<3 { n = 2*n+self.bin(b,&p,32)? }
+            if n < 8 { return .ok(n-20) }
+            if n == 14 { return .ok(-12) }
+            if n == 15 { return .ok(-1) }
+            if n != 13 { return .ok(2*(n-8)+self.bin(b,&p,32)?-11) }
+        } else if inter && self.bin(b,&p,14)? == 0 {
+            if self.bin(b,&p,15)? == 0 { return .ok(if self.bin(b,&p,16)? == 0 { -5 } else { -2 }) }
+            return .ok(if self.bin(b,&p,17)? == 0 { -3 } else { -4 })
+        }
+        if self.bin(b,&p,if bidir { 32 } else { if inter { 17 } else { 3+ctx } })? == 0 { return .ok(0) }
+        if self.engine.terminate(b,&p)? { return .ok(25) }
+        let base = if bidir { 33 } else { if inter { 18 } else { 6 } }
+        var kind = 1 + 12*self.bin(b,&p,base)?
+        if self.bin(b,&p,base+1)? != 0 { kind += 4 + 4*self.bin(b,&p,if inter { base+1 } else { 8 })? }
+        kind += 2*self.bin(b,&p,if inter { base+2 } else { 9 })?
+        return .ok(kind + self.bin(b,&p,if inter { base+2 } else { 10 })?)
+    }
+    public mutating func sub_type(_ b: ReadSpan<u8>, _ p: inout Int) -> Result<Int, i32> {
+        if self.bin(b,&p,21)? != 0 { return .ok(0) }
+        if self.bin(b,&p,22)? == 0 { return .ok(1) }
+        return .ok(3-self.bin(b,&p,23)?)
+    }
+    public mutating func b_sub_type(_ b: ReadSpan<u8>, _ p: inout Int) -> Result<Int,i32> {
+        if self.bin(b,&p,36)? == 0 { return .ok(0) }
+        if self.bin(b,&p,37)? == 0 { return .ok(1+self.bin(b,&p,39)?) }
+        var base = 3
+        if self.bin(b,&p,38)? != 0 {
+            if self.bin(b,&p,39)? != 0 { return .ok(11+self.bin(b,&p,39)?) }
+            base = 7
+        }
+        let high = self.bin(b,&p,39)?
+        return .ok(base+2*high+self.bin(b,&p,39)?)
+    }
+    public mutating func motion_delta(_ b: ReadSpan<u8>, _ p: inout Int, _ base: Int, _ sum: Int) -> Result<Int,i32> {
+        let ctx = if sum < 3 { 0 } else { if sum > 32 { 2 } else { 1 } }
+        if self.bin(b,&p,base+ctx)? == 0 { return .ok(0) }
+        var n = 1
+        while n < 9 && self.bin(b,&p,base+core.min(6,n+2))? != 0 { n += 1 }
+        if n == 9 { n += self.engine.suffix(b,&p,order: 3)? }
+        return .ok(if self.engine.bypass(b,&p)? == 0 { n } else { -n })
+    }
+    public mutating func qp_delta(_ b: ReadSpan<u8>, _ p: inout Int) -> Result<Int,i32> {
+        self.previous_delta = self.bin(b,&p,if self.previous_delta { 61 } else { 60 })? != 0
+        if !self.previous_delta { return .ok(0) }
+        var n = 1
+        while self.bin(b,&p,if n == 1 { 62 } else { 63 })? != 0 {
+            n += 1; if n > 52 { return .err(media_error.invalid_input) }
+        }
+        return .ok(if (n&1) != 0 { (n+1)/2 } else { -(n/2) })
+    }
+    // Scan position zero is the high bit. Removing the low set bit visits
+    // coefficients in reverse scan order, as required by 7.3.5.3.3.
+    mutating func significance<const WIDTH: Int>(_ engine: inout cabac.Engine, _ b: ReadSpan<u8>, _ p: inout Int, _ max: Int,
+        _ base: Int) -> Result<u64,i32> {
+        if WIDTH == 4 && max >= 2 && max <= 16 {
+            let count = max-1
+            let (early,last) = core.split_write(inout self.states_[(105+base)..<(166+base+count)],at: 61)
+            if let mask = avc_cabac_scan.linear_significance(&engine,b,&p,inout early[0..<count],consume last) { return .ok(mask) }
+        }
+        if WIDTH == 8 {
+            let (sig,last) = core.split_write(inout self.states_[402..<426],at: 15)
+            if let mask = avc_cabac_scan.mapped_significance(&engine,b,&p,consume sig,consume last,scan8_contexts) { return .ok(mask) }
+        }
+        let first_bit = u64(1) << 63
+        var mask = u64(0)
+        for i in 0..<(max-1) {
+            let sig = if WIDTH == 8 { 402+Int(avc_tables.sig8[i]) } else { 105+base+i }
+            let last = if WIDTH == 8 { 417+Int(avc_tables.last8[i]) } else { 166+base+i }
+            let flags = engine.flag_pair(b,&p,core.write_span(&self.states_),sig,last)?
+            if flags != 0 {
+                mask |= first_bit >> u64(i)
+                if flags == 2 { return .ok(mask) }
+            }
+        }
+        return .ok(mask | (first_bit >> u64(max-1)))
+    }
+    public mutating func residual(_ b: ReadSpan<u8>, _ p: inout Int, _ category: Int, _ ctx: Int,
+        _ max: Int, _ coeff: WriteSpan<Int>) -> Result<Int,i32> {
+        if category != 5 && self.bin(b,&p,85+4*category+ctx)? == 0 { return .ok(0) }
+        var engine = self.engine; var cursor = p
+        defer { self.engine = engine; p = cursor }
+        let flag_base = [0,15,29,44,47,0]; let level_base = [227,237,247,257,266,426]
+        var significant = if category == 5 { self.significance<8>(&engine,b,&cursor,64,0)? }
+            else { self.significance<4>(&engine,b,&cursor,max,flag_base[category])? }
+        let offset = level_base[category]
+        let order = if max == 64 { core.read_span(avc_tables.scan8) }
+            else if max == 4 { core.read_span(chroma_dc_scan) }
+            else if max == 15 { avc_tables.scan4[1..<16] } else { core.read_span(avc_tables.scan4) }
+        var first_ctx = 1; var extra_ctx = 0
+        let limit = if category == 3 { 3 } else { 4 }
+        let count = core.count_ones(significant)
+        var window = avc_cabac_scan.level_window(engine,b,&cursor,count)
+        let models = inout self.states_[offset..<(offset+6+limit)]
+        while significant != 0 {
+            var level = 0
+            if window.active {
+                level = window.start_unit_pair(b,&cursor,&models[first_ctx])
+                if level != 0 {
+                    store_level(&significant,order,inout coeff[0..<coeff.count],level)
+                    if significant == 0 { break }
+                    if first_ctx != 0 { first_ctx = core.min(4,first_ctx+1) }
+                    level = window.signed_unit_cached(&models[first_ctx])
+                }
+                if level == 0 { level = greater_level(&window,b,&cursor,inout models[0..<models.count],extra_ctx)? }
+            } else {
+                level = engine.signed_unit(b,&cursor,&models[first_ctx])?
+                if level == 0 { level = greater_level(&engine,b,&cursor,inout models[0..<models.count],extra_ctx)? }
+            }
+            if level == 0 {
+                window.finish(&engine,&cursor)
+                let mag = 15+engine.suffix(b,&cursor,order: 0)?
+                level = if engine.bypass(b,&cursor)? == 0 { mag } else { -mag }
+            }
+            if level == 1 || level == -1 {
+                if first_ctx != 0 { first_ctx = core.min(4,first_ctx+1) }
+            } else { first_ctx = 0; extra_ctx = core.min(limit,extra_ctx+1) }
+            store_level(&significant,order,inout coeff[0..<coeff.count],level)
+        }
+        window.finish(&engine,&cursor)
+        return .ok(count)
+    }
+}
+public func reader() -> Reader { return Reader(engine: cabac.engine()) }
+
+@inline(.always) func greater_level<R: cabac.LevelBins>(_ bins: inout R, _ b: ReadSpan<u8>, _ p: inout Int,
+    _ contexts: WriteSpan<u8>, _ extra: Int) -> Result<Int,i32> {
+    for mag in 2..<15 {
+        let sign = bins.signed_unit(b,&p,&contexts[5+extra])?
+        if sign != 0 { return .ok(if sign > 0 { mag } else { -mag }) }
+    }
+    return .ok(0)
+}
+
+let chroma_dc_scan: [i16;4] = [0,1,2,3]
+@inline(.always) func store_level(_ significant: inout u64, _ order: ReadSpan<i16>, _ coeff: WriteSpan<Int>, _ level: Int) {
+    let pos = 63-core.trailing_zeros(significant)
+    significant &= significant-1
+    coeff[Int(order[pos])] = level
+}
+
+const func pack_scan8_contexts(_ sig: borrowing [i16;63], _ last: borrowing [i16;63]) -> [u8;63] {
+    var pairs = [u8(0);63]
+    for i in 0..<63 { pairs[i] = u8(sig[i]) | (u8(last[i])<<4) }
+    return pairs
+}
+package let scan8_contexts: [u8;63] = pack_scan8_contexts(avc_tables.sig8,avc_tables.last8)

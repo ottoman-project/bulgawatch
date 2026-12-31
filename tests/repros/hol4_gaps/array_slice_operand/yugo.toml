@@ -1,0 +1,8 @@
+[package]
+name = "array_slice_operand"
+version = "0.1.0"
+kind = "executable"
+yugo = "0.1"
+
+[proof]
+roots = ["kernel.first"]

@@ -1,0 +1,6 @@
+// A byte view parameter cannot default to an empty view (E0239).
+import core
+
+func count(_ bytes: ReadSpan<u8> = core.string_bytes("")) -> Int { return bytes.count }
+
+func main() { assert(count() == 0) }

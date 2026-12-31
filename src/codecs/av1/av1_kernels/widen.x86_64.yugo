@@ -1,0 +1,198 @@
+import raw
+
+@target_features(.avx2) @inline(.never)
+package unsafe func widen(_ dst: *mut u16, _ src: *u8, _ n: Int) {
+    asm {
+        var to: r = dst
+        var from: r = src
+        var left: r = n
+        var a, b: ymm
+    step:
+        vpmovzxbw a, [from]
+        vpmovzxbw b, [from + 16]
+        vmovdqu [to], a
+        vmovdqu [to + 32], b
+        add from, #32
+        add to, #64
+        sub left, #32
+        jg step
+    }
+}
+
+@target_features(.avx2) @inline(.never)
+package unsafe func widen_lines(_ dst: *mut u16, _ pitch: Int, _ src: *u8, _ stride: Int, _ w: Int, _ h: Int) {
+    asm {
+        var a: ymm
+        var to: r = dst
+        var from: r = src
+        var down: r = pitch
+        var step: r = stride
+        var width: r = w
+        var rows: r = h
+        var x: r
+    row:
+        xor x.d, x.d
+    group:
+        vpmovzxbw a, [from + x]
+        vmovdqu [to + x*2], a
+        add x, #16
+        cmp x, width
+        jl group
+        add from, step
+        add to, down
+        sub rows, #1
+        jne row
+        vzeroupper
+    }
+}
+
+@target_features(.avx2) @inline(.never)
+unsafe func raise_rows<const From8: Bool, const Wide: Bool>(_ dst: *mut i16, _ stride: Int, _ src: *u8, _ pitch: Int, _ w: Int, _ h: Int) {
+    asm {
+        var a: ymm("ymm15")
+        var a_x: xmm("xmm15")
+        var to: r = dst
+        var from: r = src
+        var down: r = stride
+        var step: r = pitch
+        var width: r = w
+        var rows: r = h
+        var x: r
+    row:
+        xor x.d, x.d
+    group:
+        const if From8 {
+            const if Wide { vpmovzxbw a, [from + x] } else { vpmovzxbw a_x, [from + x] }
+        } else {
+            const if Wide { vmovdqu a, [from + x*2] } else { vmovdqu a_x, [from + x*2] }
+        }
+        const if Wide {
+            vpsllw a, a, #4
+            vmovdqu [to + x*2], a
+            add x, #16
+        } else {
+            vpsllw a_x, a_x, #4
+            vmovdqu [to + x*2], a_x
+            add x, #8
+        }
+        cmp x, width
+        jl group
+        add from, step
+        add to, down
+        sub rows, #1
+        jne row
+    }
+}
+package unsafe func raise<const From8: Bool>(_ dst: *mut i16, _ stride: Int, _ src: *u8, _ pitch: Int, _ w: Int, _ h: Int) {
+    if w >= 16 { raise_rows<From8,true>(dst,stride,src,pitch,w,h) } else { raise_rows<From8,false>(dst,stride,src,pitch,w,h) }
+}
+
+@target_features(.avx2) @inline(.never)
+unsafe func average_rows<const Bytes: Bool, const Size: Int>(_ dst: *mut u8, _ stride: Int, _ first: *u8, _ pitch: Int, _ second: *u8, _ step: Int, _ bytes: Int, _ h: Int) {
+    asm {
+        var a: ymm("ymm15")
+        var a_x: xmm("xmm15")
+        var b_x: xmm("xmm14")
+        var to: r = dst
+        var p: r = first
+        var q: r = second
+        var down: r = stride
+        var rows: r = h
+        var by_p: r = pitch
+        var by_q: r = step
+        var width: r = bytes
+        var x: r
+    row:
+        const if Size == 32 {
+            xor x.d, x.d
+        group:
+            vmovdqu a, [p + x]
+            const if Bytes { vpavgb a, a, [q + x] } else { vpavgw a, a, [q + x] }
+            vmovdqu [to + x], a
+            add x, #32
+            cmp x, width
+            jl group
+        }
+        const if Size == 16 {
+            vmovdqu a_x, [p]
+            const if Bytes { vpavgb a_x, a_x, [q] } else { vpavgw a_x, a_x, [q] }
+            vmovdqu [to], a_x
+        }
+        const if Size == 8 {
+            vmovq a_x, [p]
+            vmovq b_x, [q]
+            const if Bytes { vpavgb a_x, a_x, b_x } else { vpavgw a_x, a_x, b_x }
+            vmovq [to], a_x
+        }
+        const if Size == 4 {
+            vmovd a_x, [p]
+            vmovd b_x, [q]
+            const if Bytes { vpavgb a_x, a_x, b_x } else { vpavgw a_x, a_x, b_x }
+            vmovd [to], a_x
+        }
+        add p, by_p
+        add q, by_q
+        add to, down
+        sub rows, #1
+        jne row
+    }
+}
+
+package unsafe func pixel_average<const Bytes: Bool>(_ dst: *mut u8, _ stride: Int, _ first: *u8, _ pitch: Int, _ second: *u8, _ step: Int, _ bytes: Int, _ h: Int) {
+    if bytes >= 32 { average_rows<Bytes,32>(dst,stride,first,pitch,second,step,bytes,h) }
+    else if bytes == 16 { average_rows<Bytes,16>(dst,stride,first,pitch,second,step,bytes,h) }
+    else if bytes == 8 { average_rows<Bytes,8>(dst,stride,first,pitch,second,step,bytes,h) }
+    else { average_rows<Bytes,4>(dst,stride,first,pitch,second,step,bytes,h) }
+}
+
+@target_features(.avx2) @inline(.never)
+package unsafe func fill_lines(_ dst: *mut u8, _ stride: Int, _ bytes: Int, _ h: Int, _ word: Int) {
+    asm {
+        var a: ymm("ymm15")
+        var a_x: xmm("xmm15")
+        var to: r = dst
+        var down: r = stride
+        var width: r = bytes
+        var rows: r = h
+        var x: r
+        vmovq a_x, word
+        vpbroadcastq a, a_x
+    row:
+        xor x.d, x.d
+    group:
+        vmovdqu [to + x], a
+        add x, #32
+        cmp x, width
+        jl group
+        add to, down
+        sub rows, #1
+        jne row
+        vzeroupper
+    }
+}
+
+@target_features(.avx2) @inline(.never)
+package unsafe func copy_lines(_ dst: *mut u8, _ stride: Int, _ src: *u8, _ pitch: Int, _ bytes: Int, _ h: Int) {
+    asm {
+        var a: ymm
+        var to: r = dst
+        var from: r = src
+        var down: r = stride
+        var step: r = pitch
+        var width: r = bytes
+        var rows: r = h
+        var x: r
+    row:
+        xor x.d, x.d
+    group:
+        vmovdqu a, [from + x]
+        vmovdqu [to + x], a
+        add x, #32
+        cmp x, width
+        jl group
+        add from, step
+        add to, down
+        sub rows, #1
+        jne row
+    }
+}

@@ -1,0 +1,15 @@
+[package]
+name = "bulgawatch"
+version = "0.1.0"
+description = "Desktop media player for macOS and Linux"
+license = "MIT OR Apache-2.0"
+
+[build]
+script = "build.yugo"
+script-modules = ["harness=tests/build"]
+link-libc = true
+
+# Live builds use the invoking Yugo installation. A snapshot's manifest
+# includes local paths, so configure its path and SHA-256 in yugo.local.toml.
+[toolchain.bulgawatch]
+optional = true

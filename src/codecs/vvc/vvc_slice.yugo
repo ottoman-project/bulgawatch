@@ -1,0 +1,51 @@
+unsafe module
+import core
+import codec_row_progress
+import media_error
+import vvc_cabac
+import vvc_header
+import vvc_params
+import vvc_records
+import vvc_tree
+
+public struct Part {
+    public var x0: Int = 0; public var x1: Int = 0; public var y: Int = 0
+    public var top: Bool = false; public var bottom: Bool = false
+    public var piece: Int = 0; public var starts: Bool = false
+}
+func rows(_ x0: Int, _ x1: Int, _ y0: Int, _ y1: Int, _ wavefront: Bool, _ piece: inout Int, _ out: inout core.Buffer<Part>) -> Result<(),i32> {
+    for y in y0..<y1 {
+        let starts = y == y0 || wavefront; if starts { piece += 1 }
+        vvc_records.push(&out,Part(x0: x0,x1: x1,y: y,top: y == y0,bottom: y == y1-1,piece: piece,starts: starts))?
+    }
+    return .ok(())
+}
+public func parts(_ l: borrowing vvc_header.Layout, _ s: borrowing vvc_header.Slice, _ wavefront: Bool, _ out: inout core.Buffer<Part>) -> Result<(),i32> {
+    out.clear(); var piece = -1
+    if l.rectangular {
+        let y0 = Int(s.area.y0); let y1 = Int(s.area.y1)
+        for r in l.tile_row(y0)..<(l.tile_row(y1-1)+1) { for c in l.tile_col(Int(s.area.x0))..<(l.tile_col(Int(s.area.x1)-1)+1) {
+            rows(Int(l.col[c]),Int(l.col[c+1]),core.max(y0,Int(l.row[r])),core.min(y1,Int(l.row[r+1])),wavefront,&piece,&out)?
+        } }
+        return .ok(())
+    }
+    for t in s.tile..<(s.tile+s.tiles) { let r = t/l.cols; let c = t%l.cols; rows(Int(l.col[c]),Int(l.col[c+1]),Int(l.row[r]),Int(l.row[r+1]),wavefront,&piece,&out)? }
+    return .ok(())
+}
+
+public func row(_ t: inout vvc_tree.Parser, _ p: Part, _ last: Bool, _ wavefront: Bool, _ start: borrowing vvc_cabac.Models, _ saved: *mut vvc_cabac.Models,
+    _ out: inout vvc_records.Strip, _ above: *codec_row_progress.Rows, _ own: *codec_row_progress.Rows) -> Result<(),i32> {
+    if p.starts {
+        t.d.start()?; t.m = start
+        if p.top { t.qp = t.r.qp }
+    }
+    for x in p.x0..<p.x1 {
+        let left = x > p.x0; let n = x-p.x0+1
+        if above != nil && left { if (*above).read_soon(core.min(n+1,p.x1-p.x0)) < 0 { return .err(media_error.invalid_input) } }
+        t.ctu(x,p.y,left,!p.top,!left,&out)?
+        if wavefront && !left { *saved = t.m }
+        if own != nil { (*own).signal(n) }
+    }
+    if (last || p.bottom || wavefront) && !t.d.terminate() { return .err(media_error.invalid_input) }
+    return if t.d.overrun() { .err(media_error.invalid_input) } else { .ok(()) }
+}

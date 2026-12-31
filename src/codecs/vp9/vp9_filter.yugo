@@ -1,0 +1,226 @@
+import vp9_mask
+import vp9_edge
+import codec_workers
+import codec_picture
+import raw
+import vp9_reuse
+import core
+import vp9_header
+import vp9_block
+import vp9_pixels
+
+func abs(_ x: Int) -> Int { return if x < 0 { -x } else { x } }
+
+@inline(.always) func flat<const R: Int>(_ pixels: WriteSpan<u8>, _ at: Int, _ step: Int,
+    _ depth: Int, _ v: borrowing [Int;16]) {
+    let lo = 8-R; let hi = 7+R
+    var uniform = true; var sum = R*v[lo]+R
+    for i in (lo+1)..<(lo+R) { sum += v[i]; uniform = uniform && v[i] == v[lo] }
+    for i in (lo+R)..<(hi+1) { uniform = uniform && v[i] == v[lo] }
+    if uniform { return }
+    for i in (lo+1)..<hi {
+        sum += v[core.min(hi,i+R-1)]-v[core.max(lo,i-R)]
+        let value = (sum+v[i])>>(if R == 8 { 4 } else { 3 })
+        vp9_pixels.put(inout pixels[0..<pixels.count],at+(i-8)*step,depth,value)
+    }
+}
+package func sample<const BYTES: Int, const ACROSS_ROW: Bool>(_ pixels: WriteSpan<u8>, _ at: Int, _ stride: Int, _ bits: Int, _ size: Int, _ limit: Int, _ bound: Int, _ thresh: Int) {
+    let step = if ACROSS_ROW { BYTES } else { stride }
+    let source = core.read_only(inout pixels[0..<pixels.count])
+    if size >= 8 && ACROSS_ROW {
+        let first = raw.read_value<u64>(source,at: at-4*step)
+        let shift = u64(8*BYTES)
+        if first == (first>>shift | first<<(64-shift)) &&
+            (BYTES == 1 || raw.read_value<u64>(source,at: at) == first) {
+            if size == 8 || (raw.read_value<u64>(source,at: at-8*step) == first &&
+                raw.read_value<u64>(source,at: at+8*step-8) == first) { return }
+        }
+    }
+    var v = [0;16]
+    for i in 4..<12 { v[i] = vp9_pixels.get(core.read_only(inout pixels[0..<pixels.count]),at+(i-8)*step,8*BYTES) }
+    if size == 4 && v[7] == v[8] && v[6] == v[9] { return }
+    if 2*abs(v[7]-v[8])+(abs(v[6]-v[9])>>1) > bound { return }
+    for i in 0..<3 { if abs(v[7-i]-v[6-i]) > limit || abs(v[8+i]-v[9+i]) > limit { return } }
+    let one = 1<<(bits-8); var radius = 0
+    if size >= 8 {
+        radius = 4
+        for i in 1..<4 { if abs(v[7-i]-v[7]) > one || abs(v[8+i]-v[8]) > one { radius = 0; break } }
+        if size == 16 && radius != 0 {
+            radius = 8
+            for i in 4..<8 {
+                v[7-i] = vp9_pixels.get(core.read_only(inout pixels[0..<pixels.count]),at-(i+1)*step,8*BYTES)
+                v[8+i] = vp9_pixels.get(core.read_only(inout pixels[0..<pixels.count]),at+i*step,8*BYTES)
+                if abs(v[7-i]-v[7]) > one || abs(v[8+i]-v[8]) > one { radius = 4; break }
+            }
+        }
+    }
+    if radius == 8 { flat<8>(consume pixels,at,step,8*BYTES,v); return }
+    if radius == 4 { flat<4>(consume pixels,at,step,8*BYTES,v); return }
+    let max = 1<<(bits-1)
+    let hev = abs(v[6]-v[7]) > thresh || abs(v[8]-v[9]) > thresh
+    let cross = if hev { core.clamp(v[6]-v[9],lower: -max,upper: max-1) } else { 0 }
+    let d = core.clamp(cross+3*(v[8]-v[7]),lower: -max,upper: max-1)
+    let a = core.min(max-1,d+4)>>3; let b = core.min(max-1,d+3)>>3
+    vp9_pixels.put(inout pixels[0..<pixels.count],at-step,8*BYTES,core.clamp(v[7]+b,lower: 0,upper: 2*max-1))
+    vp9_pixels.put(inout pixels[0..<pixels.count],at,8*BYTES,core.clamp(v[8]-a,lower: 0,upper: 2*max-1))
+    if !hev {
+        let half = (a+1)>>1
+        vp9_pixels.put(inout pixels[0..<pixels.count],at-2*step,8*BYTES,core.clamp(v[6]+half,lower: 0,upper: 2*max-1))
+        vp9_pixels.put(inout pixels[0..<pixels.count],at+step,8*BYTES,core.clamp(v[9]-half,lower: 0,upper: 2*max-1))
+    }
+}
+func edge_samples<const ACROSS_ROW: Bool>(_ pixels: WriteSpan<u8>, _ at: Int, _ line: Int, _ step: Int,
+    _ depth: Int, _ size: Int, _ lanes: Int, _ limit: Int, _ bound: Int, _ threshold: Int) -> Bool {
+    if lanes == 8 {
+        let pitch = if ACROSS_ROW { line } else { step }
+        if depth == 8 { return vp9_edge.apply<ACROSS_ROW,1>(consume pixels,at,pitch,depth,size,limit,bound,threshold) }
+        else { return vp9_edge.apply<ACROSS_ROW,2>(consume pixels,at,pitch,depth,size,limit,bound,threshold) }
+    }
+    if depth == 8 {
+        for i in 0..<lanes {
+            sample<1,ACROSS_ROW>(inout pixels[0..<pixels.count],at+i*line,step,depth,size,limit,bound,threshold)
+        }
+    } else {
+        for i in 0..<lanes {
+            sample<2,ACROSS_ROW>(inout pixels[0..<pixels.count],at+i*line,step,depth,size,limit,bound,threshold)
+        }
+    }
+    return true
+}
+
+package struct Writes {
+    package let first: *mut u8; package let count: Int
+}
+unsafe extension Writes: Sync {}
+
+package struct Band {
+    package let first: Int; package let end: Int; package let pixel_row: Int
+    package let stride: Int; package let cols: Int; package let rows: Int
+}
+func boundary<const VERTICAL: Bool, const BYTES: Int>(_ pixels: WriteSpan<u8>, _ start: Int, _ pitch: Int,
+    _ groups: Int, _ depth: Int, _ size: Int, _ l: vp9_mask.Limit) -> Bool {
+    let step = 8*(if VERTICAL { pitch } else { BYTES })
+    var changed = false
+    if BYTES == 1 && size == 16 {
+        for i in 0..<(groups/2) {
+            if vp9_edge.pair<VERTICAL>(inout pixels[0..<pixels.count],start+2*i*step,pitch,l.interior,l.boundary,l.hev) { changed = true }
+        }
+        return changed
+    }
+    for i in 0..<groups {
+        if vp9_edge.apply<VERTICAL,BYTES>(inout pixels[0..<pixels.count],start+i*step,pitch,depth,size,l.interior,l.boundary,l.hev) { changed = true }
+    }
+    return changed
+}
+func boundaries<const SX: Int, const SY: Int, const BYTES: Int>(_ pixels: WriteSpan<u8>, _ bx: Int, _ by: Int,
+    _ pixel_row: Int, _ pitch: Int, _ depth: Int, _ size: Int, _ l: vp9_mask.Limit) -> u8 {
+    let at = (by*64/SY-pixel_row)*pitch+bx*64/SX*BYTES
+    var changed = u8(0)
+    if bx > 0 && boundary<true,BYTES>(inout pixels[0..<pixels.count],at,pitch,8/SY,depth,size,l) { changed |= vp9_reuse.left }
+    if by > 0 && boundary<false,BYTES>(inout pixels[0..<pixels.count],at,pitch,8/SX,depth,size,l) { changed |= vp9_reuse.top }
+    return changed
+}
+func plane_filter<const SX: Int, const SY: Int, const TRACK: Bool>(_ pixels: WriteSpan<u8>, _ masks: ReadSpan<vp9_mask.Superblock>, _ band: Band,
+    _ q: codec_picture.Plane, _ depth: Int, _ settings: borrowing vp9_mask.Settings, _ changes: WriteSpan<u8>) {
+    let bytes = (depth+7)>>3
+    for by in band.first..<band.end { for bx in 0..<band.stride {
+        let sb = borrow masks[(by-band.first)*band.stride+bx]
+        if sb.pointee.boundary_level != 0 {
+            let l = settings.limits[Int(sb.pointee.boundary_level)]
+            let size = if sb.pointee.wide_boundary { 16 } else { 8 }
+            let changed = if depth == 8 { boundaries<SX,SY,1>(inout pixels[0..<pixels.count],bx,by,band.pixel_row,q.stride,depth,size,l) }
+                else { boundaries<SX,SY,2>(inout pixels[0..<pixels.count],bx,by,band.pixel_row,q.stride,depth,size,l) }
+            if TRACK { changes[(by-band.first)*band.stride+bx] = changed }
+            continue
+        }
+        var changed = u8(0)
+        for axis in 0..<2 {
+            let edges = if SX == 1 && SY == 1 { sb.pointee.y[axis] } else { sb.pointee.uv[axis] }
+            let pair_step = if axis == 0 { 8*SY } else { SX }
+            let pairs = if depth == 8 {
+                edges.sixteen & ((edges.sixteen & ~edges.inner)>>u64(pair_step)) &
+                    vp9_mask.interval(1-axis,2*(if axis == 0 { SY } else { SX }))
+            } else { u64(0) }
+            var pending = edges.outer | edges.inner
+            while pending != 0 {
+                let pos = Int(core.trailing_zeros(pending)); let bit = u64(1)<<u64(pos)
+                pending &= pending-1
+                let x = bx*8+(pos&7); let y = by*8+(pos>>3)
+                let at = (8*y/SY-band.pixel_row)*q.stride+(8*x/SX)*bytes
+                let level = sb.pointee.levels[pos]; let l = settings.limits[Int(level)]
+                let lanes = if axis == 0 { core.min(8,8*(band.rows-y)/SY) } else { core.min(8,8*(band.cols-x)/SX) }
+                // Always apply the filter. TRACK only controls recording its writes.
+                if (edges.outer & bit) != 0 {
+                    let wrote: Bool
+                    if (pairs&bit) != 0 && level == sb.pointee.levels[pos+pair_step] &&
+                        (if axis == 1 { band.cols-x >= 2*SX } else {
+                            // The preceding eight samples in the second row can overlap
+                            // this vertical filter. Finish that edge in coded order.
+                            band.rows-y >= 2*SY && ((pos&7) == 0 || (pending&(bit<<u64(pair_step-SX))) == 0)
+                        }) {
+                        pending &= ~(bit<<u64(pair_step))
+                        wrote = if axis == 1 { vp9_edge.pair<false>(inout pixels[0..<pixels.count],at,q.stride,l.interior,l.boundary,l.hev) }
+                            else { vp9_edge.pair<true>(inout pixels[0..<pixels.count],at,q.stride,l.interior,l.boundary,l.hev) }
+                    } else {
+                        let size = if (edges.sixteen & bit) != 0 { 16 } else { if (edges.eight & bit) != 0 { 8 } else { 4 } }
+                        wrote = if axis == 1 { edge_samples<false>(inout pixels[0..<pixels.count],at,bytes,q.stride,depth,size,lanes,l.interior,l.boundary,l.hev) }
+                            else { edge_samples<true>(inout pixels[0..<pixels.count],at,q.stride,bytes,depth,size,lanes,l.interior,l.boundary,l.hev) }
+                    }
+                    if wrote && TRACK {
+                        let boundary = if axis == 1 { pos < 8 } else { (pos&7) == 0 }
+                        changed |= if boundary { if axis == 1 { vp9_reuse.top } else { vp9_reuse.left } } else { vp9_reuse.inside }
+                    }
+                }
+                if (edges.inner & bit) != 0 {
+                    let wrote = if axis == 1 { edge_samples<false>(inout pixels[0..<pixels.count],at+4*q.stride,bytes,q.stride,depth,4,lanes,l.interior,l.boundary,l.hev) }
+                        else { edge_samples<true>(inout pixels[0..<pixels.count],at+4*bytes,q.stride,bytes,depth,4,lanes,l.interior,l.boundary,l.hev) }
+                    if TRACK && wrote { changed |= vp9_reuse.inside }
+                }
+            }
+        }
+        if TRACK { changes[(by-band.first)*band.stride+bx] = changed }
+    } }
+}
+
+func filter_format<const TRACK: Bool>(_ pixels: WriteSpan<u8>, _ masks: ReadSpan<vp9_mask.Superblock>, _ band: Band, _ format: codec_picture.Format,
+    _ settings: borrowing vp9_mask.Settings, _ i: Int, _ changes: WriteSpan<u8>) {
+    let q = format.plane(i)
+    if i == 0 || (format.sub_x == 1 && format.sub_y == 1) { plane_filter<1,1,TRACK>(consume pixels,masks,band,q,format.depth,settings,consume changes) }
+    else if format.sub_x == 1 { plane_filter<1,2,TRACK>(consume pixels,masks,band,q,format.depth,settings,consume changes) }
+    else if format.sub_y == 1 { plane_filter<2,1,TRACK>(consume pixels,masks,band,q,format.depth,settings,consume changes) }
+    else { plane_filter<2,2,TRACK>(consume pixels,masks,band,q,format.depth,settings,consume changes) }
+}
+package func filter_band(_ pixels: WriteSpan<u8>, _ masks: ReadSpan<vp9_mask.Superblock>, _ band: Band, _ format: codec_picture.Format,
+    _ settings: borrowing vp9_mask.Settings, _ i: Int, _ writes: Writes) {
+    if writes.count == 0 {
+        var empty: [u8;0] = []
+        filter_format<false>(consume pixels,masks,band,format,settings,i,core.write_span(&empty))
+        return
+    }
+    let start = band.first*band.stride; let end = band.end*band.stride
+    assert(i >= 0 && i < 3 && start >= 0 && start < end && end <= writes.count)
+    unsafe {
+        let changes = raw.write_span(raw.offset(writes.first,by: i*writes.count+start),count: end-start)
+        filter_format<true>(consume pixels,masks,band,format,settings,i,consume changes)
+    }
+}
+func filter_plane(_ pixels: WriteSpan<u8>, _ grid: borrowing vp9_block.Frame, _ h: borrowing vp9_header.Header,
+    _ settings: borrowing vp9_mask.Settings, _ i: Int, _ writes: Writes) {
+    let band = Band(first: 0,end: (grid.rows+7)/8,pixel_row: 0,stride: grid.stride/8,cols: grid.cols,rows: grid.rows)
+    filter_band(consume pixels,grid.masks.span(),band,h.format,settings,i,writes)
+}
+public func apply(_ pixels: WriteSpan<u8>, _ grid: borrowing vp9_block.Frame, _ h: borrowing vp9_header.Header,
+    _ settings: borrowing vp9_mask.Settings, _ workers: inout codec_workers.Team, _ parallel: Bool, _ writes: Writes) {
+    if h.level == 0 { return }
+    let c = h.format.plane(1); let v = h.format.plane(2)
+    let (y,chroma) = core.split_write(consume pixels,at: c.offset)
+    if parallel && grid.rows*grid.cols >= 4096 && workers.prepare(2) == 2 {
+        let filter = { [g = borrow grid,h = borrow h,settings = borrow settings,writes] (plane: WriteSpan<u8>, start: Int) -> () in
+            filter_plane(consume plane,g.pointee,h.pointee,settings.pointee,if start < 0 { 0 } else { if start == 0 { 1 } else { 2 } },writes)
+        }
+        workers.for_planes(consume y,consume chroma,filter)
+    } else {
+        let (cb,cr) = core.split_write(consume chroma,at: v.offset-c.offset)
+        filter_plane(consume y,grid,h,settings,0,writes); filter_plane(consume cb,grid,h,settings,1,writes); filter_plane(consume cr,grid,h,settings,2,writes)
+    }
+}

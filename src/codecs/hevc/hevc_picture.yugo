@@ -1,0 +1,183 @@
+import core
+import hevc_row_reference
+import sync
+import codec_workers
+import hevc_band
+import hevc_filter
+import hevc_params
+import hevc_reference
+import hevc_samples
+import hevc_wavefront
+import hevc_slice
+import hevc_tiles
+import media_error
+
+public typealias Slice = hevc_band.Slice
+package typealias Part = hevc_band.Part
+enum SliceResult { case direct; case ready; case failed(i32) }
+struct Job {
+    var bytes: core.Buffer<u8>; var streams: core.Buffer<hevc_slice.Stream>; var slice: Slice; var end: Int = 0
+    var band: hevc_band.Band; var result: SliceResult = .direct
+    func direct(_ frame: inout hevc_band.Band, _ refs: borrowing hevc_reference.Buffer) -> Result<(),i32> {
+        let end = frame.decode(self.bytes.span(),self.streams.span(),self.slice.first,self.end,self.slice,refs)?
+        return if end == self.end { .ok(()) } else { .err(media_error.invalid_input) }
+    }
+    mutating func reconstruct(_ s: borrowing hevc_params.Sequence, _ p: borrowing hevc_params.Parameters, _ refs: borrowing hevc_reference.Buffer) {
+        let n = 1<<s.ctb; let w = s.format.coded_width; let cols = (w+n-1)/n
+        let row = self.slice.first/cols; let origin = row*n
+        let height = core.min(s.format.coded_height,((self.end+cols-1)/cols)*n)-origin
+        if w*height > 8*1024*1024 { return }
+        if !self.band.prepare(s,p,origin,height) { self.band = hevc_band.storage(); return }
+        let limit = self.end-row*cols
+        switch self.band.decode(self.bytes.span(),self.streams.span(),self.slice.first-row*cols,limit,self.slice,refs) {
+        case .ok(let end): self.result = if end == limit { .ready } else { .failed(media_error.invalid_input) }
+        case .err(let error): if error != media_error.out_of_memory { self.result = .failed(error) }
+        }
+    }
+}
+
+func dispatch(_ workers: inout codec_workers.Team, _ jobs: WriteSpan<Job>, _ frame: inout hevc_band.Band,
+    _ refs: borrowing hevc_reference.Buffer, _ s: borrowing hevc_params.Sequence, _ p: borrowing hevc_params.Parameters) -> Result<(),i32> {
+    let count = workers.prepare(jobs.count-1)
+    let (first,rest) = core.split_write(consume jobs,at: 1)
+    let decode = { [refs = borrow refs,s = borrow s,p = borrow p] (job: inout Job,index: Int) -> () in
+        job.reconstruct(s.pointee,p.pointee,refs.pointee)
+    }
+    return workers.run(inout rest[0..<count],decode,
+        { [job = consume first,frame = inout frame,refs = borrow refs] consuming () -> Result<(),i32> in
+            return job[0].direct(&frame.pointee,refs.pointee)
+        })
+}
+
+package let band_rows: Int = 8
+public struct Work {
+    var frame: hevc_band.Band
+    var workers: codec_workers.Team; var waves: hevc_wavefront.Pool; var wavefront: Bool = false
+    var layout: hevc_band.Layout; var sao_seams: hevc_samples.Pixels
+    var jobs: core.Buffer<Job>; package var lanes: Int; var pending: Int = 0; var next: Int = 0; var parallel: Bool = false
+    var tiles: hevc_tiles.Plan; var tiled: Bool = false; var parts: core.Buffer<Part>
+    public mutating func publish(_ dpb: inout hevc_reference.Buffer, _ poc: Int, _ tid: Int, _ reference: Bool) -> Result<(),i32> {
+        return dpb.publish(self.layout.regions.span(),self.layout.owners.span(),self.frame.s.ctb,poc,tid,reference,self.frame.s.format.coded_width,self.frame.s.format.coded_height,
+            self.frame.grid.span(),&self.frame.pixels,self.frame.s.format.depth)
+    }
+    public mutating func begin(_ s: borrowing hevc_params.Sequence, _ p: borrowing hevc_params.Parameters, _ slices: Int, _ height: Int = 16384) -> Result<(),i32> {
+        self.pending = 0; self.next = 0; self.tiled = p.tiled()
+        self.parallel = !self.tiled && slices > 1 && self.lanes > 1 && s.format.coded_width*s.format.coded_height >= slices*16384
+        let n = 1<<s.ctb
+        if self.tiled { self.tiles.grid = hevc_tiles.grid(p,(s.format.coded_width+n-1)/n,(s.format.coded_height+n-1)/n)? }
+        // Narrow rows overlap little, and synchronizing row edges costs more on small pictures.
+        self.wavefront = slices == 1 && p.wpp && self.lanes > 1 && s.format.coded_width > 7*n &&
+            s.format.coded_height > n && s.format.coded_width*s.format.coded_height >= 131072
+        self.layout.regions.clear(); self.layout.filter = false; self.layout.sao = false
+        if !self.frame.prepare(s,p,0,core.min(height,s.format.coded_height)) { return .err(media_error.out_of_memory) }
+        if !core.try_resize_buffer(&self.layout.owners,count: if slices > 1 { self.count() } else { 0 },fill: 0) { return .err(media_error.out_of_memory) }
+        return .ok(())
+    }
+    package mutating func single(_ dpb: borrowing hevc_reference.Buffer, _ s: borrowing hevc_params.Sequence,
+        _ p: borrowing hevc_params.Parameters, _ bytes: inout core.Buffer<u8>, _ streams: inout core.Buffer<hevc_slice.Stream>, _ slice: borrowing Slice) -> Result<(),i32> {
+        self.begin(s,p,1)?; self.submit(dpb,&bytes,&streams,slice)?; return self.finish(dpb)
+    }
+    package mutating func producer(_ dpb: borrowing hevc_reference.Buffer, _ s: borrowing hevc_params.Sequence,
+        _ p: borrowing hevc_params.Parameters, _ parts: ReadSpan<Part>, _ gate: borrowing sync.Shared<hevc_row_reference.Gate>) -> Result<(),i32> {
+        self.begin(s,p,1,band_rows<<s.ctb)?
+        let n = 1<<s.ctb; let cols = (s.format.coded_width+n-1)/n; let total = cols*((s.format.coded_height+n-1)/n)
+        if self.tiled {
+            self.layout.arrange(parts,&self.tiles,p.across_tiles)?; self.frame.tiled(parts,self.tiles,dpb,self.layout,.some(gate))?
+            self.next = total; return .ok(())
+        }
+        // A CTB row can hold several slices, and the filters need all of them, so collect them first.
+        if parts.count > 1 && !core.try_resize_buffer(&self.layout.owners,count: total,fill: 0) { return .err(media_error.out_of_memory) }
+        for i in 0..<parts.count { self.layout.record(parts[i].slice,if i+1 < parts.count { parts[i+1].slice.first } else { total })? }
+        for i in 0..<parts.count {
+            let part = borrow parts[i]; let end = self.layout.regions.at(i).pointee.end
+            if s.format.depth == 10 { self.frame.stream<u16,10>(part.pointee.bytes.span(),part.pointee.streams.span(),part.pointee.slice,cols,end,total,dpb,self.layout,gate)? }
+            else if s.format.depth == 9 { self.frame.stream<u16,9>(part.pointee.bytes.span(),part.pointee.streams.span(),part.pointee.slice,cols,end,total,dpb,self.layout,gate)? }
+            else { self.frame.stream<u8,8>(part.pointee.bytes.span(),part.pointee.streams.span(),part.pointee.slice,cols,end,total,dpb,self.layout,gate)? }
+        }
+        self.next = total; return .ok(())
+    }
+    package mutating func refill(_ spares: inout hevc_row_reference.Spares) { spares.refill(&self.frame.pixels) }
+    package mutating func lend_planes(_ spares: inout hevc_row_reference.Spares) { if !self.frame.pixels.vacant() { spares.put(self.frame.pixels.take()) } }
+    package mutating func drop_band() { _ = self.frame.pixels.take() }
+    package mutating func set_inputs(_ inputs: borrowing hevc_row_reference.Inputs) { self.frame.set_inputs(inputs) }
+    public func count() -> Int { return self.frame.offsets.count() }
+    public mutating func submit(_ dpb: borrowing hevc_reference.Buffer, _ bytes: inout core.Buffer<u8>, _ streams: inout core.Buffer<hevc_slice.Stream>, _ slice: borrowing Slice) -> Result<(),i32> {
+        if self.tiled {
+            if self.pending == self.parts.count() {
+                switch self.parts.try_append(Part(bytes: core.buffer<u8>(capacity: 0),streams: core.buffer<hevc_slice.Stream>(capacity: 0),slice: slice)) { case .err(_): return .err(media_error.out_of_memory); case .ok(_): }
+            }
+            let part = self.parts.at_mut(self.pending); part.pointee.slice = slice
+            core.swap(&part.pointee.bytes,&bytes); core.swap(&part.pointee.streams,&streams)
+            self.pending += 1; return .ok(())
+        }
+        if !self.parallel {
+            if self.next != slice.first { return .err(media_error.invalid_input) }
+            if self.wavefront && self.waves.decode(&self.frame,bytes.span(),streams.span(),slice,dpb,&self.workers,self.lanes)? {
+                self.next = self.count()
+            } else {
+                self.next = self.frame.decode(bytes.span(),streams.span(),slice.first,self.count(),slice,dpb)?
+            }
+            return self.layout.record(slice,self.next)
+        }
+        if self.pending > 0 {
+            let last = self.jobs.at_mut(self.pending-1)
+            if slice.first <= last.pointee.slice.first { return .err(media_error.invalid_input) }
+            last.pointee.end = slice.first
+            if self.pending == self.lanes { self.run_batch(dpb)? }
+        }
+        if self.pending == self.jobs.count() {
+            switch self.jobs.try_append(Job(bytes: core.buffer<u8>(capacity: 0),streams: core.buffer<hevc_slice.Stream>(capacity: 0),
+                slice: slice,band: hevc_band.storage())) { case .err(_): return .err(media_error.out_of_memory); case .ok(_): }
+        }
+        let job = self.jobs.at_mut(self.pending)
+        job.pointee.slice = slice; job.pointee.result = .direct
+        core.swap(&job.pointee.bytes,&bytes); core.swap(&job.pointee.streams,&streams)
+        self.pending += 1; return .ok(())
+    }
+    mutating func run_batch(_ dpb: borrowing hevc_reference.Buffer) -> Result<(),i32> {
+        let jobs = self.jobs.mutable_span(); let s = self.frame.s; let p = self.frame.p
+        dispatch(&self.workers,inout jobs[0..<self.pending],&self.frame,dpb,s,p)?
+        for i in 0..<self.pending {
+            let job = self.jobs.at(i)
+            if i > 0 {
+                switch job.pointee.result {
+                case .failed(let error): return .err(error)
+                case .ready: hevc_band.merge(&self.frame,job.pointee.band,job.pointee.slice.first,job.pointee.end)
+                case .direct: job.pointee.direct(&self.frame,dpb)?
+                }
+            }
+            self.layout.record(job.pointee.slice,job.pointee.end)?
+        }
+        self.pending = 0
+        return .ok(())
+    }
+    public mutating func finish(_ dpb: borrowing hevc_reference.Buffer) -> Result<(),i32> {
+        if self.tiled {
+            let all = self.parts.span(); let parts = all[0..<self.pending]
+            self.layout.arrange(parts,&self.tiles,self.frame.p.across_tiles)?; self.frame.tiled(parts,self.tiles,dpb,self.layout,.none)?
+        } else if self.pending > 0 { self.jobs.at_mut(self.pending-1).pointee.end = self.count(); self.run_batch(dpb)? }
+        else if self.next != self.count() { return .err(media_error.invalid_input) }
+        if self.frame.s.format.depth == 10 { return self.finish_depth<u16,10>() }
+        if self.frame.s.format.depth == 9 { return self.finish_depth<u16,9>() }
+        return self.finish_depth<u8,8>()
+    }
+    mutating func finish_depth<T: core.UnsignedInteger, const Depth: Int>() -> Result<(),i32> {
+        if self.layout.regions.count() == 1 { return self.apply_filters<T,Depth,0>() }
+        return self.apply_filters<T,Depth,1>()
+    }
+    mutating func apply_filters<T: core.UnsignedInteger, const Depth: Int, const Multiple: Int>() -> Result<(),i32> {
+        let w = self.frame.s.format.coded_width; let h = self.frame.s.format.coded_height; let n = 1<<self.frame.s.ctb
+        if self.layout.filter { hevc_filter.deblock_picture<T,Depth,Multiple>(self.frame.pixels.mutable_span<T>(),self.frame.grid.span(),w,h,
+            [self.frame.p.cb,self.frame.p.cr],self.frame.s.ctb,self.layout.regions.span(),self.layout.owners.span(),&self.workers,self.lanes) }
+        if self.layout.sao {
+            hevc_filter.sao_picture<T,Depth,Multiple>(self.frame.pixels.mutable_span<T>(),&self.sao_seams,w,h,n,
+                self.frame.offsets.span(),self.frame.grid.span(),self.layout.owners.span(),self.layout.regions.span(),
+                self.frame.p.bypass || self.frame.s.pcm_kept,&self.workers,self.lanes)?
+        }
+        return .ok(())
+    }
+}
+package func worker_budget() -> Int { return core.min(4,sync.available_parallelism()) }
+public func work() -> Work {
+    return Work(frame: hevc_band.storage(),workers: codec_workers.team(),waves: hevc_wavefront.pool(),layout: hevc_band.layout(),sao_seams: hevc_samples.pixels(),jobs: core.buffer<Job>(capacity: 0),lanes: worker_budget(),tiles: hevc_tiles.plan(),parts: core.buffer<Part>(capacity: 0))
+}

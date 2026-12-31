@@ -1,0 +1,85 @@
+import channel_layout
+import core
+import math
+import opus
+import opus_packet
+import media_error
+
+public struct Head {
+    public let channels: Int; public let pre_skip: Int; public let gain_q8: Int
+    public let streams: Int; public let coupled: Int; public let mapping: [u8;8]
+}
+public func head(_ b: ReadSpan<u8>) -> Result<Head,i32> {
+    if b.count < 19 || !core.bytes_equal(b[0..<8],core.string_bytes("OpusHead")) || b[8] >= 16 { return .err(media_error.invalid_input) }
+    let channels = Int(b[9]); var streams = 1; var coupled = channels-1; var mapping: [u8;8] = [0,1,0,0,0,0,0,0]
+    if b[18] == 0 { if channels < 1 || channels > 2 { return .err(media_error.unsupported) } }
+    else {
+        if b[18] != 1 { return .err(media_error.unsupported) }
+        if channels < 1 || channels > 8 || b.count < 21+channels { return .err(media_error.invalid_input) }
+        streams = Int(b[19]); coupled = Int(b[20])
+        if streams < 1 || coupled > streams || streams+coupled > 255 { return .err(media_error.invalid_input) }
+        if streams > 8 { return .err(media_error.unsupported) }
+        for i in 0..<channels {
+            mapping[i] = b[21+i]
+            if mapping[i] != 255 && Int(mapping[i]) >= streams+coupled { return .err(media_error.invalid_input) }
+        }
+    }
+    return .ok(Head(channels: channels,pre_skip: Int(b[10]) | Int(b[11])<<8,gain_q8: Int(i16(truncating: (Int(b[16]) | Int(b[17])<<8))),
+        streams: streams,coupled: coupled,mapping: mapping))
+}
+public struct Decoder {
+    public let head: Head; public let layout: channel_layout.Layout
+    private var parts: core.Buffer<Unique<opus.Decoder>>
+    private var joined: core.Buffer<f32>; private var count: Int = 0; private let gain: f32
+    private let plain: Bool
+    public func channels() -> Int { return self.head.channels }
+    public func pcm() -> ReadSpan<f32> from self {
+        if self.plain { return self.parts.at(0).pointee.pointee.pcm() }
+        let s = self.joined.span(); return s[0..<(self.count*self.head.channels)]
+    }
+    public mutating func reset() {
+        self.count = 0
+        for i in 0..<self.parts.count() { _ = self.parts.at_mut(i).pointee.pointee.reset() }
+    }
+    public mutating func decode(_ b: ReadSpan<u8>) -> Result<Int,i32> {
+        if self.plain { return self.parts.at_mut(0).pointee.pointee.decode(b) }
+        self.count = 0; var at = 0; var samples = 0
+        for i in 0..<self.head.streams {
+            let rest = b[at..<b.count]
+            let packet = if i+1 < self.head.streams { opus_packet.parse_delimited(rest)? } else { opus_packet.parse(rest)? }
+            if i == 0 { samples = packet.samples() } else if packet.samples() != samples { return .err(media_error.invalid_input) }
+            _ = self.parts.at_mut(i).pointee.pointee.decode_packet(packet,rest)?
+            at += packet.bytes
+        }
+        let n = self.head.channels; let out = self.joined.mutable_span()
+        for c in 0..<n {
+            let place = self.layout.position(channel_layout.vorbis_speaker(n,c)); let m = Int(self.head.mapping[c])
+            if m == 255 { for i in 0..<samples { out[i*n+place] = 0 }; continue }
+            let pair = m < 2*self.head.coupled
+            let source = self.parts.at(if pair { m/2 } else { m-self.head.coupled }).pointee.pointee.pcm()
+            let width = if pair { 2 } else { 1 }; let first = if pair { m%2 } else { 0 }
+            for i in 0..<samples { out[i*n+place] = source[i*width+first] }
+        }
+        self.count = samples
+        return .ok(samples)
+    }
+    public mutating func apply_gain() {
+        if self.plain { self.parts.at_mut(0).pointee.pointee.apply_gain(self.gain); return }
+        if self.gain == 1.0 { return }
+        let s = self.joined.mutable_span()
+        for i in 0..<(self.count*self.head.channels) { s[i] *= self.gain }
+    }
+}
+public func create(_ h: Head) -> Result<Decoder,i32> {
+    guard let layout = channel_layout.usual(h.channels) else { return .err(media_error.unsupported) }
+    var parts = core.buffer<Unique<opus.Decoder>>(capacity: h.streams)
+    for i in 0..<h.streams {
+        guard case .ok(let d) = core.try_unique(opus.create(if i < h.coupled { 2 } else { 1 })?,allocator: core.allocator()) else { return .err(media_error.out_of_memory) }
+        parts.append(consume d)
+    }
+    let plain = h.streams == 1 && h.mapping[0] == 0 && (h.channels == 1 || (h.channels == 2 && h.coupled == 1 && h.mapping[1] == 1))
+    var joined = core.buffer<f32>(capacity: 0)
+    if !plain && !core.try_resize_buffer(&joined,count: 5760*h.channels,fill: f32(0)) { return .err(media_error.out_of_memory) }
+    return .ok(Decoder(head: h,layout: layout,parts: consume parts,joined: consume joined,
+        gain: f32(math.pow(10.0,f64(h.gain_q8)/(256.0*20.0))),plain: plain))
+}

@@ -1,0 +1,36 @@
+import ac3_frame
+import core
+import packet_stream
+import media_error
+
+struct Program { var head: Int = 0; var extra: Int = 0; var places: Int = 0 }
+
+public func write(_ first: ReadSpan<u8>, _ out: inout core.Buffer<u8>) -> Result<(),i32> {
+    out.clear(); let whole = ac3_frame.scan(first)?; let h = whole.first
+    if !whole.enhanced {
+        let i = ac3_frame.information(first,h)?
+        return packet_stream.put(&out,h.rate_code<<22 | h.version<<17 | i.service<<14 | h.mode<<11 | (if h.lfe { 1 } else { 0 })<<10 | (h.size_code>>1)<<5,3)
+    }
+    var programs = [Program();8]; var count = 0; var at = 0; var current = -1
+    while at < whole.bytes {
+        let b = first[at..<first.count]; let f = ac3_frame.parse(b)?; at += f.bytes
+        if f.kind == .independent {
+            current = f.id
+            if f.id < count { continue }
+            if f.id > count { return .err(media_error.invalid_input) }
+            let i = ac3_frame.information(b,f)?; count += 1
+            programs[f.id].head = f.rate_code<<14 | f.version<<9 | i.service<<4 | f.mode<<1 | (if f.lfe { 1 } else { 0 })
+        } else if current >= 0 && current < count {
+            programs[current].extra = core.max(programs[current].extra,f.id+1)
+            let bits = [5,6,7,8,9,10,11,12,14]
+            for i in 0..<9 { if ((f.map>>(15-bits[i]))&1) != 0 { programs[current].places |= 1<<i } }
+        }
+    }
+    let rate = whole.bytes*8*h.rate/(core.max(1,whole.samples())*1000)
+    packet_stream.put(&out,core.min(rate,8191)<<3 | (count-1),2)?
+    for i in 0..<count {
+        packet_stream.put(&out,programs[i].head,2)?
+        if programs[i].extra > 0 { packet_stream.put(&out,programs[i].extra<<9 | programs[i].places,2)? } else { packet_stream.put(&out,0,1)? }
+    }
+    return .ok(())
+}

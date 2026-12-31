@@ -1,0 +1,99 @@
+import core
+import vp8_bits
+import vp8_tables
+import media_error
+
+public struct Tag {
+    public let key: Bool; public let show: Bool; public let version: Int
+    public let width: Int; public let height: Int; public let hscale: Int; public let vscale: Int
+    public let start: Int; public let end: Int
+}
+public func tag(_ b: ReadSpan<u8>) -> Result<Tag,i32> {
+    return prefix(b,b.count)
+}
+
+public func prefix(_ b: ReadSpan<u8>, _ packet_size: Int) -> Result<Tag,i32> {
+    if b.count < 3 { return .err(media_error.invalid_input) }
+    let flags = Int(b[0]) | Int(b[1])<<8 | Int(b[2])<<16
+    let key = (flags&1) == 0; let version = (flags>>1)&7
+    if version > 3 { return .err(media_error.unsupported) }
+    let start = if key { 10 } else { 3 }; let end = start+(flags>>5)
+    if b.count < start || end > packet_size || end == start { return .err(media_error.invalid_input) }
+    var w = 0; var h = 0
+    if key {
+        if b[3] != 157 || b[4] != 1 || b[5] != 42 { return .err(media_error.invalid_input) }
+        w = Int(b[6])|Int(b[7])<<8; h = Int(b[8])|Int(b[9])<<8
+        if (w&16383) == 0 || (h&16383) == 0 { return .err(media_error.invalid_input) }
+    }
+    return .ok(Tag(key: key,show: (flags&16) != 0,version: version,width: w&16383,height: h&16383,
+        hscale: w>>14,vscale: h>>14,start: start,end: end))
+}
+public struct Entropy {
+    public var coeff: [u8;1056]; public var mv: [u8;38]
+    public var y: [u8;4] = [112,86,140,37]; public var uv: [u8;3] = [162,101,204]
+}
+public func defaults() -> Entropy { return Entropy(coeff: vp8_tables.k_default_coeff_probs,mv: vp8_tables.k_default_mv_probs) }
+public struct Features {
+    public var absolute: Bool = false
+    public var quant: [Int;4] = [0;4]; public var level: [Int;4] = [0;4]
+    public var ref_delta: [Int;4] = [0;4]; public var mode_delta: [Int;4] = [0;4]
+}
+public struct Header {
+    public var segmented: Bool = false; public var update_map: Bool = false; public var segment_prob: [u8;3] = [255;3]
+    public var simple: Bool = false; public var level: Int = 0; public var sharp: Int = 0; public var adjust: Bool = false
+    public var partitions: Int = 1; public var quant: [[Int;6];4] = [[0;6];4]
+    public var golden: Bool = true; public var alt: Bool = true; public var last: Bool = true; public var entropy: Bool = true
+    public var copy_golden: Int = 0; public var copy_alt: Int = 0; public var bias: [Int;4] = [0;4]
+    public var has_skip: Bool = false; public var skip: u8 = 0
+    public var inter: u8 = 0; public var p_last: u8 = 0; public var p_golden: u8 = 0
+}
+func dc(_ q: Int) -> Int { return Int(vp8_tables.dc_q_lookup[core.clamp(q,lower: 0,upper: 127)]) }
+func ac(_ q: Int) -> Int { return Int(vp8_tables.ac_q_lookup[core.clamp(q,lower: 0,upper: 127)]) }
+public func parse(_ b: ReadSpan<u8>, _ r: inout vp8_bits.Reader, _ key: Bool, _ f: inout Features, _ p: inout Entropy) -> Result<Header,i32> {
+    var h = Header()
+    if key { if r.bit(b) != 0 { return .err(media_error.unsupported) }; _ = r.bit(b) }
+    h.segmented = r.bit(b) != 0
+    if h.segmented {
+        h.update_map = r.bit(b) != 0
+        if r.bit(b) != 0 {
+            f.absolute = r.bit(b) != 0
+            for i in 0..<4 { f.quant[i] = r.optional_delta(b,7) }
+            for i in 0..<4 { f.level[i] = r.optional_delta(b,6) }
+        }
+        if h.update_map { for i in 0..<3 { if r.bit(b) != 0 { h.segment_prob[i] = u8(r.literal(b,8)) } } }
+    }
+    h.simple = r.bit(b) != 0; h.level = r.literal(b,6); h.sharp = r.literal(b,3)
+    h.adjust = r.bit(b) != 0
+    if h.adjust && r.bit(b) != 0 {
+        for i in 0..<4 { if r.bit(b) != 0 { f.ref_delta[i] = r.signed_value(b,6) } }
+        for i in 0..<4 { if r.bit(b) != 0 { f.mode_delta[i] = r.signed_value(b,6) } }
+    }
+    h.partitions = 1<<r.literal(b,2)
+    let base = r.literal(b,7); var delta = [0;5]
+    for i in 0..<5 { delta[i] = r.optional_delta(b,4) }
+    for i in 0..<4 {
+        let q = if !h.segmented { base } else { if f.absolute { f.quant[i] } else { f.quant[i]+base } }
+        h.quant[i] = [dc(q+delta[0]),ac(q),2*dc(q+delta[1]),core.max(8,ac(q+delta[2])*155/100),core.min(132,dc(q+delta[3])),ac(q+delta[4])]
+    }
+    if !key {
+        h.golden = r.bit(b) != 0; h.alt = r.bit(b) != 0
+        if !h.golden { h.copy_golden = r.literal(b,2) }
+        if !h.alt { h.copy_alt = r.literal(b,2) }
+        if h.copy_alt == 3 || h.copy_golden == 3 { return .err(media_error.invalid_input) }
+        h.bias[2] = r.bit(b); h.bias[3] = r.bit(b)
+    }
+    h.entropy = r.bit(b) != 0
+    if !key { h.last = r.bit(b) != 0 }
+    for i in 0..<1056 {
+        if r.bit(b,vp8_tables.k_coeff_entropy_update_probs[i]) != 0 { p.coeff[i] = u8(r.literal(b,8)) }
+    }
+    h.has_skip = r.bit(b) != 0
+    if h.has_skip { h.skip = u8(r.literal(b,8)) }
+    if !key {
+        h.inter = u8(r.literal(b,8)); h.p_last = u8(r.literal(b,8)); h.p_golden = u8(r.literal(b,8))
+        if r.bit(b) != 0 { for i in 0..<4 { p.y[i] = u8(r.literal(b,8)) } }
+        if r.bit(b) != 0 { for i in 0..<3 { p.uv[i] = u8(r.literal(b,8)) } }
+        for i in 0..<38 { if r.bit(b,vp8_tables.k_mv_entropy_update_probs[i]) != 0 { p.mv[i] = u8(core.max(1,r.literal(b,7)<<1)) } }
+    }
+    return if r.valid() { .ok(h) } else { .err(media_error.invalid_input) }
+}

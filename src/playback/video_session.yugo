@@ -1,0 +1,498 @@
+import codec_image
+import core
+import video_input
+import media_engine
+import provider
+import media_cancel
+import platform
+import raw
+import sync
+import system
+import video_frame
+import media_error
+
+public let frame_limit: Int = 8
+public let byte_limit: Int = 67108864
+public let storage_limit: Int = byte_limit * 3
+public enum State: core.Equatable {
+    case opening
+    case running
+    case ended
+    case failed
+}
+
+public struct Snapshot {
+    public var state: State
+    public var generation: Int
+    public var origin: f64
+    public var duration: f64
+    public var error: i32
+    public var seek_failed: Bool
+    public var queued: Int
+    public var bytes: Int
+    public var peak_frames: Int
+    public var peak_bytes: Int
+    public var decoded: Int
+    public var device: StaticString
+    public var invalidated: Int
+    public var preroll: Int
+    public var decoded_until: f64
+    public var capacity_wait: Bool
+    public var decode_calls: Int
+    public var decode_seconds: f64
+    public var decode_max: f64
+    public var producer_waits: Int
+    public var consumer_waits: Int
+    public var storage: video_frame.StorageStats
+}
+
+public func empty_snapshot() -> Snapshot {
+    return Snapshot(
+        state: .opening,
+        generation: 0,
+        origin: 0.0,
+        duration: 0.0,
+        error: 0,
+        seek_failed: false,
+        queued: 0,
+        bytes: 0,
+        peak_frames: 0,
+        peak_bytes: 0,
+        decoded: 0,
+        device: "",
+        invalidated: 0,
+        preroll: 0,
+        decoded_until: -1.0,
+        capacity_wait: false,
+        decode_calls: 0,
+        decode_seconds: 0.0,
+        decode_max: 0.0,
+        producer_waits: 0,
+        consumer_waits: 0,
+        storage: video_frame.empty_stats()
+    )
+}
+
+struct SharedState {
+    var snapshot: Snapshot
+    var queue: core.Deque<video_frame.Frame>
+    var generation: Int
+    var target: f64
+    var quit: Bool
+}
+
+struct Job {
+    let engine: media_engine.Engine
+    let hardware: media_engine.Hardware
+    let direct: Bool
+    let path: core.Buffer<u8>
+    let shared: sync.Shared<Mutex<SharedState>>
+    let timing: Bool
+    let hdr: Bool
+    let cancel: media_cancel.Token
+    let pool: video_frame.Pool
+    let picture: Picture
+    let limit: Int
+}
+
+public struct Picture {
+    public var pixels: core.Buffer<u8>
+    public var width: Int
+    public var height: Int
+    public var duration: f64
+}
+
+public func no_picture() -> Picture {
+    return Picture(pixels: core.buffer<u8>(capacity: 0), width: 0, height: 0, duration: 0.0)
+}
+
+public struct Session {
+    private let pool_: video_frame.Pool
+    private let cancel_: media_cancel.Token
+    private let shared_: sync.Shared<Mutex<SharedState>>
+    private var workers_: core.Buffer<Thread<Int>>
+    public func snapshot() -> Snapshot {
+        var result = core.lock_mutex(self.shared_.pointee).pointee.snapshot
+        result.storage = self.pool_.snapshot()
+        return result
+    }
+    public func take() -> Optional<video_frame.Frame> {
+        let shared = core.lock_mutex(self.shared_.pointee)
+        switch shared.pointee.queue.pop_front() {
+            case .none:
+                if shared.pointee.snapshot.state == .running {
+                    shared.pointee.snapshot.consumer_waits += 1
+                }
+                return .none
+            case .some(let frame):
+                shared.pointee.snapshot.queued -= 1
+                shared.pointee.snapshot.bytes -= frame.size()
+                shared.pointee.snapshot.capacity_wait = false
+                return .some(consume frame)
+        }
+    }
+    public func seek(_ seconds: f64) -> Int {
+        let shared = core.lock_mutex(self.shared_.pointee)
+        shared.pointee.generation += 1
+        shared.pointee.target = seconds
+        self.cancel_.request(shared.pointee.generation)
+        shared.pointee.snapshot.invalidated += shared.pointee.snapshot.queued
+        shared.pointee.queue.clear()
+        shared.pointee.snapshot.queued = 0
+        shared.pointee.snapshot.bytes = 0
+        shared.pointee.snapshot.decoded_until = -1.0
+        shared.pointee.snapshot.capacity_wait = false
+        if shared.pointee.snapshot.state != .failed {
+            shared.pointee.snapshot.state = .running
+        }
+        return shared.pointee.generation
+    }
+    public func request_stop() {
+        core.lock_mutex(self.shared_.pointee).pointee.quit = true
+        self.cancel_.stop()
+    }
+    public mutating func stop() {
+        self.request_stop()
+        while let thread = self.workers_.pop() {
+            let _ = core.join(consume thread)
+        }
+        self.pool_.close()
+    }
+    deinit {
+        self.stop()
+    }
+}
+
+public func start(
+    _ path: ReadSpan<u8>,
+    timing: Bool = false,
+    hdr: Bool = false,
+    engine: media_engine.Engine = .auto,
+    hardware: media_engine.Hardware = .auto,
+    direct: Bool = false,
+    picture: Optional<Picture> = .none,
+    image: Bool = false
+) -> Session {
+    var shown = no_picture()
+    if let given = consume picture {
+        shown = consume given
+    }
+    var bytes = core.buffer<u8>(capacity: path.count + 1)
+    let _ = core.try_append_bytes(&bytes, path)
+    bytes.append(0)
+    let shared = sync.shared(
+        core.mutex(
+            SharedState(
+                snapshot: empty_snapshot(),
+                queue: core.deque<video_frame.Frame>(capacity: frame_limit),
+                generation: 0,
+                target: 0.0,
+                quit: false
+            )
+        )
+    )
+    var workers = core.buffer<Thread<Int>>(capacity: 1)
+    let cancel = media_cancel.token()
+    let limit = if image { codec_image.max_bytes } else { byte_limit }
+    let pool = video_frame.pool(limit: if image { limit } else { storage_limit })
+    let job = Job(
+        engine: engine,
+        hardware: hardware,
+        direct: direct,
+        path: consume bytes,
+        shared: shared,
+        timing: timing,
+        hdr: hdr,
+        cancel: cancel,
+        pool: pool,
+        picture: consume shown,
+        limit: limit
+    )
+    switch core.try_spawn(work, consume job) {
+        case .ok(let thread):
+            workers.append(consume thread)
+        case .err(_):
+            let state = core.lock_mutex(shared.pointee)
+            state.pointee.snapshot.state = .failed
+            state.pointee.snapshot.error = media_error.out_of_memory
+    }
+    return Session(pool_: pool, cancel_: cancel, shared_: shared, workers_: consume workers)
+}
+
+func fail(_ job: borrowing Job, _ code: i32, seek: Bool = false) -> Int {
+    let shared = core.lock_mutex(job.shared.pointee)
+    shared.pointee.snapshot.state = .failed
+    shared.pointee.snapshot.error = code
+    shared.pointee.snapshot.seek_failed = seek
+    return Int(code)
+}
+
+func seconds(_ clock: borrowing system.OsClock) -> f64 {
+    switch clock.monotonic() {
+        case .ok(let time):
+            return f64(time.seconds) + f64(time.nanoseconds) / 1000000000.0
+        case .err(_):
+            return 0.0
+    }
+}
+
+func wait(_ clock: borrowing system.OsClock) {
+    let _ = clock.sleep(seconds: 0, nanoseconds: 2000000)
+}
+
+func work(_ job: Job) -> Int {
+    unsafe {
+        let path = job.path.span()
+        while true {
+            let initial = command(job)
+            if initial.quit {
+                return 0
+            }
+            if job.picture.pixels.count() > 0 {
+                var pixels = core.buffer<u8>(capacity: 0)
+                if !core.try_append_bytes(&pixels, job.picture.pixels.span()) {
+                    return fail(job, media_error.out_of_memory)
+                }
+                let format = codec_image.rgb(job.picture.width, job.picture.height, 8)
+                var input = video_input.still(
+                    codec_image.Image(format: format, pixels: consume pixels),
+                    job.picture.duration
+                )
+                let result = pump(job, &input, initial)
+                if result == Int(provider.interrupted) && !job.cancel.stopped() {
+                    continue
+                }
+                return if job.cancel.stopped() { 0 } else { result }
+            }
+            // Reopen after interruption because the demuxer can retain partial packets or errors.
+            switch video_input.open(
+                path,
+                job.engine,
+                job.cancel,
+                initial.generation,
+                playback: true,
+                hardware: job.hardware,
+                direct: job.direct
+            ) {
+                case .err(let code):
+                    if job.cancel.interrupted(initial.generation) {
+                        continue
+                    }
+                    return fail(job, code)
+                case .ok(var input):
+                    let result = pump(job, &input, initial)
+                    if result == Int(provider.interrupted) && !job.cancel.stopped() &&
+                        core.lock_mutex(job.shared.pointee).pointee.snapshot.state != .failed {
+                        continue
+                    }
+                    return if job.cancel.stopped() { 0 } else { result }
+            }
+        }
+    }
+}
+
+func failure(_ job: borrowing Job, _ generation: Int, _ code: i32, seek: Bool = false) -> Int {
+    if job.cancel.interrupted(generation) {
+        return Int(provider.interrupted)
+    }
+    return fail(job, code, seek: seek)
+}
+
+struct Command {
+    let generation: Int
+    let target: f64
+    let quit: Bool
+    let full: Bool
+}
+
+func command(_ job: borrowing Job) -> Command {
+    let shared = core.lock_mutex(job.shared.pointee)
+    let full = shared.pointee.snapshot.queued >= frame_limit
+    shared.pointee.snapshot.capacity_wait = full
+    if full {
+        shared.pointee.snapshot.producer_waits += 1
+    }
+    return Command(
+        generation: shared.pointee.generation,
+        target: shared.pointee.target,
+        quit: shared.pointee.quit,
+        full: full
+    )
+}
+
+unsafe func pump(_ job: borrowing Job, _ input: inout video_input.Input, _ initial: Command)
+    -> Int {
+    if initial.generation != 0 {
+        switch input.seek(initial.target, generation: initial.generation) {
+            case .err(let code):
+                return failure(job, initial.generation, code, seek: true)
+            case .ok(_):
+        }
+    }
+    {
+        let shared = core.lock_mutex(job.shared.pointee)
+        shared.pointee.snapshot.generation = initial.generation
+        shared.pointee.snapshot.origin = input.origin
+        shared.pointee.snapshot.duration = input.duration
+        shared.pointee.snapshot.state = .running
+    }
+    let clock = system.os_clock()
+    var generation = initial.generation
+    var target = initial.target
+    var ended = false
+    while true {
+        let control = command(job)
+        if control.quit {
+            return 0
+        }
+        if control.generation != generation {
+            generation = control.generation
+            target = control.target
+            switch input.seek(control.target, generation: generation) {
+                case .err(let code):
+                    return failure(job, generation, code, seek: true)
+                case .ok(_):
+            }
+            ended = false
+            let shared = core.lock_mutex(job.shared.pointee)
+            shared.pointee.snapshot.generation = generation
+        }
+        if ended || control.full {
+            wait(clock)
+            continue
+        }
+        let before = if job.timing { seconds(clock) } else { 0.0 }
+        let result = input.next()
+        {
+            let shared = core.lock_mutex(job.shared.pointee)
+            shared.pointee.snapshot.decode_calls += 1
+            if job.timing {
+                let elapsed = seconds(clock) - before
+                shared.pointee.snapshot.decode_seconds += elapsed
+                if elapsed > shared.pointee.snapshot.decode_max {
+                    shared.pointee.snapshot.decode_max = elapsed
+                }
+            }
+        }
+        var pts = -1.0
+        switch result {
+            case .err(let code):
+                return failure(job, generation, code)
+            case .ok(let available):
+                let shared = core.lock_mutex(job.shared.pointee)
+                if available {
+                    shared.pointee.snapshot.decoded += 1
+                    shared.pointee.snapshot.device = input.source.pointee.device()
+                }
+                if generation != shared.pointee.generation || shared.pointee.quit {
+                    if available {
+                        shared.pointee.snapshot.invalidated += 1
+                    }
+                    continue
+                }
+                if !available {
+                    ended = true
+                    shared.pointee.snapshot.state = .ended
+                    continue
+                }
+                pts = input.timestamp()
+                shared.pointee.snapshot.decoded_until = if pts >= 0.0 {
+                    pts + input.source.pointee.frame_duration()
+                } else { -1.0 }
+                if pts >= 0.0 && pts < target {
+                    shared.pointee.snapshot.preroll += 1
+                    continue
+                }
+        }
+        switch input.source.pointee.view(job.hdr) {
+            case .err(let code):
+                return failure(job, generation, code)
+            case .ok(let view):
+                let staged = stage(job, view, pts, generation, clock)
+                if staged != 0 {
+                    return staged
+                }
+        }
+    }
+}
+
+// The decoder keeps its current picture while the queue is full, so copy it only
+// once there is room. A consumer that retains frames can also use up the storage.
+// Observe cancellation between retries.
+unsafe func stage(
+    _ job: borrowing Job,
+    _ view: platform.BWVideoFrame,
+    _ pts: f64,
+    _ generation: Int,
+    _ clock: borrowing system.OsClock
+) -> Int {
+    var size = 0
+    switch video_frame.size(view) {
+        case .err(let code):
+            return failure(job, generation, code)
+        case .ok(let bytes):
+            size = bytes
+    }
+    if size > job.limit {
+        return failure(job, generation, media_error.too_large)
+    }
+    while true {
+        var room = false
+        {
+            let shared = core.lock_mutex(job.shared.pointee)
+            if shared.pointee.quit || generation != shared.pointee.generation {
+                shared.pointee.snapshot.invalidated += 1
+                return 0
+            }
+            room = shared.pointee.snapshot.queued < frame_limit &&
+                shared.pointee.snapshot.bytes + size <= job.limit
+            if !room {
+                shared.pointee.snapshot.producer_waits += 1
+                shared.pointee.snapshot.capacity_wait = true
+            }
+        }
+        if !room {
+            wait(clock)
+            continue
+        }
+        switch video_frame.copy_pooled(
+            view,
+            pts: pts,
+            generation: generation,
+            limit: job.limit,
+            storage: job.pool,
+            timing: job.timing
+        ) {
+            case .ok(let frame):
+                enqueue(job, consume frame)
+                return 0
+            case .err(let code):
+                if code != media_error.would_block {
+                    return failure(job, generation, code)
+                }
+                core.lock_mutex(job.shared.pointee).pointee.snapshot.capacity_wait = true
+                wait(clock)
+        }
+    }
+}
+
+// Only this thread adds frames, so the room that stage saw is still there.
+func enqueue(_ job: borrowing Job, _ frame: video_frame.Frame) {
+    let shared = core.lock_mutex(job.shared.pointee)
+    if shared.pointee.quit || frame.generation != shared.pointee.generation {
+        shared.pointee.snapshot.invalidated += 1
+        return
+    }
+    shared.pointee.snapshot.queued += 1
+    shared.pointee.snapshot.bytes += frame.size()
+    shared.pointee.snapshot.capacity_wait = false
+    shared.pointee.snapshot.peak_frames = core.max(
+        shared.pointee.snapshot.peak_frames,
+        shared.pointee.snapshot.queued
+    )
+    shared.pointee.snapshot.peak_bytes = core.max(
+        shared.pointee.snapshot.peak_bytes,
+        shared.pointee.snapshot.bytes
+    )
+    shared.pointee.queue.push_back(consume frame)
+}

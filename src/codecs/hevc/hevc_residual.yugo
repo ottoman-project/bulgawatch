@@ -1,0 +1,379 @@
+import codec_kernels
+import core
+import cabac
+import hevc_tables
+import hevc_kernels
+import hevc_lists
+import hevc_transform
+import hevc_window
+import media_error
+import raw
+import simd
+
+public scoped struct Reader {
+    public let bytes: ReadSpan<u8>; public var pos: Int
+    public var engine: cabac.Engine; package var states: hevc_tables.States
+    public mutating func start(_ qp: Int, _ init_type: Int) -> Result<(),i32> {
+        let count = core.read_span(self.states).count; let init_qp = core.clamp(qp,lower: 0,upper: 51)
+        for i in 0..<count {
+            let v = Int(hevc_tables.init_values[init_type*count+i])
+            let pre = core.clamp(((((v>>4)*5-45)*init_qp)>>4)+(v&15)*8-16,lower: 1,upper: 126)
+            self.states[i] = u8(if pre < 64 { (63-pre)*2 } else { (pre-64)*2+1 })
+        }
+        return self.engine.start(self.bytes,&self.pos)
+    }
+    public mutating func bin(_ index: Int) -> Result<Int,i32> {
+        return self.coefficient_bin(index)
+    }
+    @inline(.always) mutating func coefficient_bin(_ index: Int) -> Result<Int,i32> {
+        return self.engine.decision(self.bytes,&self.pos,&self.states[index])
+    }
+    public mutating func bits(_ n: Int) -> Result<Int,i32> {
+        return self.engine.bypass_bits(self.bytes,&self.pos,n)
+    }
+    public mutating func delta(_ qp_offset: Int) -> Result<Int,i32> {
+        var n = 0
+        while n < 5 && self.bin(hevc_tables.delta_qp+core.min(1,n))? != 0 { n += 1 }
+        if n == 5 { n += self.engine.suffix(self.bytes,&self.pos,order: 0)? }
+        if n > 26+qp_offset/2 { return .err(media_error.invalid_input) }
+        if n > 0 && self.bits(1)? != 0 { n = -n }
+        return if n <= 25+qp_offset/2 { .ok(n) } else { .err(media_error.invalid_input) }
+    }
+    mutating func prefix(_ base: Int, _ log: Int, _ chroma: Bool) -> Result<Int,i32> {
+        let offset = if chroma { 15 } else { (log-2)*3+((log-1)>>2) }
+        let shift = if chroma { log-2 } else { (log+1)>>2 }
+        var n = 0
+        while n < log*2-1 && self.coefficient_bin(base+offset+(n>>shift))? != 0 { n += 1 }
+        return .ok(n)
+    }
+    mutating func coordinate(_ prefix: Int) -> Result<Int,i32> {
+        if prefix < 4 { return .ok(prefix) }
+        let shift = (prefix>>1)-1
+        return .ok(((2+(prefix&1))<<shift)+self.bits(shift)?)
+    }
+    mutating func remaining(_ rice: Int) -> Result<Int,i32> {
+        var n = 0
+        while self.bits(1)? != 0 { n += 1; if n > 19-rice { return .err(media_error.invalid_input) } }
+        if n < 3 { return .ok((n<<rice)+self.bits(rice)?) }
+        let k = n-3+rice
+        return .ok((2<<rice)+(1<<k)+self.bits(k)?)
+    }
+}
+public func reader(_ bytes: ReadSpan<u8>, _ pos: Int) -> Reader from bytes {
+    return Reader(bytes: bytes,pos: pos,engine: cabac.engine(),states: hevc_tables.empty_states)
+}
+const func sig_ctx(_ x: Int, _ y: Int, _ log: Int, _ dir: Int, _ chroma: Bool, _ neighbors: Int) -> Int {
+    let base = if chroma { 27 } else { 0 }
+    if log == 2 { return base+[0,1,4,5,2,3,4,5,6,6,8,8,7,7,8,8][4*y+x] }
+    if x+y == 0 { return base }
+    let dx = x&3; let dy = y&3
+    var ctx = 2
+    if neighbors == 0 { ctx = if dx+dy == 0 { 2 } else if dx+dy < 3 { 1 } else { 0 } }
+    if neighbors == 1 { ctx = if dy < 2 { 2-dy } else { 0 } }
+    if neighbors == 2 { ctx = if dx < 2 { 2-dx } else { 0 } }
+    if chroma { return base+ctx+(if log == 3 { 9 } else { 12 }) }
+    return ctx+(if x >= 4 || y >= 4 { 3 } else { 0 })+(if log > 3 { 21 } else if dir == 0 { 9 } else { 15 })
+}
+struct CoefficientScan {
+    var group_order: [u8;64] = [u8(0);64]
+    var group_index: [u8;64] = [u8(0);64]
+    var raster_offset: [u8;16] = [u8(0);16]
+    var position_index: [u8;16] = [u8(0);16]
+    var contexts: [[u8;16];16] = [[u8(0);16];16]
+}
+const func coefficient_scan(_ log: Int, _ dir: Int, _ significant: Int) -> CoefficientScan {
+    let n = 1<<log; let groups = n/4
+    var scan = CoefficientScan()
+    scan.group_order = hevc_lists.scan_order(groups,dir)
+    for i in 0..<(groups*groups) { scan.group_index[Int(scan.group_order[i])] = u8(i) }
+    let inner = hevc_lists.scan_order(4,dir)
+    for i in 0..<16 {
+        let pos = Int(inner[i]); let x = pos%4; let y = pos/4
+        scan.raster_offset[i] = u8(y*n+x); scan.position_index[pos] = u8(i)
+        for row in 0..<16 {
+            let sx = if log > 2 && (row&4) != 0 { x+4 } else { x }
+            let ctx = sig_ctx(sx,y,log,dir,(row&8) != 0,row&3)
+            scan.contexts[row][i] = u8(significant+ctx)
+        }
+    }
+    return scan
+}
+const func coefficient_scans(_ significant: Int) -> [CoefficientScan;12] {
+    var scans = [CoefficientScan();12]
+    for log in 2..<6 { for dir in 0..<3 { scans[(log-2)*3+dir] = coefficient_scan(log,dir,significant) } }
+    return scans
+}
+let scans: [CoefficientScan;12] = coefficient_scans(hevc_tables.significant)
+@inline(.always) func next_raster_offset(_ pending: inout u32, _ offsets: borrowing [u8;16]) -> Int {
+    let bit = 31-core.leading_zeros(pending)
+    pending ^= u32(1)<<u32(bit)
+    return Int(offsets[bit])
+}
+func levels(_ r: inout Reader, _ dst: WriteSpan<i32>, _ offsets: borrowing [u8;16], _ base: Int, _ significant: u32,
+    _ hide: Bool, _ group: Int, _ chroma: Bool, _ carry: inout Int) -> Result<(),i32> {
+    let count = core.count_ones(significant); var pending = significant
+    let set = (if !chroma && group > 0 { 2 } else { 0 })+(if carry == 0 { 1 } else { 0 })
+    carry = 1
+    var greater_one = u32(0)
+    let ctx = hevc_tables.greater_one+4*set+(if chroma { 16 } else { 0 })
+    for i in 0..<core.min(count,8) {
+        if r.bin(ctx+core.min(carry,3))? != 0 { greater_one |= u32(1)<<u32(i); carry = 0 }
+        else if carry > 0 { carry += 1 }
+    }
+    let first = greater_one & (u32(0) &- greater_one)
+    var greater_two = u32(0)
+    if first != 0 && r.bin(hevc_tables.greater_two+set+(if chroma { 4 } else { 0 }))? != 0 { greater_two = first }
+    let signs = r.bits(count-(if hide { 1 } else { 0 }))?
+    if greater_one == 0 && count <= 8 {
+        let sign_bits = if hide { (signs<<1)|(count&1) } else { signs }
+        for i in 0..<count {
+            dst[base+next_raster_offset(&pending,offsets)] = i32(1-2*((sign_bits>>(count-1-i))&1))
+        }
+        return .ok(())
+    }
+    var remainders = (greater_one^first) | greater_two | 0xff00
+    var rice = 0; var sum = 0
+    for i in 0..<count {
+        var magnitude = 1+Int(greater_one&1)+Int(greater_two&1)
+        if (remainders&1) != 0 {
+            magnitude += r.remaining(rice)?
+            if magnitude > 32768 { return .err(media_error.invalid_input) }
+            if magnitude > (3<<rice) { rice = core.min(rice+1,4) }
+        }
+        greater_one >>= 1; greater_two >>= 1; remainders >>= 1
+        sum += magnitude
+        let shift = count-1-i-(if hide { 1 } else { 0 })
+        let neg = if shift < 0 { (sum&1) != 0 } else { ((signs>>shift)&1) != 0 }
+        dst[base+next_raster_offset(&pending,offsets)] = i32(if neg { -magnitude } else { magnitude })
+    }
+    return .ok(())
+}
+package func coefficients(_ r: inout Reader, _ dst: WriteSpan<i32>, _ log: Int, _ dir: Int, _ chroma: Bool, _ hiding: Bool) -> Result<Bool,i32> {
+    var window = hevc_window.Window()
+    const if hevc_kernels.has_window {
+        if r.bytes.count-(r.pos>>3) >= hevc_window.block_bytes {
+            assert(dst.count >= 1<<(2*log))
+            unsafe {
+                let bytes = &r.bytes[0]
+                window.start(r.engine,bytes,r.pos)
+                let xp = window.prefix(bytes,&r.states,hevc_tables.last_x,log,chroma)
+                let yp = window.prefix(bytes,&r.states,hevc_tables.last_y,log,chroma)
+                var x = window.coordinate(bytes,xp); var y = window.coordinate(bytes,yp)
+                if dir == 2 { core.swap(&x,&y) }
+                if (x|y) == 0 {
+                    let level = window.single(bytes,&r.states,chroma)
+                    window.finish(&r.engine,&r.pos)
+                    if level == 0 { return .err(media_error.invalid_input) }
+                    dst[0] = i32(level); return .ok(true)
+                }
+                return coefficient_groups(&r,inout dst[0..<dst.count],log,chroma,hiding,x,y,scans[(log-2)*3+dir],&window)
+            }
+        }
+    }
+    let xp = r.prefix(hevc_tables.last_x,log,chroma)?; let yp = r.prefix(hevc_tables.last_y,log,chroma)?
+    var x = r.coordinate(xp)?; var y = r.coordinate(yp)?
+    if dir == 2 { core.swap(&x,&y) }
+    if x == 0 && y == 0 {
+        let ctx = hevc_tables.greater_one+1+(if chroma { 16 } else { 0 })
+        let unit = r.engine.signed_unit(r.bytes,&r.pos,&r.states[ctx])?
+        if unit != 0 { dst[0] = i32(unit); return .ok(true) }
+        let greater_two = r.coefficient_bin(hevc_tables.greater_two+(if chroma { 4 } else { 0 }))?
+        let sign = r.bits(1)?
+        let mag = if greater_two == 0 { 2 } else { 3+r.remaining(0)? }
+        if mag > 32768 { return .err(media_error.invalid_input) }
+        dst[0] = i32(if sign != 0 { -mag } else { mag })
+        return .ok(true)
+    }
+    return coefficient_groups(&r,inout dst[0..<dst.count],log,chroma,hiding,x,y,scans[(log-2)*3+dir],&window)
+}
+func coefficient_groups(_ r: inout Reader, _ dst: WriteSpan<i32>, _ log: Int, _ chroma: Bool, _ hiding: Bool,
+    _ x: Int, _ y: Int, _ scan: borrowing CoefficientScan, _ window: inout hevc_window.Window) -> Result<Bool,i32> {
+    let n = 1<<log; let groups = n/4
+    let final_group = Int(scan.group_index[(y/4)*groups+x/4]); let last = Int(scan.position_index[4*(y&3)+(x&3)])
+    var coded = [u8(0);81]; var group = final_group; var carry = 1
+    const if hevc_kernels.has_window {
+        if window.active {
+            let count = r.bytes.count
+            assert(dst.count >= n*n)
+            unsafe {
+                let bytes = &r.bytes[0]; let out = &dst[0]
+                while group >= 0 && window.has_group(count) {
+                    let cell = Int(scan.group_order[group]); let gx = cell&(groups-1); let gy = cell>>(log-2)
+                    let slot = 9*gy+gx; let neighbors = Int(coded[slot+1])+2*Int(coded[slot+9])
+                    let implicit = group == final_group || group == 0
+                    if implicit || window.bin(bytes,&r.states,hevc_tables.coded_group+(if chroma { 2 } else { 0 })+(if neighbors != 0 { 1 } else { 0 })) {
+                        coded[slot] = 1
+                        let row = (if chroma { 8 } else { 0 })+(if group != 0 { 4 } else { 0 })+neighbors
+                        var flags = window.significance(bytes,&r.states,scan.contexts[row],if group == final_group { last } else { 16 },
+                            if implicit { 0 } else { 1 })
+                        if group == final_group { flags |= u32(1)<<u32(last) }
+                        if flags != 0 {
+                            let hide = hiding && 31-core.leading_zeros(flags)-core.trailing_zeros(flags) > 3
+                            if !window.levels(bytes,&r.states,raw.offset(out,by: 4*(gy*n+gx)),scan.raster_offset,flags,hide,group,chroma,&carry) {
+                                return .err(media_error.invalid_input)
+                            }
+                        }
+                    }
+                    group -= 1
+                }
+                window.finish(&r.engine,&r.pos)
+            }
+        }
+    }
+    while group >= 0 {
+        let cell = Int(scan.group_order[group]); let gx = cell&(groups-1); let gy = cell>>(log-2)
+        let slot = 9*gy+gx; let neighbors = Int(coded[slot+1])+2*Int(coded[slot+9])
+        let implicit = group == final_group || group == 0
+        if implicit || r.coefficient_bin(hevc_tables.coded_group+(if chroma { 2 } else { 0 })+(if neighbors != 0 { 1 } else { 0 }))? != 0 {
+            coded[slot] = 1
+            let base = 4*(gy*n+gx)
+            let ctx = core.read_span(scan.contexts[(if chroma { 8 } else { 0 })+(if group != 0 { 4 } else { 0 })+neighbors])
+            let low = if implicit { 0 } else { 1 }
+            let end = if group == final_group { last } else { 16 }
+            var flags = u32(0); var i = end
+            while i-low >= 3 {
+                let bits = r.engine.three_flags(r.bytes,&r.pos,core.write_span(&r.states),
+                    Int(ctx[i-1]),Int(ctx[i-2]),Int(ctx[i-3]))?
+                flags = (flags << 3) | bits; i -= 3
+            }
+            while i > low {
+                i -= 1; flags = (flags << 1) | u32(r.coefficient_bin(Int(ctx[i]))?)
+            }
+            flags <<= u32(low)
+            if group == final_group { flags |= u32(1) << u32(last) }
+            if !implicit && (flags == 0 || r.coefficient_bin(Int(ctx[0]))? != 0) { flags |= 1 }
+            if flags != 0 {
+                let highest = 31-core.leading_zeros(flags)
+                let hide = hiding && highest-core.trailing_zeros(flags) > 3
+                levels(&r,inout dst[0..<dst.count],scan.raster_offset,base,flags,hide,group,chroma,&carry)?
+            }
+        }
+        group -= 1
+    }
+    return .ok(false)
+}
+
+public func chroma_qp(_ v: Int) -> Int {
+    if v < 30 { return v }; if v > 43 { return v-6 }
+    return [29,30,31,32,33,33,34,34,35,35,36,36,37,37][v-30]
+}
+// Cancel the common factor of 16 in H.265 residual scaling (8-285).
+// At depths 8..10, QP is at most 63 and the largest multiplier is 57<<10.
+// Even a level of magnitude 32768 and the rounding bias fit in signed i32.
+package struct Scaling {
+    let multiplier: i32
+    let shift: i32
+    @inline(.always) package func apply(_ level: i32) -> i32 {
+        let rounded = (level &* self.multiplier) &+ (1<<(self.shift-1))
+        return core.clamp(rounded>>self.shift,lower: -32768,upper: 32767)
+    }
+}
+const func quant_multipliers() -> [i32;64] {
+    var values = [i32(0);64]
+    for qp in 0..<64 { values[qp] = i32([40,45,51,57,64,72][qp%6]<<(qp/6)) }
+    return values
+}
+let multipliers: [i32;64] = quant_multipliers()
+package func scaling(_ qp: Int, _ log: Int, _ depth: Int) -> Scaling {
+    return Scaling(multiplier: multipliers[qp],shift: i32(log+depth-9))
+}
+
+@inline(.always) func scale_group(_ coeff: WriteSpan<i32>, _ at: Int, _ stride: Int, _ scale: Scaling) -> Bool {
+    let view = core.read_only(inout coeff[0..<coeff.count])
+    var rows = [simd.load<i32,4>(view,at: at),simd.load<i32,4>(view,at: at+stride),
+        simd.load<i32,4>(view,at: at+2*stride),simd.load<i32,4>(view,at: at+3*stride)]
+    var any = i32(0)
+    for i in 0..<4 { any |= rows[0].lanes[i]|rows[1].lanes[i]|rows[2].lanes[i]|rows[3].lanes[i] }
+    if any == 0 { return false }
+    for y in 0..<4 {
+        for i in 0..<4 { rows[y].lanes[i] = scale.apply(rows[y].lanes[i]) }
+        simd.store<i32,4>(rows[y],into: inout coeff[0..<coeff.count],at: at+y*stride)
+    }
+    return true
+}
+
+package func scale_area(_ coeff: WriteSpan<i32>, _ n: Int, _ scale: Scaling) -> (Int,Int) {
+    var width = 0; var height = 0
+    const if codec_kernels.x64_enabled {
+        assert((n == 8 || n == 16 || n == 32) && n*n <= coeff.count)
+        unsafe {
+            let bounds = hevc_kernels.scale_block(&coeff[0],n,Int(scale.multiplier),Int(scale.shift))
+            width = bounds>>8; height = bounds&255
+        }
+    } else {
+        for gy in 0..<(n/4) { for gx in 0..<(n/4) {
+            if !scale_group(inout coeff[0..<coeff.count],4*(gy*n+gx),n,scale) { continue }
+            height = 4*(gy+1); width = core.max(width,4*(gx+1))
+        } }
+    }
+    return (width,height)
+}
+package func scale_all<const Count: Int>(_ coeff: WriteSpan<i32>, _ scale: Scaling) {
+    assert(coeff.count == Count)
+    const if codec_kernels.x64_enabled {
+        if Count == 16 && codec_kernels.has_avx2() {
+            unsafe { hevc_kernels.scale_four(&coeff[0],Int(scale.multiplier),Int(scale.shift)) }
+            return
+        }
+    }
+    for i in 0..<Count { coeff[i] = scale.apply(coeff[i]) }
+}
+func add_block<T: core.UnsignedInteger, const Depth: Int, const Capacity: Int>(_ r: inout Reader, _ plane: WriteSpan<T>, _ at: Int, _ stride: Int, _ log: Int,
+    _ mode: Int, _ chroma: Bool, _ qp: Int, _ hiding: Bool, _ can_skip: Bool, _ bypass: Bool, _ lists: Optional<Ref<hevc_lists.Lists>>, _ matrix: Int) -> Result<(),i32> {
+    let skip = !bypass && can_skip && log == 2 && r.bin(hevc_tables.skip_tu+(if chroma { 1 } else { 0 }))? != 0
+    let directional = log == 2 || (log == 3 && !chroma)
+    let dir = if directional && mode >= 6 && mode <= 14 { 2 } else if directional && mode >= 22 && mode <= 30 { 1 } else { 0 }
+    var coeff = [i32(0);Capacity]
+    let dc = coefficients(&r,core.write_span(&coeff),log,dir,chroma,hiding && !bypass)?
+    let n = 1<<log
+    if !bypass {
+        var scale = scaling(qp,log,Depth)
+        if let l = lists {
+            hevc_lists.scale(core.write_span(&coeff),log,l.pointee,matrix,qp,Depth,dc)
+            scale = Scaling(multiplier: 2,shift: 1)
+        }
+        if skip {
+            let shift_skip = i32(15-Depth-log)
+            for i in 0..<(n*n) { coeff[i] = (scale.apply(coeff[i])+(1<<(shift_skip-1)))>>shift_skip }
+        } else {
+            let sine = Capacity == 16 && mode >= 0 && !chroma
+            if dc && !sine {
+                hevc_transform.add_dc<T,Depth>(inout plane[0..<plane.count],at,stride,n,scale.apply(coeff[0]))
+            } else if hevc_kernels.has_transform && Capacity > 16 && hevc_kernels.available() {
+                let (width,height) = scale_area(core.write_span(&coeff),n,scale)
+                if width == 0 { return .ok(()) }
+                if Capacity == 64 { hevc_transform.add_in_place<T,Depth,8>(inout plane[0..<plane.count],at,stride,core.write_span(&coeff),height,width) }
+                else if Capacity == 256 { hevc_transform.add_in_place<T,Depth,16>(inout plane[0..<plane.count],at,stride,core.write_span(&coeff),height,width) }
+                else { hevc_transform.add_in_place<T,Depth,32>(inout plane[0..<plane.count],at,stride,core.write_span(&coeff),height,width) }
+            } else if Capacity <= 256 {
+                scale_all<Capacity>(core.write_span(&coeff),scale)
+                if Capacity == 16 { hevc_transform.add4x4<T,Depth>(inout plane[0..<plane.count],at,stride,core.read_span(coeff),sine) }
+                else if Capacity == 64 { hevc_transform.add_butterfly<T,Depth,8>(inout plane[0..<plane.count],at,stride,core.read_span(coeff)) }
+                else { hevc_transform.add_butterfly<T,Depth,16>(inout plane[0..<plane.count],at,stride,core.read_span(coeff)) }
+            } else {
+                var heights = [0;32]; var width = 0
+                for gy in 0..<(n/4) { for gx in 0..<(n/4) {
+                    let at = 4*(gy*n+gx)
+                    if !scale_group(core.write_span(&coeff),at,n,scale) { continue }
+                    for x in 0..<4 { heights[4*gx+x] = 4*(gy+1) }
+                    width = core.max(width,4*(gx+1))
+                } }
+                hevc_transform.add_cosine<T,Depth>(inout plane[0..<plane.count],at,stride,core.read_span(coeff),log,heights,width)
+            }
+            return .ok(())
+        }
+    }
+    for y in 0..<n { for x in 0..<n {
+        let index = at+y*stride+x
+        plane[index] = T(core.clamp(Int(plane[index])+Int(coeff[y*n+x]),lower: 0,upper: (1<<Depth)-1))
+    } }
+    return .ok(())
+}
+
+public func add<T: core.UnsignedInteger, const Depth: Int>(_ r: inout Reader, _ plane: WriteSpan<T>, _ at: Int, _ stride: Int, _ log: Int,
+    _ mode: Int, _ chroma: Bool, _ qp: Int, _ hiding: Bool, _ can_skip: Bool, _ bypass: Bool, _ lists: Optional<Ref<hevc_lists.Lists>>, _ matrix: Int) -> Result<(),i32> {
+    if log == 2 { return add_block<T,Depth,16>(&r,inout plane[0..<plane.count],at,stride,2,mode,chroma,qp,hiding,can_skip,bypass,lists,matrix) }
+    if log == 3 { return add_block<T,Depth,64>(&r,inout plane[0..<plane.count],at,stride,3,mode,chroma,qp,hiding,can_skip,bypass,lists,matrix) }
+    if log == 4 { return add_block<T,Depth,256>(&r,inout plane[0..<plane.count],at,stride,4,mode,chroma,qp,hiding,can_skip,bypass,lists,matrix) }
+    return add_block<T,Depth,1024>(&r,inout plane[0..<plane.count],at,stride,log,mode,chroma,qp,hiding,can_skip,bypass,lists,matrix)
+}

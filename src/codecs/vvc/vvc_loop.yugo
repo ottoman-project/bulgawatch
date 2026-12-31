@@ -1,0 +1,363 @@
+unsafe module
+import core
+import raw
+import av1_lanes
+import av1_storage
+import vvc_aps
+import vvc_grids
+import vvc_kernels
+import vvc_records
+import vvc_tables
+
+typealias Grids = vvc_grids.Grids
+let pitch: Int = 144
+let origin: Int = 584
+typealias Block = [i16;19584]
+struct Classes { var filter: [u8;1024]; var turn: [u8;1024] }
+package struct Lane { var block: [Block;3]; var part: Block; var classes: Classes; var sums: [[i32;72];288]; var filled: [Int;3]
+    var gradients: [u16;21760]; var kinds: [[u8;40];32]; var filters: [[i16;16];100]; var limits: [[i16;16];100]; var scratch: [i16;416]; var key: Int; var owner: *vvc_aps.Filters }
+package typealias Lanes = av1_storage.Zeroed<Lane>
+package func lanes() -> Lanes { return av1_storage.zeroed<Lane>() }
+
+package struct Choice { package var luma: [u8;7] = [u8(0);7]; package var chroma: u8 = 0; package var cross: [u8;2] = [u8(0);2] }
+
+package struct Saved { package var rows: *mut i16; package var edges: *mut i16; package var width: Int = 0 }
+package let strip_rows: Int = 18
+func before(_ s: *Saved, _ c: Int, _ ry: Int) -> *mut i16 { return raw.offset((*s).rows,by: ((ry&1)*3+c)*3*(*s).width) }
+func edge_rows(_ s: *Saved, _ c: Int, _ ry: Int, _ last: Int) -> *mut i16 { return raw.offset((*s).edges,by: ((ry*2+last)*3+c)*3*(*s).width) }
+
+struct Beside { let above: *i16; let below: *i16; let width: Int }
+
+package struct View { package var planes: [*mut u8;3]; package var strides: [Int;3]; package var width: Int; package var height: Int; package var depth: Int; package var chroma: Bool }
+
+@inline(.always) func plane<T: core.UnsignedInteger>(_ v: *View, _ c: Int, _ x: Int, _ y: Int) -> *mut T { return raw.offset(raw.cast<u8,T>((*v).planes[c]),by: y &* (*v).strides[c] &+ x) }
+func widen<T: core.UnsignedInteger>(_ to: *mut i16, _ from: *T, _ n: Int) { for i in 0..<n { raw.write_unaligned(raw.offset(to,by: i),value: i16(truncating: raw.read_unaligned(raw.offset_const(from,by: i)))) } }
+func move(_ to: *mut i16, _ from: *i16, _ n: Int) { raw.copy_elements(to,from: from,count: n) }
+
+package func keep<T: core.UnsignedInteger>(_ v: *View, _ s: *Saved, _ ry: Int, _ y1: Int) {
+    for c in 0..<(if (*v).chroma { 3 } else { 1 }) {
+        let k = if c > 0 { 1 } else { 0 }; let w = (*v).width>>k
+        for i in 0..<3 { widen<T>(raw.offset(before(s,c,ry),by: i*(*s).width),raw.as_const(plane<T>(v,c,0,(y1>>k)-3+i)),w) }
+    }
+}
+
+package func border<T: core.UnsignedInteger>(_ v: *View, _ s: *Saved, _ ry: Int, _ y0: Int, _ y1: Int) {
+    for c in 0..<(if (*v).chroma { 3 } else { 1 }) {
+        let k = if c > 0 { 1 } else { 0 }; let w = (*v).width>>k
+        for i in 0..<3 {
+            widen<T>(raw.offset(edge_rows(s,c,ry,0),by: i*(*s).width),raw.as_const(plane<T>(v,c,0,(y0>>k)+i)),w)
+            widen<T>(raw.offset(edge_rows(s,c,ry,1),by: i*(*s).width),raw.as_const(plane<T>(v,c,0,(y1>>k)-3+i)),w)
+        }
+    }
+}
+
+func gather<T: core.UnsignedInteger>(_ l: *mut Lane, _ v: *View, _ s: Beside, _ c: Int, _ x0: Int, _ y0: Int, _ w: Int, _ h: Int, _ pad: Int, _ earlier: Bool) {
+    let k = if c > 0 { 1 } else { 0 }; let pw = (*v).width>>k; let ph = (*v).height>>k; let b: *mut i16 = &(*l).block[c][origin]; let n = core.min(pw,x0+w+pad)-x0; let back = core.min(pad,x0)
+    for j in (0-core.min(pad,y0))..<(core.min(ph,y0+h+pad)-y0) {
+        let to = raw.offset(b,by: j*pitch)
+        let copied = earlier && j >= 0 && j < h
+        if back > 0 && copied { move(raw.offset(to,by: -back),raw.as_const(raw.offset(to,by: (*l).filled[c]-back)),back) }
+        if j < 0 || (j >= h && s.below != nil) {
+            let near: *i16 = if j < 0 { s.above } else { s.below }; let from = raw.offset_const(near,by: (if j < 0 { 3+j } else { j-h })*s.width+x0); move(raw.offset(to,by: -back),raw.offset_const(from,by: -back),n+back)
+        } else {
+            let from = plane<T>(v,c,x0,y0+j)
+            if back > 0 && !copied { widen<T>(raw.offset(to,by: -back),raw.as_const(raw.offset(from,by: -back)),back) }
+            widen<T>(to,raw.as_const(from),n)
+        }
+    }
+    (*l).filled[c] = w
+}
+
+struct Around { var open: [[Bool;3];3] }
+func around(_ g: *Grids, _ rx: Int, _ ry: Int) -> Around {
+    var a = Around(open: [[false;3];3]); let here = ry*(*g).wide+rx
+    for j in 0..<3 { for i in 0..<3 {
+        let x = rx+i-1; let y = ry+j-1
+        if x < 0 || y < 0 || x >= (*g).wide || y >= (*g).high { continue }
+        a.open[j][i] = (i == 1 && j == 1) || vvc_grids.joined(g,here,y*(*g).wide+x,false)
+    } }
+    return a
+}
+
+package func offset<T: core.UnsignedInteger>(_ l: *mut Lane, _ g: *Grids, _ v: *View, _ s: *Saved, _ rx: Int, _ ry: Int, _ y0: Int, _ y1: Int) {
+    let here: *vvc_records.Ctu = raw.offset_const((*g).ctus,by: ry*(*g).wide+rx); let ctb = 1<<(*g).ctb
+    if rx == 0 { (*l).filled = [0;3] }
+    for c in 0..<(if (*v).chroma { 3 } else { 1 }) {
+        let o = (*here).sao[c]; let earlier = (*l).filled[c] > 0; if o.kind == 0 { (*l).filled[c] = 0; continue }
+        let k = if c > 0 { 1 } else { 0 }; let x = (rx*ctb)>>k; let w = (core.min((*v).width,(rx+1)*ctb)>>k)-x; let y = y0>>k; let h = (y1-y0)>>k
+        gather<T>(l,v,Beside(above: raw.as_const(before(s,c,ry-1)),below: nil,width: (*s).width),c,x,y,w,h,1,earlier); let b: *i16 = raw.as_const(&(*l).block[c][origin]); let top = i32((1<<(*v).depth)-1); let dst = plane<T>(v,c,x,y); let stride = (*v).strides[c]
+        if o.kind == 1 {
+            var bands = [i32(0);32]; for i in 0..<4 { bands[(Int(o.place)+i)&31] = i32(o.offset[i]) }
+            let shift = i16((*v).depth-5); let place = i16(truncating: Int(o.place)); let o0 = i16(truncating: Int(o.offset[0])); let o1 = i16(truncating: Int(o.offset[1])); let o2 = i16(truncating: Int(o.offset[2])); let o3 = i16(truncating: Int(o.offset[3]))
+            for j in 0..<h {
+                let from = raw.offset_const(b,by: j &* pitch); let to = raw.offset(dst,by: j &* stride); var i = 0
+                while i+8 <= w {
+                    var v = av1_lanes.load<i16>(raw.offset_const(from,by: i))
+                    for n in 0..<8 { let q = v.lanes[n]; let k = ((q>>shift) &- place)&31; let d = (o0&(if k == 0 { -1 } else { 0 }))|(o1&(if k == 1 { -1 } else { 0 }))|(o2&(if k == 2 { -1 } else { 0 }))|(o3&(if k == 3 { -1 } else { 0 })); v.lanes[n] = core.clamp(q &+ d,lower: 0,upper: i16(truncating: top)) }
+                    av1_lanes.store<T>(raw.offset(to,by: i),v); i = i &+ 8
+                }
+                while i < w { let p = raw.read_unaligned(raw.offset_const(from,by: i)); raw.write_unaligned(raw.offset(to,by: i),value: T(truncating: core.clamp(i32(p) &+ bands[Int(p>>shift)&31],lower: 0,upper: top))); i = i &+ 1 }
+            }
+            continue
+        }
+        let dx = if o.place == 1 { 0 } else { if o.place == 3 { 1 } else { -1 } }; let dy = if o.place == 0 { 0 } else { -1 }; let step = dy*pitch+dx
+        var values = [i32(0);5]; values[0] = i32(o.offset[0]); values[1] = i32(o.offset[1]); values[3] = i32(o.offset[2]); values[4] = i32(o.offset[3])
+        let near = around(g,rx,ry); let first = y0 == ry*ctb; let last = y1 == core.min((*v).height,(ry+1)*ctb)
+        for j in 0..<h {
+            if dy != 0 && line((*g).lines.y,(*g).lines.ny,y+j,k) { continue }
+            let from = raw.offset_const(b,by: j &* pitch); let to = raw.offset(dst,by: j &* stride)
+            let ra = if dy != 0 && first && j == 0 { 0 } else { 1 }; let rb = if dy != 0 && last && j == h-1 { 2 } else { 1 }
+            var a = 0; var e = w; let inner = near.open[ra][1] && near.open[rb][1]
+            if dx != 0 || !inner {
+                let l0 = if dx == 0 { near.open[ra][1] && near.open[rb][1] } else { if dx < 0 { near.open[ra][0] && near.open[rb][1] } else { near.open[ra][1] && near.open[rb][0] } }
+                let r0 = if dx == 0 { l0 } else { if dx < 0 { near.open[ra][1] && near.open[rb][2] } else { near.open[ra][2] && near.open[rb][1] } }
+                if w > 1 && !inner {
+                    if l0 { edge<T>(to,from,0,1,step,values,top) }
+                    if r0 { edge<T>(to,from,w-1,w,step,values,top) }
+                    if dx != 0 { fix<T>(g,to,from,x,w,k) }
+                    continue
+                }
+                if !l0 { a = 1 }; if !r0 { e = w-1 }
+            }
+            edge<T>(to,from,a,e,step,values,top)
+            if dx != 0 { fix<T>(g,to,from,x,w,k) }
+        }
+    }
+}
+@inline(.always) func sign(_ a: i16, _ b: i16) -> i16 { return (if a > b { i16(1) } else { i16(0) }) &- (if a < b { i16(1) } else { i16(0) }) }
+func edge<T: core.UnsignedInteger>(_ to: *mut T, _ from: *i16, _ a: Int, _ e: Int, _ step: Int, _ values: borrowing [i32;5], _ top: i32) {
+    var i = a; let v0 = i16(truncating: values[0]); let v1 = i16(truncating: values[1]); let v3 = i16(truncating: values[3]); let v4 = i16(truncating: values[4])
+    while i+8 <= e {
+        let q = raw.offset_const(from,by: i); var v = av1_lanes.load<i16>(q); let u = av1_lanes.load<i16>(raw.offset_const(q,by: step)); let d = av1_lanes.load<i16>(raw.offset_const(q,by: 0-step))
+        for n in 0..<8 {
+            let c = v.lanes[n]; let k = sign(c,u.lanes[n]) &+ sign(c,d.lanes[n])
+            let more = (v0&(if k == -2 { -1 } else { 0 }))|(v1&(if k == -1 { -1 } else { 0 }))|(v3&(if k == 1 { -1 } else { 0 }))|(v4&(if k == 2 { -1 } else { 0 }))
+            v.lanes[n] = core.clamp(c &+ more,lower: 0,upper: i16(truncating: top))
+        }
+        av1_lanes.store<T>(raw.offset(to,by: i),v); i = i &+ 8
+    }
+    for i in i..<e {
+        let q = raw.offset_const(from,by: i); let p = raw.read_unaligned(q); let k = 2 &+ sign(p,raw.read_unaligned(raw.offset_const(q,by: step))) &+ sign(p,raw.read_unaligned(raw.offset_const(q,by: 0-step)))
+        raw.write_unaligned(raw.offset(to,by: i),value: T(truncating: core.clamp(i32(p) &+ values[Int(k)],lower: 0,upper: top)))
+    }
+}
+func line(_ lines: [Int;3], _ n: Int, _ at: Int, _ k: Int) -> Bool {
+    for i in 0..<n { let v = lines[i]>>k; if at == v || at == v-1 { return true } }
+    return false
+}
+
+func fix<T: core.UnsignedInteger>(_ g: *Grids, _ to: *mut T, _ from: *i16, _ x: Int, _ w: Int, _ k: Int) {
+    for n in 0..<(*g).lines.nx { for d in 0..<2 { let i = ((*g).lines.x[n]>>k)-d-x; if i >= 0 && i < w { *raw.offset(to,by: i) = T(truncating: *raw.offset_const(from,by: i)) } } }
+}
+
+func pad(_ b: *mut i16, _ w: Int, _ h: Int, _ n: Int, _ left: Bool, _ right: Bool, _ above: Bool, _ below: Bool, _ first: Bool, _ last: Bool) {
+    // The corners need whole rows, so columns go first.
+    for j in (0-n)..<(h+n) {
+        let row = raw.offset(b,by: j*pitch)
+        if !left || (first && j < 0) { let v = *row; for i in 1..<(n+1) { *raw.offset(row,by: -i) = v } }
+        if !right || (last && j >= h) { let v = *raw.offset(row,by: w-1); for i in 0..<n { *raw.offset(row,by: w+i) = v } }
+    }
+    if !above { for j in 1..<(n+1) { move(raw.offset(b,by: -j*pitch-n),raw.as_const(raw.offset(b,by: -n)),w+2*n) } }
+    if !below { for j in 0..<n { move(raw.offset(b,by: (h+j)*pitch-n),raw.as_const(raw.offset(b,by: (h-1)*pitch-n)),w+2*n) } }
+}
+
+struct Area { let x: Int; let y: Int; let w: Int; let h: Int; let at: Int; let limit: Int }
+let bands: [u8;16] = [0,1,2,2,2,2,2,3,3,3,3,3,3,3,3,4]
+let turns: [u8;8] = [0,1,0,2,2,3,1,3]
+let orders: [[u8;12];4] = [[0,1,2,3,4,5,6,7,8,9,10,11],[9,4,10,8,1,5,11,7,3,0,2,6],[0,3,2,1,8,7,6,5,4,9,10,11],[9,8,10,4,3,7,11,5,1,0,2,6]]
+@inline(.always) func value(_ p: *i16, _ i: Int) -> i32 { return i32(raw.read_unaligned(raw.offset_const(p,by: i))) }
+@inline(.always) func size(_ v: i32) -> i32 { return if v < 0 { 0 &- v } else { v } }
+
+func classify(_ l: *mut Lane, _ b: *i16, _ r: Area, _ depth: Int) {
+    let cols = (r.w>>1)+2; let sums: *mut [i32;72] = &(*l).sums[0]
+    for j in 0..<((r.h>>1)+2) {
+        for d in 0..<4 { let to: *mut i32 = &(*raw.offset(sums,by: j*4+d))[0]; for i in 0..<cols { *raw.offset(to,by: i) = 0 } }
+        for n in 0..<2 {
+            let y = 2*j-2+n; let at = r.at+y; let row = raw.offset_const(b,by: y*pitch-2+n)
+            let up = if at == r.limit { row } else { raw.offset_const(row,by: -pitch) }; let down = if at == r.limit-1 { row } else { raw.offset_const(row,by: pitch) }
+            let sv: *mut i32 = &(*raw.offset(sums,by: j*4))[0]; let sh: *mut i32 = &(*raw.offset(sums,by: j*4+1))[0]; let s0: *mut i32 = &(*raw.offset(sums,by: j*4+2))[0]; let s1: *mut i32 = &(*raw.offset(sums,by: j*4+3))[0]
+            for i in 0..<cols {
+                let x = 2*i; let c = value(row,x)*2
+                *raw.offset(sh,by: i) += size(c &- value(row,x-1) &- value(row,x+1)); *raw.offset(sv,by: i) += size(c &- value(up,x) &- value(down,x))
+                *raw.offset(s0,by: i) += size(c &- value(up,x-1) &- value(down,x+1)); *raw.offset(s1,by: i) += size(c &- value(up,x+1) &- value(down,x-1))
+            }
+        }
+    }
+    for by in 0..<(r.h>>2) {
+        let at = r.at+4*by; let first = if at == r.limit { 1 } else { 0 }; let last = if at == r.limit-4 { 3 } else { 4 }; let scale = if last-first == 4 { 2 } else { 3 }
+        for bx in 0..<(r.w>>2) {
+            var t = [0;4]
+            for d in 0..<4 { for j in first..<last { let from: *i32 = raw.as_const(&(*raw.offset(sums,by: (2*by+j)*4+d))[2*bx]); t[d] += Int(*from+*raw.offset_const(from,by: 1)+*raw.offset_const(from,by: 2)+*raw.offset_const(from,by: 3)) } }
+            let tall = t[0] > t[1]; let hv1 = if tall { t[0] } else { t[1] }; let hv0 = if tall { t[1] } else { t[0] }; let hv = if tall { 1 } else { 3 }
+            let slant = t[2] > t[3]; let d1 = if slant { t[2] } else { t[3] }; let d0 = if slant { t[3] } else { t[2] }; let dd = if slant { 0 } else { 2 }
+            let diagonal = d1*hv0 > hv1*d0; let high = if diagonal { d1 } else { hv1 }; let low = if diagonal { d0 } else { hv0 }; let main = if diagonal { dd } else { hv }; let other = if diagonal { hv } else { dd }
+            let strength = if high*2 > 9*low { 2 } else { if high > 2*low { 1 } else { 0 } }; var f = Int(bands[core.min(15,((t[0]+t[1])*scale)>>(depth-1))])
+            if strength > 0 { f += (((main&1)<<1)+strength)*5 }
+            (*l).classes.filter[by*32+bx] = u8(f); (*l).classes.turn[by*32+bx] = turns[main*2+(other>>1)]
+        }
+    }
+}
+@inline(.always) func part<const Clip: Bool>(_ p: *i16, _ q: *i16, _ c: i32, _ f: i32, _ k: i32) -> i32 {
+    let a = i32(raw.read_unaligned(p)) &- c; let b = i32(raw.read_unaligned(q)) &- c
+    if Clip { return f &* (core.clamp(a,lower: 0 &- k,upper: k) &+ core.clamp(b,lower: 0 &- k,upper: k)) }
+    return f &* (a &+ b)
+}
+func luma_block<T: core.UnsignedInteger, const Clip: Bool>(_ dst: *mut T, _ stride: Int, _ b: *i16, _ at: Int, _ limit: Int, _ f: borrowing [i32;12], _ k: borrowing [i32;12], _ top: i32) {
+    for j in 0..<4 {
+        let y = at+j; let room = if y < limit { limit-1-y } else { y-limit }; let y1 = core.min(1,room)*pitch; let y2 = core.min(2,room)*pitch; let y3 = core.min(3,room)*pitch; let shift = i32(if room == 0 { 10 } else { 7 })
+        let row = raw.offset_const(b,by: j*pitch); let to = raw.offset(dst,by: j*stride)
+        for i in 0..<4 {
+            let p = raw.offset_const(row,by: i); let c = i32(raw.read_unaligned(p)); var sum = (i32(1)<<shift)>>1
+            sum = sum &+ part<Clip>(raw.offset_const(p,by: y3),raw.offset_const(p,by: -y3),c,f[0],k[0])
+            for n in 0..<3 { sum = sum &+ part<Clip>(raw.offset_const(p,by: y2+1-n),raw.offset_const(p,by: n-1-y2),c,f[1+n],k[1+n]) }
+            for n in 0..<5 { sum = sum &+ part<Clip>(raw.offset_const(p,by: y1+2-n),raw.offset_const(p,by: n-2-y1),c,f[4+n],k[4+n]) }
+            for n in 0..<3 { sum = sum &+ part<Clip>(raw.offset_const(p,by: 3-n),raw.offset_const(p,by: n-3),c,f[9+n],k[9+n]) }
+            raw.write_unaligned(raw.offset(to,by: i),value: T(truncating: core.clamp(c &+ (sum>>shift),lower: 0,upper: top)))
+        }
+    }
+}
+let clips: [u8;4] = [0,3,5,7]
+func fast_luma<T: core.UnsignedInteger>(_ l: *mut Lane, _ v: *View, _ b: *i16, _ r: Area, _ set: Int, _ own: *vvc_aps.Filters, _ clipped: Bool) {
+    const if vvc_kernels.has_adaptive {
+        let depth = (*v).depth; let filters: *mut [i16;16] = &(*l).filters[0]; let limits: *mut [i16;16] = &(*l).limits[0]
+        if (*l).key != set+1 || (*l).owner != own {
+            (*l).key = set+1; (*l).owner = own
+            for c in 0..<25 { for t in 0..<4 {
+                let to = raw.offset(filters,by: 4*c+t); let row = if set < 16 { Int(vvc_tables.alf_classes[c*16+set])*12 } else { 0 }
+                for i in 0..<12 { let j = Int(orders[t][i]); (*to)[i] = if set >= 16 { i16((*own).coef[c][j]) } else { i16(vvc_tables.alf_fixed[row+j]) } }
+                if clipped { let k = raw.offset(limits,by: 4*c+t); for i in 0..<12 { (*k)[i] = i16(core.min(1<<(depth-Int(clips[Int((*own).clip[c][Int(orders[t][i])])])),4095)) } }
+            } }
+        }
+        let sums: *mut u16 = &(*l).gradients[0]; let step = 8*vvc_kernels.gradient_columns/2
+        for j in 0..<((r.h>>1)+2) {
+            let y = 2*j-2; let at = r.at+y; let row = raw.offset_const(b,by: y*pitch-2); let next = raw.offset_const(row,by: pitch)
+            vvc_kernels.gradients(raw.offset(sums,by: j*step),if at == r.limit { row } else { raw.offset_const(row,by: -pitch) },row,if at == r.limit-1 { row } else { next },
+                if at+1 == r.limit { next } else { row },next,if at+1 == r.limit-1 { next } else { raw.offset_const(next,by: pitch) },(r.w>>1)+2)
+        }
+        let kinds: *mut u8 = &(*l).kinds[0][0]; let bytes = raw.size_of<T>() == 1; let top = (1<<depth)-1
+        for by in 0..<(r.h>>2) {
+            let at = r.at+4*by; var reach = [vvc_kernels.RowReach();4]
+            if at == r.limit { vvc_kernels.classes<3>(kinds,raw.as_const(raw.offset(sums,by: (2*by+1)*step)),r.w>>2,&bands[0],1-depth) }
+            else if at == r.limit-4 { vvc_kernels.classes<3>(kinds,raw.as_const(raw.offset(sums,by: 2*by*step)),r.w>>2,&bands[0],1-depth) }
+            else { vvc_kernels.classes<4>(kinds,raw.as_const(raw.offset(sums,by: 2*by*step)),r.w>>2,&bands[0],1-depth) }
+            for j in 0..<4 {
+                let y = at+j; let room = if y < r.limit { r.limit-1-y } else { y-r.limit }; let n = 2*pitch
+                reach[j] = vvc_kernels.RowReach(y1: core.min(1,room)*n,y2: core.min(2,room)*n,y3: core.min(3,room)*n,shift: if room == 0 { -10 } else { -7 })
+            }
+            let to = raw.cast<T,u8>(plane<T>(v,0,r.x,r.y+4*by)); let from = raw.offset_const(b,by: 4*by*pitch); let stride = (*v).strides[0]*raw.size_of<T>(); let scratch: *mut i16 = &(*l).scratch[0]
+            if bytes {
+                if clipped { vvc_kernels.adapt_luma<true,true>(to,stride,from,raw.as_const(kinds),raw.as_const(filters),raw.as_const(limits),scratch,raw.as_const(&reach[0]),r.w,top) }
+                else { vvc_kernels.adapt_luma<false,true>(to,stride,from,raw.as_const(kinds),raw.as_const(filters),raw.as_const(limits),scratch,raw.as_const(&reach[0]),r.w,top) }
+            } else {
+                if clipped { vvc_kernels.adapt_luma<true,false>(to,stride,from,raw.as_const(kinds),raw.as_const(filters),raw.as_const(limits),scratch,raw.as_const(&reach[0]),r.w,top) }
+                else { vvc_kernels.adapt_luma<false,false>(to,stride,from,raw.as_const(kinds),raw.as_const(filters),raw.as_const(limits),scratch,raw.as_const(&reach[0]),r.w,top) }
+            }
+        }
+    }
+}
+func luma<T: core.UnsignedInteger>(_ l: *mut Lane, _ v: *View, _ b: *i16, _ r: Area, _ set: Int, _ own: *vvc_aps.Filters) {
+    let depth = (*v).depth; let clipped = set >= 16 && (*own).clipped
+    const if vvc_kernels.has_adaptive { if vvc_kernels.available() { fast_luma<T>(l,v,b,r,set,own,clipped); return } }
+    classify(l,b,r,depth); let top = i32((1<<depth)-1)
+    for by in 0..<(r.h>>2) { for bx in 0..<(r.w>>2) {
+        let which = Int((*l).classes.filter[by*32+bx]); let turn = Int((*l).classes.turn[by*32+bx]); var f = [i32(0);12]; var k = [i32(0);12]
+        if set >= 16 { for i in 0..<12 { let j = Int(orders[turn][i]); f[i] = i32((*own).coef[which][j]); k[i] = i32(1)<<i32(depth-Int(clips[Int((*own).clip[which][j])])) } }
+        else { let row = Int(vvc_tables.alf_classes[which*16+set])*12; for i in 0..<12 { f[i] = i32(vvc_tables.alf_fixed[row+Int(orders[turn][i])]) } }
+        let to = plane<T>(v,0,r.x+4*bx,r.y+4*by); let from = raw.offset_const(b,by: 4*by*pitch+4*bx)
+        if clipped { luma_block<T,true>(to,(*v).strides[0],from,r.at+4*by,r.limit,f,k,top) } else { luma_block<T,false>(to,(*v).strides[0],from,r.at+4*by,r.limit,f,k,top) }
+    } }
+}
+func chroma<T: core.UnsignedInteger>(_ v: *View, _ c: Int, _ b: *i16, _ r: Area, _ coef: *[i8;6], _ clip: *[u8;6]) {
+    let top = i32((1<<(*v).depth)-1); var f = [i32(0);6]; var k = [i32(0);6]
+    for i in 0..<6 { f[i] = i32((*coef)[i]); k[i] = i32(1)<<i32((*v).depth-Int(clips[Int((*clip)[i])])) }
+    var fs = [i16(0);8]; var ks = [i16(0);48]; for i in 0..<6 { fs[i] = i16(f[i]); for j in 0..<8 { ks[8*i+j] = i16(core.min(k[i],4095)) } }
+    for j in 0..<r.h {
+        let y = r.at+j; let room = if y < r.limit { r.limit-1-y } else { y-r.limit }; let y1 = core.min(1,room)*pitch; let y2 = core.min(2,room)*pitch; let shift = i32(if room == 0 { 10 } else { 7 })
+        let row = raw.offset_const(b,by: j*pitch); let to = plane<T>(v,c,r.x,r.y+j)
+        const if vvc_kernels.has_adaptive { if vvc_kernels.available() {
+            let q = raw.cast<T,u8>(to)
+            if raw.size_of<T>() == 1 { vvc_kernels.adapt_chroma<true>(q,row,2*y1,2*y2,raw.as_const(&fs[0]),raw.as_const(&ks[0]),0-Int(shift),r.w,Int(top)) } else { vvc_kernels.adapt_chroma<false>(q,row,2*y1,2*y2,raw.as_const(&fs[0]),raw.as_const(&ks[0]),0-Int(shift),r.w,Int(top)) }
+            continue
+        } }
+        for i in 0..<r.w {
+            let p = raw.offset_const(row,by: i); let s = i32(raw.read_unaligned(p)); var sum = (i32(1)<<shift)>>1
+            sum = sum &+ part<true>(raw.offset_const(p,by: y2),raw.offset_const(p,by: -y2),s,f[0],k[0])
+            for n in 0..<3 { sum = sum &+ part<true>(raw.offset_const(p,by: y1+1-n),raw.offset_const(p,by: n-1-y1),s,f[1+n],k[1+n]) }
+            for n in 0..<2 { sum = sum &+ part<true>(raw.offset_const(p,by: 2-n),raw.offset_const(p,by: n-2),s,f[4+n],k[4+n]) }
+            raw.write_unaligned(raw.offset(to,by: i),value: T(truncating: core.clamp(s &+ (sum>>shift),lower: 0,upper: top)))
+        }
+    }
+}
+
+func cross<T: core.UnsignedInteger>(_ v: *View, _ c: Int, _ b: *i16, _ r: Area, _ f: *[i8;7]) {
+    let top = i32((1<<(*v).depth)-1); let half = i32(1<<((*v).depth-1)); var fs = [i16(0);8]; for i in 0..<7 { fs[i] = i16((*f)[i]); fs[7] -= fs[i] }
+    for j in 0..<r.h {
+        let y = r.at+2*j; let room = if y < r.limit { r.limit-1-y } else { y-r.limit }; let y1 = core.min(1,room)*pitch; let y2 = (if y < r.limit { core.min(2,room) } else { if room == 0 { 0 } else { 2 } })*pitch
+        let row = raw.offset_const(b,by: 2*j*pitch); let to = plane<T>(v,c,r.x,r.y+j)
+        const if vvc_kernels.has_adaptive { if vvc_kernels.available() {
+            let q = raw.cast<T,u8>(to)
+            if raw.size_of<T>() == 1 { vvc_kernels.correct_chroma<true>(q,row,2*y1,2*y2,raw.as_const(&fs[0]),r.w,Int(top),Int(half)) } else { vvc_kernels.correct_chroma<false>(q,row,2*y1,2*y2,raw.as_const(&fs[0]),r.w,Int(top),Int(half)) }
+            continue
+        } }
+        for i in 0..<r.w {
+            let p = raw.offset_const(row,by: 2*i); let s = value(p,0); let q = raw.offset(to,by: i)
+            let sum = i32((*f)[0])*(value(p,-y1)-s)+i32((*f)[1])*(value(p,-1)-s)+i32((*f)[2])*(value(p,1)-s)+i32((*f)[3])*(value(p,y1-1)-s)+i32((*f)[4])*(value(p,y1)-s)+i32((*f)[5])*(value(p,y1+1)-s)+i32((*f)[6])*(value(p,y2)-s)
+            *q = T(truncating: core.clamp(i32(truncating: *q)+core.clamp((sum+64)>>7,lower: 0-half,upper: half-1),lower: 0,upper: top))
+        }
+    }
+}
+
+package func adapt<T: core.UnsignedInteger>(_ l: *mut Lane, _ g: *Grids, _ v: *View, _ s: *Saved, _ q: *Choice, _ sets: *vvc_aps.Sets, _ rx: Int, _ ry: Int, _ y0: Int, _ y1: Int) {
+    let here: *vvc_records.Ctu = raw.offset_const((*g).ctus,by: ry*(*g).wide+rx); let ctb = 1<<(*g).ctb; let alf = Int((*here).alf); let cc0 = Int((*here).cross[0]); let cc1 = Int((*here).cross[1])
+    if rx == 0 { (*l).filled = [0;3] }
+    if rx == 0 { (*l).key = 0 }
+    let near = around(g,rx,ry); let x0 = rx*ctb; let w = core.min((*v).width,x0+ctb)-x0; let first = y0 == ry*ctb; let bottom = core.min((*v).height,(ry+1)*ctb); let last = y1 == bottom
+    let whole = bottom == (*v).height && (*v).height-ry*ctb <= ctb-4; let limit = if whole { 1<<20 } else { ctb-4 }
+    let up = !first || near.open[0][1]; let down = !last || near.open[2][1]; let left = near.open[1][0]; let right = near.open[1][2]
+    let odd_first = first && !(*g).across_slices && rx > 0 && ry > 0 && apart(g,here,(ry-1)*(*g).wide+rx-1); let odd_last = last && !(*g).across_slices && rx+1 < (*g).wide && ry+1 < (*g).high && apart(g,here,(ry+1)*(*g).wide+rx+1)
+    for c in 0..<(if (*v).chroma { 3 } else { 1 }) {
+        let needed = (alf>>c)&1 != 0 || (if c == 0 { cc0+cc1 > 0 } else { (if c == 1 { cc0 } else { cc1 }) > 0 }); let earlier = (*l).filled[c] > 0
+        if !needed { (*l).filled[c] = 0; continue }
+        let k = if c > 0 { 1 } else { 0 }; let n = if c > 0 { 2 } else { 3 }
+        gather<T>(l,v,Beside(above: if ry > 0 { raw.as_const(edge_rows(s,c,ry-1,1)) } else { nil },below: if ry+1 < (*g).high { raw.as_const(edge_rows(s,c,ry+1,0)) } else { nil },width: (*s).width),c,x0>>k,y0>>k,w>>k,(y1-y0)>>k,n,earlier)
+    }
+    let plain = (*g).lines.nx == 0 && (*g).lines.ny == 0; var ys = [y0,y1,0,0,0]; var xs = [x0,x0+w,0,0,0]; var ny = 1; var nx = 1
+    if !plain {
+        for i in 0..<(*g).lines.ny { let at = (*g).lines.y[i]; if at > y0 && at < y1 { ys[ny+1] = y1; ys[ny] = at; ny += 1 } }
+        for i in 0..<(*g).lines.nx { let at = (*g).lines.x[i]; if at > x0 && at < x0+w { xs[nx+1] = x0+w; xs[nx] = at; nx += 1 } }
+    }
+    for j in 0..<ny { for i in 0..<nx {
+        let ax = xs[i]; let bx = xs[i+1]; let ay = ys[j]; let by = ys[j+1]
+        let pl = if i == 0 { left && !on((*g).lines.x,(*g).lines.nx,ax) } else { false }; let pr = if i == nx-1 { right && !on((*g).lines.x,(*g).lines.nx,bx) } else { false }
+        let pu = if j == 0 { up && !on((*g).lines.y,(*g).lines.ny,ay) } else { false }; let pd = if j == ny-1 { down && !on((*g).lines.y,(*g).lines.ny,by) } else { false }
+        for c in 0..<(if (*v).chroma { 3 } else { 1 }) {
+            let k = if c > 0 { 1 } else { 0 }; let n = if c > 0 { 2 } else { 3 }; let rw = (bx-ax)>>k; let rh = (by-ay)>>k; var from: *mut i16 = &(*l).block[c][origin]
+            let filtered = (alf>>c)&1 != 0
+            if filtered || (c == 0 && cc0+cc1 > 0) {
+                if !plain {
+                    let to: *mut i16 = &(*l).part[origin]; from = raw.offset(from,by: ((ay-y0)>>k)*pitch+((ax-x0)>>k))
+                    for y in (0-n)..<(rh+n) { move(raw.offset(to,by: y*pitch-n),raw.as_const(raw.offset(from,by: y*pitch-n)),rw+2*n) }
+                    from = to
+                }
+                pad(from,rw,rh,n,pl,pr,pu,pd,odd_first && pl && pu && i == 0 && j == 0,odd_last && pr && pd && i == nx-1 && j == ny-1)
+            }
+            let r = Area(x: ax>>k,y: ay>>k,w: rw,h: rh,at: (ay-ry*ctb)>>k,limit: limit>>k)
+            if c == 0 {
+                if filtered { let set = Int((*here).set); luma<T>(l,v,raw.as_const(from),r,set,&(*sets).filters[if set >= 16 { Int((*q).luma[core.min(6,set-16)]) } else { 0 }]) }
+            } else if filtered { let own: *vvc_aps.Filters = &(*sets).filters[Int((*q).chroma)]; let which = Int((*here).alternative[c-1]); chroma<T>(v,c,raw.as_const(from),r,&(*own).chroma_coef[which],&(*own).chroma_clip[which]) }
+        }
+        for c in 1..<3 {
+            let which = if c == 1 { cc0 } else { cc1 }; if which == 0 { continue }
+            var from: *mut i16 = &(*l).block[0][origin]
+            if !plain {
+                // The luma samples were padded in a copy that is gone by now.
+                let to: *mut i16 = &(*l).part[origin]; from = raw.offset(from,by: (ay-y0)*pitch+ax-x0)
+                for y in -3..<(by-ay+3) { move(raw.offset(to,by: y*pitch-3),raw.as_const(raw.offset(from,by: y*pitch-3)),bx-ax+6) }
+                pad(to,bx-ax,by-ay,3,pl,pr,pu,pd,false,false); from = to
+            }
+            cross<T>(v,c,raw.as_const(from),Area(x: ax>>1,y: ay>>1,w: (bx-ax)>>1,h: (by-ay)>>1,at: ay-ry*ctb,limit: limit),&(*sets).filters[Int((*q).cross[c-1])].cross[c-1][which-1])
+        }
+    } }
+}
+func on(_ lines: [Int;3], _ n: Int, _ at: Int) -> Bool { for i in 0..<n { if lines[i] == at { return true } }; return false }
+func apart(_ g: *Grids, _ here: *vvc_records.Ctu, _ other: Int) -> Bool { return (*here).slice != (*raw.offset_const((*g).ctus,by: other)).slice }

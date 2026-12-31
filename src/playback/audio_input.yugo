@@ -1,0 +1,423 @@
+unsafe module
+import audio_tracks
+import channel_layout
+import container_file
+import container_probe
+import core
+import audio_source
+import provider
+import isobmff
+import audio_filter
+import media_cancel
+import media_engine
+import mp4
+import matroska
+import matroska_audio
+import matroska_feed
+import mp3_file
+import mp4_cursor
+import packet_audio
+import packet_stream
+import raw
+import sample_cursor
+import stream_feed
+import timestamps
+import media_error
+
+public typealias Input = audio_source.Input
+
+func codec_label(_ coding: Int) -> StaticString {
+    if coding == isobmff.tag("Opus") {
+        return "Opus"
+    }
+    if coding == isobmff.tag("fLaC") {
+        return "FLAC"
+    }
+    if coding == isobmff.tag("alac") {
+        return "ALAC"
+    }
+    if coding == isobmff.tag(".mp2") {
+        return "MP2"
+    }
+    if coding == isobmff.tag("ac-3") {
+        return "AC-3"
+    }
+    if coding == isobmff.tag("ec-3") {
+        return "E-AC-3"
+    }
+    return if coding == isobmff.tag(".mp3") { "MP3" } else { "AAC" }
+}
+
+func movie_tracks(_ movie: borrowing mp4.Movie) -> core.Buffer<audio_tracks.Track> {
+    var out = core.buffer<audio_tracks.Track>(capacity: 4)
+    let tracks = movie.tracks.span()
+    for i in 0..<tracks.count {
+        if tracks[i].kind != isobmff.tag("soun") {
+            continue
+        }
+        let d = tracks[i].descriptions.at(0)
+        if !packet_audio.playable(d.pointee.coding, d.pointee.config.span()) {
+            continue
+        }
+        var t = audio_tracks.Track(index: i, label: [u8(0); 192], length: 3)
+        let lang = tracks[i].language
+        for j in 0..<3 {
+            t.label[j] = u8(96 + ((lang >> (10 - j * 5)) & 31))
+            t.language[j] = if lang == 0 { 0 } else { t.label[j] }
+        }
+        if lang == 0 || lang == 21956 {
+            let name = core.string_bytes(codec_label(d.pointee.coding))
+            for j in 0..<name.count {
+                t.label[j] = name[j]
+            }
+            t.length = name.count
+        }
+        out.append(t)
+    }
+    return consume out
+}
+
+struct Native: audio_source.Source {
+    var source: packet_audio.Stream
+    let tracks: core.Buffer<audio_tracks.Track>
+    var frame_: *mut audio_filter.Frame
+    var generation: Int
+    let cancel: media_cancel.Token
+    let rate: Int
+    func frame() -> *audio_filter.Frame {
+        return raw.as_const(self.frame_)
+    }
+    mutating func catalogue() -> Result<core.Buffer<audio_tracks.Track>, i32> {
+        var out = core.buffer<audio_tracks.Track>(capacity: 4)
+        for t in self.tracks.span() { out.append(t) }
+        return .ok(consume out)
+    }
+    mutating func seek(_ seconds: f64, generation: Int) -> Result<(), i32> {
+        self.generation = generation
+        if self.cancel.interrupted(generation) {
+            return .err(provider.interrupted)
+        }
+        return self.source.seek(seconds)
+    }
+    mutating func next() -> Result<Bool, i32> {
+        while !self.cancel.interrupted(self.generation) {
+            switch self.source.step()? {
+                case .again:
+                    continue
+                case .end:
+                    return .ok(false)
+                case .frame:
+                    return audio_filter.pcm_frame(
+                        self.frame_,
+                        self.source.pcm(),
+                        self.source.format.layout,
+                        self.source.rate,
+                        timestamps.rescale(self.source.pts, self.rate, self.source.rate)?
+                    )
+            }
+        }
+        return .err(provider.interrupted)
+    }
+    deinit {
+        unsafe {
+            audio_filter.free(&self.frame_)
+        }
+    }
+}
+
+func terminated(_ bytes: ReadSpan<u8>) -> core.Buffer<u8> {
+    var out = core.buffer<u8>(capacity: bytes.count + 1)
+    for b in bytes {
+        out.append(b)
+    }
+    out.append(0)
+    return consume out
+}
+
+func stream_labels(_ streams: ReadSpan<packet_stream.StreamInfo>) -> core.Buffer<audio_tracks.Track> {
+    var tracks = core.buffer<audio_tracks.Track>(capacity: 4)
+    for i in 0..<streams.count {
+        if streams[i].kind != .audio || !stream_feed.playable(streams[i]) {
+            continue
+        }
+        let language = terminated(streams[i].language.span())
+        let title = terminated(streams[i].title.span())
+        let name: StaticString = switch streams[i].codec {
+            case .aac: "AAC"
+            case .mp3: "MP3"
+            case .opus: "Opus"
+            case .vorbis: "Vorbis"
+            case .flac: "FLAC"
+            case .alac: "ALAC"
+            case .mp1: "MP1"
+            case .mp2: "MP2"
+            case .ac3: "AC-3"
+            case .eac3: "E-AC-3"
+            default: "PCM"
+        }
+        let words = language.span()
+        let heading = title.span()
+        tracks.append(
+            audio_tracks.named(
+                i,
+                raw.cast_const<u8, i8>(&words[0]),
+                raw.cast_const<u8, i8>(&heading[0]),
+                raw.cast_const<u8, i8>(raw.c_string(name))
+            )
+        )
+    }
+    return consume tracks
+}
+
+func matroska_labels(_ cursor: inout matroska.Cursor) -> Result<core.Buffer<audio_tracks.Track>, i32> {
+    var tracks = core.buffer<audio_tracks.Track>(capacity: 4)
+    for i in 0..<cursor.tracks.count() {
+        if matroska_audio.eligible(&cursor, i)? {
+            let metadata = cursor.tracks.at(i)
+            let coding = matroska_feed.coding(metadata.pointee)
+            let label = if metadata.pointee.is_codec("vorbis") { "Vorbis" } else {
+                if coding == 0 { "Opus" } else { codec_label(coding) }
+            }
+            tracks.append(
+                audio_tracks.named(
+                    i,
+                    raw.cast_const<u8, i8>(&metadata.pointee.language[0]),
+                    raw.cast_const<u8, i8>(&metadata.pointee.title[0]),
+                    raw.cast_const<u8, i8>(raw.c_string(label))
+                )
+            )
+        }
+    }
+    return .ok(consume tracks)
+}
+
+struct MatroskaAudio: audio_source.Source {
+    var stream: matroska_audio.Stream
+    var frame_: *mut audio_filter.Frame
+    var generation: Int
+    let cancel: media_cancel.Token
+    func frame() -> *audio_filter.Frame {
+        return raw.as_const(self.frame_)
+    }
+    mutating func catalogue() -> Result<core.Buffer<audio_tracks.Track>, i32> {
+        return matroska_labels(&self.stream.cursor)
+    }
+    mutating func seek(_ seconds: f64, generation: Int) -> Result<(), i32> {
+        self.generation = generation
+        if self.cancel.interrupted(generation) {
+            return .err(provider.interrupted)
+        }
+        return self.stream.seek(seconds)
+    }
+    mutating func next() -> Result<Bool, i32> {
+        while !self.cancel.interrupted(self.generation) {
+            switch self.stream.step()? {
+                case .again:
+                    continue
+                case .end:
+                    return .ok(false)
+                case .frame:
+                    if self.cancel.interrupted(self.generation) {
+                        return .err(provider.interrupted)
+                    }
+                    return audio_filter.pcm_frame(
+                        self.frame_,
+                        self.stream.pcm(),
+                        self.stream.layout,
+                        self.stream.rate,
+                        self.stream.pts
+                    )
+            }
+        }
+        return .err(provider.interrupted)
+    }
+    deinit {
+        unsafe {
+            audio_filter.free(&self.frame_)
+        }
+    }
+}
+
+struct MP3Audio: audio_source.Source {
+    var stream: mp3_file.Stream
+    var frame_: *mut audio_filter.Frame
+    var generation: Int
+    let cancel: media_cancel.Token
+    func frame() -> *audio_filter.Frame {
+        return raw.as_const(self.frame_)
+    }
+    mutating func catalogue() -> Result<core.Buffer<audio_tracks.Track>, i32> {
+        var tracks = core.buffer<audio_tracks.Track>(capacity: 1)
+        tracks.append(
+            audio_tracks.named(0, nil, nil, raw.cast_const<u8, i8>(raw.c_string("MP3")))
+        )
+        return .ok(consume tracks)
+    }
+    mutating func seek(_ seconds: f64, generation: Int) -> Result<(), i32> {
+        self.generation = generation
+        if !core.is_finite(seconds) || seconds < 0 || seconds >= 9e9 {
+            return .err(media_error.invalid_input)
+        }
+        if self.cancel.interrupted(generation) {
+            return .err(provider.interrupted)
+        }
+        self.stream.seek(Int(core.floor(seconds * f64(self.stream.format.rate) + 0.5)))
+        return .ok(())
+    }
+    mutating func next() -> Result<Bool, i32> {
+        while !self.cancel.interrupted(self.generation) {
+            switch self.stream.step()? {
+                case .end:
+                    return .ok(false)
+                case .again:
+                    continue
+                case .frame:
+                    return audio_filter.pcm_frame(
+                        self.frame_,
+                        self.stream.pcm(),
+                        if self.stream.channels() == 1 { channel_layout.mono } else { channel_layout.stereo },
+                        self.stream.format.rate,
+                        self.stream.pts
+                    )
+            }
+        }
+        return .err(provider.interrupted)
+    }
+    deinit {
+        unsafe {
+            audio_filter.free(&self.frame_)
+        }
+    }
+}
+
+public func open(
+    _ path: ReadSpan<u8>,
+    _ engine: media_engine.Engine,
+    _ cancel: media_cancel.Token,
+    _ generation: Int,
+    _ selected: Int
+) -> Result<Input, i32> {
+    if !provider.enabled && engine == .provider { return .err(media_error.unsupported) }
+    if path.count == 0 || path[path.count - 1] != 0 {
+        return .err(media_error.invalid_input)
+    }
+    if cancel.interrupted(generation) { return .err(provider.interrupted) }
+    if engine == .native || !provider.enabled {
+        return open_native(path, cancel, generation, selected)
+    }
+    if engine.prefers_native() {
+        // A supported container can carry a profile rejected only on the first packet.
+        if case .ok(var input) = open_native(path, cancel, generation, selected) {
+            if case .ok(true) = input.prime() {
+                return .ok(consume input)
+            }
+        }
+        if cancel.interrupted(generation) { return .err(provider.interrupted) }
+    }
+    return provider.open_audio(path, cancel, generation, selected)
+}
+
+func open_native(
+    _ path: ReadSpan<u8>, _ cancel: media_cancel.Token, _ generation: Int, _ selected: Int
+) -> Result<Input, i32> {
+    let local = path[0..<(path.count - 1)]
+    let container = container_probe.detect(local)?
+    if container_file.supports(container) || container == .mpeg {
+        let reader = container_file.open(local, container)?
+        let index = stream_feed.find(reader.pointee.streams(), .audio, selected)?
+        let tracks = stream_labels(reader.pointee.streams())
+        let cursor = stream_feed.select(consume reader, index)?
+        return native(consume cursor, consume tracks, index, cancel, generation)
+    }
+    if container == .mp3 {
+        if selected > 0 {
+            return .err(media_error.unsupported)
+        }
+        let stream = mp3_file.open(local, resilient: true)?
+        let rate = stream.format.rate
+        let frame = audio_filter.allocate()
+        if frame == nil {
+            return .err(media_error.out_of_memory)
+        }
+        let source = MP3Audio(
+            stream: consume stream,
+            frame_: frame,
+            generation: generation,
+            cancel: cancel
+        )
+        return .ok(
+            Input(
+                source: Unique<any audio_source.Source>(core.unique(consume source)),
+                origin: 0.0,
+                stream: 0,
+                base: audio_filter.Base(num: 1, den: i32(rate))
+            )
+        )
+    }
+    if container == .matroska {
+        var cursor = matroska.open(local, resilient: true)?
+        let origin = cursor.playback_origin()?
+        let index = matroska_audio.select(&cursor, selected)?
+        if index < 0 {
+            return .err(
+                if selected <
+                    0 { media_error.stream_not_found } else { media_error.unsupported }
+            )
+        }
+        if matroska_feed.coding(cursor.tracks.at(index).pointee) != 0 {
+            let tracks = matroska_labels(&cursor)?
+            let samples = matroska_feed.select(consume cursor, index)?
+            return native(consume samples, consume tracks, index, cancel, generation, origin)
+        }
+        let stream = matroska_audio.open(consume cursor, index, resilient: true)?
+        let rate = stream.rate
+        let frame = audio_filter.allocate()
+        if frame == nil {
+            return .err(media_error.out_of_memory)
+        }
+        let source = MatroskaAudio(
+            stream: consume stream,
+            frame_: frame,
+            generation: generation,
+            cancel: cancel
+        )
+        return .ok(
+            Input(
+                source: Unique<any audio_source.Source>(core.unique(consume source)),
+                origin: origin,
+                stream: index,
+                base: audio_filter.Base(num: 1, den: i32(rate))
+            )
+        )
+    }
+    let movie = mp4.open(local)?
+    let index = mp4_cursor.find(movie, isobmff.tag("soun"), selected)?
+    let tracks = movie_tracks(movie)
+    let cursor = mp4_cursor.select(consume movie, isobmff.tag("soun"), index)?
+    return native(consume cursor, consume tracks, index, cancel, generation)
+}
+
+func native(
+    _ cursor: sample_cursor.Cursor,
+    _ tracks: core.Buffer<audio_tracks.Track>,
+    _ index: Int,
+    _ cancel: media_cancel.Token,
+    _ generation: Int,
+    _ origin: f64 = 0.0
+) -> Result<Input, i32> {
+    let source = packet_audio.open(consume cursor, resilient: true)?
+    let rate = source.rate
+    let frame = audio_filter.allocate()
+    if frame == nil {
+        return .err(media_error.out_of_memory)
+    }
+    let n = Native(source: consume source, tracks: consume tracks, frame_: frame, generation: generation, cancel: cancel, rate: rate)
+    return .ok(
+        Input(
+            source: Unique<any audio_source.Source>(core.unique(consume n)),
+            origin: origin,
+            stream: index,
+            base: audio_filter.Base(num: 1, den: i32(rate))
+        )
+    )
+}

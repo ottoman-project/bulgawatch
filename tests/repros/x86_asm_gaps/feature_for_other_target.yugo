@@ -1,0 +1,5 @@
+// Compiled for arm64, the feature of an unreachable x86-64 function is an error.
+import target
+@target_features(.avx2)
+func fast() -> Int { return 2 }
+func main() -> Int { const if target.is_x86_64 { return fast() } else { return 1 } }

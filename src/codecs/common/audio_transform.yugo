@@ -1,0 +1,146 @@
+unsafe module
+import core
+import float_lanes
+import math
+import raw
+
+let pi: f64 = 3.14159265358979323846
+struct Rotation { let cosine: f32; let sine: f32 }
+typealias V = float_lanes.V
+let bins: Int = 736
+let pre_start: Int = 511
+let post_start: Int = 1247
+safe const func first<const F: Int>() -> Int { return if F == 512 { 0 } else { if F == 64 { 512 } else { if F == 128 { 576 } else { 704 } } } }
+public struct Tables {
+    var cosine: [f32; 1983] = [f32(0); 1983]; var sine: [f32; 1983] = [f32(0); 1983]
+    var cosine3: [f32; 255] = [f32(0); 255]; var sine3: [f32; 255] = [f32(0); 255]
+    var reversed: [u16; 736] = [u16(0); 736]
+}
+safe func rotation(_ index: Int) -> Rotation {
+    let angle = pi * f64(index) / 4096.0
+    return Rotation(cosine: f32(math.cos(angle)), sine: f32(math.sin(angle)))
+}
+safe func prepare_bins(_ t: inout Tables, _ start: Int, _ count: Int) {
+    var rev = 0
+    let step = 512 / count
+    for k in 0..<count {
+        let before = rotation(4*k*step)
+        let after = rotation((4*k+1)*step)
+        let i = start+k
+        t.cosine[pre_start+i] = before.cosine; t.sine[pre_start+i] = before.sine
+        t.cosine[post_start+i] = after.cosine; t.sine[post_start+i] = after.sine
+        t.reversed[i] = u16(rev)
+        var bit = count / 2
+        while (rev & bit) != 0 { rev ^= bit; bit >>= 1 }; rev ^= bit
+    }
+}
+public safe func tables() -> Tables {
+    var t = Tables()
+    prepare_bins(&t, first<512>(), 512)
+    prepare_bins(&t, first<64>(), 64)
+    prepare_bins(&t, first<128>(), 128)
+    prepare_bins(&t, first<32>(), 32)
+    var half = 1
+    while half < 512 {
+        for j in 0..<half {
+            let pair = rotation(j*(4096/half))
+            t.cosine[half-1+j] = pair.cosine; t.sine[half-1+j] = pair.sine
+            if half < 256 {
+                let triple = rotation(3*j*(2048/half))
+                t.cosine3[half-1+j] = triple.cosine; t.sine3[half-1+j] = triple.sine
+            }
+        }
+        half *= 2
+    }
+    return t
+}
+struct Turned { let re: V; let im: V }
+@inline(.always) func turned(_ re: V, _ im: V, _ c: V, _ s: V) -> Turned { return Turned(re: re*c-im*s,im: re*s+im*c) }
+
+@inline(.always) func paired(_ from: *f32, _ n: Int, _ k: Int, _ cosine: *f32, _ sine: *f32) -> Turned {
+    let even = float_lanes.parted(float_lanes.load(from,2*k),float_lanes.load(from,2*k+4)).a
+    let odd = float_lanes.reversed(float_lanes.parted(float_lanes.load(from,n-8-2*k),float_lanes.load(from,n-4-2*k)).b)
+    let c = float_lanes.load(cosine,k); let s = float_lanes.load(sine,k)
+    return Turned(re: even*c+odd*s,im: even*s-odd*c)
+}
+
+@inline(.always) func double_stage(_ re: *mut f32, _ im: *mut f32, _ count: Int, _ h: Int, _ t: borrowing Tables) {
+    let c1 = &t.cosine[h-1]; let s1 = &t.sine[h-1]; let c2 = &t.cosine[2*h-1]; let s2 = &t.sine[2*h-1]; let c3 = &t.cosine3[h-1]; let s3 = &t.sine3[h-1]
+    let x = raw.as_const(re); let y = raw.as_const(im)
+    var base = 0
+    while base < count {
+        var j = 0
+        while j < h {
+            let i = base+j
+            let ar = float_lanes.load(x,i); let ai = float_lanes.load(y,i)
+            let b = turned(float_lanes.load(x,i+h),float_lanes.load(y,i+h),float_lanes.load(c1,j),float_lanes.load(s1,j))
+            let c = turned(float_lanes.load(x,i+2*h),float_lanes.load(y,i+2*h),float_lanes.load(c2,j),float_lanes.load(s2,j))
+            let d = turned(float_lanes.load(x,i+3*h),float_lanes.load(y,i+3*h),float_lanes.load(c3,j),float_lanes.load(s3,j))
+            let r0 = ar+b.re; let r1 = ar-b.re; let r2 = c.re+d.re; let r3 = c.re-d.re
+            let i0 = ai+b.im; let i1 = ai-b.im; let i2 = c.im+d.im; let i3 = c.im-d.im
+            float_lanes.store(re,i,r0+r2); float_lanes.store(re,i+2*h,r0-r2); float_lanes.store(re,i+h,r1-i3); float_lanes.store(re,i+3*h,r1+i3)
+            float_lanes.store(im,i,i0+i2); float_lanes.store(im,i+2*h,i0-i2); float_lanes.store(im,i+h,i1+r3); float_lanes.store(im,i+3*h,i1-r3)
+            j += 4
+        }
+        base += 4*h
+    }
+}
+
+public safe func dct4<const F: Int>(_ coeff: ReadSpan<f32>, _ out: inout [f32; 2*F], _ norm: f32, _ tab: borrowing Tables) {
+    const n = 2*F; const start = first<F>(); const q = F/4
+    assert(coeff.count >= n)
+    unsafe {
+        var real = raw.uninit<[f32; F]>(); var imaginary = raw.uninit<[f32; F]>()
+        let re = raw.cast<[f32; F],f32>(raw.uninit_pointer(&real)); let im = raw.cast<[f32; F],f32>(raw.uninit_pointer(&imaginary))
+        let from = &coeff[0]; let before_c = &tab.cosine[pre_start+start]; let before_s = &tab.sine[pre_start+start]
+        var r = 0
+        while r < q {
+            let a = paired(from,n,r,before_c,before_s); let b = paired(from,n,r+2*q,before_c,before_s)
+            let c = paired(from,n,r+q,before_c,before_s); let d = paired(from,n,r+3*q,before_c,before_s)
+            let r0 = a.re+b.re; let r1 = a.re-b.re; let r2 = c.re+d.re; let r3 = c.re-d.re
+            let i0 = a.im+b.im; let i1 = a.im-b.im; let i2 = c.im+d.im; let i3 = c.im-d.im
+            let p0 = Int(tab.reversed[start+r])&(F-4); let p1 = Int(tab.reversed[start+r+1])&(F-4)
+            let p2 = Int(tab.reversed[start+r+2])&(F-4); let p3 = Int(tab.reversed[start+r+3])&(F-4)
+            float_lanes.store_columns(re,p0,p1,p2,p3,r0+r2,r1-i3,r0-r2,r1+i3)
+            float_lanes.store_columns(im,p0,p1,p2,p3,i0+i2,i1+r3,i0-i2,i1-r3)
+            r += 4
+        }
+        double_stage(re,im,F,4,tab)
+        if F >= 64 { double_stage(re,im,F,16,tab) }
+        if F == 512 { double_stage(re,im,F,64,tab) }
+        let to = &out[0]; let after_c = &tab.cosine[post_start+start]; let after_s = &tab.sine[post_start+start]; let scale = float_lanes.splat(norm)
+        let x = raw.as_const(re); let y = raw.as_const(im)
+        if F == 64 {
+            var k = 0
+            while k < F/2 {
+                let m = F-4-k
+                let a = turned(float_lanes.load(x,k),float_lanes.load(y,k),float_lanes.load(after_c,k)*scale,float_lanes.load(after_s,k)*scale)
+                let b = turned(float_lanes.load(x,m),float_lanes.load(y,m),float_lanes.load(after_c,m)*scale,float_lanes.load(after_s,m)*scale)
+                put(to,2*k,a.re,float_lanes.reversed(b.im)); put(to,2*m,b.re,float_lanes.reversed(a.im))
+                k += 4
+            }
+            return
+        }
+        const h = F/2
+        let c1 = &tab.cosine[h-1]; let s1 = &tab.sine[h-1]
+        var k = 0
+        while k < h/2 {
+            let m = h-4-k
+            let a = joined(x,y,k,h,c1,s1); let b = joined(x,y,m,h,c1,s1)
+            let a0 = turned(a.sum.re,a.sum.im,float_lanes.load(after_c,k)*scale,float_lanes.load(after_s,k)*scale)
+            let a1 = turned(a.difference.re,a.difference.im,float_lanes.load(after_c,k+h)*scale,float_lanes.load(after_s,k+h)*scale)
+            let b0 = turned(b.sum.re,b.sum.im,float_lanes.load(after_c,m)*scale,float_lanes.load(after_s,m)*scale)
+            let b1 = turned(b.difference.re,b.difference.im,float_lanes.load(after_c,m+h)*scale,float_lanes.load(after_s,m+h)*scale)
+            put(to,2*k,a0.re,float_lanes.reversed(b1.im)); put(to,2*(m+h),b1.re,float_lanes.reversed(a0.im))
+            put(to,2*m,b0.re,float_lanes.reversed(a1.im)); put(to,2*(k+h),a1.re,float_lanes.reversed(b0.im))
+            k += 4
+        }
+    }
+}
+@inline(.always) func put(_ to: *mut f32, _ at: Int, _ a: V, _ b: V) { let z = float_lanes.zipped(a,b); float_lanes.store(to,at,z.a); float_lanes.store(to,at+4,z.b) }
+struct Joined { let sum: Turned; let difference: Turned }
+@inline(.always) func joined(_ x: *f32, _ y: *f32, _ k: Int, _ h: Int, _ cosine: *f32, _ sine: *f32) -> Joined {
+    let ar = float_lanes.load(x,k); let ai = float_lanes.load(y,k)
+    let b = turned(float_lanes.load(x,k+h),float_lanes.load(y,k+h),float_lanes.load(cosine,k),float_lanes.load(sine,k))
+    return Joined(sum: Turned(re: ar+b.re,im: ai+b.im),difference: Turned(re: ar-b.re,im: ai-b.im))
+}

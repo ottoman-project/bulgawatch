@@ -1,0 +1,296 @@
+import audio_frames
+import core
+import media_output
+import mp4_boxes
+import packet_stream
+import timestamps
+import media_error
+
+let movie_scale: Int = 90000
+let chunk_bytes: Int = 1048576
+let fragment_bytes: Int = 33554432
+let fragment_seconds: f64 = 5.0
+let shortest_fragment: f64 = 0.5
+
+struct Entry { let size: Int; let dts: Int; let offset: Int; let key: Bool; var duration: Int }
+struct Chunk { let offset: Int; let count: Int }
+struct Track {
+    let info: packet_stream.StreamInfo; let scale: Int; var meter: audio_frames.Meter
+    var samples: core.Buffer<Entry>; var chunks: core.Buffer<Chunk>; var data: core.Buffer<u8>
+    var first: Optional<Int> = .none; var last: Int = 0; var lowest: Int = Int.max_value; var end: Int = 0; var step: Int = 0
+    var open: Int = 0; var open_bytes: Int = 0; var roll: Int = 0
+    func convert(_ tick: Int) -> Result<Int,i32> { return timestamps.rescale(tick*self.info.num,self.scale,self.info.den) }
+}
+struct Writer: packet_stream.Writer {
+    var sink: Unique<any media_output.Sink & Send>; let fragmented: Bool
+    var tracks: core.Buffer<Track>; var video: Int = -1
+    var begun: Bool = false; var finished: Bool = false; var data_at: Int = 0; var current: Int = -1; var chunk_at: Int = 0
+    var headed: Bool = false; var sequence: Int = 0; var start: f64 = 0; var held: Int = 0; var length_at: Int = -1
+
+    mutating func add_stream(_ s: borrowing packet_stream.StreamInfo) -> Result<Int,i32> {
+        if self.begun || s.num <= 0 || s.den <= 0 { return .err(media_error.invalid_input) }
+        mp4_boxes.check(s)?
+        // Sample durations and offsets have 32 bits, so nanoseconds are too fine.
+        let scale = if s.den <= 1000000 { s.den } else { 90000 }
+        let t = Track(info: packet_stream.copy(s)?,scale: scale,meter: audio_frames.meter(s),samples: core.buffer<Entry>(capacity: 0),
+            chunks: core.buffer<Chunk>(capacity: 0),data: core.buffer<u8>(capacity: 0))
+        if s.kind == .video && self.video < 0 { self.video = self.tracks.count() }
+        if case .err(_) = self.tracks.try_append(consume t) { return .err(media_error.out_of_memory) }
+        return .ok(self.tracks.count()-1)
+    }
+    mutating func begin() -> Result<(),i32> {
+        if self.begun || self.tracks.count() == 0 { return .err(media_error.invalid_input) }
+        if !self.fragmented && !self.sink.pointee.seekable() { return .err(media_error.unsupported) }
+        self.begun = true
+        var out = core.buffer<u8>(capacity: 0); let at = mp4_boxes.open(&out,"ftyp")?
+        let brand: StaticString = if self.fragmented { "iso6" } else { "iso4" }
+        packet_stream.append(&out,core.string_bytes(brand))?; packet_stream.put(&out,0,4)?
+        for name in [brand,"isom","mp41"] { packet_stream.append(&out,core.string_bytes(name))? }
+        mp4_boxes.close(&out,at)?
+        if !self.fragmented {
+            packet_stream.put(&out,1,4)?; packet_stream.append(&out,core.string_bytes("mdat"))?; packet_stream.put(&out,16,8)?
+        }
+        self.sink.pointee.append(out.span())?; self.data_at = self.sink.pointee.position()
+        return .ok(())
+    }
+    mutating func end_chunk() -> Result<(),i32> {
+        if self.current < 0 { return .ok(()) }
+        let t = self.tracks.at_mut(self.current); let chunk = Chunk(offset: self.chunk_at,count: t.pointee.open)
+        t.pointee.open = 0; t.pointee.open_bytes = 0; self.current = -1
+        if case .err(_) = t.pointee.chunks.try_append(chunk) { return .err(media_error.out_of_memory) }
+        return .ok(())
+    }
+    mutating func write(_ p: packet_stream.Packet, _ bytes: ReadSpan<u8>) -> Result<(),i32> {
+        if !self.begun || self.finished || p.stream < 0 || p.stream >= self.tracks.count() { return .err(media_error.invalid_input) }
+        let pts = self.tracks.at(p.stream).pointee.convert(p.pts)?; var dts = self.tracks.at(p.stream).pointee.convert(p.dts ?? p.pts)?
+        if let _ = self.tracks.at(p.stream).pointee.first { dts = core.max(dts,self.tracks.at(p.stream).pointee.last+1) }
+        if self.fragmented {
+            let time = f64(dts)/f64(self.tracks.at(p.stream).pointee.scale)
+            if self.held > 0 {
+                let age = time-self.start; let key = p.key && p.stream == self.video && age >= shortest_fragment
+                if key || age >= fragment_seconds || self.held >= fragment_bytes { self.fragment(p.stream,dts)? }
+            }
+            if self.held == 0 { self.start = time }
+            self.held += bytes.count+1
+        } else if self.current != p.stream || self.tracks.at(p.stream).pointee.open_bytes >= chunk_bytes {
+            self.end_chunk()?; self.current = p.stream; self.chunk_at = self.sink.pointee.position()
+        }
+        let t = self.tracks.at_mut(p.stream); let n = t.pointee.samples.count()
+        if case .none = t.pointee.first { t.pointee.first = .some(dts) } else {
+            t.pointee.step = dts-t.pointee.last
+            if n > 0 { t.pointee.samples.at_mut(n-1).pointee.duration = dts-t.pointee.last }
+        }
+        var duration = t.pointee.convert(p.duration)?
+        if p.discard_ns > 0 { duration = core.max(0,duration-timestamps.rescale(p.discard_ns,t.pointee.scale,1000000000)?) }
+        if duration == 0 && p.discard_ns == 0 { duration = t.pointee.step }
+        t.pointee.last = dts; t.pointee.lowest = core.min(t.pointee.lowest,pts); t.pointee.end = core.max(t.pointee.end,pts+duration)
+        if t.pointee.roll == 0 && t.pointee.info.kind == .audio {
+            let length = t.pointee.meter.count(bytes)
+            // Opus needs 80 ms to converge, and AAC one frame for its overlap.
+            if t.pointee.info.codec == .opus && length > 0 { t.pointee.roll = (3840+length-1)/length } else if t.pointee.info.codec == .aac { t.pointee.roll = 1 }
+        }
+        if bytes.count >= 1<<32 || pts-dts > 2147483647 || pts-dts < -2147483648 { return .err(media_error.too_large) }
+        if case .err(_) = t.pointee.samples.try_append(Entry(size: bytes.count,dts: dts,offset: pts-dts,key: p.key || t.pointee.info.kind != .video,duration: duration)) { return .err(media_error.out_of_memory) }
+        t.pointee.open += 1; t.pointee.open_bytes += bytes.count
+        if self.fragmented { return packet_stream.append(&t.pointee.data,bytes) }
+        return self.sink.pointee.append(bytes)
+    }
+    mutating func fragment(_ next_stream: Int, _ next: Int) -> Result<(),i32> {
+        if !self.headed {
+            self.headed = true; var head = core.buffer<u8>(capacity: 0); movie(&head,self.tracks,true,&self.length_at)?
+            if self.length_at >= 0 { self.length_at += self.sink.pointee.position() }
+            self.sink.pointee.append(head.span())?
+        }
+        self.held = 0; self.sequence += 1
+        var out = core.buffer<u8>(capacity: 0); let moof = mp4_boxes.open(&out,"moof")?
+        let head = mp4_boxes.open_full(&out,"mfhd")?; packet_stream.put(&out,self.sequence,4)?; mp4_boxes.close(&out,head)?
+        var places = core.buffer<Int>(capacity: 2); var total = 0
+        for i in 0..<self.tracks.count() {
+            let t = self.tracks.at_mut(i); let n = t.pointee.samples.count()
+            if n == 0 { continue }
+            if i == next_stream { t.pointee.samples.at_mut(n-1).pointee.duration = next-t.pointee.last }
+            let traf = mp4_boxes.open(&out,"traf")?
+            let tfhd = mp4_boxes.open_full(&out,"tfhd",0,0x20000)?; packet_stream.put(&out,i+1,4)?; mp4_boxes.close(&out,tfhd)?
+            let tfdt = mp4_boxes.open_full(&out,"tfdt",1)?; packet_stream.put(&out,t.pointee.samples.at(0).pointee.dts-core.min(0,t.pointee.first ?? 0),8)?; mp4_boxes.close(&out,tfdt)?
+            let trun = mp4_boxes.open_full(&out,"trun",1,0xf01)?; packet_stream.put(&out,n,4)?
+            places.append(out.count()); packet_stream.put(&out,total,4)?
+            for e in t.pointee.samples.span() {
+                packet_stream.put(&out,e.duration,4)?; packet_stream.put(&out,e.size,4)?
+                packet_stream.put(&out,if e.key { 0x2000000 } else { 0x1010000 },4)?; packet_stream.put(&out,e.offset,4)?
+            }
+            mp4_boxes.close(&out,trun)?; mp4_boxes.close(&out,traf)?
+            total += t.pointee.data.count(); t.pointee.samples.clear()
+        }
+        mp4_boxes.close(&out,moof)?; let base = out.count()+8
+        for at in places.span() {
+            var offset = 0; let b = out.span()
+            for i in 0..<4 { offset = offset<<8 | Int(b[at+i]) }
+            mp4_boxes.store(&out,at,offset+base,4)
+        }
+        var size = 8
+        for i in 0..<self.tracks.count() { size += self.tracks.at(i).pointee.data.count() }
+        packet_stream.put(&out,size,4)?; packet_stream.append(&out,core.string_bytes("mdat"))?
+        self.sink.pointee.append(out.span())?
+        for i in 0..<self.tracks.count() {
+            let t = self.tracks.at_mut(i)
+            if t.pointee.data.count() > 0 { self.sink.pointee.append(t.pointee.data.span())?; t.pointee.data.clear() }
+        }
+        return .ok(())
+    }
+    mutating func finish() -> Result<(),i32> {
+        if !self.begun || self.finished { return .err(media_error.invalid_input) }
+        self.finished = true; var out = core.buffer<u8>(capacity: 0)
+        if self.fragmented {
+            if self.held > 0 || !self.headed { self.fragment(-1,0)? }
+            if self.length_at >= 0 && self.sink.pointee.seekable() {
+                packet_stream.put(&out,length(self.tracks)?,8)?; self.sink.pointee.patch(self.length_at,out.span())?
+            }
+            return self.sink.pointee.finish()
+        }
+        self.end_chunk()?
+        let end = self.sink.pointee.position(); var unused = 0
+        movie(&out,self.tracks,false,&unused)?; self.sink.pointee.append(out.span())?
+        out.clear(); packet_stream.put(&out,end-self.data_at+16,8)?; self.sink.pointee.patch(self.data_at-8,out.span())?
+        return self.sink.pointee.finish()
+    }
+}
+
+func scaled(_ ticks: Int, _ scale: Int) -> Result<Int,i32> {
+    let whole = ticks/scale*movie_scale
+    return .ok(whole+(ticks%scale*movie_scale+scale-1)/scale)
+}
+func length(_ tracks: borrowing core.Buffer<Track>) -> Result<Int,i32> {
+    var longest = 0
+    for i in 0..<tracks.count() { let t = tracks.at(i); longest = core.max(longest,scaled(core.max(0,t.pointee.end),t.pointee.scale)?) }
+    return .ok(longest)
+}
+func movie(_ out: inout core.Buffer<u8>, _ tracks: borrowing core.Buffer<Track>, _ fragmented: Bool, _ length_at: inout Int) -> Result<(),i32> {
+    let moov = mp4_boxes.open(&out,"moov")?; let total = if fragmented { 0 } else { length(tracks)? }
+    let mvhd = mp4_boxes.open_full(&out,"mvhd",1)?; mp4_boxes.zeros(&out,16)?
+    packet_stream.put(&out,movie_scale,4)?; packet_stream.put(&out,total,8)?; packet_stream.put(&out,0x10000,4)?; packet_stream.put(&out,0x100,2)?
+    mp4_boxes.zeros(&out,10)?; mp4_boxes.matrix(&out)?; mp4_boxes.zeros(&out,24)?
+    packet_stream.put(&out,tracks.count()+1,4)?; mp4_boxes.close(&out,mvhd)?
+    for i in 0..<tracks.count() {
+        var enabled = tracks.at(i).pointee.info.is_default
+        if !enabled { enabled = true; for k in 0..<tracks.count() { if k != i && tracks.at(k).pointee.info.kind == tracks.at(i).pointee.info.kind && (k < i || tracks.at(k).pointee.info.is_default) { enabled = false } } }
+        track(&out,tracks.at(i).pointee,i+1,enabled,fragmented)?
+    }
+    if fragmented {
+        let mvex = mp4_boxes.open(&out,"mvex")?
+        let mehd = mp4_boxes.open_full(&out,"mehd",1)?; length_at = out.count(); packet_stream.put(&out,0,8)?; mp4_boxes.close(&out,mehd)?
+        for i in 0..<tracks.count() {
+            let trex = mp4_boxes.open_full(&out,"trex")?
+            for v in [i+1,1,0,0,0] { packet_stream.put(&out,v,4)? }
+            mp4_boxes.close(&out,trex)?
+        }
+        mp4_boxes.close(&out,mvex)?
+    }
+    return mp4_boxes.close(&out,moov)
+}
+func language(_ s: ReadSpan<u8>) -> Int {
+    if s.count != 3 { return 0x55c4 }
+    var out = 0
+    for c in s { if c < 97 || c > 122 { return 0x55c4 }; out = out<<5 | Int(c-96) }
+    return out
+}
+func track(_ out: inout core.Buffer<u8>, _ t: borrowing Track, _ id: Int, _ enabled: Bool, _ fragmented: Bool) -> Result<(),i32> {
+    let video = t.info.kind == .video; let first = t.first ?? 0; let lowest = if t.lowest == Int.max_value { 0 } else { t.lowest }
+    // Times before zero are decoded but not shown. A late track starts with an
+    // empty edit, except in fragments, which state their own start.
+    let media = if fragmented { -core.min(0,first) } else { core.max(0,lowest)-first }
+    let shown = if fragmented { 0 } else { scaled(core.max(0,t.end-core.max(0,lowest)),t.scale)? }
+    let empty = if fragmented || lowest <= 0 { 0 } else { timestamps.rescale(lowest,movie_scale,t.scale)? }
+    let n = t.samples.count(); var decoded = 0
+    if !fragmented && n > 0 { decoded = t.last+t.samples.at(n-1).pointee.duration-first }
+    let trak = mp4_boxes.open(&out,"trak")?
+    let tkhd = mp4_boxes.open_full(&out,"tkhd",1,if enabled { 3 } else { 2 })?; mp4_boxes.zeros(&out,16)?; packet_stream.put(&out,id,4)?; packet_stream.put(&out,0,4)?
+    packet_stream.put(&out,if fragmented { 0 } else { empty+shown },8)?; mp4_boxes.zeros(&out,10)?
+    packet_stream.put(&out,if video { 0 } else { 1 },2)?; packet_stream.put(&out,if video { 0 } else { 0x100 },2)?; packet_stream.put(&out,0,2)?
+    mp4_boxes.matrix(&out)?; let v = t.info.video
+    let width = if video && v.sar_num > 0 && v.sar_den > 0 { core.min(65535<<16,(v.width*v.sar_num<<16)/v.sar_den) } else { 0 }
+    packet_stream.put(&out,width,4)?; packet_stream.put(&out,if video { v.height<<16 } else { 0 },4)?; mp4_boxes.close(&out,tkhd)?
+    if media != 0 || empty > 0 || (!video && n > 0) {
+        let edts = mp4_boxes.open(&out,"edts")?; let elst = mp4_boxes.open_full(&out,"elst",1)?
+        packet_stream.put(&out,if empty > 0 { 2 } else { 1 },4)?
+        if empty > 0 { packet_stream.put(&out,empty,8)?; packet_stream.put(&out,-1,8)?; packet_stream.put(&out,0x10000,4)? }
+        packet_stream.put(&out,shown,8)?; packet_stream.put(&out,media,8)?; packet_stream.put(&out,0x10000,4)?
+        mp4_boxes.close(&out,elst)?; mp4_boxes.close(&out,edts)?
+    }
+    let mdia = mp4_boxes.open(&out,"mdia")?
+    let mdhd = mp4_boxes.open_full(&out,"mdhd",1)?; mp4_boxes.zeros(&out,16)?; packet_stream.put(&out,t.scale,4)?; packet_stream.put(&out,decoded,8)?
+    packet_stream.put(&out,language(t.info.language.span()),2)?; packet_stream.put(&out,0,2)?; mp4_boxes.close(&out,mdhd)?
+    let hdlr = mp4_boxes.open_full(&out,"hdlr")?; packet_stream.put(&out,0,4)?; packet_stream.append(&out,core.string_bytes(if video { "vide" } else { "soun" }))?
+    mp4_boxes.zeros(&out,12)?; packet_stream.append(&out,core.string_bytes(if video { "Video" } else { "Sound" }))?; packet_stream.put(&out,0,1)?; mp4_boxes.close(&out,hdlr)?
+    let minf = mp4_boxes.open(&out,"minf")?
+    let media_head = if video { mp4_boxes.open_full(&out,"vmhd",0,1)? } else { mp4_boxes.open_full(&out,"smhd")? }
+    mp4_boxes.zeros(&out,if video { 8 } else { 4 })?; mp4_boxes.close(&out,media_head)?
+    let dinf = mp4_boxes.open(&out,"dinf")?; let dref = mp4_boxes.open_full(&out,"dref")?; packet_stream.put(&out,1,4)?
+    let url = mp4_boxes.open_full(&out,"url ",0,1)?; mp4_boxes.close(&out,url)?; mp4_boxes.close(&out,dref)?; mp4_boxes.close(&out,dinf)?
+    let stbl = mp4_boxes.open(&out,"stbl")?; mp4_boxes.description(&out,t.info)?
+    if fragmented {
+        for name in ["stts","stsc","stco"] { let b = mp4_boxes.open_full(&out,name)?; packet_stream.put(&out,0,4)?; mp4_boxes.close(&out,b)? }
+        let b = mp4_boxes.open_full(&out,"stsz")?; packet_stream.put(&out,0,8)?; mp4_boxes.close(&out,b)?
+    } else { tables(&out,t)? }
+    if t.roll > 0 { rolls(&out,t.roll,if fragmented { 0 } else { n })? }
+    mp4_boxes.close(&out,stbl)?; mp4_boxes.close(&out,minf)?; mp4_boxes.close(&out,mdia)?
+    if t.info.title.count() > 0 {
+        let udta = mp4_boxes.open(&out,"udta")?; let name = mp4_boxes.open(&out,"name")?
+        packet_stream.append(&out,t.info.title.span())?; mp4_boxes.close(&out,name)?; mp4_boxes.close(&out,udta)?
+    }
+    return mp4_boxes.close(&out,trak)
+}
+
+func rolls(_ out: inout core.Buffer<u8>, _ distance: Int, _ count: Int) -> Result<(),i32> {
+    let groups = mp4_boxes.open_full(&out,"sgpd",1)?; packet_stream.append(&out,core.string_bytes("roll"))?
+    packet_stream.put(&out,2,4)?; packet_stream.put(&out,1,4)?; packet_stream.put(&out,-distance,2)?; mp4_boxes.close(&out,groups)?
+    if count == 0 { return .ok(()) }
+    let samples = mp4_boxes.open_full(&out,"sbgp")?; packet_stream.append(&out,core.string_bytes("roll"))?
+    for v in [1,count,1] { packet_stream.put(&out,v,4)? }
+    return mp4_boxes.close(&out,samples)
+}
+
+func run_table(_ out: inout core.Buffer<u8>, _ name: StaticString, _ version: Int, _ samples: ReadSpan<Entry>, _ offsets: Bool) -> Result<(),i32> {
+    let b = mp4_boxes.open_full(&out,name,version)?; let count_at = out.count(); packet_stream.put(&out,0,4)?
+    var rows = 0; var i = 0
+    while i < samples.count {
+        let value = if offsets { samples[i].offset } else { samples[i].duration }; var k = i+1
+        while k < samples.count && (if offsets { samples[k].offset } else { samples[k].duration }) == value { k += 1 }
+        packet_stream.put(&out,k-i,4)?; packet_stream.put(&out,value,4)?; rows += 1; i = k
+    }
+    mp4_boxes.store(&out,count_at,rows,4)
+    return mp4_boxes.close(&out,b)
+}
+func tables(_ out: inout core.Buffer<u8>, _ t: borrowing Track) -> Result<(),i32> {
+    let samples = t.samples.span(); var keys = 0; var composed = false; var negative = false; var wide = false
+    for s in samples {
+        if s.key { keys += 1 }
+        if s.offset != 0 { composed = true }
+        if s.offset < 0 { negative = true }
+        if s.duration >= 1<<32 { return .err(media_error.too_large) }
+    }
+    run_table(&out,"stts",0,samples,false)?
+    if composed { run_table(&out,"ctts",if negative { 1 } else { 0 },samples,true)? }
+    if keys < samples.count {
+        let b = mp4_boxes.open_full(&out,"stss")?; packet_stream.put(&out,keys,4)?
+        for i in 0..<samples.count { if samples[i].key { packet_stream.put(&out,i+1,4)? } }
+        mp4_boxes.close(&out,b)?
+    }
+    let stsc = mp4_boxes.open_full(&out,"stsc")?; let count_at = out.count(); packet_stream.put(&out,0,4)?; var rows = 0; var previous = -1
+    let chunks = t.chunks.span()
+    for i in 0..<chunks.count {
+        if chunks[i].offset >= 1<<32 { wide = true }
+        if chunks[i].count == previous { continue }
+        previous = chunks[i].count; rows += 1
+        for v in [i+1,previous,1] { packet_stream.put(&out,v,4)? }
+    }
+    mp4_boxes.store(&out,count_at,rows,4); mp4_boxes.close(&out,stsc)?
+    let stsz = mp4_boxes.open_full(&out,"stsz")?; packet_stream.put(&out,0,4)?; packet_stream.put(&out,samples.count,4)?
+    for s in samples { packet_stream.put(&out,s.size,4)? }
+    mp4_boxes.close(&out,stsz)?
+    let offsets = mp4_boxes.open_full(&out,if wide { "co64" } else { "stco" })?; packet_stream.put(&out,chunks.count,4)?
+    for c in chunks { packet_stream.put(&out,c.offset,if wide { 8 } else { 4 })? }
+    return mp4_boxes.close(&out,offsets)
+}
+public func create(_ sink: Unique<any media_output.Sink & Send>, fragmented: Bool = false) -> Unique<any packet_stream.Writer & Send> {
+    return Unique<any packet_stream.Writer & Send>(core.unique(Writer(sink: consume sink,fragmented: fragmented,tracks: core.buffer<Track>(capacity: 2))))
+}

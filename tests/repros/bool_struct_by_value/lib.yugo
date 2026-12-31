@@ -1,0 +1,12 @@
+unsafe module
+import io
+import core
+import raw
+package struct E {
+    package var left: Bool = false; package var above: Bool = false; package var ar: Bool = false; package var bl: Bool = false
+    package var width: Int = 0; package var height: Int = 0
+    package var filter: Bool = false; package var smooth: Bool = false
+}
+package func show<T: core.UnsignedInteger, const D: Int>(_ dst: *mut T, _ b: Int, _ c: Int, _ d: Int, _ f: Int, _ g: Int, _ h: Int, _ e: E) {
+    print("lib \(e.left) \(e.above) \(e.ar) \(e.bl) \(e.width) \(e.height) \(e.filter) \(e.smooth)")
+}

@@ -1,0 +1,141 @@
+import raw
+import core
+import codec_kernels
+import media_error
+
+struct Vector {
+    var x: Int = 0
+    var y: Int = 0
+    var field: Int = 0
+}
+struct Motion {
+    var vectors: [Vector;4] = [Vector();4]
+    var kind: Int = 2
+    var mask: Int = 0
+    var dx: Int = 0
+    var dy: Int = 0
+}
+
+func component(_ data: ReadSpan<u8>, _ p: inout Int, _ f: Int, _ prediction: Int) -> Result<Int,i32> {
+    if f < 1 || f > 9 { return .err(media_error.invalid_input) }
+    let code = symbol(data,&p,motion_book)?-16
+    var value = prediction
+    if code != 0 {
+        let delta = ((core.max(code,-code)-1) << (f-1))+take(data,&p,f-1)?+1
+        value += if code < 0 { -delta } else { delta }
+    }
+    let limit = 16 << (f-1)
+    return .ok(((value+limit) & (2*limit-1))-limit)
+}
+func differential(_ b: ReadSpan<u8>, _ p: inout Int) -> Result<Int,i32> {
+    if take(b,&p,1)? == 0 { return .ok(0) }
+    return .ok(1-2*take(b,&p,1)?)
+}
+func vectors(_ m: inout Motion, _ b: ReadSpan<u8>, _ p: inout Int, _ h: borrowing Header,
+    _ mask: Int, _ kind: Int) -> Result<(),i32> {
+    if kind == 0 || (kind == 3 && h.kind != 2) { return .err(media_error.invalid_input) }
+    m.kind = kind
+    m.mask = mask
+    let count = if kind == 1 { 2 } else { 1 }
+    let shift = if kind == 2 { 0 } else { 1 }
+    for dir in 0..<2 {
+        if (mask & (8 >> dir)) == 0 { continue }
+        for field in 0..<count {
+            let i = 2*dir+field
+            var v = m.vectors[i]
+            if kind == 1 { v.field = take(b,&p,1)? }
+            v.x = component(b,&p,h.f[2*dir],v.x)?
+            if kind == 3 { m.dx = differential(b,&p)? }
+            v.y = component(b,&p,h.f[2*dir+1],v.y >> shift)? << shift
+            if kind == 3 { m.dy = differential(b,&p)? }
+            m.vectors[i] = v
+        }
+        if count == 1 { m.vectors[2*dir+1] = m.vectors[2*dir] }
+    }
+    return .ok(())
+}
+
+func predict(_ dst: WriteSpan<u8>, _ src: ReadSpan<u8>, _ base: Int, _ first: Int,
+    _ x: Int, _ y: Int, _ n: Int, _ w: Int, _ height: Int, _ field: Int,
+    _ v: Vector, _ blend: Bool) -> Result<(),i32> {
+    let step = if field < 0 { 1 } else { 2 }
+    let sx = x+(v.x >> 1); let sy = y/step+(v.y >> 1)
+    let fx = v.x & 1; let fy = v.y & 1
+    let stride = w*step
+    let lines = n/step
+    if sx < 0 || sy < 0 || sx+n+fx > w || sy+lines+fy > height/step || src.count == 0 {
+        return .err(media_error.invalid_input)
+    }
+    let input = base+sy*stride+sx+(if field < 0 { 0 } else { w*v.field })
+    let output = (y-first+core.max(0,field))*w+x
+    if fx+fy == 0 {
+        codec_kernels.copy_or_average(inout dst[output..<dst.count],stride,src[input..<src.count],stride,n,lines,blend)
+        return .ok(())
+    }
+    let offset = if fx == 0 { stride } else { 1 }
+    for row in 0..<lines {
+        let a = input+row*stride
+        let d = output+row*stride
+        var i = 0
+        while i < n {
+            let j = a+i
+            let left = raw.read_value<[u8;8]>(src,at: j)
+            let right = raw.read_value<[u8;8]>(src,at: j+offset)
+            var result = [u8(0);8]
+            if fx+fy == 2 {
+                let lower = raw.read_value<[u8;8]>(src,at: j+stride)
+                let lower_right = raw.read_value<[u8;8]>(src,at: j+stride+1)
+                for k in 0..<8 {
+                    let sum = u16(left[k]) &+ u16(right[k]) &+ u16(lower[k]) &+ u16(lower_right[k])
+                    result[k] = u8(truncating: (sum &+ 2) >> 2)
+                }
+            } else {
+                for k in 0..<8 {
+                    result[k] = u8(truncating: (u16(left[k]) &+ u16(right[k]) &+ 1) >> 1)
+                }
+            }
+            let out = inout dst[(d+i)..<(d+i+8)]
+            if blend {
+                for k in 0..<8 {
+                    result[k] = u8(truncating: (u16(result[k]) &+ u16(out[k]) &+ 1) >> 1)
+                }
+            }
+            for k in 0..<8 { out[k] = result[k] }
+            i += 8
+        }
+    }
+    return .ok(())
+}
+func compensate(_ dst: WriteSpan<u8>, _ past: ReadSpan<u8>, _ future: ReadSpan<u8>,
+    _ m: borrowing Motion, _ plane: Int, _ x: Int, _ y: Int, _ first: Int,
+    _ cols: Int, _ rows: Int, _ top: Bool) -> Result<(),i32> {
+    let n = if plane == 0 { 16 } else { 8 }
+    let scale = 16/n
+    let base = if plane == 0 { 0 } else { (256+64*(plane-1))*cols*rows }
+    var blend = false
+    for dir in 0..<2 {
+        if (m.mask & (8 >> dir)) == 0 { continue }
+        let ref = if dir == 0 { past } else { future }
+        let count = if m.kind == 2 { 1 } else { 2 }
+        for f in 0..<count {
+            var v = m.vectors[2*dir+f]
+            let field = if count == 1 { -1 } else { f }
+            if count == 2 { v.y >>= 1 }
+            if m.kind == 3 { v.field = f }
+            var scaled = v
+            scaled.x /= scale; scaled.y /= scale
+            predict(inout dst[0..<dst.count],ref,base,first*n,x*n,y*n,n,cols*n,rows*n,field,scaled,blend)?
+            if m.kind == 3 {
+                let factor = if (f == 0) == top { 1 } else { 3 }
+                v.x = ((factor*v.x+(if v.x > 0 { 1 } else { 0 })) >> 1)+m.dx
+                v.y = ((factor*v.y+(if v.y > 0 { 1 } else { 0 })) >> 1)+m.dy+2*f-1
+                v.field = 1-f
+                v.x /= scale; v.y /= scale
+                predict(inout dst[0..<dst.count],ref,base,first*n,x*n,y*n,n,cols*n,rows*n,field,v,true)?
+            }
+        }
+        blend = true
+    }
+    if !blend { return .err(media_error.invalid_input) }
+    return .ok(())
+}

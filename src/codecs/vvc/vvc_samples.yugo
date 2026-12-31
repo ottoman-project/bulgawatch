@@ -1,0 +1,120 @@
+unsafe module
+import core
+import codec_bits
+import codec_picture
+import media_error
+import vvc
+import vvc_params
+
+let limit: Int = 6
+struct Entry { var image: Int = -1; var job: Int = -1; var show: Bool = false; var prior: Bool = false; var updated: Bool = false; var error: i32 = 0 }
+public struct Decoder {
+    var core_: vvc.Decoder; let config_: core.Buffer<u8>; let width_: Int; let threads_: Int; var started_: Bool = false; var room_: Int = 1
+    var queue_: [Entry;6] = [Entry();6]; var count_: Int = 0; let nothing_: core.Buffer<u8>
+    var output_: Int = -1; public var updated_parameters: Bool = false
+    public var format: codec_picture.Format = codec_picture.Format(width: 0,height: 0)
+
+    public safe func pixels() -> ReadSpan<u8> from self { return if self.output_ < 0 { self.nothing_.span() } else { self.picture(self.output_) } }
+    package safe mutating func keep() -> Int { let at = self.output_; self.output_ = -1; return at }
+    package safe func picture(_ at: Int) -> ReadSpan<u8> from self { return self.core_.store.images.at(at).pointee.samples() }
+    package safe mutating func give_back(_ at: Int) { unsafe { self.core_.store.give_back(at) } }
+    public safe mutating func flush() {
+        unsafe {
+            self.core_.reset(); for i in 0..<self.core_.store.images.count() { self.core_.store.give_back(i) }
+            self.count_ = 0; self.output_ = -1
+            _ = self.configure()
+        }
+    }
+    mutating func configure() -> Result<(),i32> {
+        let b = self.config_.span(); var at = 1
+        if (b[0]&1) != 0 {
+            var bits = vvc_params.Bits(bytes: b); bits.pos = 17; let layers = bits.u(3)?; bits.pos = 40
+            _ = vvc_params.profile(&bits,core.max(1,layers))?; at = (bits.pos>>3)+6
+        }
+        for _ in 0..<codec_bits.length_prefix(b,&at,1)? {
+            let kind = codec_bits.length_prefix(b,&at,1)?&31; let count = if kind == 12 || kind == 13 { 1 } else { codec_bits.length_prefix(b,&at,2)? }
+            for _ in 0..<count { let nal = codec_bits.next_nal(b,&at,2)?; if kind >= 15 { self.core_.unit(nal)? } }
+        }
+        return .ok(())
+    }
+    public safe func starts_access_point(_ packet: ReadSpan<u8>) -> Result<Bool,i32> {
+        var at = 0; var found = false
+        while at < packet.count {
+            let nal = codec_bits.next_nal(packet,&at,self.width_)?; if nal.count < 2 || nal[0]&63 != 0 { continue }
+            let kind = Int(nal[1])>>3; if kind > 11 { continue }
+            if kind < 7 || kind > 10 { return .ok(false) }; found = true
+        }
+        return .ok(found)
+    }
+    public safe func length_size() -> Int { return self.width_ }
+    public safe mutating func restore_parameter(_ nal: ReadSpan<u8>) -> Result<(),i32> { unsafe { return self.core_.unit(nal) } }
+    public safe mutating func decode(_ packet: ReadSpan<u8>) -> Result<codec_picture.Decoded,i32> {
+        if self.count_ != 0 { return .err(media_error.invalid_input) }
+        self.queue(packet)?; return self.next()
+    }
+    // Whether another sample would keep the threads busy. Not after an error,
+    // because nothing can follow it before it is returned.
+    public safe func hungry() -> Bool {
+        if self.count_ == 0 { return true }
+        if self.count_ >= self.room_ || self.queue_[self.count_-1].error != 0 { return false }
+        unsafe { return self.core_.vacancy() }
+    }
+    public safe mutating func queue(_ packet: ReadSpan<u8>) -> Result<(),i32> {
+        if self.count_ >= limit { return .err(media_error.too_large) }
+        unsafe {
+            var e = Entry()
+            if case .err(let code) = self.add(packet,&e) { e.error = code; self.core_.scrap(); if e.image >= 0 { self.core_.store.give_back(e.image) }; e.image = -1 }
+            self.queue_[self.count_] = e; self.count_ += 1
+        }
+        return .ok(())
+    }
+    mutating func add(_ packet: ReadSpan<u8>, _ e: inout Entry) -> Result<(),i32> {
+        let before = self.core_.jobs; var at = 0
+        while at < packet.count {
+            let nal = codec_bits.next_nal(packet,&at,self.width_)?; if nal.count < 2 { continue }
+            let kind = Int(nal[1])>>3; if kind == 15 || kind == 16 { e.updated = true }
+            if kind <= 10 && !self.started_ { self.start()? }
+            self.core_.unit(nal)?; self.note(before,&e)?
+        }
+        self.core_.finish()?; return self.note(before,&e)
+    }
+    mutating func note(_ before: Int, _ e: inout Entry) -> Result<(),i32> {
+        let job = self.core_.jobs-1; if job < before || job == e.job { return .ok(()) }
+        let at = self.core_.current; let m = self.core_.store.images.at(at)
+        if e.show { if m.pointee.held { self.core_.store.give_back(at) }; return .err(media_error.unsupported) }
+        e.job = job; e.show = m.pointee.held; e.image = if e.show { at } else { -1 }; e.prior = e.prior || self.core_.prior; return .ok(())
+    }
+    mutating func start() -> Result<(),i32> {
+        let area = self.core_.area(); let most = if area <= 130000 { 1 } else { if area <= 1000000 { 3 } else { 6 } }
+        let threads = core.min(most,self.threads_); let window = if area > 10000000 { 2 } else { 4 }
+        self.core_.start(threads,window)?; self.started_ = true; self.room_ = if threads > 1 { if window > 2 { limit } else { 3 } } else { 1 }
+        return .ok(())
+    }
+    public safe mutating func next() -> Result<codec_picture.Decoded,i32> {
+        if self.count_ == 0 { return .err(media_error.invalid_input) }
+        unsafe {
+            if self.output_ >= 0 { self.core_.store.give_back(self.output_); self.output_ = -1 }
+            let e = self.queue_[0]; var code = e.error; self.updated_parameters = e.updated
+            if code == 0 && e.job >= 0 { if case .err(let n) = self.core_.settle(e.job) { code = n } }
+            self.count_ -= 1; for i in 0..<self.count_ { self.queue_[i] = self.queue_[i+1] }
+            if code != 0 {
+                if e.image >= 0 { self.core_.store.give_back(e.image) }
+                for i in 0..<self.count_ { if self.queue_[i].image >= 0 { self.core_.store.give_back(self.queue_[i].image) } }
+                self.count_ = 0; return .err(code)
+            }
+            self.output_ = e.image; if e.show { self.format = self.core_.store.images.at(e.image).pointee.format }
+            return .ok(codec_picture.Decoded(format: self.format,show: e.show,discard_prior: e.prior))
+        }
+    }
+}
+
+public safe func create(_ config: ReadSpan<u8>, threads: Int = 6) -> Result<Decoder,i32> {
+    if config.count < 2 { return .err(media_error.invalid_input) }
+    let width = (Int(config[0])>>1&3)+1; if width == 3 { return .err(media_error.invalid_input) }
+    var copy = core.buffer<u8>(capacity: 0); if !copy.try_reserve(capacity: config.count) || !core.try_append_bytes(&copy,config) { return .err(media_error.out_of_memory) }
+    unsafe {
+        var inner = vvc.idle()?; inner.direct = true
+        var d = Decoder(core_: consume inner,config_: consume copy,width_: width,threads_: threads,nothing_: core.buffer<u8>(capacity: 0))
+        d.configure()?; return .ok(consume d)
+    }
+}

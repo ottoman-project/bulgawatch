@@ -1,0 +1,979 @@
+import audio_rate
+import core
+import language
+import media_engine
+import render_config
+import subtitle_timing
+import target
+
+public enum Mode: core.Equatable {
+    case playback
+    case video_only
+    case audio_only
+    case probe
+    case list_tracks
+}
+
+public struct Options {
+    public var engine: media_engine.Engine = .auto
+    public var hardware: media_engine.Hardware = .auto
+    public var mode: Mode = .playback
+    public var file: Int = -1
+    public var file_count: Int = 0
+    public var auto_next: Bool = true
+    public var subtitle: Int = -1
+    public var help: Bool = false
+    public var render: render_config.Settings
+    public var quality: Bool = false
+    public var subtitle_delay_ms: Int = 0
+    public var subtitle_stream: Int = -1
+    public var audio_stream: Int = -1
+    public var speakers: u32 = 0
+    public var stats: Bool = false
+    public var speed: f64 = 1.0
+    public var preserve_pitch: Bool = true
+    public var osd: Bool = true
+    public var resume: Bool = true
+    public var volume: f32 = 1.0
+    public var subtitle_files: Bool = true
+    public var audio_languages: Int = -1
+    public var subtitle_languages: Int = -1
+    public var audio_chosen: Bool = false
+    public var subtitle_chosen: Bool = false
+    public var delay_chosen: Bool = false
+    public var screenshots: Int = -1
+    public var audio_delay_ms: Int = 0
+    public var audio_delay_chosen: Bool = false
+    public var subtitle_scale: f64 = 1.0
+    public var subtitle_raise: Int = 0
+    public var gpu_frames: i32 = 2
+    public var lut: Int = -1
+    public var lut_strength: f32 = 1.0
+    public var lut_linear: Bool = false
+    public var shader_count: Int = 0
+    public var shader_paths: [Int; 8] = [-1; 8]
+    public var shader_params: [f32; 32] = [f32(0.0); 32]
+}
+
+func equal(_ value: ReadSpan<u8>, _ literal: StaticString) -> Bool {
+    return core.bytes_equal(value, core.string_bytes(literal))
+}
+
+public func stream_index(_ value: ReadSpan<u8>) -> Optional<Int> {
+    if value.count == 0 {
+        return .none
+    }
+    var result = 0
+    for i in 0..<value.count {
+        if value[i] < 48 || value[i] > 57 {
+            return .none
+        }
+        let digit = Int(value[i] - 48)
+        if result > (2147483647 - digit) / 10 {
+            return .none
+        }
+        result = result * 10 + digit
+    }
+    return .some(result)
+}
+
+struct Seen {
+    var engine: Bool = false
+    var aid: Bool = false
+    var speakers: Bool = false
+    var lut_strength: Bool = false
+    var lut_space: Bool = false
+    var gpu_frames: Bool = false
+    var mode: Bool = false
+    var scale: Bool = false
+    var delay: Bool = false
+    var dither: Bool = false
+    var sid: Bool = false
+    var speed: Bool = false
+    var pitch: Bool = false
+    var osd: Bool = false
+    var resume: Bool = false
+    var volume: Bool = false
+    var audio_languages: Bool = false
+    var subtitle_languages: Bool = false
+    var config: Bool = false
+    var subtitle_files: Bool = false
+    var auto_next: Bool = false
+    var hardware: Bool = false
+    var quality: Bool = false
+    var antiring: Bool = false
+    var downscale: Bool = false
+    var strength: Bool = false
+    var radius: Bool = false
+    var grain: Bool = false
+    var chroma: Bool = false
+    var sigmoid: Bool = false
+    var depth: Bool = false
+    var curve: Bool = false
+    var percentile: Bool = false
+    var deband: Bool = false
+    var hdr: Bool = false
+    var adaptive: Bool = false
+    var peak: Bool = false
+    var gamut: Bool = false
+    var audio_delay: Bool = false
+    var subtitle_scale: Bool = false
+    var subtitle_raise: Bool = false
+}
+
+func takes_value(_ key: ReadSpan<u8>) -> Bool {
+    return equal(key, "--deband-strength") || equal(key, "--deband-radius") ||
+        equal(key, "--deband-grain") || equal(key, "--chroma") || equal(key, "--sigmoid") ||
+        equal(key, "--output-depth") || equal(key, "--tone-map") || equal(key, "--hdr-percentile") ||
+        equal(key, "--media-engine") || equal(key, "--hwdec") || equal(key, "--aid") || equal(key, "--audio-channels") || equal(key, "--lut") ||
+        equal(key, "--lut-strength") || equal(key, "--lut-space") || equal(key, "--shader") ||
+        equal(key, "--shader-params") || equal(key, "--gpu-frames") || equal(key, "--deband") ||
+        equal(key, "--hdr") || equal(key, "--hdr-adaptive") || equal(key, "--hdr-peak") ||
+        equal(key, "--gamut") || equal(key, "--antiring") || equal(key, "--downscale") ||
+        equal(key, "--render-quality") || equal(key, "--scale") || equal(key, "--dither") ||
+        equal(key, "--sub-delay") || equal(key, "--sid") || equal(key, "--sub-file") ||
+        equal(key, "--speed") || equal(key, "--pitch-correction") || equal(key, "--osd") ||
+        equal(key, "--resume") || equal(key, "--volume") || equal(key, "--audio-lang") ||
+        equal(key, "--sub-lang") || equal(key, "--sub-auto") || equal(key, "--auto-next") || equal(key, "--config") ||
+        equal(key, "--audio-delay") || equal(key, "--sub-scale") || equal(key, "--sub-position") ||
+        equal(key, "--screenshot-folder")
+}
+
+func shader_parameters(_ options: inout Options, _ value: ReadSpan<u8>) -> Result<(),
+    StaticString> {
+    if options.shader_count == 0 {
+        return .err("--shader-params requires a preceding --shader")
+    }
+    if value.count > 256 {
+        return .err("--shader-params requires four finite f32 values separated by commas")
+    }
+    var part = core.buffer<u8>(capacity: 64)
+    var component = 0
+    for i in 0..<(value.count + 1) {
+        if i < value.count && value[i] != 44 {
+            part.append(value[i])
+            continue
+        }
+        if component >= 4 || part.count() == 0 {
+            return .err("--shader-params requires four comma-separated values")
+        }
+        switch core.parse_float64(part.span()) {
+            case .none:
+                return .err("Invalid shader parameter")
+            case .some(let number):
+                if !core.is_finite(number) || core.abs(number) > 3.4028234663852886e38 {
+                    return .err("Shader parameters must fit finite f32 values")
+                }
+                options.shader_params[(options.shader_count - 1) * 4 + component] = f32(number)
+        }
+        component += 1
+        part.clear()
+    }
+    return if component ==
+        4 { .ok(()) } else { .err("--shader-params requires four comma-separated values") }
+}
+
+func value_option(
+    _ options: inout Options,
+    _ seen: inout Seen,
+    _ key: ReadSpan<u8>,
+    _ value: ReadSpan<u8>,
+    _ index: Int
+) -> Result<(), StaticString> {
+    if equal(key, "--media-engine") {
+        if seen.engine {
+            return .err("Expected one --media-engine auto|native|provider")
+        }
+        seen.engine = true
+        if equal(value, "native") {
+            options.engine = .native
+        } else if equal(value, "provider") {
+            options.engine = .provider
+        } else if !equal(value, "auto") {
+            return .err("Expected --media-engine auto|native|provider")
+        }
+    } else if equal(key, "--hwdec") {
+        if seen.hardware {
+            return .err("Expected one --hwdec auto|on|off")
+        }
+        seen.hardware = true
+        if equal(value, "on") {
+            options.hardware = .on
+        } else if equal(value, "off") {
+            options.hardware = .off
+        } else if !equal(value, "auto") {
+            return .err("Expected --hwdec auto|on|off")
+        }
+    } else if equal(key, "--aid") {
+        if seen.aid {
+            return .err("Expected one --aid INDEX|auto")
+        }
+        seen.aid = true
+        if !equal(value, "auto") {
+            if let index = stream_index(value) {
+                options.audio_stream = index
+            } else {
+                return .err("--aid requires a nonnegative container stream index or auto")
+            }
+        }
+    } else if equal(key, "--audio-channels") {
+        if seen.speakers {
+            return .err("Expected one --audio-channels auto|stereo|5.1|7.1")
+        }
+        seen.speakers = true
+        if equal(value, "stereo") {
+            options.speakers = 0x3
+        } else if equal(value, "5.1") {
+            options.speakers = 0x3f
+        } else if equal(value, "7.1") {
+            options.speakers = 0x63f
+        } else if !equal(value, "auto") {
+            return .err("Expected --audio-channels auto|stereo|5.1|7.1")
+        }
+    } else if equal(key, "--lut") {
+        if options.lut >= 0 || value.count == 0 {
+            return .err("Expected one --lut FILE.cube")
+        }
+        for byte in value {
+            if byte == 0 {
+                return .err("Invalid LUT path")
+            }
+        }
+        options.lut = index
+    } else if equal(key, "--lut-strength") {
+        if seen.lut_strength {
+            return .err("Expected one --lut-strength 0..1")
+        }
+        seen.lut_strength = true
+        if let amount = core.parse_float64(value) {
+            if !core.is_finite(amount) || amount < 0.0 || amount > 1.0 {
+                return .err("--lut-strength requires a finite number from 0 to 1")
+            }
+            options.lut_strength = f32(amount)
+        } else {
+            return .err("--lut-strength requires a finite number from 0 to 1")
+        }
+    } else if equal(key, "--lut-space") {
+        if seen.lut_space {
+            return .err("Expected one --lut-space srgb|linear")
+        }
+        seen.lut_space = true
+        if equal(value, "linear") {
+            options.lut_linear = true
+        } else if !equal(value, "srgb") {
+            return .err("Expected --lut-space srgb|linear")
+        }
+    } else if equal(key, "--shader") {
+        if options.shader_count >= 8 || value.count == 0 {
+            return .err("Expected at most eight nonempty --shader package paths")
+        }
+        for byte in value {
+            if byte == 0 {
+                return .err("Invalid shader package path")
+            }
+        }
+        options.shader_paths[options.shader_count] = index
+        options.shader_params[options.shader_count * 4] = 1.0
+        options.shader_count += 1
+    } else if equal(key, "--shader-params") {
+        shader_parameters(&options, value)?
+    } else if equal(key, "--gpu-frames") {
+        if seen.gpu_frames {
+            return .err("Expected one --gpu-frames 1|2")
+        }
+        seen.gpu_frames = true
+        if equal(value, "1") {
+            options.gpu_frames = 1
+        } else if equal(value, "2") {
+            options.gpu_frames = 2
+        } else {
+            return .err("Expected --gpu-frames 1|2")
+        }
+    } else if equal(key, "--deband-strength") || equal(key, "--deband-grain") {
+        let grain = equal(key, "--deband-grain")
+        if (grain && seen.grain) || (!grain && seen.strength) {
+            return .err("Duplicate debanding parameter")
+        }
+        if let number = core.parse_float64(value) {
+            if !core.is_finite(number) || number < 0.0 || number > 100.0 {
+                return .err("Debanding strength and grain must be in 0..100")
+            }
+            if grain {
+                seen.grain = true
+                options.render.deband_grain = f32(number)
+            } else {
+                seen.strength = true
+                options.render.deband_strength = f32(number)
+            }
+        } else { return .err("Expected a numeric debanding parameter") }
+    } else if equal(key, "--deband-radius") {
+        if seen.radius { return .err("Duplicate --deband-radius") }
+        seen.radius = true
+        if let radius = stream_index(value) {
+            if radius < 1 || radius > 64 { return .err("Expected --deband-radius 1..64") }
+            options.render.deband_radius = i32(radius)
+        } else { return .err("Expected --deband-radius 1..64") }
+    } else if equal(key, "--chroma") {
+        if seen.chroma { return .err("Duplicate --chroma") }
+        seen.chroma = true
+        if equal(value, "bicubic") { options.render.chroma_cubic = true }
+        else if !equal(value, "bilinear") { return .err("Expected --chroma bilinear|bicubic") }
+    } else if equal(key, "--sigmoid") {
+        if seen.sigmoid { return .err("Duplicate --sigmoid") }
+        seen.sigmoid = true
+        if equal(value, "yes") { options.render.sigmoid = true }
+        else if !equal(value, "no") { return .err("Expected --sigmoid yes|no") }
+    } else if equal(key, "--output-depth") {
+        if seen.depth { return .err("Duplicate --output-depth") }
+        seen.depth = true
+        if equal(value, "16") { options.render.output_float = true }
+        else if !equal(value, "8") { return .err("Expected --output-depth 8|16") }
+    } else if equal(key, "--tone-map") {
+        if seen.curve { return .err("Duplicate --tone-map") }
+        seen.curve = true
+        if equal(value, "reinhard") { options.render.tone_curve = 1 }
+        else if equal(value, "linear") { options.render.tone_curve = 2 }
+        else if equal(value, "clip") { options.render.tone_curve = 3 }
+        else if !equal(value, "bt2390") { return .err("Expected --tone-map bt2390|reinhard|linear|clip") }
+    } else if equal(key, "--hdr-percentile") {
+        if seen.percentile { return .err("Duplicate --hdr-percentile") }
+        seen.percentile = true
+        if let number = core.parse_float64(value) {
+            if !core.is_finite(number) || number < 1.0 || number > 100.0 {
+                return .err("Expected --hdr-percentile 1..100")
+            }
+            options.render.percentile = number
+        } else { return .err("Expected --hdr-percentile 1..100") }
+    } else if equal(key, "--deband") {
+        if seen.deband {
+            return .err("Expected one --deband yes|no")
+        }
+        seen.deband = true
+        if equal(value, "yes") {
+            options.render.deband = true
+        } else if !equal(value, "no") {
+            return .err("Expected --deband yes|no")
+        }
+    } else if equal(key, "--hdr") {
+        if seen.hdr {
+            return .err("Expected one --hdr auto|reject|tone-map|native")
+        }
+        seen.hdr = true
+        if equal(value, "native") {
+            options.render.hdr = true
+            options.render.native_hdr = true
+        } else if equal(value, "tone-map") {
+            options.render.hdr = true
+        } else if equal(value, "auto") {
+            options.render.hdr_auto = true
+        } else if !equal(value, "reject") {
+            return .err("Expected --hdr auto|reject|tone-map|native")
+        }
+    } else if equal(key, "--hdr-adaptive") {
+        if seen.adaptive {
+            return .err("Expected one --hdr-adaptive yes|no")
+        }
+        seen.adaptive = true
+        if equal(value, "yes") {
+            options.render.hdr_adaptive = true
+        } else if !equal(value, "no") {
+            return .err("Expected --hdr-adaptive yes|no")
+        }
+    } else if equal(key, "--hdr-peak") {
+        if seen.peak {
+            return .err("Expected one --hdr-peak NITS")
+        }
+        seen.peak = true
+        if let peak = core.parse_float64(value) {
+            if !core.is_finite(peak) || peak < 100.0 || peak > 10000.0 {
+                return .err("--hdr-peak requires 100..10000 nits")
+            }
+            options.render.hdr_peak = peak
+        } else {
+            return .err("--hdr-peak requires 100..10000 nits")
+        }
+    } else if equal(key, "--gamut") {
+        if seen.gamut {
+            return .err("Expected one --gamut clip|compress")
+        }
+        seen.gamut = true
+        if equal(value, "compress") {
+            options.render.gamut = .compress
+        } else if !equal(value, "clip") {
+            return .err("Expected --gamut clip|compress")
+        }
+    } else if equal(key, "--antiring") {
+        if seen.antiring {
+            return .err("Expected one --antiring 0..1")
+        }
+        seen.antiring = true
+        if let value = core.parse_float64(value) {
+            if !core.is_finite(value) || value < 0.0 || value > 1.0 {
+                return .err("--antiring requires a finite number between 0 and 1")
+            }
+            options.render.antiring = f32(value)
+        } else {
+            return .err("--antiring requires a number between 0 and 1")
+        }
+    } else if equal(key, "--downscale") {
+        if seen.downscale {
+            return .err("Expected one --downscale direct|staged")
+        }
+        seen.downscale = true
+        if equal(value, "staged") {
+            options.render.downscale = .staged
+        } else if !equal(value, "direct") {
+            return .err("Expected --downscale direct|staged")
+        }
+    } else if equal(key, "--render-quality") {
+        if seen.quality {
+            return .err("Expected one --render-quality compatibility|quality")
+        }
+        seen.quality = true
+        if equal(value, "quality") {
+            options.quality = true
+        } else if !equal(value, "compatibility") {
+            return .err("Expected --render-quality compatibility|quality")
+        }
+    } else if equal(key, "--osd") {
+        if seen.osd {
+            return .err("Expected one --osd yes|no")
+        }
+        seen.osd = true
+        if equal(value, "no") {
+            options.osd = false
+        } else if !equal(value, "yes") {
+            return .err("Expected --osd yes|no")
+        }
+    } else if equal(key, "--config") {
+        if seen.config || value.count == 0 {
+            return .err("Expected one --config FILE|no")
+        }
+        seen.config = true
+    } else if equal(key, "--volume") {
+        if seen.volume {
+            return .err("Expected one --volume 0..100")
+        }
+        seen.volume = true
+        if let volume = stream_index(value) {
+            if volume > 100 {
+                return .err("Expected --volume 0..100")
+            }
+            options.volume = f32(volume) / 100.0
+        } else {
+            return .err("Expected --volume 0..100")
+        }
+    } else if equal(key, "--screenshot-folder") {
+        if options.screenshots >= 0 || value.count == 0 {
+            return .err("Expected one --screenshot-folder FOLDER")
+        }
+        options.screenshots = index
+    } else if equal(key, "--audio-delay") {
+        if seen.audio_delay {
+            return .err("Expected one --audio-delay SECONDS")
+        }
+        seen.audio_delay = true
+        if let delay = subtitle_timing.parse_seconds(value) {
+            if delay < -10000 || delay > 10000 {
+                return .err("--audio-delay requires seconds between -10 and 10")
+            }
+            options.audio_delay_ms = delay
+        } else {
+            return .err("--audio-delay requires seconds between -10 and 10")
+        }
+    } else if equal(key, "--sub-scale") {
+        if seen.subtitle_scale {
+            return .err("Expected one --sub-scale 0.5..3")
+        }
+        seen.subtitle_scale = true
+        if let scale = core.parse_float64(value) {
+            if !core.is_finite(scale) || scale < 0.5 || scale > 3.0 {
+                return .err("Expected --sub-scale 0.5..3")
+            }
+            options.subtitle_scale = scale
+        } else {
+            return .err("Expected --sub-scale 0.5..3")
+        }
+    } else if equal(key, "--sub-position") {
+        if seen.subtitle_raise {
+            return .err("Expected one --sub-position 0..90")
+        }
+        seen.subtitle_raise = true
+        if let raise = stream_index(value) {
+            if raise > 90 {
+                return .err("Expected --sub-position 0..90")
+            }
+            options.subtitle_raise = raise
+        } else {
+            return .err("Expected --sub-position 0..90")
+        }
+    } else if equal(key, "--audio-lang") {
+        if seen.audio_languages || !language.valid(value) {
+            return .err("Expected one --audio-lang LIST, such as ja,en")
+        }
+        seen.audio_languages = true
+        options.audio_languages = index
+    } else if equal(key, "--sub-lang") {
+        if seen.subtitle_languages || !language.valid(value) {
+            return .err("Expected one --sub-lang LIST|no, such as en,de")
+        }
+        seen.subtitle_languages = true
+        if !equal(value, "no") {
+            options.subtitle_languages = index
+        }
+    } else if equal(key, "--auto-next") {
+        if seen.auto_next {
+            return .err("Expected one --auto-next yes|no")
+        }
+        seen.auto_next = true
+        if equal(value, "no") {
+            options.auto_next = false
+        } else if !equal(value, "yes") {
+            return .err("Expected --auto-next yes|no")
+        }
+    } else if equal(key, "--sub-auto") {
+        if seen.subtitle_files {
+            return .err("Expected one --sub-auto yes|no")
+        }
+        seen.subtitle_files = true
+        if equal(value, "no") {
+            options.subtitle_files = false
+        } else if !equal(value, "yes") {
+            return .err("Expected --sub-auto yes|no")
+        }
+    } else if equal(key, "--resume") {
+        if seen.resume {
+            return .err("Expected one --resume yes|no")
+        }
+        seen.resume = true
+        if equal(value, "no") {
+            options.resume = false
+        } else if !equal(value, "yes") {
+            return .err("Expected --resume yes|no")
+        }
+    } else if equal(key, "--speed") {
+        if seen.speed {
+            return .err("Expected one --speed NUMBER")
+        }
+        seen.speed = true
+        if let speed = core.parse_float64(value) {
+            if !audio_rate.valid(speed) {
+                return .err("--speed requires finite seconds per second between 0.1 and 10.0")
+            }
+            options.speed = speed
+        } else {
+            return .err("--speed requires a number between 0.1 and 10.0")
+        }
+    } else if equal(key, "--pitch-correction") {
+        if seen.pitch {
+            return .err("Expected one --pitch-correction yes|no")
+        }
+        seen.pitch = true
+        if equal(value, "no") {
+            options.preserve_pitch = false
+        } else if !equal(value, "yes") {
+            return .err("Expected --pitch-correction yes|no")
+        }
+    } else if equal(key, "--scale") {
+        if seen.scale {
+            return .err("Expected one --scale bilinear|lanczos3|ewa-lanczossharp")
+        }
+        seen.scale = true
+        if equal(value, "ewa-lanczossharp") {
+            options.render.scaler = .ewa_lanczossharp
+        } else if equal(value, "lanczos3") {
+            options.render.scaler = .lanczos3
+        } else if !equal(value, "bilinear") {
+            return .err("Expected --scale bilinear|lanczos3|ewa-lanczossharp")
+        }
+    } else if equal(key, "--dither") {
+        if seen.dither {
+            return .err("Expected one --dither ordered|blue-noise|none")
+        }
+        seen.dither = true
+        if equal(value, "none") {
+            options.render.dither = .none
+        } else if equal(value, "blue-noise") {
+            options.render.dither = .blue_noise
+        } else if !equal(value, "ordered") {
+            return .err("Expected --dither ordered|blue-noise|none")
+        }
+    } else if equal(key, "--sub-delay") {
+        if seen.delay {
+            return .err("Expected one --sub-delay SECONDS")
+        }
+        seen.delay = true
+        switch subtitle_timing.parse_seconds(value) {
+            case .some(let delay):
+                options.subtitle_delay_ms = delay
+            case .none:
+                return .err("--sub-delay requires finite seconds between -3600 and 3600")
+        }
+    } else if equal(key, "--sid") {
+        if seen.sid {
+            return .err("Expected one --sid INDEX|no")
+        }
+        seen.sid = true
+        if !equal(value, "no") {
+            switch stream_index(value) {
+                case .some(let selected):
+                    options.subtitle_stream = selected
+                case .none:
+                    return .err("--sid requires a nonnegative stream index or no")
+            }
+        }
+    } else {
+        if options.subtitle >= 0 || value.count == 0 {
+            return .err("Expected one --sub-file path")
+        }
+        options.subtitle = index
+    }
+    return .ok(())
+}
+
+func finish(_ options: Options, _ seen: Seen) -> Result<Options, StaticString> {
+    if options.help {
+        return .ok(options)
+    }
+    if options.file < 0 {
+        return .err("Expected a local file or folder. Run bulgawatch --help for examples.")
+    }
+    if options.file_count > 1 && (options.mode == .probe || options.mode == .list_tracks) {
+        return .err("Expected one local media file")
+    }
+    if (seen.speed || seen.pitch) && (options.mode == .probe || options.mode == .list_tracks) {
+        return .err("Speed and pitch options require playback")
+    }
+    if options.stats && (options.mode == .probe || options.mode == .list_tracks) {
+        return .err("--stats requires playback")
+    }
+    if seen.aid && options.mode != .playback && options.mode != .audio_only {
+        return .err("--aid requires audio playback")
+    }
+    if seen.speakers && options.mode != .playback && options.mode != .audio_only {
+        return .err("--audio-channels requires audio playback")
+    }
+    if (seen.volume || seen.audio_languages || seen.audio_delay) && options.mode != .playback && options.mode != .audio_only {
+        return .err("--volume, --audio-lang and --audio-delay require audio playback")
+    }
+    if (seen.curve || seen.percentile || seen.peak || options.render.hdr_adaptive) &&
+        ((!options.render.hdr && !options.render.hdr_auto) || options.render.native_hdr) {
+        return .err("Tone mapping options require --hdr auto or tone-map")
+    }
+    if seen.percentile && !options.render.hdr_adaptive {
+        return .err("--hdr-percentile conflicts with --hdr-adaptive no")
+    }
+    if options.render.native_hdr && (options.lut >= 0 || !options.render.output_float ||
+        (seen.gamut && options.render.gamut == .compress)) {
+        return .err("Native HDR requires 16-bit output without an SDR LUT or SDR gamut compression")
+    }
+    if options.render.output_float && seen.dither && options.render.dither != .none {
+        return .err("Output dithering requires 8-bit output")
+    }
+    if options.render.hdr_adaptive && seen.peak {
+        return .err("Choose --hdr-adaptive yes or --hdr-peak")
+    }
+    if (seen.lut_strength || seen.lut_space) && options.lut < 0 {
+        return .err("LUT strength/space require --lut FILE.cube")
+    }
+    if seen.sid && options.subtitle >= 0 {
+        return .err("Choose --sub-file or --sid")
+    }
+    if seen.delay && options.subtitle < 0 && options.subtitle_stream < 0 {
+        return .err("--sub-delay requires --sub-file or --sid INDEX")
+    }
+    if options.mode == .audio_only || options.mode == .probe || options.mode == .list_tracks {
+        if options.lut >= 0 || options.shader_count > 0 || seen.gpu_frames || seen.quality ||
+            seen.antiring || seen.downscale || seen.deband || seen.hdr || seen.adaptive ||
+            seen.peak || seen.gamut || seen.curve || seen.percentile || seen.depth || seen.sigmoid ||
+            seen.chroma || seen.strength || seen.radius || seen.grain {
+            return .err("Render options require video playback")
+        }
+        if options.screenshots >= 0 {
+            return .err("--screenshot-folder requires windowed playback")
+        }
+        if seen.osd {
+            return .err("--osd requires windowed playback")
+        }
+        if seen.auto_next {
+            return .err("--auto-next requires windowed playback")
+        }
+        if seen.resume {
+            return .err("--resume requires windowed playback")
+        }
+        if options.subtitle >= 0 || seen.sid || seen.subtitle_languages || seen.subtitle_files ||
+            seen.subtitle_scale || seen.subtitle_raise {
+            return .err("Subtitle options require video playback")
+        }
+        if seen.scale {
+            return .err("--scale requires video playback")
+        }
+        if seen.dither {
+            return .err("--dither requires video playback")
+        }
+    }
+    return .ok(options)
+}
+
+public func parse(_ arguments: borrowing core.Array<core.Array<u8>>) -> Result<Options,
+    StaticString> {
+    var options = Options(help: arguments.count() <= 1, render: render_config.settings())
+    var seen = Seen()
+    var index = 1
+    var literal = false
+    while index < arguments.count() {
+        let value = arguments[index].span()
+        if !literal && equal(value, "--") {
+            literal = true
+            index += 1
+            continue
+        }
+        if !literal && equal(value, "--help") {
+            options.help = true
+            index += 1
+            continue
+        }
+        if !literal && equal(value, "--stats") {
+            if options.stats {
+                return .err("Expected one --stats")
+            }
+            options.stats = true
+            index += 1
+            continue
+        }
+        if !literal && takes_value(value) {
+            if index + 1 >= arguments.count() {
+                return .err("Missing option value; see --help")
+            }
+            index += 1
+            value_option(&options, &seen, value, arguments[index].span(), index)?
+        } else if !literal && (
+            equal(value, "--video-only") || equal(value, "--audio-only") ||
+                equal(value, "--probe") || equal(value, "--list-tracks")
+        ) {
+            if seen.mode {
+                return .err("Choose one playback mode")
+            }
+            seen.mode = true
+            if equal(value, "--video-only") {
+                options.mode = .video_only
+            } else if equal(value, "--audio-only") {
+                options.mode = .audio_only
+            } else if equal(value, "--probe") {
+                options.mode = .probe
+            } else {
+                options.mode = .list_tracks
+            }
+        } else {
+            if !literal && value.count > 0 && value[0] == 45 {
+                return .err("Unknown option; see --help")
+            }
+            if value.count == 0 {
+                return .err("Expected a local file or folder. Run bulgawatch --help for examples.")
+            }
+            if options.file < 0 {
+                options.file = index
+            }
+            options.file_count += 1
+        }
+        index += 1
+    }
+    if options.quality && !seen.scale {
+        options.render.scaler = .lanczos3
+    }
+    if options.quality && !seen.antiring {
+        options.render.antiring = 0.5
+    }
+    if options.quality && !seen.downscale {
+        options.render.downscale = .staged
+    }
+    if options.quality && !seen.deband {
+        options.render.deband = true
+    }
+    if options.quality && !seen.dither {
+        options.render.dither = .blue_noise
+    }
+    if options.quality && !seen.gamut {
+        options.render.gamut = .compress
+    }
+    const if target.is_linux { if !seen.hdr { options.render.hdr_auto = true } }
+    if seen.percentile && !seen.adaptive { options.render.hdr_adaptive = true }
+    if options.render.native_hdr && !seen.depth { options.render.output_float = true }
+    if options.render.output_float && !seen.dither { options.render.dither = .none }
+    if !seen.deband && (seen.strength || seen.grain || seen.radius) { options.render.deband = true }
+    options.audio_chosen = seen.aid
+    options.subtitle_chosen = seen.sid || options.subtitle >= 0
+    options.delay_chosen = seen.delay
+    options.audio_delay_chosen = seen.audio_delay
+    return finish(options, seen)
+}
+
+public func configurable(_ key: ReadSpan<u8>) -> Bool {
+    return takes_value(key) && !equal(key, "--aid") && !equal(key, "--sid") &&
+        !equal(key, "--sub-file") && !equal(key, "--sub-delay") && !equal(key, "--config")
+}
+
+public struct Checker {
+    var options: Options
+    var seen: Seen
+    public mutating func accept(_ key: ReadSpan<u8>, _ value: ReadSpan<u8>) -> Result<(), StaticString> {
+        // A rejected value must not make a later, correct one a duplicate.
+        let options = self.options
+        let seen = self.seen
+        let result = value_option(&self.options, &self.seen, key, value, 0)
+        if case .err(_) = result {
+            self.options = options
+            self.seen = seen
+        }
+        return result
+    }
+}
+
+public func checker() -> Checker {
+    return Checker(options: Options(render: render_config.settings()), seen: Seen())
+}
+
+public func files(_ arguments: borrowing core.Array<core.Array<u8>>) -> core.Buffer<Int> {
+    var result = core.buffer<Int>(capacity: 4)
+    var index = 1
+    var literal = false
+    while index < arguments.count() {
+        let value = arguments[index].span()
+        if literal || value[0] != 45 {
+            result.append(index)
+        } else if equal(value, "--") {
+            literal = true
+        } else if takes_value(value) {
+            index += 1
+        }
+        index += 1
+    }
+    return consume result
+}
+
+public func index_of_bytes(_ arguments: borrowing core.Array<core.Array<u8>>, _ key: ReadSpan<u8>) -> Int {
+    var index = 1
+    while index < arguments.count() {
+        let value = arguments[index].span()
+        if core.bytes_equal(value, key) {
+            return index
+        }
+        if equal(value, "--") {
+            break
+        }
+        index += if takes_value(value) { 2 } else { 1 }
+    }
+    return -1
+}
+
+public func index_of(_ arguments: borrowing core.Array<core.Array<u8>>, _ key: StaticString) -> Int {
+    return index_of_bytes(arguments, core.string_bytes(key))
+}
+
+public func help_requested(_ arguments: borrowing core.Array<core.Array<u8>>) -> Bool {
+    return index_of(arguments, "--help") >= 0
+}
+
+public func print_help(_ has_provider: Bool) {
+    print("BulgaWatch")
+    print("Usage: bulgawatch [OPTIONS] [--] FILE|FOLDER ...")
+    print("")
+    print("  bulgawatch movie.mkv")
+    print("  bulgawatch --list-tracks movie.mkv")
+    print("  bulgawatch --audio-lang ja,en --sub-file captions.srt movie.mkv")
+    print("  bulgawatch --hwdec off --stats -- -clip.mp4")
+    print("")
+    print("Playback")
+    print("  --video-only | --audio-only      Play just the video or audio")
+    print("  --probe                          Decode and count video frames")
+    print("  --list-tracks                    Show stream indices for --aid and --sid")
+    if has_provider {
+        print("  --media-engine auto|native|provider")
+        print("  Auto tries hardware first, then Bulga software on AArch64, then the")
+        print("  configured provider (FFmpeg or librempeg).")
+    } else {
+        print("  --media-engine auto|native")
+        print("  Auto tries hardware first, then Bulga software.")
+    }
+    print("  --hwdec auto|on|off              Use off to force software decoding")
+    print("  --speed 0.1..10.0                Playback speed multiplier")
+    print("  --pitch-correction yes|no        Keep the original pitch by default")
+    print("  --auto-next yes|no               Continue to the next episode")
+    print("  --resume yes|no                  Save and restore playback position")
+    print("  --osd yes|no                     Show controls and on-screen messages")
+    print("  --screenshot-folder FOLDER       Save screenshots in this folder")
+    print("  --stats                          Report timings to stderr every second")
+    print("  --config FILE|no                 Read a different file or skip defaults")
+    print("  --help                           Show this help")
+    print("")
+    print("Audio and subtitles")
+    print("  --volume 0..100                  Initial volume in percent")
+    print("  --audio-channels auto|stereo|5.1|7.1")
+    print("  --aid INDEX|auto                 Select an audio stream")
+    print("  --audio-lang LIST                Preferred languages, e.g. ja,en")
+    print("  --audio-delay SECONDS            -10 to 10, positive plays later")
+    print("  --sid INDEX|no                   Select or disable embedded subtitles")
+    print("  --sub-file FILE                  Load ASS, SSA or SRT instead of --sid")
+    print("  --sub-lang LIST|no               Preferred subtitle languages")
+    print("  --sub-auto yes|no                Look for files such as movie.en.srt")
+    print("  --sub-delay SECONDS              -3600 to 3600, positive shows later")
+    print("                                   Requires --sub-file or --sid INDEX")
+    print("  --sub-scale 0.5..3               Subtitle size multiplier")
+    print("  --sub-position 0..90             Raise subtitles by percent of height")
+    print("")
+    print("Video")
+    print("  --scale bilinear|lanczos3|ewa-lanczossharp")
+    print("  --render-quality compatibility|quality")
+    print("  --downscale direct|staged        --antiring 0..1")
+    print("  --chroma bilinear|bicubic        --sigmoid yes|no")
+    print("  --dither ordered|blue-noise|none --gpu-frames 1|2")
+    print("  --deband yes|no                  --deband-strength 0..100")
+    print("  --deband-radius 1..64            --deband-grain 0..100")
+    print("  --hdr auto|reject|tone-map|native")
+    print("  --hdr-adaptive yes|no            --hdr-peak 100..10000")
+    print("  --hdr-percentile 1..100          --gamut clip|compress")
+    print("  --tone-map bt2390|reinhard|linear|clip")
+    const if target.is_linux {
+        print("  --output-depth 8                 Native HDR needs a Vulkan HDR display")
+        print("  Linux defaults to --hdr auto. BULGAWATCH_GPU selects a GPU by name.")
+        print("  BULGAWATCH_GPU=cpu disables GPU effects and advanced scaling.")
+    } else {
+        print("  --output-depth 8|16              Native HDR uses 16")
+        print("  Use --hdr auto to display HDR video on an SDR screen.")
+    }
+    print("  --shader FILE.bulgashader        Append an effect, up to eight")
+    print("  --shader-params a,b,c,d          Set parameters for the last effect")
+    print("  --lut FILE.cube                  Apply a 3D color lookup table")
+    print("  --lut-strength 0..1              --lut-space srgb|linear")
+    print("")
+    print("Keyboard and mouse")
+    print("  Space        Pause or resume        F                 Toggle fullscreen")
+    print("  Left/Right   Seek 5 seconds         Shift+Left/Right  Seek 30 seconds")
+    print("  Up/Down      Change volume          M                 Mute or unmute")
+    print("  N / Shift+N  Next / previous file   G                 Go to time")
+    print("  E / Shift+E  Next / previous frame  Backspace         Start over")
+    print("  [ / ]        Slower / faster        Backslash         Reset speed")
+    print("  P            Pitch correction       B                 Loop start, end, clear")
+    print("  A            Cycle audio tracks     S                 Cycle subtitle tracks")
+    print("  V            Toggle subtitles       Z / X             Adjust subtitle delay")
+    print("  R            Reset subtitle delay   Shift+R           Reset audio delay")
+    print("  + / -        Resize subtitles       U / J             Raise / lower text")
+    print("  D            Toggle debanding       L                 Toggle LUT")
+    print("  H            Toggle shaders         Shift+H           Reload shaders")
+    print("  0 resets subtitle size and position. Z / X moves subtitles by 0.1 s.")
+    print("  Shift+Z / Shift+X moves audio earlier or later by 0.05 s.")
+    print("  C saves a screenshot. Shift+C saves one without subtitles.")
+    print("  Comma / period decrease / increase LUT strength by 5%.")
+    print("  O toggles controls. Move the pointer over the timeline and drag to seek.")
+    print("  Escape leaves fullscreen or closes the window. Q quits.")
+    print("")
+    const if target.is_linux {
+        print("  Control+O opens files. Alt+Left/Right seeks 60 seconds.")
+        print("  Settings go in $XDG_CONFIG_HOME/BulgaWatch/config.txt")
+        print("  or ~/.config/BulgaWatch/config.txt by default.")
+    } else {
+        print("  Command+O opens files. Option+Left/Right seeks 60 seconds.")
+        print("  Settings go in ~/Library/Application Support/BulgaWatch/config.txt")
+    }
+    print("  Use one setting per line, e.g. scale = lanczos3. Command-line options win.")
+}

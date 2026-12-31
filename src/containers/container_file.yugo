@@ -1,0 +1,124 @@
+import channel_layout
+import annexb_file
+import avi_file
+import container_probe
+import container_text
+import core
+import flac_file
+import frame_file
+import image
+import io
+import matroska_reader
+import media_file
+import mp3_reader
+import mp4_reader
+import mpeg_reader
+import mpegts
+import ogg_file
+import packet_stream
+import sample_cursor
+import stream_feed
+import sync_file
+import wav_file
+import media_error
+
+public func supports(_ container: container_probe.Container) -> Bool {
+    switch container { case .frames, .wav, .ivf, .obu, .ogg, .mpegts, .annexb, .flac, .avi: return true; case .mp4, .matroska, .mpeg, .mp3, .image: return false }
+}
+func name(_ container: container_probe.Container) -> StaticString {
+    switch container {
+    case .mp4: return "mp4"
+    case .matroska: return "matroska"
+    case .mpeg: return "mpeg"
+    case .mp3: return "mp3"
+    case .frames: return "frames"
+    case .wav: return "wav"
+    case .ivf: return "ivf"
+    case .obu: return "obu"
+    case .ogg: return "ogg"
+    case .mpegts: return "mpegts"
+    case .annexb: return "annexb"
+    case .flac: return "flac"
+    case .avi: return "avi"
+    case .image: return "image"
+    }
+}
+func frames_name(_ codec: packet_stream.Codec) -> StaticString { return if codec == .aac { "adts" } else { packet_stream.name(codec) } }
+public unsafe func open(_ path: ReadSpan<u8>, _ container: container_probe.Container) -> Result<Unique<any packet_stream.Reader & Send>,i32> {
+    if container == .mp4 { return mp4_reader.open(path) }
+    if container == .matroska { return matroska_reader.open(path) }
+    if container == .mpeg { return mpeg_reader.open(path) }
+    let file = media_file.open(path)?
+    switch container {
+    case .frames: return sync_file.open(consume file)
+    case .mp3: return mp3_reader.open(consume file)
+    case .avi: return avi_file.open(consume file)
+    case .wav: return wav_file.open(consume file)
+    case .mpegts: return mpegts.open(consume file)
+    case .annexb: return annexb_file.open(consume file)
+    case .flac: return flac_file.open(consume file)
+    case .ogg: return ogg_file.open(consume file)
+    case .ivf, .obu: return frame_file.open(consume file)
+    case .mp4, .matroska, .mpeg, .image: return .err(media_error.unsupported)
+    }
+}
+
+public unsafe func select(_ path: ReadSpan<u8>, _ container: container_probe.Container, _ kind: packet_stream.Kind, _ wanted: Int = -1) -> Result<sample_cursor.Cursor,i32> {
+    let reader = open(path,container)?
+    let index = stream_feed.find(reader.pointee.streams(),kind,wanted)?
+    return stream_feed.select(consume reader,index)
+}
+
+public unsafe func audio_only(_ path: ReadSpan<u8>, _ container: container_probe.Container) -> Bool {
+    if container == .mp3 { return true }
+    if !supports(container) { return false }
+    guard case .ok(let reader) = open(path,container) else { return false }
+    let streams = reader.pointee.streams(); var audio = false
+    for i in 0..<streams.count {
+        if streams[i].kind == .audio { audio = true } else { return false }
+    }
+    return audio
+}
+
+public unsafe func sound_length(_ path: ReadSpan<u8>, _ container: container_probe.Container) -> Optional<f64> {
+    guard case .ok(let reader) = open(path,container) else { return .none }
+    let streams = reader.pointee.streams(); var audio = false
+    for i in 0..<streams.count {
+        if streams[i].kind == .video { return .none }
+        if streams[i].kind == .audio { audio = true }
+    }
+    if !audio { return .none }
+    let length = reader.pointee.duration()
+    return .some(if core.is_finite(length) && length > 0.0 { length } else { 0.0 })
+}
+public unsafe func list(_ path: ReadSpan<u8>, _ container: container_probe.Container) -> Result<(),i32> {
+    if container == .image {
+        var file = media_file.open(path)?
+        let kind = image.matches(&file)?
+        let codec: StaticString = if kind == .jpeg { "mjpeg" } else if kind == .png { "png" } else { "webp" }
+        print("[0] video codec=\(codec) track_id=0 demuxer=native-image")
+        return .ok(())
+    }
+    let reader = open(path,container)?; let streams = reader.pointee.streams()
+    for i in 0..<streams.count {
+        let kind: StaticString = if streams[i].kind == .video { "video" } else if streams[i].kind == .audio { "audio" }
+            else if streams[i].kind == .subtitle { "subtitle" } else { "other" }
+        let codec = container_text.printable(if streams[i].codec == .unknown && streams[i].source_id.count() > 0 { streams[i].source_id.span() }
+            else { core.string_bytes(packet_stream.name(streams[i].codec)) })?
+        print("[\(i)] \(kind) codec=\(codec) track_id=\(streams[i].id) demuxer=native-\(if container == .frames { frames_name(streams[i].codec) } else { name(container) })")
+        if streams[i].language.count() > 0 || streams[i].title.count() > 0 {
+            let language = container_text.printable(streams[i].language.span())?; let title = container_text.printable(streams[i].title.span())?
+            print("    language=\(language) title=\(title)")
+        }
+        if streams[i].kind != .audio && streams[i].kind != .video { continue }
+        if streams[i].kind == .audio {
+            if let layout = channel_layout.described(streams[i].audio.layout,streams[i].audio.channels) {
+                print("    layout=\(channel_layout.name(layout)) rate=\(streams[i].audio.rate)")
+            }
+        }
+        let playable = stream_feed.playable(streams[i])
+        if streams[i].kind == .audio && playable { print("    selectable with --aid") }
+        if !playable { print("    \(kind) requires provider playback") }
+    }
+    return .ok(())
+}

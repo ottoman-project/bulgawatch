@@ -1,0 +1,91 @@
+import core
+import av1_header
+import codec_bits
+import packet_stream
+import media_error
+
+func put_size(_ out: inout core.Buffer<u8>, _ size: Int) -> Result<(),i32> {
+    var n = size
+    while n >= 128 { packet_stream.put(&out,(n&127)|128,1)?; n >>= 7 }
+    return packet_stream.put(&out,n,1)
+}
+func put_obu(_ out: inout core.Buffer<u8>, _ b: ReadSpan<u8>, _ head: Int, _ o: borrowing av1_header.Obu) -> Result<(),i32> {
+    packet_stream.put(&out,Int(b[head])|2,1)?
+    if o.extended { packet_stream.put(&out,Int(b[head+1]),1)? }
+    put_size(&out,o.end-o.start)?
+    return packet_stream.append(&out,b[o.start..<o.end])
+}
+
+public func pack(_ b: ReadSpan<u8>, _ out: inout core.Buffer<u8>) -> Result<(),i32> {
+    out.clear(); var at = 0
+    while at < b.count {
+        let head = at; let o = av1_header.next_obu(b,&at)?
+        if o.kind == av1_header.obu_delimiter || o.kind == 15 { continue }
+        put_obu(&out,b,head,o)?
+    }
+    return .ok(())
+}
+public struct Summary {
+    public var found: Bool = false; public var sequence: av1_header.Sequence = av1_header.Sequence()
+}
+
+public func record(_ b: ReadSpan<u8>, _ out: inout core.Buffer<u8>) -> Result<Summary,i32> {
+    var at = 0
+    while at < b.count {
+        let head = at; let o = av1_header.next_obu(b,&at)?
+        if o.kind != av1_header.obu_sequence { continue }
+        let s = av1_header.sequence(b[o.start..<o.end])?
+        out.clear()
+        let depth = (if s.depth > 8 { 64 } else { 0 })|(if s.depth == 12 { 32 } else { 0 })
+        for v in [129,s.profile<<5 | s.level,s.tier<<7 | depth | (if s.mono { 16 } else { 0 }) | s.sub_x<<3 | s.sub_y<<2 | s.chroma,0] {
+            packet_stream.put(&out,v,1)?
+        }
+        put_obu(&out,b,head,o)?
+        return .ok(Summary(found: true,sequence: s))
+    }
+    return .ok(Summary())
+}
+public func describe(_ s: borrowing av1_header.Sequence, _ info: inout packet_stream.StreamInfo) {
+    info.video.width = s.width; info.video.height = s.height
+    info.video.primaries = s.primaries; info.video.transfer = s.transfer; info.video.matrix = s.matrix
+    info.video.range = if s.full { 2 } else { 1 }; info.video.reorder = 0
+}
+
+let vp9_color: [Int;8] = [2,5,1,6,7,9,2,0]
+public func vp9_record(_ b: ReadSpan<u8>, _ out: inout core.Buffer<u8>, _ info: inout packet_stream.StreamInfo) -> Result<Bool,i32> {
+    var p = 0
+    if codec_bits.read(b,&p,2)? != 2 { return .err(media_error.invalid_input) }
+    let low = codec_bits.read(b,&p,1)?; let profile = low|codec_bits.read(b,&p,1)?<<1
+    if profile == 3 { _ = codec_bits.read(b,&p,1)? }
+    if codec_bits.read(b,&p,1)? != 0 || codec_bits.read(b,&p,1)? != 0 { return .ok(false) }
+    _ = codec_bits.read(b,&p,2)?
+    if codec_bits.read(b,&p,24)? != 0x498342 { return .err(media_error.invalid_input) }
+    var depth = 8
+    if profile >= 2 { depth = if codec_bits.read(b,&p,1)? != 0 { 12 } else { 10 } }
+    let space = codec_bits.read(b,&p,3)?; var full = 1; var sampling = 1
+    if space != 7 {
+        full = codec_bits.read(b,&p,1)?
+        if (profile&1) != 0 {
+            let x = codec_bits.read(b,&p,1)?; let y = codec_bits.read(b,&p,1)?; _ = codec_bits.read(b,&p,1)?
+            sampling = if x == 0 { 3 } else { if y == 0 { 2 } else { 1 } }
+        }
+    } else {
+        sampling = 3
+        if (profile&1) != 0 { _ = codec_bits.read(b,&p,1)? }
+    }
+    let width = 1+codec_bits.read(b,&p,16)?; let height = 1+codec_bits.read(b,&p,16)?
+    let limits = [36864,73728,122880,245760,552960,983040,2228224,8912896,35651584]
+    let levels = [10,11,20,21,30,31,40,50,60]; var level = 62
+    for i in 0..<9 { if width*height <= limits[i] { level = levels[i]; break } }
+    let matrix = vp9_color[space]
+    let primaries = if matrix == 0 { 1 } else { matrix }
+    let transfer = if matrix == 9 { if depth == 12 { 15 } else { 14 } } else { if matrix == 0 { 13 } else { if matrix == 5 { 6 } else { matrix } } }
+    info.video.width = width; info.video.height = height; info.video.reorder = 0
+    info.video.range = 1+full
+    if info.video.matrix == 2 { info.video.matrix = matrix }
+    if info.video.primaries == 2 { info.video.primaries = primaries }
+    if info.video.transfer == 2 { info.video.transfer = transfer }
+    out.clear()
+    for v in [profile,level,depth<<4 | sampling<<1 | full,info.video.primaries,info.video.transfer,info.video.matrix,0,0] { packet_stream.put(&out,v,1)? }
+    return .ok(true)
+}

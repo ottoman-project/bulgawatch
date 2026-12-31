@@ -1,0 +1,145 @@
+diff --git a/src/codecs/avc/avc.yugo b/src/codecs/avc/avc.yugo
+--- a/src/codecs/avc/avc.yugo
++++ b/src/codecs/avc/avc.yugo
+@@ -866,7 +866,30 @@
+ // Filter one row behind reconstruction. Filtering the next row can still write
+ // the preceding row, so publish one row behind the filter as well.
+ struct Publication {
++    var scheduled: Int = 0
+     var next: Int; var filtered: Int = 0; var published: Int = 0
++
++    // Return the completed macroblock boundary to publish, or zero to keep decoding.
++    // A late check can run inside the next row; it may publish only through the
++    // same completed row as the missed midpoint, using the normal filter delay.
++    @inline(.always) mutating func checkpoint(_ mb: Int, _ cols: Int, _ total: Int, _ filter: Int,
++        _ links: borrowing avc_rows.Links) -> Int {
++        if mb == self.scheduled {
++            self.scheduled = core.min(total,mb+2*cols)
++            self.next = core.min(total,mb+cols)
++            return mb
++        }
++        self.next = self.scheduled
++        let row = mb/cols
++        let safe = (row-(if filter == 1 { 0 } else { 2 }))*16
++        if safe <= self.published { return 0 }
++        guard case .some(let output) = borrow links.output else { core.panic("missing AVC row producer") }
++        let completed = row*cols
++        if output.pointee.pointee.requested(safe) { return completed }
++        if completed == mb && cols > 1 { self.next = core.min(self.scheduled,mb+(cols+1)/2) }
++        return 0
++    }
++
+     mutating func advance(_ mb: Int, _ pixels: WriteSpan<u8>, _ qp: ReadSpan<u8>, _ flags: ReadSpan<u8>,
+         _ coded: ReadSpan<u16>, _ motion: ReadSpan<avc_motion.Vector>, _ backward: ReadSpan<avc_motion.Vector>,
+         _ slice: borrowing Slice, _ state: borrowing avc_reference.State, _ links: borrowing avc_rows.Links) {
+@@ -892,7 +915,6 @@
+             gate.pointee.pointee.write(core.read_only(consume pixels),self.published,ready)
+             self.published = ready
+         }
+-        self.next = core.min(total,mb+2*cols)
+     }
+ }
+ func reconstruct(_ b: ReadSpan<u8>, _ slice: borrowing Slice, _ band: inout avc_band.Band,
+@@ -924,7 +946,12 @@
+     let sources = avc_motion.Sources(pictures: borrow pictures,links: borrow links,history: colocated)
+     var ready = [-1;16]
+     var publication = Publication(next: end+1)
+-    if Rows != 0 { if case .some(_) = borrow links.output { publication.next = core.min(2*cols,end) } }
++    if Rows != 0 {
++        if case .some(_) = borrow links.output {
++            publication.scheduled = core.min(2*cols,end)
++            publication.next = core.min(cols,end)
++        }
++    }
+     let forward_skips = slice.inter && !ctx.bidir && ctx.refs.slots[0] >= 0
+     let spatial_skips = ctx.can_batch_b_skips && ctx.spatial
+     let temporal_primary = if ctx.can_batch_b_skips && !ctx.spatial { state.identity[ctx.refs.slots[0]] } else { -1 }
+@@ -943,7 +970,10 @@
+             for i in mb..<(mb+skip) {
+                 info[i & mask] = avc_macro.Info(first: first,direct: slice.motion.bidir,skipped: true)
+                 blocks.qp[i] = u8(qp); blocks.coded[i] = 0
+-                if (Rows == 0 || i+1 != publication.next) && i%cols != 0 && i > first {
++                let publish = if Rows != 0 && i+1 == publication.next {
++                    publication.checkpoint(i+1,cols,total,slice.filter,links)
++                } else { 0 }
++                if publish == 0 && i%cols != 0 && i > first {
+                     // P_Skip uses zero motion if either neighbor is unavailable
+                     // or uses a zero vector at reference index zero (8.4.1.1).
+                     if forward_skips && (i-cols < first || blocks.flags[i-1] == avc_filter.zero_forward_skip ||
+@@ -974,8 +1004,8 @@
+                     let back = if ctx.bidir { backward[at] } else { avc_motion.Vector(ref: -1) }
+                     blocks.flags[i] = avc_filter.skip_flags(motion[at],back)
+                 } else { blocks.flags[i] = 0 }
+-                if Rows != 0 && i+1 == publication.next {
+-                    publication.advance(i+1,inout pixels[0..<pixels.count],core.read_only(inout blocks.qp[0..<total]),
++                if publish != 0 {
++                    publication.advance(publish,inout pixels[0..<pixels.count],core.read_only(inout blocks.qp[0..<total]),
+                         core.read_only(inout blocks.flags[0..<total]),core.read_only(inout blocks.coded[0..<total]),core.read_only(inout motion[0..<motion.count]),
+                         core.read_only(inout backward[0..<backward.count]),slice,state,links)
+                 }
+@@ -1033,8 +1063,11 @@
+         let f = avc_filter.block(info[current],if kind == 25 { 0 } else { qp },single_partition)
+         blocks.qp[mb] = f.qp; blocks.flags[mb] = f.flags; blocks.coded[mb] = f.coded
+         mb += 1
+-        if Rows != 0 && mb == publication.next {
+-            publication.advance(mb,inout pixels[0..<pixels.count],core.read_only(inout blocks.qp[0..<total]),
++        let publish = if Rows != 0 && mb == publication.next {
++            publication.checkpoint(mb,cols,total,slice.filter,links)
++        } else { 0 }
++        if publish != 0 {
++            publication.advance(publish,inout pixels[0..<pixels.count],core.read_only(inout blocks.qp[0..<total]),
+                 core.read_only(inout blocks.flags[0..<total]),core.read_only(inout blocks.coded[0..<total]),core.read_only(inout motion[0..<motion.count]),
+                 core.read_only(inout backward[0..<backward.count]),slice,state,links)
+         }
+diff --git a/src/codecs/avc/avc_rows.yugo b/src/codecs/avc/avc_rows.yugo
+--- a/src/codecs/avc/avc_rows.yugo
++++ b/src/codecs/avc/avc_rows.yugo
+@@ -18,6 +18,13 @@
+ }
+ 
+ package struct Gate {
++    // Each bit names one of the up to 1024 macroblock rows allowed by the SPS.
++    // The watermark advances monotonically. A completed row is never polled again.
++    let requests: [sync.Atomic<u64>;16]
++    @inline(.always) package func requested(_ end: Int) -> Bool {
++        let row = (end-1)>>4
++        return (self.requests[row>>6].load(ordering: .relaxed) & (u64(1)<<u64(row&63))) != 0
++    }
+     var storage: core.Buffer<u8>; let address: *mut u8
+     // Fixed batches reclaim this history after join. Rolling commits can copy
+     // the completed records while later pictures still read them.
+@@ -62,7 +69,12 @@
+     func wait(_ end: Int, _ cached: inout Int) -> Result<(),i32> {
+         // A consumer's slot always names the same producer during this group.
+         if cached < end {
+-            cached = self.progress.read(end)
++            cached = self.progress.available()
++            if cached >= 0 && cached < end {
++                let row = (end-1)>>4
++                self.requests[row>>6].fetch_or(u64(1)<<u64(row&63),ordering: .relaxed)
++                cached = self.progress.read(end)
++            }
+             if cached < 0 { return .err(media_error.invalid_input) }
+         }
+         return .ok(())
+@@ -100,7 +112,8 @@
+             case .ok(let shared): owner = .some(consume shared)
+             }
+         }
+-        let g = Gate(storage: core.replace(&bytes,core.buffer<u8>(capacity: 0)),address: address,
++        let g = Gate(requests: raw.zero_value<[sync.Atomic<u64>;16]>(),
++            storage: core.replace(&bytes,core.buffer<u8>(capacity: 0)),address: address,
+             history: core.replace(&history,core.buffer<Colocated>(capacity: 0)),motion: motion,per_row: per,shared_pixels: consume owner,width: width,height: height,progress: consume progress)
+         switch sync.try_shared(consume g,allocator: core.allocator()) {
+         case .ok(let value): return .some(consume value)
+diff --git a/src/codecs/common/codec_row_progress.yugo b/src/codecs/common/codec_row_progress.yugo
+--- a/src/codecs/common/codec_row_progress.yugo
++++ b/src/codecs/common/codec_row_progress.yugo
+@@ -6,6 +6,7 @@
+ package struct Rows {
+     let ready: sync.Atomic<Int>; let state: Mutex<Int>; let changed: sync.Condvar
+ 
++    @inline(.always) package func available() -> Int { return self.ready.load(ordering: .acquiring) }
+     package func signal(_ end: Int) {
+         let lock = core.lock_mutex(self.state)
+         assert(end == -1 || (lock.pointee >= 0 && end > lock.pointee))

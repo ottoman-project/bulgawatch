@@ -1,0 +1,114 @@
+import core
+import media_error
+
+public enum Mode: core.Equatable { case silk; case hybrid; case celt }
+public struct Format {
+    public let mode: Mode
+    public let channels: Int
+    public let samples: Int
+    public let speech_rate: i32
+    public let end_band: i32
+}
+public struct Packet {
+    public let bytes: Int
+    public let format: Format
+    public let frame_count: Int
+    public let payload_start: Int
+    let common_size: Int
+    var sizes: [u16;48]
+    public func samples() -> Int { return self.frame_count*self.format.samples }
+    public func size(_ frame: Int) -> Int {
+        return if self.common_size >= 0 { self.common_size } else { Int(self.sizes[frame]) }
+    }
+}
+
+let durations: [Int;32] = [
+    480,960,1920,2880, 480,960,1920,2880, 480,960,1920,2880,
+    480,960,480,960, 120,240,480,960, 120,240,480,960, 120,240,480,960, 120,240,480,960
+]
+public func frame_samples(_ toc: Int) -> Int { return durations[(toc>>3)&31] }
+func format(_ toc: u8) -> Format {
+    let config = Int(toc>>3)
+    let channels = 1+Int((toc>>2)&1)
+    let mode: Mode = if config < 12 { .silk } else { if config < 16 { .hybrid } else { .celt } }
+    let rate: i32 = if config < 4 { 8000 } else { if config < 8 { 12000 } else { 16000 } }
+    let bands: [i32;4] = [13,17,19,21]
+    let end: i32 = if config < 12 { if config < 4 { 13 } else { 17 } }
+        else { if config < 16 { bands[2+(config-12)/2] } else { bands[(config-16)/4] } }
+    return Format(mode: mode,channels: channels,samples: durations[config],speech_rate: rate,end_band: end)
+}
+
+public func duration(_ prefix: ReadSpan<u8>) -> Result<Int,i32> {
+    if prefix.count == 0 { return .err(media_error.invalid_input) }
+    let toc = prefix[0]
+    let code = toc&3
+    var frames = 1
+    if code == 3 {
+        if prefix.count < 2 { return .err(media_error.invalid_input) }
+        frames = Int(prefix[1]&63)
+    } else { if code != 0 { frames = 2 } }
+    let samples = durations[Int(toc>>3)]*frames
+    return if samples >= 120 && samples <= 5760 { .ok(samples) } else { .err(media_error.invalid_input) }
+}
+
+func read_size(_ bytes: ReadSpan<u8>, _ cursor: inout Int, _ end: Int) -> Result<Int,i32> {
+    if cursor >= end { return .err(media_error.invalid_input) }
+    let low = Int(bytes[cursor])
+    cursor += 1
+    if low < 252 { return .ok(low) }
+    if cursor >= end { return .err(media_error.invalid_input) }
+    let high = Int(bytes[cursor])
+    cursor += 1
+    return .ok(low+4*high)
+}
+
+public func parse(_ bytes: ReadSpan<u8>) -> Result<Packet,i32> { return read(bytes,false) }
+
+public func parse_delimited(_ bytes: ReadSpan<u8>) -> Result<Packet,i32> { return read(bytes,true) }
+func read(_ bytes: ReadSpan<u8>, _ delimited: Bool) -> Result<Packet,i32> {
+    let samples = duration(bytes)?
+    let frame = format(bytes[0])
+    let frames = samples/frame.samples
+    let code = bytes[0]&3
+    var cursor = 1
+    var end = bytes.count
+    var variable = code == 2; var padding = 0
+    if code == 3 {
+        let flags = bytes[1]
+        cursor = 2
+        variable = (flags&128) != 0
+        if (flags&64) != 0 {
+            var more = true
+            while more {
+                if cursor >= end { return .err(media_error.invalid_input) }
+                let pad = Int(bytes[cursor])
+                cursor += 1
+                more = pad == 255
+                let part = if more { 254 } else { pad }
+                if delimited { padding += part } else { end -= part }
+                if cursor > end { return .err(media_error.invalid_input) }
+            }
+        }
+    }
+    var sizes = [u16(0);48]
+    var common = -1
+    if variable {
+        var assigned = 0
+        for i in 0..<(frames-1) {
+            let size = read_size(bytes,&cursor,end)?
+            sizes[i] = u16(size)
+            assigned += size
+        }
+        let last = if delimited { read_size(bytes,&cursor,end)? } else { end-cursor-assigned }
+        if delimited { end = cursor+assigned+last }
+        if last < 0 || last > 1275 { return .err(media_error.invalid_input) }
+        sizes[frames-1] = u16(last)
+    } else {
+        let payload = if delimited { read_size(bytes,&cursor,end)?*frames } else { end-cursor }
+        if delimited { end = cursor+payload }
+        common = payload/frames
+        if common > 1275 || common*frames != payload { return .err(media_error.invalid_input) }
+    }
+    if end+padding > bytes.count { return .err(media_error.invalid_input) }
+    return .ok(Packet(bytes: end+padding,format: frame,frame_count: frames,payload_start: cursor,common_size: common,sizes: sizes))
+}

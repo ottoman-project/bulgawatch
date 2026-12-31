@@ -1,0 +1,279 @@
+import raw
+
+asm func inter_load(s: v, at: x, const offset: Int, const bytes: Bool, const wide: Bool) {
+    const if bytes {
+        const if wide { ldur s.d, [at, #offset] } else { ldur s.s, [at, #offset] }
+    } else {
+        const if wide { ldur s.q, [at, #(2*offset)] } else { ldur s.d, [at, #(2*offset)] }
+    }
+}
+
+asm func inter_magnitudes(filter: x, c0: v, c1: v, c2: v, c3: v, c4: v, c5: v, c6: v, c7: v, const taps: Int) {
+    var all: v
+    const if taps == 8 { ldr all.q, [filter] } else { ldr all.d, [filter] }
+    abs all.8h, all.8h
+    xtn all.8b, all.8h
+    dup c0.8b, all.b[0]
+    dup c1.8b, all.b[1]
+    dup c2.8b, all.b[2]
+    dup c3.8b, all.b[3]
+    const if taps == 8 {
+        dup c4.8b, all.b[4]
+        dup c5.8b, all.b[5]
+        dup c6.8b, all.b[6]
+        dup c7.8b, all.b[7]
+    }
+}
+// Halfword wraparound cancels because each complete sum fits.
+asm func inter_across_bytes(out: v, src: x, c0: v, c1: v, c2: v, c3: v, c4: v, c5: v, c6: v, c7: v, const taps: Int, const wide: Bool) {
+    var s: v
+    const if taps == 8 {
+        inter_load(s,src,0,true,wide)
+        umull out.8h, s.8b, c3.8b
+        inter_load(s,src,1,true,wide)
+        umlal out.8h, s.8b, c4.8b
+        inter_load(s,src,-3,true,wide)
+        umlsl out.8h, s.8b, c0.8b
+        inter_load(s,src,-2,true,wide)
+        umlal out.8h, s.8b, c1.8b
+        inter_load(s,src,-1,true,wide)
+        umlsl out.8h, s.8b, c2.8b
+        inter_load(s,src,2,true,wide)
+        umlsl out.8h, s.8b, c5.8b
+        inter_load(s,src,3,true,wide)
+        umlal out.8h, s.8b, c6.8b
+        inter_load(s,src,4,true,wide)
+        umlsl out.8h, s.8b, c7.8b
+    } else {
+        inter_load(s,src,0,true,wide)
+        umull out.8h, s.8b, c1.8b
+        inter_load(s,src,1,true,wide)
+        umlal out.8h, s.8b, c2.8b
+        inter_load(s,src,-1,true,wide)
+        umlsl out.8h, s.8b, c0.8b
+        inter_load(s,src,2,true,wide)
+        umlsl out.8h, s.8b, c3.8b
+    }
+}
+asm func inter_start(lo: v, hi: v, s: v, filter: v, const lane: Int, const wide: Bool) {
+    smull lo.4s, s.4h, filter.h[lane]
+    const if wide { smull2 hi.4s, s.8h, filter.h[lane] }
+}
+asm func inter_term(lo: v, hi: v, s: v, filter: v, const lane: Int, const wide: Bool) {
+    smlal lo.4s, s.4h, filter.h[lane]
+    const if wide { smlal2 hi.4s, s.8h, filter.h[lane] }
+}
+asm func inter_narrow(out: v, lo: v, hi: v, const shift: Int, const wide: Bool) {
+    shrn out.4h, lo.4s, #shift
+    const if wide { shrn2 out.8h, hi.4s, #shift }
+}
+asm func inter_across_words(out: v, src: x, filter: v, const taps: Int, const shift: Int, const wide: Bool) {
+    var s, lo, hi: v
+    const if taps == 8 {
+        inter_load(s,src,-3,false,wide)
+        inter_start(lo,hi,s,filter,0,wide)
+        const for tap in 1..<8 {
+            inter_load(s,src,tap-3,false,wide)
+            inter_term(lo,hi,s,filter,tap,wide)
+        }
+    } else {
+        inter_load(s,src,-1,false,wide)
+        inter_start(lo,hi,s,filter,0,wide)
+        const for tap in 1..<4 {
+            inter_load(s,src,tap-1,false,wide)
+            inter_term(lo,hi,s,filter,tap,wide)
+        }
+    }
+    inter_narrow(out,lo,hi,shift,wide)
+}
+
+asm func inter_store(s: v, to: x, width: x, const bytes: Bool, const wide: Bool) {
+    const if wide { const if bytes { str s.d, [to] } else { str s.q, [to] } } else {
+        tbnz width, #1, two
+        const if bytes { str s.s, [to] } else { str s.d, [to] }
+        b stored
+    two:
+        const if bytes { str s.h, [to] } else { str s.s, [to] }
+    stored:
+    }
+}
+asm func inter_clip(s: v, const shift: Int, const depth: Int) {
+    const if depth == 8 { sqrshrun s.8b, s.8h, #shift } else {
+        var edge: v
+        srshr s.8h, s.8h, #shift
+        movi edge.8h, #0
+        smax s.8h, s.8h, edge.8h
+        mvni edge.8h, #(256-(1<<(depth-8))), lsl #8
+        smin s.8h, s.8h, edge.8h
+    }
+}
+asm func inter_finish(s: v, to: x, prior: x, width: x, mode: x, weights: x, const depth: Int, const wide: Bool) {
+    cbz mode, put
+    cmp mode, #2
+    b.lo keep
+    var old: v
+    cmp mode, #4
+    b.eq single
+    const if wide { ldr old.q, [prior] } else {
+        tbnz width, #1, pair
+        ldr old.d, [prior]
+        b loaded
+    pair:
+        ldr old.s, [prior]
+    loaded:
+    }
+    cmp mode, #2
+    b.hi weighted
+    // A saturated sum rounds above the largest sample, so it still clips there.
+    sqadd s.8h, s.8h, old.8h
+    inter_clip(s,15-depth,depth)
+    b store
+single:
+    movi old.8h, #0
+weighted:
+    var lo, hi, value: v
+    var at: x
+    mov at, weights
+    ld1r {value.8h}, [at], #2
+    add at, at, #2
+    smull lo.4s, s.4h, value.4h
+    const if wide { smull2 hi.4s, s.8h, value.8h }
+    ld1r {value.8h}, [at], #2
+    add at, at, #2
+    smlal lo.4s, old.4h, value.4h
+    const if wide { smlal2 hi.4s, old.8h, value.8h }
+    ld1r {value.4s}, [at], #4
+    add lo.4s, lo.4s, value.4s
+    const if wide { add hi.4s, hi.4s, value.4s }
+    ld1r {value.4s}, [at], #4
+    sshl lo.4s, lo.4s, value.4s
+    const if wide { sshl hi.4s, hi.4s, value.4s }
+    ld1r {value.4s}, [at], #4
+    add lo.4s, lo.4s, value.4s
+    const if wide { add hi.4s, hi.4s, value.4s }
+    sqxtun s.4h, lo.4s
+    const if wide { sqxtun2 s.8h, hi.4s }
+    ld1r {value.8h}, [at]
+    umin s.8h, s.8h, value.8h
+    const if depth == 8 { xtn s.8b, s.8h }
+    b store
+put:
+    inter_clip(s,14-depth,depth)
+store:
+    inter_store(s,to,width,depth == 8,wide)
+    b done
+keep:
+    inter_store(s,to,width,false,wide)
+done:
+}
+
+asm func inter_block(dst: x, stride: x, src: x, pitch: x, width: x, height: x, prior: x, prior_stride: x,
+    across: x, down: x, weights: x, mode: x, advance: x,
+    const taps: Int, const h: Bool, const v_axis: Bool, const depth: Int, const wide: Bool) {
+    var hf, vf: v
+    var s: v
+    var c0, c1, c2, c3, c4, c5, c6, c7: v
+    var from, to, old, rows, columns, first, target, history: x
+    mov first, src
+    mov target, dst
+    mov history, prior
+    mov columns, width
+    const if h {
+        const if depth == 8 { inter_magnitudes(across,c0,c1,c2,c3,c4,c5,c6,c7,taps) }
+        else { const if taps == 8 { ldr hf.q, [across] } else { ldr hf.d, [across] } }
+    }
+    const if v_axis {
+        const if depth == 8 && !h { inter_magnitudes(down,c0,c1,c2,c3,c4,c5,c6,c7,taps) }
+        else { const if taps == 8 { ldr vf.q, [down] } else { ldr vf.d, [down] } }
+        sub first, first, pitch
+        const if taps == 8 { sub first, first, pitch, lsl #1 }
+    }
+strip:
+    mov from, first
+    mov to, target
+    mov old, history
+    const if v_axis { add rows, height, #(taps-1) } else { mov rows, height }
+    var r0, r1, r2, r3, r4, r5, r6, lo, hi: v
+line:
+    const if h {
+        const if depth == 8 { inter_across_bytes(s,from,c0,c1,c2,c3,c4,c5,c6,c7,taps,wide) }
+        else { inter_across_words(s,from,hf,taps,depth-8,wide) }
+    } else {
+        inter_load(s,from,0,depth == 8,wide)
+        const if !v_axis {
+            const if depth == 8 { ushll s.8h, s.8b, #6 } else { shl s.8h, s.8h, #(14-depth) }
+        }
+    }
+    add from, from, pitch
+    const if v_axis {
+        cmp rows, height
+        b.gt next
+        const if depth == 8 && !h {
+            const if taps == 8 {
+                umull lo.8h, r3.8b, c3.8b
+                umlal lo.8h, r4.8b, c4.8b
+                umlsl lo.8h, r0.8b, c0.8b
+                umlal lo.8h, r1.8b, c1.8b
+                umlsl lo.8h, r2.8b, c2.8b
+                umlsl lo.8h, r5.8b, c5.8b
+                umlal lo.8h, r6.8b, c6.8b
+                umlsl lo.8h, s.8b, c7.8b
+            } else {
+                umull lo.8h, r5.8b, c1.8b
+                umlal lo.8h, r6.8b, c2.8b
+                umlsl lo.8h, r4.8b, c0.8b
+                umlsl lo.8h, s.8b, c3.8b
+            }
+        } else {
+            const if taps == 8 {
+                inter_start(lo,hi,r0,vf,0,wide)
+                inter_term(lo,hi,r1,vf,1,wide)
+                inter_term(lo,hi,r2,vf,2,wide)
+                inter_term(lo,hi,r3,vf,3,wide)
+                inter_term(lo,hi,r4,vf,4,wide)
+                inter_term(lo,hi,r5,vf,5,wide)
+                inter_term(lo,hi,r6,vf,6,wide)
+                inter_term(lo,hi,s,vf,7,wide)
+            } else {
+                inter_start(lo,hi,r4,vf,0,wide)
+                inter_term(lo,hi,r5,vf,1,wide)
+                inter_term(lo,hi,r6,vf,2,wide)
+                inter_term(lo,hi,s,vf,3,wide)
+            }
+            const if h { inter_narrow(lo,lo,hi,6,wide) } else { inter_narrow(lo,lo,hi,depth-8,wide) }
+        }
+        inter_finish(lo,to,old,width,mode,weights,depth,wide)
+        add to, to, stride
+        add old, old, prior_stride
+    next:
+        const if taps == 8 {
+            mov r0.16b, r1.16b
+            mov r1.16b, r2.16b
+            mov r2.16b, r3.16b
+            mov r3.16b, r4.16b
+        }
+        mov r4.16b, r5.16b
+        mov r5.16b, r6.16b
+        mov r6.16b, s.16b
+    } else {
+        inter_finish(s,to,old,width,mode,weights,depth,wide)
+        add to, to, stride
+        add old, old, prior_stride
+    }
+    subs rows, rows, #1
+    b.ne line
+    const if wide {
+        const if depth == 8 { add first, first, #8 } else { add first, first, #16 }
+        add target, target, advance
+        add history, history, #16
+        subs columns, columns, #8
+        b.gt strip
+    }
+}
+
+package unsafe func inter<const Taps: Int, const Across: Bool, const Down: Bool, const Depth: Int, const Wide: Bool>(
+    _ dst: *mut u8, _ stride: Int, _ src: *u8, _ pitch: Int, _ width: Int, _ height: Int, _ prior: *u8, _ prior_stride: Int,
+    _ across: *i16, _ down: *i16, _ weights: *InterWeights, _ mode: Int) {
+    let advance = if Depth == 8 && mode != inter_keep { 8 } else { 16 }
+    asm { inter_block(dst,stride,src,pitch,width,height,prior,prior_stride,across,down,weights,mode,advance,Taps,Across,Down,Depth,Wide) }
+}

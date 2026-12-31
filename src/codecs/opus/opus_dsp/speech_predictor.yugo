@@ -1,0 +1,152 @@
+unsafe module
+import core
+
+typealias Frequencies = [i32;16]
+typealias Filter = [i32;16]
+
+func stable_spacing(_ freq: inout Frequencies, _ order: Int, _ gap: *i16) {
+    for _ in 0..<20 {
+        var worst = 0
+        var margin = freq[0]-i32(gap[0])
+        for i in 1...order {
+            let right: i32 = if i == order { 32768 } else { freq[i] }
+            let delta = right-freq[i-1]-i32(gap[i])
+            if delta < margin { worst = i; margin = delta }
+        }
+        if margin >= 0 { return }
+        if worst == 0 { freq[0] = i32(gap[0]); continue }
+        if worst == order { freq[order-1] = 32768-i32(gap[order]); continue }
+        let width = i32(gap[worst])
+        var lo = width/2
+        var hi = 32768-(width-width/2)
+        for i in 0..<worst { lo += i32(gap[i]) }
+        for i in (worst+1)...order { hi -= i32(gap[i]) }
+        let center = core.clamp((freq[worst-1]+freq[worst]+1)/2,lower: lo,upper: hi)
+        freq[worst-1] = center-width/2
+        freq[worst] = freq[worst-1]+width
+    }
+    for i in 1..<order {
+        let v = freq[i]
+        var pos = i
+        while pos > 0 && freq[pos-1] > v { freq[pos] = freq[pos-1]; pos -= 1 }
+        freq[pos] = v
+    }
+    var low: i32 = 0
+    var high: i32 = 32768
+    for i in 0..<order { low = core.max(freq[i],low+i32(gap[i])); freq[i] = low }
+    for n in 0..<order {
+        let i = order-1-n
+        high = core.min(freq[i],high-i32(gap[i+1]))
+        freq[i] = high
+    }
+}
+
+func read_frequencies(_ r: *mut RangeReader, _ wide: Bool, _ voiced: Bool) -> Frequencies {
+    let family = (if wide { 2 } else { 0 })+(if voiced { 1 } else { 0 })
+    let row = Int(range_symbol(r,&first_lsf[family][0],8))
+    let order = if wide { 16 } else { 10 }
+    let models = if wide { &models_wb[row][0] } else { &models_nb[row][0] }
+    let predict = if wide { &predict_wb[row][0] } else { &predict_nb[row][0] }
+    let weights = if wide { &weights_wb[row][0] } else { &weights_nb[row][0] }
+    let coarse = if wide { &positions_wb[row][0] } else { &positions_nb[row][0] }
+    var freq = [i32(0);16]
+    for i in 0..<order {
+        let model = Int(models[i])
+        let alphabet = if wide { &residual_wb[model][0] } else { &residual_nb[model][0] }
+        var v = range_symbol(r,alphabet,8)-4
+        if v == -4 { v -= range_symbol(r,&lsf_ext[0],8) }
+        if v == 4 { v += range_symbol(r,&lsf_ext[0],8) }
+        freq[i] = v
+    }
+    var next: i32 = 0
+    let step: i32 = if wide { 9830 } else { 11796 }
+    for k in 0..<order {
+        let i = order-1-k
+        let idx = freq[i]
+        let sign: i32 = if idx < 0 { -1 } else { if idx > 0 { 1 } else { 0 } }
+        next = ((next*i32(predict[i]))>>8)+(((idx*1024-sign*102)*step)>>16)
+        freq[i] = core.clamp(i32(coarse[i])*128+(next*16384)/i32(weights[i]),lower: 0,upper: 32767)
+    }
+    stable_spacing(&freq,order,if wide { &gaps_wb[0] } else { &gaps_nb[0] })
+    return freq
+}
+
+func chirp(_ coef: inout [i64;16], _ order: Int, _ factor: i64) {
+    var power = factor
+    for i in 0..<order { coef[i] = (coef[i]*power)>>16; power = (power*factor+32768)>>16 }
+}
+
+func stable_filter(_ filter: borrowing Filter, _ order: Int) -> Bool {
+    var row = [f64(0);16]
+    for i in 0..<order { row[i] = f64(filter[i])/4096 }
+    var inverse_gain = 1.0
+    for step in 0..<order {
+        let n = order-1-step
+        let reflection = row[n]
+        let error = 1-reflection*reflection
+        inverse_gain *= error
+        if error <= 0 || inverse_gain < 0.0001 { return false }
+        let reciprocal = 1.0/error
+        for j in 0..<((n+1)/2) {
+            let k = n-1-j
+            let a = row[j]
+            let b = row[k]
+            row[j] = (a+reflection*b)*reciprocal
+            row[k] = (b+reflection*a)*reciprocal
+        }
+    }
+    return true
+}
+
+func prediction_filter(_ freq: borrowing Frequencies, _ order: Int) -> Filter {
+    let small: [Int;10] = [0,9,6,3,4,5,8,1,2,7]
+    let large: [Int;16] = [0,15,8,7,4,11,12,3,2,13,10,5,6,9,14,1]
+    var roots = [i64(0);16]
+    for j in 0..<order {
+        let index = Int(freq[j]>>8)
+        let frac = i64(freq[j]&255)
+        let a = i64(frequency_cos[index])
+        let b = i64(frequency_cos[index+1])
+        roots[if order == 16 { large[j] } else { small[j] }] = (256*a+(b-a)*frac+4)>>3
+    }
+    var polys = [[i64(0);9];2]
+    for side in 0..<2 {
+        polys[side][0] = 65536
+        for k in 0..<(order/2) {
+            let root = roots[2*k+side]
+            // P is palindromic, so the next leading half requires one
+            // reflected coefficient from beyond the old midpoint.
+            if k > 0 { polys[side][k+1] = polys[side][k-1] }
+            for t in 0...k {
+                let j = k+1-t
+                let previous = if j >= 2 { polys[side][j-2] } else { 0 }
+                polys[side][j] += previous-((root*polys[side][j-1]+32768)>>16)
+            }
+        }
+    }
+    var coef = [i64(0);16]
+    for j in 0..<(order/2) {
+        let even = polys[0][j+1]+polys[0][j]
+        let odd = polys[1][j+1]-polys[1][j]
+        coef[j] = -even-odd
+        coef[order-1-j] = odd-even
+    }
+    for _ in 0..<10 {
+        var peak: i64 = 0
+        var tap = 0
+        for i in 0..<order {
+            let magnitude = core.max(coef[i],-coef[i])
+            if magnitude > peak { peak = magnitude; tap = i }
+        }
+        peak = core.min((peak+16)>>5,163838)
+        if peak <= 32767 { break }
+        chirp(&coef,order,65470-((peak-32767)<<14)/((peak*i64(tap+1))>>2))
+    }
+    var filter = [i32(0);16]
+    for round in 0...16 {
+        for i in 0..<order { filter[i] = i32(core.clamp((coef[i]+16)>>5,lower: -32768,upper: 32767)) }
+        if stable_filter(filter,order) { break }
+        chirp(&coef,order,65536-(i64(2)<<i64(round)))
+    }
+    return filter
+}

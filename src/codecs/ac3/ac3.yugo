@@ -1,0 +1,502 @@
+import ac3_allocation
+import ac3_frame
+import ac3_mantissas
+import ac3_tables
+import audio_transform
+import channel_layout
+import codec_bits
+import core
+import crc16
+import float_lanes
+import math
+import media_error
+import raw
+
+const coupling = 5
+const effects = 6
+const max_blocks = 6
+const plane = max_blocks*256
+const sets = 1+ac3_frame.max_dependents
+const func window_table() -> [f32;256] {
+    var t = [f32(0);256]; var sums = [0.0;256]; var sum = 0.0
+    for i in 0..<256 {
+        let x = f64(i)/128.0-1.0; let z = (5.0*3.14159265358979323846)*(5.0*3.14159265358979323846)*(1.0-x*x)*0.25
+        var term = 1.0; var value = 1.0
+        for j in 1..<40 { term *= z/f64(j*j); value += term }
+        sum += value; sums[i] = sum
+    }
+    for i in 0..<256 { t[i] = f32(core.sqrt(sums[i]/(sum+1.0))) }
+    return t
+}
+let window: [f32;256] = window_table()
+const default_coupling: [Bool;18] = [false,false,false,false,false,false,false,false,true,false,true,true,false,true,true,true,true,true]
+const default_spread: [Bool;17] = [false,false,false,false,false,false,false,false,true,false,true,false,true,false,true,false,true]
+const matrix_edges: [Int;5] = [13,25,37,61,253]
+
+struct Bands { var count: Int = 0; var ends: [Int;18] = [0;18] }
+func grouped(_ joined: borrowing [Bool;18], _ origin: Int, _ begin: Int, _ end: Int) -> Bands {
+    var out = Bands()
+    for i in begin..<end {
+        if i == begin || !joined[i] { out.count += 1 }
+        out.ends[out.count-1] = origin+12*(i+1)
+    }
+    return out
+}
+
+struct Plan {
+    var snr: Int = 0; var coarse: Int = 0; var fine: Int = 0; var switches: Bool = true; var dither: Bool = true; var shapes: Bool = true; var gains: Bool = false
+    var deltas: Bool = true; var skips: Bool = true
+    var coupling_sent: [Bool;6] = [false;6]; var coupling_on: [Bool;6] = [false;6]
+    var strategies: [[u8;7];6] = [[0;7];6]
+    var hybrid: [Bool;7] = [false;7]
+    var notch: [Int;5] = [0;5]
+}
+
+struct State {
+    var plan: Plan = Plan()
+    var coupled: [Bool;5] = [false;5]; var coupling: Bool = false; var phased: Bool = false; var coupling_begin: Int = 0
+    var coupling_joined: [Bool;18] = default_coupling; var coupling_bands: Bands = Bands()
+    var coordinates: [[f32;18];5] = [[0;18];5]; var phases: [Bool;18] = [false;18]
+    var extended: [Bool;5] = [false;5]; var spread: Bool = false; var copy_start: Int = 0; var spread_begin: Int = 0; var spread_end: Int = 0
+    var spread_joined: [Bool;18] = [false;18]; var spread_bands: Bands = Bands()
+    var signal: [[f32;18];5] = [[0;18];5]; var noise: [[f32;18];5] = [[0;18];5]
+    var first_spread: [Bool;5] = [true;5]; var first_coupling: [Bool;5] = [true;5]; var first_leak: Bool = true
+    var matrixed: [Bool;4] = [false;4]
+    var channels: [ac3_allocation.Channel;7] = [ac3_allocation.Channel();7]; var ready: [Bool;7] = [false;7]
+    var shape: ac3_allocation.Shape = ac3_allocation.Shape(); var coarse: Int = 0
+    var volume: [f32;2] = [1;2]
+    var short: [Bool;5] = [false;5]; var dithered: [Bool;5] = [true;5]
+}
+public struct Decoder {
+    public var layout: channel_layout.Layout; public var rate: Int
+    let transform: audio_transform.Tables
+    var overlap: [[[f32;128];11];3] = [[[0;128];11];3]
+    var exps: [[u8;256];7] = [[0;256];7]; var pointers: [[u8;256];7] = [[0;256];7]; var powers: [[i32;51];7] = [[0;51];7]
+    var bins: [[f32;256];7] = [[0;256];7]
+    var hybrids: core.Buffer<[[f32;256];6]>
+    var planes: core.Buffer<f32>; var output: core.Buffer<f32>; var count: Int = 0; var random: u32 = 1
+    public func pcm() -> ReadSpan<f32> from self { let all = self.output.span(); return all[0..<self.count] }
+    public mutating func reset() { self.count = 0; self.overlap = [[[0;128];11];3] }
+    public mutating func adapt(_ b: ReadSpan<u8>) -> Bool {
+        guard case .ok(let p) = ac3_frame.scan(b) else { return false }
+        let samples = plane*p.layout.channels()
+        if !core.try_resize_buffer(&self.planes,count: samples,fill: f32(0)) || !core.try_resize_buffer(&self.output,count: samples,fill: f32(0)) { return false }
+        for set in 0..<3 { for i in 0..<11 { if p.first.rate != self.rate || !p.layout.has(u32(1)<<u32(i)) { self.overlap[set][i] = [0;128] } } }
+        self.layout = p.layout; self.rate = p.first.rate; self.count = 0
+        return true
+    }
+    public mutating func decode(_ b: ReadSpan<u8>) -> Result<Int,i32> {
+        self.count = 0
+        let result = self.packet(b)
+        if case .err(_) = result { self.reset() }
+        return result
+    }
+    mutating func packet(_ b: ReadSpan<u8>) -> Result<Int,i32> {
+        var at = 0; var done = [0;3]; var main = false; let channels = self.layout.channels()
+        let silent = self.planes.mutable_span()
+        for i in 0..<silent.count { silent[i] = 0 }
+        while at < b.count {
+            guard case .ok(let h) = ac3_frame.parse(b[at..<b.count]) else { if at == 0 { return .err(media_error.invalid_input) }; break }
+            if h.bytes > b.count-at { return .err(media_error.invalid_input) }
+            let frame = b[at..<(at+h.bytes)]; at += h.bytes
+            if h.kind == .independent { main = h.id == 0 }
+            let set = if h.kind == .independent { 0 } else { h.id+1 }
+            if !main || set >= sets { continue }
+            guard let m = ac3_frame.speakers(h) else { continue }
+            if h.rate != self.rate { return .err(media_error.unsupported) }
+            if (m.mask & ~self.layout.mask) != 0 { if set == 0 { return .err(media_error.unsupported) }; continue }
+            if done[set]+h.blocks > max_blocks { return .err(media_error.invalid_input) }
+            self.frame(frame,h,set,done[set],m)?; done[set] += h.blocks
+        }
+        if done[0] == 0 { return .err(media_error.invalid_input) }
+        self.count = done[0]*256*channels
+        float_lanes.interleave(self.planes.span(),plane,channels,done[0]*256,self.output.mutable_span())
+        return .ok(done[0]*256)
+    }
+    mutating func frame(_ b: ReadSpan<u8>, _ h: ac3_frame.Header, _ set: Int, _ from: Int, _ m: borrowing ac3_frame.Mapped) -> Result<(),i32> {
+        if crc16.sum(b[2..<b.count]) != 0 { return .err(media_error.invalid_input) }
+        // Noise depends on the frame alone, so that seeking repeats it.
+        self.random = 1 | u32(b[b.count-2])<<8 | u32(b[b.count-1])<<16
+        var p = ac3_frame.information(b,h)?.end; var s = State(); let total = h.channels()+(if h.lfe { 1 } else { 0 })
+        for i in 0..<17 { s.spread_joined[i] = default_spread[i] }
+        s.channels[effects].end = 7
+        if h.enhanced { s.plan = plan(b,&p,h)? }
+        for i in 0..<h.blocks {
+            self.block(b,&p,h,i,&s)?
+            let out = self.planes.mutable_span()
+            for ch in 0..<total {
+                let lfe = ch == h.channels(); let source = if lfe { effects } else { ch }
+                // The transform's basis has the opposite sign, and twice the scale.
+                let gain = -2*s.volume[if h.mode == 0 && ch == 1 { 1 } else { 0 }]
+                let at = self.layout.position(m.speakers[ch])*plane+(from+i)*256
+                synthesize(core.read_span(self.bins[source]),!lfe && s.short[ch],gain,self.transform,
+                    &self.overlap[set][core.count_ones(m.speakers[ch]-1)],inout out[at..<(at+256)])
+            }
+        }
+        return .ok(())
+    }
+    mutating func block(_ b: ReadSpan<u8>, _ p: inout Int, _ h: ac3_frame.Header, _ index: Int, _ s: inout State) -> Result<(),i32> {
+        let n = h.channels(); let enhanced = h.enhanced
+        for ch in 0..<n { s.short[ch] = s.plan.switches && flag(b,&p)? }
+        for ch in 0..<n { s.dithered[ch] = if s.plan.dither { flag(b,&p)? } else { true } }
+        for i in 0..<(if h.mode == 0 { 2 } else { 1 }) {
+            if !flag(b,&p)? { continue }
+            let shift = codec_bits.read(b,&p,3)?; let part = codec_bits.read(b,&p,5)?
+            s.volume[i] = f32(32+part)/64*(if shift < 4 { f32(2<<shift) } else { ac3_mantissas.scales[7-shift] })
+        }
+        if enhanced { spread(b,&p,h,index,&s)? }
+        coupling_strategy(b,&p,h,index,&s)?
+        if h.mode == 2 {
+            if (enhanced && index == 0) || flag(b,&p)? {
+                var bands = 4
+                if s.coupling { bands = if s.coupling_begin == 0 { 2 } else { if s.coupling_begin < 3 { 3 } else { 4 } } }
+                else if s.spread && s.spread_begin < 4 { bands = 3 }
+                for i in 0..<4 { s.matrixed[i] = i < bands && flag(b,&p)? }
+            }
+        }
+        var strategies = [0;7]
+        if enhanced { for i in 0..<7 { strategies[i] = Int(s.plan.strategies[index][i]) } }
+        else {
+            if s.coupling { strategies[coupling] = codec_bits.read(b,&p,2)? }
+            for ch in 0..<n { strategies[ch] = codec_bits.read(b,&p,2)? }
+            if h.lfe { strategies[effects] = codec_bits.read(b,&p,1)? }
+        }
+        for ch in 0..<n {
+            if strategies[ch] == 0 { continue }
+            if s.coupled[ch] { s.channels[ch].end = s.channels[coupling].start }
+            else if s.extended[ch] { s.channels[ch].end = 25+12*s.spread_begin }
+            else {
+                let code = codec_bits.read(b,&p,6)?
+                if code > 60 { return .err(media_error.invalid_input) }
+                s.channels[ch].end = 73+3*code
+            }
+        }
+        var stale = [false;7]
+        for turn in 0..<7 {
+            let ch = if turn == 0 { coupling } else { if turn < 6 { turn-1 } else { effects } }
+            if (ch == coupling && !s.coupling) || (ch < 5 && ch >= n) || (ch == effects && !h.lfe) { continue }
+            let kind = strategies[ch]
+            if kind == 0 { if !s.ready[ch] { return .err(media_error.invalid_input) }; continue }
+            let first = codec_bits.read(b,&p,4)?; let step = 1<<(kind-1); let end = s.channels[ch].end
+            stale[ch] = true; s.ready[ch] = true
+            if ch == coupling {
+                let start = s.channels[ch].start
+                ac3_allocation.exponents(b,&p,(end-start)/(3*step),step,2*first,inout self.exps[ch][start..<256])?; continue
+            }
+            self.exps[ch][0] = u8(first)
+            ac3_allocation.exponents(b,&p,(end-1+3*(step-1))/(3*step),step,first,inout self.exps[ch][1..<256])?
+            if ch < 5 { p += 2 }
+        }
+        let before = s.channels; let shape = s.shape; let coarse = s.coarse
+        allocation(b,&p,h,index,&s)?
+        let all = index == 0 || shape != s.shape || coarse != s.coarse
+        for ch in 0..<7 {
+            if !s.ready[ch] { continue }
+            if stale[ch] { ac3_allocation.powers(core.read_span(self.exps[ch]),s.channels[ch].start,s.channels[ch].end,&self.powers[ch]) }
+            if stale[ch] || all || before[ch] != s.channels[ch] {
+                ac3_allocation.allocate(core.read_span(self.exps[ch]),self.powers[ch],s.channels[ch],s.shape,s.coarse,if h.rate_code == 3 { ac3_code(h.rate) } else { h.rate_code },
+                    s.plan.hybrid[ch],core.write_span(&self.pointers[ch]))
+            }
+        }
+        var groups = ac3_mantissas.groups(); var got = false
+        for ch in 0..<n {
+            self.mantissas(b,&p,ch,index,s,&groups)?
+            if s.coupled[ch] && !got { self.mantissas(b,&p,coupling,index,s,&groups)?; got = true }
+        }
+        if h.lfe { self.mantissas(b,&p,effects,index,s,&groups)? }
+        if p > b.count*8 { return .err(media_error.invalid_input) }
+        for ch in 0..<n { self.finish(ch,s) }
+        if h.mode == 2 { self.unmatrix(s) }
+        for ch in 0..<n { if s.extended[ch] { self.extend(ch,s) } }
+        return .ok(())
+    }
+    mutating func mantissas(_ b: ReadSpan<u8>, _ p: inout Int, _ ch: Int, _ index: Int, _ s: borrowing State, _ groups: inout ac3_mantissas.Groups) -> Result<(),i32> {
+        let start = s.channels[ch].start; let end = s.channels[ch].end
+        if !s.plan.hybrid[ch] {
+            ac3_mantissas.read(b,&p,&groups,self.exps[ch][start..<end],self.pointers[ch][start..<end],inout self.bins[ch][start..<end])
+        } else {
+            if index == 0 {
+                let all = self.hybrids.mutable_span()
+                ac3_mantissas.read_hybrid(b,&p,self.exps[ch][start..<end],self.pointers[ch][start..<end],start,&all[ch])?
+            }
+            let all = self.hybrids.span(); core.copy_elements(inout self.bins[ch][start..<end],from: all[ch][index][start..<end])
+        }
+        for i in end..<256 { self.bins[ch][i] = 0 }
+        return .ok(())
+    }
+    // Fresh noise for each bin, evenly spread from -1 to 1. Every value comes
+    // from its own count, so that they can be made side by side.
+    mutating func noise() -> [f32;256] {
+        var out = [f32(0);256]; let seed = self.advance()
+        for i in 0..<256 { out[i] = random(seed,i) }
+        return out
+    }
+    mutating func advance() -> u32 { let seed = self.random; self.random = seed &+ u32(256)&*golden; return seed }
+    mutating func finish(_ ch: Int, _ s: borrowing State) {
+        let level = f32(0.70710678); let wide = f32(1.7320508)
+        if s.dithered[ch] {
+            let scale = if s.plan.hybrid[ch] { wide } else { level }; let seed = self.advance(); let end = s.channels[ch].end
+            fill(inout self.bins[ch][0..<end],self.pointers[ch][0..<end],self.exps[ch][0..<end],seed,scale)
+        }
+        if !s.coupled[ch] { return }
+        let start = s.channels[coupling].start; let end = s.channels[coupling].end; var shared = self.bins[coupling]
+        if s.dithered[ch] {
+            let scale = if s.plan.hybrid[coupling] { wide } else { level }; let seed = self.advance()
+            fill(inout shared[start..<end],self.pointers[coupling][start..<end],self.exps[coupling][start..<end],seed &+ u32(start)&*golden,scale)
+        }
+        var i = start
+        for band in 0..<s.coupling_bands.count {
+            var gain = s.coordinates[ch][band]
+            if ch == 1 && s.phases[band] { gain = -gain }
+            let to = s.coupling_bands.ends[band]
+            scaled(shared[i..<to],gain,inout self.bins[ch][i..<to]); i = to
+        }
+    }
+    mutating func unmatrix(_ s: borrowing State) {
+        let end = core.min(s.channels[0].end,s.channels[1].end)
+        for band in 0..<4 {
+            if !s.matrixed[band] { continue }
+            for i in matrix_edges[band]..<core.max(matrix_edges[band],core.min(matrix_edges[band+1],end)) {
+                let a = self.bins[0][i]; let c = self.bins[1][i]
+                self.bins[0][i] = a+c; self.bins[1][i] = a-c
+            }
+        }
+    }
+    mutating func extend(_ ch: Int, _ s: borrowing State) {
+        let from = 25+12*s.copy_start; let begin = 25+12*s.spread_begin; var source = from; var at = begin
+        var wrapped = [false;18]; var levels = [f32(0);18]
+        for band in 0..<s.spread_bands.count {
+            let end = s.spread_bands.ends[band]; let size = end-at; var energy = f32(0)
+            if source+size > begin { source = from; wrapped[band] = true }
+            while at < end {
+                if source == begin { source = from }
+                let v = self.bins[ch][source]; self.bins[ch][at] = v; energy += v*v; at += 1; source += 1
+            }
+            levels[band] = core.sqrt(energy/f32(size))
+        }
+        if s.plan.notch[ch] != 0 {
+            var edge = begin
+            for band in 0..<s.spread_bands.count {
+                if band == 0 || wrapped[band] {
+                    for k in 0..<5 {
+                        let steps = if k < 3 { k+1 } else { 5-k }
+                        self.bins[ch][edge-2+k] *= f32(math.exp2(-f64(s.plan.notch[ch]*steps)/15.0))
+                    }
+                }
+                edge = s.spread_bands.ends[band]
+            }
+        }
+        at = begin; let random = self.noise()
+        for band in 0..<s.spread_bands.count {
+            let signal = s.signal[ch][band]; let noise = s.noise[ch][band]*levels[band]
+            while at < s.spread_bands.ends[band] { self.bins[ch][at] = self.bins[ch][at]*signal+random[at]*noise; at += 1 }
+        }
+    }
+}
+const golden: u32 = 0x9e3779b9
+@inline(.always) func random(_ seed: u32, _ i: Int) -> f32 {
+    var x = seed &+ u32(truncating: i)&*golden
+    x ^= x>>16; x = x&*0x21f0aaad; x ^= x>>15; x = x&*0x735a2d97; x ^= x>>15
+    return f32(i32(truncating: x))*(1.0/2147483648.0)
+}
+
+func fill(_ out: WriteSpan<f32>, _ pointers: ReadSpan<u8>, _ exps: ReadSpan<u8>, _ seed: u32, _ scale: f32) {
+    let n = out.count
+    assert(pointers.count == n && exps.count == n)
+    for i in 0..<n {
+        // An exponent stands for a negative power of two. Without the branch,
+        // the compiler can work on several bins at once.
+        let empty = if pointers[i] == 0 { u32(0xffffffff) } else { u32(0) }
+        out[i] += random(seed,i)*scale*core.f32_from_bits((127-u32(exps[i]&31))<<23&empty)
+    }
+}
+func scaled(_ values: ReadSpan<f32>, _ gain: f32, _ out: WriteSpan<f32>) {
+    assert(values.count == out.count)
+    for i in 0..<out.count { out[i] = values[i]*gain }
+}
+func ac3_code(_ rate: Int) -> Int { return if rate == 24000 { 0 } else { if rate == 22050 { 1 } else { 2 } } }
+@inline func flag(_ b: ReadSpan<u8>, _ p: inout Int) -> Result<Bool,i32> { return .ok(codec_bits.read(b,&p,1)? != 0) }
+
+func plan(_ b: ReadSpan<u8>, _ p: inout Int, _ h: ac3_frame.Header) -> Result<Plan,i32> {
+    var f = Plan(); let n = h.channels(); let full = h.blocks == 6
+    let each = if full { flag(b,&p)? } else { true }; let hybrid = full && flag(b,&p)?
+    f.snr = codec_bits.read(b,&p,2)?; let repairs = flag(b,&p)?; f.switches = flag(b,&p)?; f.dither = flag(b,&p)?; f.shapes = flag(b,&p)?
+    f.gains = flag(b,&p)?; f.deltas = flag(b,&p)?; f.skips = flag(b,&p)?; let notched = flag(b,&p)?
+    var coupled = 0
+    if h.mode > 1 {
+        for i in 0..<h.blocks {
+            f.coupling_sent[i] = i == 0 || flag(b,&p)?
+            f.coupling_on[i] = if f.coupling_sent[i] { flag(b,&p)? } else { f.coupling_on[i-1] }
+            if f.coupling_on[i] { coupled += 1 }
+        }
+    } else { f.coupling_sent[0] = true }
+    if each {
+        for i in 0..<h.blocks {
+            if f.coupling_on[i] { f.strategies[i][coupling] = u8(codec_bits.read(b,&p,2)?) }
+            for ch in 0..<n { f.strategies[i][ch] = u8(codec_bits.read(b,&p,2)?) }
+        }
+    } else {
+        if coupled > 0 { let code = codec_bits.read(b,&p,5)?; for i in 0..<6 { if f.coupling_on[i] { f.strategies[i][coupling] = ac3_tables.strategies[code*6+i] } } }
+        for ch in 0..<n { let code = codec_bits.read(b,&p,5)?; for i in 0..<6 { f.strategies[i][ch] = ac3_tables.strategies[code*6+i] } }
+    }
+    if h.lfe { for i in 0..<h.blocks { f.strategies[i][effects] = u8(codec_bits.read(b,&p,1)?) } }
+    if h.kind == .independent && Int(b[2]>>6) == 0 { if full || flag(b,&p)? { p += 5*n } }
+    if hybrid {
+        for turn in 0..<7 {
+            let ch = if turn == 0 { coupling } else { if turn < 6 { turn-1 } else { effects } }
+            if (ch == coupling && coupled < 6) || (ch < 5 && ch >= n) || (ch == effects && !h.lfe) { continue }
+            var times = 0
+            for i in 0..<6 { if f.strategies[i][ch] != 0 || (ch == coupling && f.coupling_sent[i]) { times += 1 } }
+            if times == 1 { f.hybrid[ch] = flag(b,&p)? }
+        }
+    }
+    if f.snr == 0 { f.coarse = codec_bits.read(b,&p,6)?; f.fine = codec_bits.read(b,&p,4)? } else if f.snr == 3 { return .err(media_error.invalid_input) }
+    if repairs { for _ in 0..<n { if flag(b,&p)? { p += 18 } } }
+    if notched { for ch in 0..<n { if flag(b,&p)? { f.notch[ch] = codec_bits.read(b,&p,5)?+1 } } }
+    if h.blocks > 1 && flag(b,&p)? { p += (h.blocks-1)*(4+(64-core.leading_zeros(u64(h.bytes/2-1)))) }
+    return .ok(f)
+}
+
+func coordinate(_ b: ReadSpan<u8>, _ p: inout Int, _ range: Int, _ width: Int) -> Result<f32,i32> {
+    let shift = codec_bits.read(b,&p,4)?; let part = codec_bits.read(b,&p,width)?; let one = 1<<width
+    return .ok((if shift == 15 { f32(part)/f32(one) } else { f32(part+one)/f32(2*one) })*ac3_mantissas.scales[shift+3*range])
+}
+func spread(_ b: ReadSpan<u8>, _ p: inout Int, _ h: ac3_frame.Header, _ index: Int, _ s: inout State) -> Result<(),i32> {
+    let n = h.channels()
+    if index == 0 || flag(b,&p)? {
+        s.spread = flag(b,&p)?
+        if !s.spread { s.extended = [false;5]; s.first_spread = [true;5] }
+        else {
+            for ch in 0..<n { s.extended[ch] = h.mode == 1 || flag(b,&p)? }
+            s.copy_start = codec_bits.read(b,&p,2)?; let begin = codec_bits.read(b,&p,3)?; let end = codec_bits.read(b,&p,3)?
+            s.spread_begin = if begin < 6 { begin+2 } else { 2*begin-3 }; s.spread_end = if end < 3 { end+5 } else { 2*end+3 }
+            if s.spread_begin >= s.spread_end || s.copy_start >= s.spread_begin { return .err(media_error.invalid_input) }
+            if flag(b,&p)? { for i in (s.spread_begin+1)..<s.spread_end { s.spread_joined[i] = flag(b,&p)? } }
+            s.spread_bands = grouped(s.spread_joined,25,s.spread_begin,s.spread_end)
+        }
+    }
+    if !s.spread { return .ok(()) }
+    for ch in 0..<n {
+        if !s.extended[ch] { s.first_spread[ch] = true; continue }
+        let sent = s.first_spread[ch] || flag(b,&p)?; s.first_spread[ch] = false
+        if !sent { continue }
+        let blend = f32(codec_bits.read(b,&p,5)?)/32; let range = codec_bits.read(b,&p,2)?; var from = 25+12*s.spread_begin
+        for band in 0..<s.spread_bands.count {
+            let to = s.spread_bands.ends[band]; let gain = coordinate(b,&p,range,2)?*32
+            let ratio = core.max(f32(0),core.min(f32(1),f32(from+to)*0.5/f32(25+12*s.spread_end)-blend)); from = to
+            s.signal[ch][band] = core.sqrt(1-ratio)*gain; s.noise[ch][band] = core.sqrt(3*ratio)*gain
+        }
+    }
+    return .ok(())
+}
+func coupling_strategy(_ b: ReadSpan<u8>, _ p: inout Int, _ h: ac3_frame.Header, _ index: Int, _ s: inout State) -> Result<(),i32> {
+    let n = h.channels(); let enhanced = h.enhanced
+    if (if enhanced { s.plan.coupling_sent[index] } else { flag(b,&p)? }) {
+        s.coupling = if enhanced { s.plan.coupling_on[index] } else { flag(b,&p)? }
+        s.coupled = [false;5]; s.phased = false; s.phases = [false;18]
+        if s.coupling {
+            if enhanced && flag(b,&p)? { return .err(media_error.unsupported) }
+            if h.mode < 2 { return .err(media_error.invalid_input) }
+            for ch in 0..<n { s.coupled[ch] = (enhanced && h.mode == 2) || flag(b,&p)? }
+            if h.mode == 2 { s.phased = flag(b,&p)? }
+            let begin = codec_bits.read(b,&p,4)?
+            let end = if s.spread { s.spread_begin-1 } else { codec_bits.read(b,&p,4)?+3 }
+            if begin >= end { return .err(media_error.invalid_input) }
+            if !enhanced || flag(b,&p)? { for i in (begin+1)..<end { s.coupling_joined[i] = flag(b,&p)? } }
+            s.coupling_bands = grouped(s.coupling_joined,37,begin,end)
+            s.coupling_begin = begin; s.channels[coupling].start = 37+12*begin; s.channels[coupling].end = 37+12*end
+        } else { s.first_coupling = [true;5]; s.first_leak = true; s.ready[coupling] = false }
+    }
+    if !s.coupling { return .ok(()) }
+    var any = false
+    for ch in 0..<n {
+        if !s.coupled[ch] { s.first_coupling[ch] = true; continue }
+        let sent = (enhanced && s.first_coupling[ch]) || flag(b,&p)?; s.first_coupling[ch] = false
+        if !sent { continue }
+        any = true; let range = codec_bits.read(b,&p,2)?
+        for band in 0..<s.coupling_bands.count { s.coordinates[ch][band] = coordinate(b,&p,range,4)?*8 }
+    }
+    if s.phased && any { for band in 0..<s.coupling_bands.count { s.phases[band] = flag(b,&p)? } }
+    return .ok(())
+}
+
+func allocation(_ b: ReadSpan<u8>, _ p: inout Int, _ h: ac3_frame.Header, _ index: Int, _ s: inout State) -> Result<(),i32> {
+    let n = h.channels(); let enhanced = h.enhanced
+    var order = [0;7]; var count = 0
+    if s.coupling { order[0] = coupling; count = 1 }
+    for ch in 0..<n { order[count] = ch; count += 1 }
+    if h.lfe { order[count] = effects; count += 1 }
+    if s.plan.shapes && flag(b,&p)? {
+        let slow = codec_bits.read(b,&p,2)?; let fast = codec_bits.read(b,&p,2)?; let gain = codec_bits.read(b,&p,2)?; let knee = codec_bits.read(b,&p,2)?
+        s.shape = ac3_allocation.shape(slow,fast,gain,knee,codec_bits.read(b,&p,3)?)
+    }
+    if !enhanced {
+        if flag(b,&p)? {
+            s.coarse = codec_bits.read(b,&p,6)?
+            for i in 0..<count { let ch = order[i]; s.channels[ch].fine = codec_bits.read(b,&p,4)?; s.channels[ch].gain = 128*(codec_bits.read(b,&p,3)?+1) }
+        } else if index == 0 { return .err(media_error.invalid_input) }
+    } else {
+        if s.plan.snr == 0 { if index == 0 { s.coarse = s.plan.coarse; for ch in 0..<7 { s.channels[ch].fine = s.plan.fine } } }
+        else if index == 0 || flag(b,&p)? {
+            s.coarse = codec_bits.read(b,&p,6)?
+            if s.plan.snr == 1 { let fine = codec_bits.read(b,&p,4)?; for ch in 0..<7 { s.channels[ch].fine = fine } }
+            else { for i in 0..<count { s.channels[order[i]].fine = codec_bits.read(b,&p,4)? } }
+        }
+        if s.plan.gains && flag(b,&p)? { for i in 0..<count { s.channels[order[i]].gain = 128*(codec_bits.read(b,&p,3)?+1) } }
+        if h.kind == .independent && Int(b[2]>>6) == 0 { if flag(b,&p)? { p += 10 } }
+    }
+    if s.coupling {
+        if (enhanced && s.first_leak) || flag(b,&p)? {
+            s.channels[coupling].fast_leak = codec_bits.read(b,&p,3)?*256+768; s.channels[coupling].slow_leak = codec_bits.read(b,&p,3)?*256+768
+        }
+        s.first_leak = false
+    }
+    if s.plan.deltas && flag(b,&p)? {
+        var kinds = [0;7]; let full = if h.lfe { count-1 } else { count }
+        for i in 0..<full { kinds[i] = codec_bits.read(b,&p,2)? }
+        for i in 0..<full {
+            if kinds[i] == 3 { return .err(media_error.invalid_input) }
+            if kinds[i] == 0 { continue }
+            var d = ac3_allocation.Deltas()
+            if kinds[i] == 1 {
+                d.count = codec_bits.read(b,&p,3)?+1
+                for k in 0..<d.count {
+                    d.offsets[k] = u8(codec_bits.read(b,&p,5)?); d.lengths[k] = u8(codec_bits.read(b,&p,4)?); d.values[k] = u8(codec_bits.read(b,&p,3)?)
+                }
+            }
+            s.channels[order[i]].deltas = d
+        }
+    }
+    if s.plan.skips && flag(b,&p)? { let bytes = codec_bits.read(b,&p,9)?; p += 8*bytes }
+    return .ok(())
+}
+// Turn 256 bins into samples. Only half of the values that a block shares with
+// the next are independent, so that many are kept.
+func synthesize(_ bins: ReadSpan<f32>, _ short: Bool, _ gain: f32, _ t: borrowing audio_transform.Tables, _ overlap: inout [f32;128], _ out: WriteSpan<f32>) {
+    assert(bins.count == 256 && out.count == 256)
+    var u = [f32(0);256]
+    if short {
+        var a = [f32(0);128]; var b = [f32(0);128]; for i in 0..<128 { a[i] = bins[2*i]; b[i] = bins[2*i+1] }
+        var early = [f32(0);128]; var late = [f32(0);128]
+        audio_transform.dct4<64>(core.read_span(a),&late,gain,t); audio_transform.dct4<64>(core.read_span(b),&early,gain,t)
+        for i in 0..<128 { u[i] = early[i]; u[128+i] = late[i] }
+    } else { audio_transform.dct4<128>(bins,&u,gain,t) }
+    unsafe {
+        let x = raw.as_const(&u[0]); let w = &window[0]; let old = &overlap[0]; let to = &out[0]; var i = 0
+        while i < 128 {
+            let late = float_lanes.load(x,128+i); let last = float_lanes.reversed(float_lanes.load(raw.as_const(old),124-i))
+            let rise = float_lanes.load(w,i); let fall = float_lanes.reversed(float_lanes.load(w,252-i))
+            float_lanes.store(to,i,late*rise-last*fall)
+            float_lanes.store(to,252-i,float_lanes.reversed(-(late*fall)-last*rise)); i += 4
+        }
+        raw.copy_elements(old,from: x,count: 128)
+    }
+}
+public func create(_ first: ReadSpan<u8>) -> Result<Decoder,i32> {
+    let packet = ac3_frame.scan(first)?
+    let samples = plane*packet.layout.channels()
+    var planes = core.buffer<f32>(capacity: 0); var output = core.buffer<f32>(capacity: 0); var hybrids = core.buffer<[[f32;256];6]>(capacity: 0)
+    if !core.try_resize_buffer(&planes,count: samples,fill: f32(0)) || !core.try_resize_buffer(&output,count: samples,fill: f32(0)) { return .err(media_error.out_of_memory) }
+    if !core.try_resize_buffer(&hybrids,count: 7,fill: [[f32(0);256];6]) { return .err(media_error.out_of_memory) }
+    return .ok(Decoder(layout: packet.layout,rate: packet.first.rate,transform: audio_transform.tables(),hybrids: consume hybrids,planes: consume planes,output: consume output))
+}

@@ -1,0 +1,25 @@
+import core
+import vvc_intra
+
+package struct Reach {
+    package var right: [[i32;32];2] = [[i32(0);32];2]; package var bottom: [[i32;32];2] = [[i32(0);32];2]
+    package var x: Int = 0; package var y: Int = 0; package var left: Bool = false; package var up: Bool = false; package var above_end: Int = 0; package var left_end: Int = 0
+    package mutating func begin(_ width: Int, _ height: Int, _ ctb: Int, _ rx: Int, _ ry: Int, _ left: Bool, _ up: Bool, _ x1: Int, _ wave: Bool) {
+        self.x = rx<<ctb; self.y = ry<<ctb; self.left = left; self.up = up
+        self.above_end = if !up { 0 } else { core.min(width,(if wave || rx+1 >= x1 { rx+1 } else { rx+2 })<<ctb) }
+        self.left_end = if left { core.min(height,(ry+1)<<ctb) } else { 0 }
+        for c in 0..<2 { for i in 0..<32 { self.right[c][i] = 0; self.bottom[c][i] = 0 } }
+    }
+    package mutating func mark(_ c: Int, _ x: Int, _ y: Int, _ w: Int, _ h: Int) {
+        let px = (x-self.x)>>2; let py = (y-self.y)>>2
+        for i in 0..<((h+3)>>2) { self.right[c][py+i] = i32(x+w) }
+        for i in 0..<((w+3)>>2) { self.bottom[c][px+i] = i32(y+h) }
+    }
+    package func edges(_ c: Int, _ x: Int, _ y: Int) -> vvc_intra.Edges {
+        var e = vvc_intra.Edges(); let inside_x = x > self.x; let inside_y = y > self.y
+        e.above = (if inside_y { Int(self.right[c][(y-1-self.y)>>2]) } else { self.above_end })-x
+        e.left = (if inside_x { Int(self.bottom[c][(x-1-self.x)>>2]) } else { self.left_end })-y
+        e.corner = if inside_x { inside_y || self.up } else { self.left && (inside_y || self.up) }
+        return e
+    }
+}

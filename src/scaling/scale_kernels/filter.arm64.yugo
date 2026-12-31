@@ -1,0 +1,397 @@
+import scale_forms
+
+asm func across_at(at: x, src: x, const bytes: Bool) {
+    const if bytes { add at, src, at } else { add at, src, at, lsl #1 }
+}
+
+asm func across_two4(a: v, b: v, s: v, t: v, w: v, src: x, first: x, weights: x, p: x, q: x, const bytes: Bool) {
+    ldp p.w, q.w, [first], #8
+    ldr w.q, [weights], #16
+    const if bytes {
+        ldr s.s, [src, p]
+        ldr t.s, [src, q]
+        zip1 s.2s, s.2s, t.2s
+        uxtl s.8h, s.8b
+        smull a.4s, s.4h, w.4h
+        smull2 b.4s, s.8h, w.8h
+    } else {
+        across_at(p,src,false)
+        across_at(q,src,false)
+        ldr s.d, [p]
+        ldr t.d, [q]
+        smull a.4s, s.4h, w.4h
+        ext w.16b, w.16b, w.16b, #8
+        smull b.4s, t.4h, w.4h
+    }
+}
+asm func across_two8(a: v, b: v, s: v, t: v, w: v, u: v, src: x, first: x, weights: x, p: x, q: x, const bytes: Bool) {
+    ldp p.w, q.w, [first], #8
+    ldp w.q, u.q, [weights], #32
+    across_at(p,src,bytes)
+    across_at(q,src,bytes)
+    const if bytes {
+        ldr s.d, [p]
+        ldr t.d, [q]
+        uxtl s.8h, s.8b
+        uxtl t.8h, t.8b
+    } else {
+        ldr s.q, [p]
+        ldr t.q, [q]
+    }
+    smull a.4s, s.4h, w.4h
+    smull b.4s, t.4h, u.4h
+    smlal2 a.4s, s.8h, w.8h
+    smlal2 b.4s, t.8h, u.8h
+}
+asm func across_four(a: v, b: v, c: v, d: v, s: v, t: v, w: v, u: v, src: x, first: x, weights: x, p: x, q: x, const bytes: Bool, const half: Bool) {
+    const if half {
+        across_two4(a,b,s,t,w,src,first,weights,p,q,bytes)
+        across_two4(c,d,s,t,w,src,first,weights,p,q,bytes)
+    } else {
+        across_two8(a,b,s,t,w,u,src,first,weights,p,q,bytes)
+        across_two8(c,d,s,t,w,u,src,first,weights,p,q,bytes)
+    }
+    scale_forms.add_pairs(a,a,b)
+    scale_forms.add_pairs(c,c,d)
+    scale_forms.add_pairs(a,a,c)
+}
+// Eight outputs at a time. The shift is to the left, so it is negated.
+asm func across_short(dst: x, src: x, first: x, weights: x, count: x, shift: x, const bytes: Bool, const half: Bool) {
+    var p, q: x
+    var a, b, c, d, e, s, t, w, u, by: v
+    neg p, shift
+    dup by.4s, p.w
+again:
+    across_four(a,b,c,d,s,t,w,u,src,first,weights,p,q,bytes,half)
+    across_four(e,b,c,d,s,t,w,u,src,first,weights,p,q,bytes,half)
+    srshl a.4s, a.4s, by.4s
+    srshl e.4s, e.4s, by.4s
+    sqxtn a.4h, a.4s
+    sqxtn2 a.8h, e.4s
+    str a.q, [dst], #16
+    subs count, count, #8
+    b.gt again
+}
+asm func across_eight(sum: v, s: v, w: v, from: x, weights: x, const bytes: Bool) {
+    const if bytes {
+        ldr s.d, [from], #8
+        uxtl s.8h, s.8b
+    } else { ldr s.q, [from], #16 }
+    ldr w.q, [weights], #16
+    smlal sum.4s, s.4h, w.4h
+    smlal2 sum.4s, s.8h, w.8h
+}
+asm func across_last(sum: v, s: v, w: v, from: x, weights: x, const bytes: Bool) {
+    const if bytes {
+        ldr s.s, [from]
+        uxtl s.8h, s.8b
+    } else { ldr s.d, [from] }
+    ldr w.d, [weights], #8
+    smlal sum.4s, s.4h, w.4h
+}
+
+asm func across_long(dst: x, src: x, first: x, w0: x, taps: x, count: x, shift: x, const bytes: Bool) {
+    var p0, p1, p2, p3, w1, w2, w3, left, skip: x
+    var a, b, c, d, s, w, by: v
+    neg left, shift
+    dup by.4s, left.w
+    add w1, w0, taps, lsl #1
+    add w2, w1, taps, lsl #1
+    add w3, w2, taps, lsl #1
+    add skip, taps, taps, lsl #1
+    lsl skip, skip, #1
+again:
+    ldp p0.w, p1.w, [first], #8
+    ldp p2.w, p3.w, [first], #8
+    across_at(p0,src,bytes)
+    across_at(p1,src,bytes)
+    across_at(p2,src,bytes)
+    across_at(p3,src,bytes)
+    movi a.4s, #0
+    movi b.4s, #0
+    movi c.4s, #0
+    movi d.4s, #0
+    sub left, taps, #8
+eight:
+    across_eight(a,s,w,p0,w0,bytes)
+    across_eight(b,s,w,p1,w1,bytes)
+    across_eight(c,s,w,p2,w2,bytes)
+    across_eight(d,s,w,p3,w3,bytes)
+    subs left, left, #8
+    b.ge eight
+    tbz left, #2, done
+    across_last(a,s,w,p0,w0,bytes)
+    across_last(b,s,w,p1,w1,bytes)
+    across_last(c,s,w,p2,w2,bytes)
+    across_last(d,s,w,p3,w3,bytes)
+done:
+    scale_forms.add_pairs(a,a,b)
+    scale_forms.add_pairs(c,c,d)
+    scale_forms.add_pairs(a,a,c)
+    srshl a.4s, a.4s, by.4s
+    sqxtn a.4h, a.4s
+    str a.d, [dst], #8
+    add w0, w0, skip
+    add w1, w1, skip
+    add w2, w2, skip
+    add w3, w3, skip
+    subs count, count, #4
+    b.gt again
+}
+
+package unsafe func across<const Bytes: Bool>(_ dst: *mut i16, _ src: *u8, _ first: *i32, _ weights: *i16, _ taps: Int, _ shift: Int, _ n: Int) {
+    if taps == 4 { asm {
+        var d, f, w, c: x
+        mov d, dst
+        mov f, first
+        mov w, weights
+        mov c, n
+        across_short(d,src,f,w,c,shift,Bytes,true)
+    } } else if taps == 8 { asm {
+        var d, f, w, c: x
+        mov d, dst
+        mov f, first
+        mov w, weights
+        mov c, n
+        across_short(d,src,f,w,c,shift,Bytes,false)
+    } } else { asm {
+        var d, f, w, c: x
+        mov d, dst
+        mov f, first
+        mov w, weights
+        mov c, n
+        across_long(d,src,f,w,taps,c,shift,Bytes)
+    } }
+}
+
+asm func doubled_term(lo: v, hi: v, s: v, from: x, w: v, const tap: Int, const bytes: Bool) {
+    const if bytes {
+        ldur s.d, [from, #tap]
+        uxtl s.8h, s.8b
+    } else { ldur s.q, [from, #(2*tap)] }
+    const if tap == 0 {
+        scale_forms.multiply_lane(lo,hi,s,w,tap)
+    } else {
+        scale_forms.add_lane(lo,hi,s,w,tap)
+    }
+}
+
+asm func doubled_set(lo: v, hi: v, s: v, from: x, w: v, by: v, const bytes: Bool) {
+    doubled_term(lo,hi,s,from,w,0,bytes)
+    doubled_term(lo,hi,s,from,w,1,bytes)
+    doubled_term(lo,hi,s,from,w,2,bytes)
+    doubled_term(lo,hi,s,from,w,3,bytes)
+    srshl lo.4s, lo.4s, by.4s
+    srshl hi.4s, hi.4s, by.4s
+    sqxtn lo.4h, lo.4s
+    sqxtn2 lo.8h, hi.4s
+    const if bytes { add from, from, #8 } else { add from, from, #16 }
+}
+asm func doubled_block(dst: x, even: x, odd: x, weights: x, shift: x, count: x, const bytes: Bool) {
+    var left: x
+    var u, w, a, b, c, d, s, by: v
+    neg left, shift
+    dup by.4s, left.w
+    ldr u.d, [weights]
+    ldr w.d, [weights, #8]
+again:
+    doubled_set(a,b,s,even,u,by,bytes)
+    doubled_set(c,d,s,odd,w,by,bytes)
+    zip1 b.8h, a.8h, c.8h
+    zip2 d.8h, a.8h, c.8h
+    stp b.q, d.q, [dst], #32
+    subs count, count, #16
+    b.gt again
+}
+
+package unsafe func doubled<const Bytes: Bool>(_ dst: *mut i16, _ even: *u8, _ odd: *u8, _ weights: *i16, _ shift: Int, _ count: Int) {
+    asm {
+        var to, p, q, left: x
+        mov to, dst
+        mov p, even
+        mov q, odd
+        mov left, count
+        doubled_block(to,p,q,weights,shift,left,Bytes)
+    }
+}
+
+asm func finish_pair(a: v, b: v, by: v, top: v, zero: v, const mode: Int) {
+    const if mode == 0 {
+        uzp2 a.8h, a.8h, b.8h
+        sqshrun a.8b, a.8h, #4
+    }
+    const if mode == 4 {
+        uzp2 a.8h, a.8h, b.8h
+        sqshrun a.8b, a.8h, #3
+    }
+    const if mode == 3 {
+        sshl a.4s, a.4s, by.4s
+        sshl b.4s, b.4s, by.4s
+        sqxtn a.4h, a.4s
+        sqxtn2 a.8h, b.4s
+    }
+    const if mode == 5 {
+        sshl a.4s, a.4s, by.4s
+        sshl b.4s, b.4s, by.4s
+        sqxtun a.4h, a.4s
+        sqxtun2 a.8h, b.4s
+        umin a.8h, a.8h, top.8h
+    }
+    const if mode == 1 {
+        uzp2 a.8h, a.8h, b.8h
+        sshl a.8h, a.8h, by.8h
+        smax a.8h, a.8h, zero.8h
+        smin a.8h, a.8h, top.8h
+    }
+    const if mode == 2 {
+        sqshrn a.4h, a.4s, #14
+        sqshrn2 a.8h, b.4s, #14
+    }
+}
+asm func finish(dst: x, a0: v, a1: v, a2: v, a3: v, a4: v, a5: v, a6: v, a7: v, by: v, top: v, zero: v, const mode: Int) {
+    finish_pair(a0,a1,by,top,zero,mode)
+    finish_pair(a2,a3,by,top,zero,mode)
+    finish_pair(a4,a5,by,top,zero,mode)
+    finish_pair(a6,a7,by,top,zero,mode)
+    const if mode == 0 || mode == 4 {
+        stp a0.d, a2.d, [dst], #16
+        stp a4.d, a6.d, [dst], #16
+    } else {
+        stp a0.q, a2.q, [dst], #32
+        stp a4.q, a6.q, [dst], #32
+    }
+}
+
+asm func down_block(dst: x, rows: x, weights: x, taps: x, bias: x, limits: x, at: x, count: x, const mode: Int) {
+    var from, table, factors, left: x
+    var w, a0, a1, a2, a3, a4, a5, a6, a7, s0, s1, s2, s3, even, odd, by, top, zero: v
+    ldp even.q, odd.q, [bias]
+    ldr s0.s, [limits]
+    dup by.8h, s0.h[0]
+    dup top.8h, s0.h[1]
+    movi zero.4s, #0
+block:
+    mov a0.16b, even.16b
+    mov a1.16b, odd.16b
+    mov a2.16b, even.16b
+    mov a3.16b, odd.16b
+    mov a4.16b, even.16b
+    mov a5.16b, odd.16b
+    mov a6.16b, even.16b
+    mov a7.16b, odd.16b
+    mov table, rows
+    mov factors, weights
+    mov left, taps
+tap:
+    ldr from, [table], #8
+    ld1r {w.8h}, [factors], #2
+    add from, from, at
+    subs left, left, #1
+    ldp s0.q, s1.q, [from]
+    ldp s2.q, s3.q, [from, #32]
+    smlal a0.4s, s0.4h, w.4h
+    smlal2 a1.4s, s0.8h, w.8h
+    smlal a2.4s, s1.4h, w.4h
+    smlal2 a3.4s, s1.8h, w.8h
+    smlal a4.4s, s2.4h, w.4h
+    smlal2 a5.4s, s2.8h, w.8h
+    smlal a6.4s, s3.4h, w.4h
+    smlal2 a7.4s, s3.8h, w.8h
+    b.gt tap
+    finish(dst,a0,a1,a2,a3,a4,a5,a6,a7,by,top,zero,mode)
+    add at, at, #64
+    subs count, count, #32
+    b.gt block
+}
+
+package unsafe func down<const Mode: Int>(_ dst: *mut u8, _ rows: *(*i16), _ weights: *i16, _ taps: Int, _ bias: *i32, _ limits: *i16, _ begin: Int, _ count: Int) {
+    asm {
+        var to, at, left: x
+        mov to, dst
+        mov at, begin
+        mov left, count
+        down_block(to,rows,weights,taps,bias,limits,at,left,Mode)
+    }
+}
+asm func mix_term(a0: v, a1: v, a2: v, a3: v, s: v, t: v, w: v, const lane: Int) {
+    scale_forms.add_lane(a0,a1,s,w,lane)
+    scale_forms.add_lane(a2,a3,t,w,lane)
+}
+asm func mix_row(a0: v, a1: v, a2: v, a3: v, a4: v, a5: v, a6: v, a7: v, s: v, t: v, u: v, from: x, w: v, const lane: Int, const bytes: Bool) {
+    const if bytes {
+        ldr u.q, [from], #16
+        uxtl s.8h, u.8b
+        uxtl2 t.8h, u.16b
+    } else { ldp s.q, t.q, [from], #32 }
+    mix_term(a0,a1,a2,a3,s,t,w,lane)
+    const if bytes {
+        ldr u.q, [from], #16
+        uxtl s.8h, u.8b
+        uxtl2 t.8h, u.16b
+    } else { ldp s.q, t.q, [from], #32 }
+    mix_term(a4,a5,a6,a7,s,t,w,lane)
+}
+asm func mix_block(dst: x, a: x, b: x, c: x, weights: x, bias: x, limits: x, count: x, const mode: Int, const bytes: Bool) {
+    var w, a0, a1, a2, a3, a4, a5, a6, a7, s, t, u, even, odd, by, top, zero: v
+    ldr w.d, [weights]
+    ldp even.q, odd.q, [bias]
+    ldr s.s, [limits]
+    dup top.8h, s.h[1]
+    const if mode == 3 || mode == 5 {
+        sxtl s.4s, s.4h
+        dup by.4s, s.s[0]
+    } else { dup by.8h, s.h[0] }
+    movi zero.4s, #0
+block:
+    mov a0.16b, even.16b
+    mov a1.16b, odd.16b
+    mov a2.16b, even.16b
+    mov a3.16b, odd.16b
+    mov a4.16b, even.16b
+    mov a5.16b, odd.16b
+    mov a6.16b, even.16b
+    mov a7.16b, odd.16b
+    mix_row(a0,a1,a2,a3,a4,a5,a6,a7,s,t,u,a,w,0,bytes)
+    mix_row(a0,a1,a2,a3,a4,a5,a6,a7,s,t,u,b,w,1,bytes)
+    mix_row(a0,a1,a2,a3,a4,a5,a6,a7,s,t,u,c,w,2,bytes)
+    finish(dst,a0,a1,a2,a3,a4,a5,a6,a7,by,top,zero,mode)
+    subs count, count, #32
+    b.gt block
+}
+
+package unsafe func mix<const Mode: Int, const Bytes: Bool>(_ dst: *mut u8, _ a: *u8, _ b: *u8, _ c: *u8, _ weights: *i16, _ bias: *i32, _ limits: *i16, _ count: Int) {
+    asm {
+        var to, p, q, r, left: x
+        mov to, dst
+        mov p, a
+        mov q, b
+        mov r, c
+        mov left, count
+        mix_block(to,p,q,r,weights,bias,limits,left,Mode,Bytes)
+    }
+}
+asm func widen_block(dst: x, src: x, shift: x, count: x, const bytes: Bool) {
+    var s, t, u, by: v
+    dup by.8h, shift.w
+again:
+    const if bytes {
+        ldr u.q, [src], #16
+        uxtl s.8h, u.8b
+        uxtl2 t.8h, u.16b
+    } else { ldp s.q, t.q, [src], #32 }
+    sshl s.8h, s.8h, by.8h
+    sshl t.8h, t.8h, by.8h
+    stp s.q, t.q, [dst], #32
+    subs count, count, #16
+    b.gt again
+}
+
+package unsafe func widen<const Bytes: Bool>(_ dst: *mut i16, _ src: *u8, _ shift: Int, _ count: Int) {
+    asm {
+        var to, from, left: x
+        mov to, dst
+        mov from, src
+        mov left, count
+        widen_block(to,from,shift,left,Bytes)
+    }
+}

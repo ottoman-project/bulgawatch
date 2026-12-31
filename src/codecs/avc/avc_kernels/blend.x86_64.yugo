@@ -1,0 +1,156 @@
+// H.264 weighted prediction on x86-64. Weights that sum to 128 stay below 128 and fit
+// VPMADDUBSW, whose sums reach at most 255*128. Weights that sum to 256 use halfwords.
+import raw
+
+package const blend_average = 0
+package const blend_bytes = 1
+
+asm func mix16(a: xmm, b: xmm, weights: xmm, round: xmm, const mode: Int) {
+    const if mode == 0 { vpavgb a, a, b } else {
+        var low: xmm
+        vpunpcklbw low, a, b
+        vpunpckhbw a, a, b
+        vpmaddubsw low, low, weights
+        vpmaddubsw a, a, weights
+        vpmulhrsw low, low, round
+        vpmulhrsw a, a, round
+        vpackuswb a, low, a
+    }
+}
+asm func mix32(a: ymm, b: ymm, weights: ymm, round: ymm, const mode: Int) {
+    const if mode == 0 { vpavgb a, a, b } else {
+        var low: ymm
+        vpunpcklbw low, a, b
+        vpunpckhbw a, a, b
+        vpmaddubsw low, low, weights
+        vpmaddubsw a, a, weights
+        vpmulhrsw low, low, round
+        vpmulhrsw a, a, round
+        vpackuswb a, low, a
+    }
+}
+
+@target_features(.avx2) @inline(.never)
+package unsafe func blend_wide<const Columns: Int, const Mode: Int>(_ dst: WriteSpan<u8>, _ first: ReadSpan<u8>, _ second: ReadSpan<u8>,
+    _ stride: Int, _ width: Int, _ height: Int, _ pair: Int) {
+    let gap = stride-width
+    asm {
+        var weights: ymm("ymm5")
+        var weights_x: xmm("xmm5")
+        var round: ymm("ymm4")
+        var round_x: xmm("xmm4")
+        var a, b: ymm
+        var c, d: xmm
+        var at, left, rows, scale: r
+        const if Mode == 1 {
+            vmovd weights_x, pair.d
+            vpbroadcastw weights, weights_x
+            mov scale.d, #256
+            vmovd round_x, scale.d
+            vpbroadcastw round, round_x
+        }
+        mov at, #0
+        mov rows, height
+    row:
+        const if Columns == 8 {
+            vmovq c, [first + at]
+            vmovq d, [second + at]
+            mix16(c,d,weights_x,round_x,Mode)
+            vmovq [dst + at], c
+            add at, stride
+        } else {
+            const if Columns == 16 {
+                vmovdqu c, [first + at]
+                vmovdqu d, [second + at]
+                mix16(c,d,weights_x,round_x,Mode)
+                vmovdqu [dst + at], c
+                add at, stride
+            } else {
+                mov left, width
+            full:
+                cmp left, #32
+                jb half
+                vmovdqu a, [first + at]
+                vmovdqu b, [second + at]
+                mix32(a,b,weights,round,Mode)
+                vmovdqu [dst + at], a
+                add at, #32
+                sub left, #32
+                jmp full
+            half:
+                cmp left, #16
+                jb quarter
+                vmovdqu c, [first + at]
+                vmovdqu d, [second + at]
+                mix16(c,d,weights_x,round_x,Mode)
+                vmovdqu [dst + at], c
+                add at, #16
+                sub left, #16
+            quarter:
+                cmp left, #8
+                jb end
+                vmovq c, [first + at]
+                vmovq d, [second + at]
+                mix16(c,d,weights_x,round_x,Mode)
+                vmovq [dst + at], c
+                add at, #8
+            end:
+                add at, gap
+            }
+        }
+        sub rows, #1
+        jne row
+        vzeroupper
+    }
+}
+
+@target_features(.avx2) @inline(.never)
+package unsafe func blend_halfwords(_ dst: WriteSpan<u8>, _ first: ReadSpan<u8>, _ second: ReadSpan<u8>,
+    _ stride: Int, _ width: Int, _ height: Int, _ w0: Int, _ w1: Int) {
+    let gap = stride-width
+    asm {
+        var wa, wb, round, a, b: xmm
+        var at, left, rows, scale: r
+        vmovd wa, w0.d
+        vpbroadcastw wa, wa
+        vmovd wb, w1.d
+        vpbroadcastw wb, wb
+        mov scale.d, #128
+        vmovd round, scale.d
+        vpbroadcastw round, round
+        mov at, #0
+        mov rows, height
+    row:
+        mov left, width
+    group:
+        vpmovzxbw a, [first + at]
+        vpmovzxbw b, [second + at]
+        vpmullw a, a, wa
+        vpmullw b, b, wb
+        vpaddw a, a, b
+        vpaddw a, a, round
+        vpsrlw a, a, #8
+        vpackuswb a, a, a
+        vmovq [dst + at], a
+        add at, #8
+        sub left, #8
+        jne group
+        add at, gap
+        sub rows, #1
+        jne row
+    }
+}
+package unsafe func blend_rows_avx2(_ dst: WriteSpan<u8>, _ first: ReadSpan<u8>, _ second: ReadSpan<u8>,
+    _ stride: Int, _ width: Int, _ height: Int, _ w0: Int, _ w1: Int, _ shift: Int) {
+    if w0 == w1 {
+        if width == 16 { blend_wide<16,blend_average>(consume dst,first,second,stride,width,height,0) }
+        else if width == 8 { blend_wide<8,blend_average>(consume dst,first,second,stride,width,height,0) }
+        else { blend_wide<0,blend_average>(consume dst,first,second,stride,width,height,0) }
+        return
+    }
+    if shift == 8 { blend_halfwords(consume dst,first,second,stride,width,height,w0,w1); return }
+    let pair = (w0<<(7-shift))|(w1<<(15-shift))
+    if width == 16 { blend_wide<16,blend_bytes>(consume dst,first,second,stride,width,height,pair) }
+    else if width == 8 { blend_wide<8,blend_bytes>(consume dst,first,second,stride,width,height,pair) }
+    else { blend_wide<0,blend_bytes>(consume dst,first,second,stride,width,height,pair) }
+}

@@ -1,0 +1,135 @@
+import audio_session
+import core
+import raw
+import system
+
+func nap() uses system.Clock {
+    switch system.Clock.sleep(seconds: 0, nanoseconds: 5000000) { case .ok(_): case .err(_): core.panic("sleep failed") }
+}
+func wait_for(_ session: borrowing audio_session.Session, _ state: audio_session.State, _ generation: Int) uses system.Clock {
+    for _ in 0..<1600 {
+        let status = session.snapshot()
+        if status.state == .failed { print(status.error) }
+        assert(status.state != .failed)
+        if status.state == state && status.generation == generation { return }
+        nap()
+    }
+    core.panic("speed session timeout")
+}
+func clock_check(_ session: borrowing audio_session.Session, _ speed: f64, _ generation: Int) uses system.Clock {
+    wait_for(session, .playing, generation)
+    let before = session.snapshot()
+    for _ in 0..<40 { nap() }
+    let after = session.snapshot()
+    assert(after.state == .playing && after.generation == generation)
+    assert(core.abs(after.speed - speed) < 0.00001)
+    let expected = (after.measured_at - before.measured_at) * speed
+    assert(expected > 0.08)
+    assert(core.abs(after.position - before.position - expected) < 0.03)
+}
+func held_buffer(_ session: borrowing audio_session.Session, _ generation: Int, _ position: f64,
+    minimum: f64 = 0.1) uses system.Clock {
+    for _ in 0..<1600 {
+        let status = session.snapshot()
+        assert(status.state != .failed)
+        if status.generation == generation && status.state == .buffering && status.queued_seconds >= minimum {
+            assert(status.position == position)
+            return
+        }
+        nap()
+    }
+    core.panic("held audio did not prebuffer")
+}
+func seek_hold_check(_ session: borrowing audio_session.Session) uses system.Clock {
+    let held = session.retime(0.4, speed: 1.0, preserve_pitch: true, wait_for_video: true)
+    session.pause(false)
+    held_buffer(session, held, 0.4)
+    session.release_video(held - 1)
+    for _ in 0..<40 { nap() }
+    assert(session.snapshot().position == 0.4 && session.snapshot().state == .buffering)
+    session.pause(true)
+    wait_for(session, .paused, held)
+    session.release_video(held)
+    for _ in 0..<40 { nap() }
+    assert(session.snapshot().position == 0.4 && session.snapshot().state == .paused)
+    session.pause(false)
+    clock_check(session, 1.0, held)
+    session.hold_video(held - 1)
+    clock_check(session, 1.0, held)
+    session.hold_video(held)
+    wait_for(session, .buffering, held)
+    let frozen = session.snapshot()
+    assert(frozen.video_held && frozen.queued_seconds > 0.0)
+    session.release_video(held - 1)
+    for _ in 0..<40 { nap() }
+    assert(session.snapshot().position == frozen.position && session.snapshot().video_held)
+    assert(session.snapshot().queued_seconds >= frozen.queued_seconds)
+    session.pause(true); wait_for(session, .paused, held)
+    session.release_video(held)
+    for _ in 0..<40 { nap() }
+    assert(session.snapshot().position == frozen.position && !session.snapshot().video_held)
+    session.pause(false)
+    clock_check(session, 1.0, held)
+    let older = session.retime(1.0, speed: 2.0, preserve_pitch: true, wait_for_video: true)
+    let latest = session.retime(1.2, speed: 0.5, preserve_pitch: false, wait_for_video: true)
+    session.release_video(older)
+    held_buffer(session, latest, 1.2)
+    session.pause(true); wait_for(session, .paused, latest)
+    session.pause(false)
+    held_buffer(session, latest, 1.2)
+    for _ in 0..<40 { nap() }
+    assert(session.snapshot().position == 1.2)
+    session.release_video(latest)
+    clock_check(session, 0.5, latest)
+    let tail = session.retime(2.98, speed: 1.0, preserve_pitch: true, wait_for_video: true)
+    held_buffer(session, tail, 2.98, minimum: 0.005)
+    session.release_video(tail)
+    wait_for(session, .ended, tail)
+    assert(core.abs(session.snapshot().position - 3.0) < 0.002)
+    let beyond = session.retime(3.5, speed: 1.0, preserve_pitch: true, wait_for_video: true)
+    wait_for(session, .ended, beyond)
+    print("audio seek/recovery hold, retained queue, stale commands, pause, superseding commands and short EOF passed")
+}
+func run() uses system.Clock {
+    unsafe {
+        var session = audio_session.start(raw.read_span(raw.string_bytes("build/fixtures/edirne-audio.wav"), count: raw.string_count("build/fixtures/edirne-audio.wav")), speed: 2.0)
+        session.pause(true)
+        wait_for(session, .paused, 0)
+        assert(session.snapshot().position == 0.0)
+        session.pause(false)
+        clock_check(session, 2.0, 0)
+        session.pause(true)
+        wait_for(session, .paused, 0)
+        let position = session.snapshot().position
+        for _ in 0..<10 { nap() }
+        assert(session.snapshot().position == position)
+        let slow = session.retime(position, speed: 0.5, preserve_pitch: false)
+        wait_for(session, .paused, slow)
+        assert(session.snapshot().position == position)
+        session.pause(false)
+        clock_check(session, 0.5, slow)
+        session.pause(true)
+        for _ in 0..<10 {
+            let _ = session.retime(0.2, speed: 2.0, preserve_pitch: true)
+            let _ = session.retime(1.0, speed: 0.5, preserve_pitch: false)
+        }
+        let final = session.retime(1.5, speed: 2.0, preserve_pitch: false)
+        wait_for(session, .paused, final)
+        assert(session.snapshot().position == 1.5)
+        session.volume(0.25)
+        session.pause(false)
+        wait_for(session, .ended, final)
+        assert(core.abs(session.snapshot().position - 3.0) < 0.002)
+        let reset = session.retime(2.5, speed: 1.0, preserve_pitch: true)
+        wait_for(session, .ended, reset)
+        assert(core.abs(session.snapshot().position - 3.0) < 0.002)
+        session.pause(true)
+        let seek = session.seek(0.25)
+        wait_for(session, .paused, seek)
+        assert(session.snapshot().speed == 1.0 && session.snapshot().position == 0.25)
+        seek_hold_check(session)
+        session.stop()
+    }
+    print("speed clock, pause, pitch toggle, rapid generations, EOF reset and seek passed")
+}
+func main() -> Int { run(); return 0 }

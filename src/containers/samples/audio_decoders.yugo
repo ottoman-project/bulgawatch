@@ -1,0 +1,226 @@
+import aac_lc
+import ac3
+import ac3_frame
+import alac
+import audio_codec
+import channel_layout
+import flac
+import core
+import heap
+import isobmff
+import math
+import mp2
+import mp2_frame
+import mp3
+import mp3_frame
+import opus_streams
+import vorbis
+import media_error
+
+public typealias Any = Unique<any audio_codec.Decoder & Send>
+
+public enum Format: core.Equatable { case u8; case s16; case s24; case s32; case f32; case f64 }
+public struct Pcm { public let format: Format; public let big: Bool; public let layout: channel_layout.Layout; public let rate: Int
+    public func channels() -> Int { return self.layout.channels() }
+    public func width() -> Int {
+        switch self.format { case .u8: return 1; case .s16: return 2; case .s24: return 3; case .s32, .f32: return 4; case .f64: return 8 }
+    }
+}
+public func pcm_config(_ p: Pcm) -> [u8;8] {
+    var kind = 0
+    switch p.format { case .u8: kind = 0; case .s16: kind = 1; case .s24: kind = 2; case .s32: kind = 3; case .f32: kind = 4; case .f64: kind = 5 }
+    return [u8(kind),if p.big { 1 } else { 0 },u8((p.layout.mask>>8)&255),u8(p.layout.mask&255),u8((p.rate>>24)&255),u8((p.rate>>16)&255),u8((p.rate>>8)&255),u8(p.rate&255)]
+}
+func read_pcm(_ b: ReadSpan<u8>) -> Result<Pcm,i32> {
+    if b.count != 8 || b[0] > 5 { return .err(media_error.invalid_input) }
+    let formats: [Format;6] = [.u8,.s16,.s24,.s32,.f32,.f64]
+    let rate = Int(b[4])<<24 | Int(b[5])<<16 | Int(b[6])<<8 | Int(b[7])
+    let layout = channel_layout.Layout(mask: u32(b[2])<<8 | u32(b[3]))
+    if layout.mask == 0 || layout.channels() > channel_layout.max_channels || rate < 1000 || rate > 768000 { return .err(media_error.unsupported) }
+    return .ok(Pcm(format: formats[Int(b[0])],big: b[1] != 0,layout: layout,rate: rate))
+}
+struct Linear: audio_codec.Decoder {
+    let format_: Pcm; var out: core.Buffer<f32>
+    mutating func decode(_ b: ReadSpan<u8>) -> Result<Int,i32> {
+        let width = self.format_.width(); let count = b.count/width
+        if count%self.format_.channels() != 0 || b.count%width != 0 { return .err(media_error.invalid_input) }
+        if !core.try_resize_buffer(&self.out,count: count,fill: f32(0)) { return .err(media_error.out_of_memory) }
+        let dst = self.out.mutable_span()
+        for i in 0..<count {
+            var v = u64(0)
+            for j in 0..<width { v |= u64(b[i*width+j])<<u64(8*(if self.format_.big { width-1-j } else { j })) }
+            switch self.format_.format {
+            case .u8: dst[i] = (f32(Int(v))-128)/128
+            case .s16: dst[i] = f32(Int(i16(truncating: v)))/32768
+            case .s24: dst[i] = f32(Int(i32(truncating: v<<8)))/2147483648.0
+            case .s32: dst[i] = f32(f64(Int(i32(truncating: v)))/2147483648.0)
+            case .f32: dst[i] = core.f32_from_bits(u32(truncating: v))
+            case .f64: dst[i] = f32(core.f64_from_bits(v))
+            }
+        }
+        return .ok(count/self.format_.channels())
+    }
+    func format() -> audio_codec.Format { return audio_codec.Format(rate: self.format_.rate,layout: self.format_.layout) }
+    func pcm() -> ReadSpan<f32> from self { return self.out.span() }
+    mutating func reset() {}
+    func unit() -> Int { return 1 }
+    func preroll() -> Int { return 0 }
+}
+struct Aac: audio_codec.Decoder {
+    var decoder: Unique<aac_lc.Decoder>
+    func format() -> audio_codec.Format {
+        return audio_codec.Format(rate: self.decoder.pointee.rate,layout: self.decoder.pointee.plan.layout)
+    }
+    mutating func decode(_ b: ReadSpan<u8>) -> Result<Int,i32> { self.decoder.pointee.decode(b)?; return .ok(1024) }
+    func pcm() -> ReadSpan<f32> from self { return self.decoder.pointee.pcm() }
+    mutating func reset() { self.decoder.pointee.reset() }
+    func unit() -> Int { return 1024 }
+    func preroll() -> Int { return 1024 }
+}
+
+public const settle_frames = 12
+const settle_low = 90
+struct Mpeg: audio_codec.Decoder {
+    var decoder: Unique<mp3.Decoder>; var rate: Int; var channels: Int; var samples: Int
+    func format() -> audio_codec.Format { return audio_codec.Format(rate: self.rate,layout: if self.channels == 1 { channel_layout.mono } else { channel_layout.stereo }) }
+    mutating func decode(_ b: ReadSpan<u8>) -> Result<Int,i32> {
+        let h = mp3_frame.parse(b)?
+        if h.rate != self.rate || h.channels != self.channels { return .err(media_error.unsupported) }
+        return self.decoder.pointee.decode(b)
+    }
+    func pcm() -> ReadSpan<f32> from self { return self.decoder.pointee.pcm() }
+    mutating func reset() { self.decoder.pointee.reset() }
+    func unit() -> Int { return self.samples }
+    func preroll() -> Int { return ((if self.samples == 576 { settle_low } else { settle_frames })-1)*self.samples }
+    func reservoir() -> Bool { return true }
+    mutating func adapt(_ b: ReadSpan<u8>) -> Bool {
+        guard case .ok(let h) = mp3_frame.parse(b) else { return false }
+        self.decoder.pointee.forget_rate(); self.rate = h.rate; self.channels = h.channels; self.samples = h.samples()
+        return true
+    }
+    mutating func prime(_ b: ReadSpan<u8>) {
+        if case .ok(let h) = mp3_frame.parse(b) {
+            let body = h.side_start()+h.side_bytes()
+            if body <= b.count { self.decoder.pointee.prime(b[body..<b.count]) }
+        } else {
+            self.decoder.pointee.reset()
+        }
+    }
+}
+struct Layered: audio_codec.Decoder {
+    var decoder: Unique<mp2.Decoder>; var rate: Int; var channels: Int; var samples: Int
+    func format() -> audio_codec.Format { return audio_codec.Format(rate: self.rate,layout: if self.channels == 1 { channel_layout.mono } else { channel_layout.stereo }) }
+    mutating func decode(_ b: ReadSpan<u8>) -> Result<Int,i32> {
+        let h = mp2_frame.parse(b)?
+        if h.rate != self.rate || h.channels != self.channels { return .err(media_error.unsupported) }
+        return self.decoder.pointee.decode(b)
+    }
+    func pcm() -> ReadSpan<f32> from self { return self.decoder.pointee.pcm() }
+    mutating func reset() { self.decoder.pointee.reset() }
+    func unit() -> Int { return self.samples }
+    func preroll() -> Int { return 512 }
+    mutating func adapt(_ b: ReadSpan<u8>) -> Bool {
+        guard case .ok(let h) = mp2_frame.parse(b) else { return false }
+        if h.channels != self.channels { self.decoder.pointee.begin_second() }
+        self.rate = h.rate; self.channels = h.channels; self.samples = h.samples()
+        return true
+    }
+}
+struct Dolby: audio_codec.Decoder {
+    var decoder: Unique<ac3.Decoder>; let enhanced: Bool
+    func format() -> audio_codec.Format { return audio_codec.Format(rate: self.decoder.pointee.rate,layout: self.decoder.pointee.layout) }
+    mutating func decode(_ b: ReadSpan<u8>) -> Result<Int,i32> {
+        // The decoder would leave speakers that are gone silent, and stereo too quiet once it is mixed down.
+        if case .ok(let p) = ac3_frame.scan(b) {
+            if p.layout != self.decoder.pointee.layout || p.first.rate != self.decoder.pointee.rate { return .err(media_error.unsupported) }
+        }
+        return self.decoder.pointee.decode(b)
+    }
+    func pcm() -> ReadSpan<f32> from self { return self.decoder.pointee.pcm() }
+    mutating func reset() { self.decoder.pointee.reset() }
+    func unit() -> Int { return if self.enhanced { 256 } else { ac3_frame.packet_samples } }
+    func preroll() -> Int { return 256 }
+    mutating func adapt(_ b: ReadSpan<u8>) -> Bool { return self.decoder.pointee.adapt(b) }
+}
+struct Opus: audio_codec.Decoder {
+    var decoder: Unique<opus_streams.Decoder>
+    func format() -> audio_codec.Format { return audio_codec.Format(rate: 48000,layout: self.decoder.pointee.layout) }
+    mutating func decode(_ b: ReadSpan<u8>) -> Result<Int,i32> {
+        let n = self.decoder.pointee.decode(b)?; self.decoder.pointee.apply_gain(); return .ok(n)
+    }
+    func pcm() -> ReadSpan<f32> from self { return self.decoder.pointee.pcm() }
+    mutating func reset() { self.decoder.pointee.reset() }
+    func unit() -> Int { return 120 }
+    func preroll() -> Int { return 3840 }
+}
+struct Vorbis: audio_codec.Decoder {
+    var decoder: Unique<vorbis.Decoder>
+    func format() -> audio_codec.Format { return audio_codec.Format(rate: self.decoder.pointee.rate,layout: self.decoder.pointee.layout) }
+    mutating func decode(_ b: ReadSpan<u8>) -> Result<Int,i32> { return self.decoder.pointee.decode(b) }
+    func pcm() -> ReadSpan<f32> from self { return self.decoder.pointee.pcm() }
+    mutating func reset() { self.decoder.pointee.reset() }
+    func unit() -> Int { return 1 }
+    func preroll() -> Int { return 8192 }
+}
+struct Flac: audio_codec.Decoder {
+    var decoder: flac.Decoder
+    func format() -> audio_codec.Format { return audio_codec.Format(rate: self.decoder.info.rate,layout: self.decoder.info.layout) }
+    mutating func decode(_ b: ReadSpan<u8>) -> Result<Int,i32> { return self.decoder.decode(b) }
+    func pcm() -> ReadSpan<f32> from self { return self.decoder.pcm() }
+    mutating func reset() { self.decoder.reset() }
+    func unit() -> Int { return 1 }
+    func preroll() -> Int { return 0 }
+}
+struct Alac: audio_codec.Decoder {
+    var decoder: alac.Decoder
+    func format() -> audio_codec.Format { return audio_codec.Format(rate: self.decoder.config.rate,layout: self.decoder.config.layout()) }
+    mutating func decode(_ b: ReadSpan<u8>) -> Result<Int,i32> { return self.decoder.decode(b) }
+    func pcm() -> ReadSpan<f32> from self { return self.decoder.pcm() }
+    mutating func reset() { self.decoder.reset() }
+    func unit() -> Int { return 1 }
+    func preroll() -> Int { return 0 }
+}
+
+public func vorbis_decoder(_ b: ReadSpan<u8>) -> Result<vorbis.Decoder,i32> {
+    if b.count < 3 || b[0] != 2 { return .err(media_error.invalid_input) }
+    var at = 1; var sizes = [0;2]
+    for i in 0..<2 {
+        while true {
+            if at == b.count { return .err(media_error.invalid_input) }
+            let part = Int(b[at]); at += 1; sizes[i] += part
+            if part < 255 { break }
+        }
+    }
+    let comment = at+sizes[0]; let setup = comment+sizes[1]
+    if setup >= b.count { return .err(media_error.invalid_input) }
+    return vorbis.create(b[at..<comment],b[comment..<setup],b[setup..<b.count])
+}
+
+func aac_config(_ b: ReadSpan<u8>) -> Result<aac_lc.Config,i32> {
+    if b.count > 4 && b[0] == 0 { return aac_lc.config(b) }
+    return aac_lc.specific(b)
+}
+func any<D: audio_codec.Decoder & Send>(_ decoder: D) -> Result<Any,i32> { return .ok(Any(core.unique(consume decoder))) }
+
+public func create(_ coding: Int, _ config: ReadSpan<u8>, _ first: ReadSpan<u8>) -> Result<Any,i32> {
+    if coding == isobmff.tag("mp4a") { return any(Aac(decoder: heap.boxed(aac_lc.create(aac_config(config)?,first)?)?)) }
+    if coding == isobmff.tag("Opus") { return any(Opus(decoder: heap.boxed(opus_streams.create(opus_streams.head(config)?)?)?)) }
+    if coding == isobmff.tag("vorb") { return any(Vorbis(decoder: heap.boxed(vorbis_decoder(config)?)?)) }
+    if coding == isobmff.tag("fLaC") { return any(Flac(decoder: flac.create(config)?)) }
+    if coding == isobmff.tag("alac") { return any(Alac(decoder: alac.create(config)?)) }
+    if coding == isobmff.tag("lpcm") { return any(Linear(format_: read_pcm(config)?,out: core.buffer<f32>(capacity: 0))) }
+    if coding == isobmff.tag(".mp3") {
+        let h = mp3_frame.parse(config)?
+        return any(Mpeg(decoder: heap.boxed(mp3.create())?,rate: h.rate,channels: h.channels,samples: h.samples()))
+    }
+    if coding == isobmff.tag(".mp2") {
+        if first.count == 0 { return .err(media_error.would_block) }
+        let h = mp2_frame.parse(first)?
+        return any(Layered(decoder: heap.boxed(mp2.create())?,rate: h.rate,channels: h.channels,samples: h.samples()))
+    }
+    if coding == isobmff.tag("ac-3") || coding == isobmff.tag("ec-3") {
+        if first.count == 0 { return .err(media_error.would_block) }
+        return any(Dolby(decoder: heap.boxed(ac3.create(first)?)?,enhanced: coding == isobmff.tag("ec-3")))
+    }
+    return .err(media_error.unsupported)
+}

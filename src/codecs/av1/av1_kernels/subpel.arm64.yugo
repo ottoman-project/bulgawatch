@@ -1,0 +1,146 @@
+asm func subpel_term(lo: v, hi: v, s: v, taps: v, const lane: Int, const wide: Bool) {
+    smlal lo.4s, s.4h, taps.h[lane]
+    const if wide { smlal2 hi.4s, s.8h, taps.h[lane] }
+}
+asm func subpel_start(lo: v, hi: v, s: v, taps: v, const lane: Int, const wide: Bool) {
+    smull lo.4s, s.4h, taps.h[lane]
+    const if wide { smull2 hi.4s, s.8h, taps.h[lane] }
+}
+asm func subpel_load(s: v, at: x, const offset: Int, const bytes: Bool, const wide: Bool) {
+    const if bytes { ldur s.d, [at, #offset]
+        uxtl s.8h, s.8b
+    } else { const if wide { ldur s.q, [at, #(2*offset)] } else { ldur s.d, [at, #(2*offset)] } }
+}
+
+asm func subpel_row(out: v, src: x, taps: v, const across: Bool, const reach: Int, const bytes: Bool, const wide: Bool) {
+    const if across {
+        var lo, hi, s: v
+        subpel_load(s,src,-1,bytes,wide)
+        subpel_start(lo,hi,s,taps,2,wide)
+        const if reach == 4 {
+            subpel_load(s,src,-3,bytes,wide)
+            subpel_term(lo,hi,s,taps,0,wide)
+            subpel_load(s,src,4,bytes,wide)
+            subpel_term(lo,hi,s,taps,7,wide)
+        }
+        const if reach >= 3 {
+            subpel_load(s,src,-2,bytes,wide)
+            subpel_term(lo,hi,s,taps,1,wide)
+            subpel_load(s,src,3,bytes,wide)
+            subpel_term(lo,hi,s,taps,6,wide)
+        }
+        subpel_load(s,src,0,bytes,wide)
+        subpel_term(lo,hi,s,taps,3,wide)
+        subpel_load(s,src,1,bytes,wide)
+        subpel_term(lo,hi,s,taps,4,wide)
+        subpel_load(s,src,2,bytes,wide)
+        subpel_term(lo,hi,s,taps,5,wide)
+        rshrn out.4h, lo.4s, #3
+        const if wide { rshrn2 out.8h, hi.4s, #3 }
+    } else { subpel_load(out,src,0,bytes,wide) }
+}
+
+asm func subpel_join(out: v, lo: v, hi: v, top: v, const shift: Int, const pixels: Bool, const wide: Bool) {
+    const if pixels {
+        sqrshrun out.4h, lo.4s, #shift
+        const if wide { sqrshrun2 out.8h, hi.4s, #shift }
+        umin out.8h, out.8h, top.8h
+    } else {
+        rshrn out.4h, lo.4s, #shift
+        const if wide { rshrn2 out.8h, hi.4s, #shift }
+    }
+}
+
+asm func subpel_store(s: v, dst: x, width: x, const bytes: Bool, const wide: Bool) {
+    const if bytes { xtn s.8b, s.8h }
+    const if wide { const if bytes { str s.d, [dst] } else { str s.q, [dst] } } else {
+        tbnz width, #1, two
+        const if bytes { str s.s, [dst] } else { str s.d, [dst] }
+        b done
+    two:
+        const if bytes { str s.h, [dst] } else { str s.s, [dst] }
+    done:
+    }
+}
+
+asm func subpel_block(dst: x, stride: x, src: x, pitch: x, width: x, height: x, across: x, down: x, limit: x,
+    const near: Int, const far: Int, const shift: Int, const bytes: Bool, const narrow: Bool, const pixels: Bool, const wide: Bool, const sample: Int, const element: Int) {
+    var from, to, rows, columns, first, target: x
+    var hf, vf, top, s: v
+    mov first, src
+    mov target, dst
+    mov columns, width
+    const if near > 0 { ldr hf.q, [across] }
+    const if far > 0 { ldr vf.q, [down] }
+    dup top.8h, limit.w
+    const if far > 0 {
+        sub first, first, pitch, lsl #1
+        const if far == 4 { sub first, first, pitch }
+    }
+strip:
+    mov from, first
+    mov to, target
+    const if far > 0 {
+        var r0, r1, r2, r3, r4, r5, r6, lo, hi: v
+        add rows, height, #(2*far-1)
+    line:
+        subpel_row(s,from,hf,near > 0,near,bytes,wide)
+        add from, from, pitch
+        cmp rows, height
+        b.gt next
+        smull lo.4s, r2.4h, vf.h[2]
+        const if wide { smull2 hi.4s, r2.8h, vf.h[2] }
+        subpel_term(lo,hi,r3,vf,3,wide)
+        subpel_term(lo,hi,r4,vf,4,wide)
+        subpel_term(lo,hi,r1,vf,1,wide)
+        subpel_term(lo,hi,r5,vf,5,wide)
+        const if far == 4 {
+            subpel_term(lo,hi,r0,vf,0,wide)
+            subpel_term(lo,hi,r6,vf,6,wide)
+            subpel_term(lo,hi,s,vf,7,wide)
+        } else { subpel_term(lo,hi,s,vf,6,wide) }
+        subpel_join(lo,lo,hi,top,shift,pixels,wide)
+        subpel_store(lo,to,width,narrow,wide)
+        add to, to, stride
+    next:
+        const if far == 4 { mov r0.16b, r1.16b }
+        mov r1.16b, r2.16b
+        mov r2.16b, r3.16b
+        mov r3.16b, r4.16b
+        mov r4.16b, r5.16b
+        const if far == 4 {
+            mov r5.16b, r6.16b
+            mov r6.16b, s.16b
+        } else { mov r5.16b, s.16b }
+        subs rows, rows, #1
+        b.ne line
+    } else {
+        var zero: v
+        movi zero.8h, #0
+        mov rows, height
+    only:
+        subpel_row(s,from,hf,true,near,bytes,wide)
+        add from, from, pitch
+        const if pixels {
+            srshr s.8h, s.8h, #4
+            smax s.8h, s.8h, zero.8h
+            smin s.8h, s.8h, top.8h
+        }
+        subpel_store(s,to,width,narrow,wide)
+        add to, to, stride
+        subs rows, rows, #1
+        b.ne only
+    }
+    const if wide {
+        add first, first, #(8*sample)
+        add target, target, #(8*element)
+        subs columns, columns, #8
+        b.gt strip
+    }
+}
+
+package unsafe func subpel<const Near: Int, const Far: Int, const Depth: Int, const Pixels: Bool, const Wide: Bool>(
+    _ dst: *mut u8, _ stride: Int, _ src: *u8, _ pitch: Int, _ w: Int, _ h: Int, _ across: *i16, _ down: *i16, _ limit: Int) {
+    asm { subpel_block(dst,stride,src,pitch,w,h,across,down,limit,Near,Far,(if Near == 0 { 3 } else { 7 })+(if Pixels { 4 } else { 0 }),Depth == 8,Depth == 8 && Pixels,Pixels,Wide,
+        if Depth == 8 { 1 } else { 2 },if Depth == 8 && Pixels { 1 } else { 2 }) }
+}

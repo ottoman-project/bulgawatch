@@ -1,0 +1,3 @@
+let size: Int = 3
+struct S { var a: Int = size }
+func main() -> Int { return S().a-3 }

@@ -1,0 +1,40 @@
+unsafe module
+import core
+import media_engine
+import audio_filter
+import audio_tracks
+
+public protocol Source {
+    mutating func next() -> Result<Bool, i32>
+    mutating func seek(_ seconds: f64, generation: Int) -> Result<(), i32>
+    func frame() -> *audio_filter.Frame
+    mutating func catalogue() -> Result<core.Buffer<audio_tracks.Track>, i32>
+}
+
+public struct Input {
+    public var source: Unique<any Source>
+    public let origin: f64
+    public let stream: Int
+    public let base: audio_filter.Base
+    public let engine: media_engine.Engine = .native
+    package var buffered: Bool = false
+
+    public mutating func next() -> Result<Bool, i32> {
+        if self.buffered {
+            self.buffered = false
+            return .ok(true)
+        }
+        return self.source.pointee.next()
+    }
+
+    public mutating func seek(_ seconds: f64, generation: Int) -> Result<(), i32> {
+        self.buffered = false
+        let at = if self.engine == .native { seconds + self.origin } else { seconds }
+        return self.source.pointee.seek(at, generation: generation)
+    }
+
+    public mutating func prime() -> Result<Bool, i32> {
+        self.buffered = self.source.pointee.next()?
+        return .ok(self.buffered)
+    }
+}

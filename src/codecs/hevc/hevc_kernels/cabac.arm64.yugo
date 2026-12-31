@@ -1,0 +1,104 @@
+import codec_kernels
+
+asm func context_bin(range: x, gap: x, used: x, index: x, states: x, table: x, picked: x) {
+    var model: x
+    ldrb model.w, [states, index]
+    ldr model, [table, model.w, uxtw #3]
+    codec_kernels.decode_bin(range, gap, used, index, model, states, picked)
+}
+
+@inline(.always) package unsafe func significance(_ w: BinWindow, _ bytes: *u8, _ states: *mut u8, _ contexts: *u8, _ table: *u64,
+    _ end: Int, _ low: Int) -> (BinWindow,u32) {
+    let range0 = w.range; let gap0 = w.gap; let used0 = w.used; let cursor0 = w.cursor
+    let (range,gap,used,cursor,mask) = asm -> (range: u64, gap: u64, used: Int, cursor: Int, mask: u32) {
+        var index, context, picked: x
+        mov range, range0
+        mov gap, gap0
+        mov used, used0
+        mov cursor, cursor0
+        mov mask.w, #0
+        mov index, end
+        cmp index, low
+        b.eq scanned
+    again:
+        // Four flags consume at most 28 of the 55 lookahead bits.
+        codec_kernels.reserve_bits(gap, used, cursor, bytes, 27)
+        const for flag in 0..<4 {
+            sub index, index, #1
+            ldrb context.w, [contexts, index]
+            context_bin(range, gap, used, context, states, table, picked)
+            ubfx picked.w, picked.w, #16, #1
+            orr mask.w, picked.w, mask.w, lsl #1
+            cmp index, low
+            b.eq scanned
+        }
+        b again
+    scanned:
+        cbz low, finished
+        mov picked.w, #1
+        cbz mask.w, origin
+        codec_kernels.reserve_bits(gap, used, cursor, bytes, 48)
+        ldrb context.w, [contexts]
+        context_bin(range, gap, used, context, states, table, picked)
+        ubfx picked.w, picked.w, #16, #1
+    origin:
+        orr mask.w, picked.w, mask.w, lsl #1
+    finished:
+    }
+    return (BinWindow(range: range,gap: gap,used: used,cursor: cursor),mask)
+}
+
+@inline(.always) package unsafe func greater_flags(_ w: BinWindow, _ bytes: *u8, _ ones: *mut u8, _ two: *mut u8, _ table: *u64,
+    _ count: Int) -> (BinWindow,u32) {
+    let range0 = w.range; let gap0 = w.gap; let used0 = w.used; let cursor0 = w.cursor
+    let (range,gap,used,cursor,mask) = asm -> (range: u64, gap: u64, used: Int, cursor: Int, mask: u32) {
+        var bit, left, carry, next, picked, zero: x
+        mov range, range0
+        mov gap, gap0
+        mov used, used0
+        mov cursor, cursor0
+        mov mask.w, #0
+        mov zero, #0
+        mov bit.w, #1
+        mov left, count
+        mov carry, #1
+    again:
+        codec_kernels.reserve_bits(gap, used, cursor, bytes, 48)
+        context_bin(range, gap, used, carry, ones, table, picked)
+        mov next.w, #0x3320
+        lsl carry.w, carry.w, #2
+        lsr next.w, next.w, carry.w
+        and next.w, next.w, #3
+        ubfx picked.w, picked.w, #16, #1
+        cmp picked.w, #0
+        csel carry, next, zero, eq
+        csel picked.w, bit.w, zero.w, ne
+        orr mask.w, mask.w, picked.w
+        lsl bit.w, bit.w, #1
+        subs left, left, #1
+        b.ne again
+        cbz mask.w, finished
+        codec_kernels.reserve_bits(gap, used, cursor, bytes, 48)
+        context_bin(range, gap, used, zero, two, table, picked)
+        ubfx picked.w, picked.w, #16, #1
+        orr mask.w, mask.w, picked.w, lsl #8
+    finished:
+    }
+    return (BinWindow(range: range,gap: gap,used: used,cursor: cursor),mask)
+}
+
+@inline(.always) package unsafe func window_bin(_ w: BinWindow, _ bytes: *u8, _ state: *mut u8, _ table: *u64) -> (BinWindow,u32) {
+    let range0 = w.range; let gap0 = w.gap; let used0 = w.used; let cursor0 = w.cursor
+    let (range,gap,used,cursor,bin) = asm -> (range: u64, gap: u64, used: Int, cursor: Int, bin: u32) {
+        var zero, picked: x
+        mov range, range0
+        mov gap, gap0
+        mov used, used0
+        mov cursor, cursor0
+        mov zero, #0
+        codec_kernels.reserve_bits(gap, used, cursor, bytes, 48)
+        context_bin(range, gap, used, zero, state, table, picked)
+        ubfx bin.w, picked.w, #16, #1
+    }
+    return (BinWindow(range: range,gap: gap,used: used,cursor: cursor),bin)
+}

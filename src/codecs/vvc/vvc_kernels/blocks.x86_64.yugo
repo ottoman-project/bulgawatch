@@ -1,0 +1,298 @@
+import raw
+
+@target_features(.avx2) @inline(.never)
+unsafe func rim_line<const Bytes: Bool>(_ to: *mut i16, _ from: *u8, _ count: Int) {
+    asm {
+        var s: xmm
+        var out: r = to
+        var at: r = from
+        var left: r = count
+    part:
+        const if Bytes {
+            vpmovzxbw s, [at]
+            vpsllw s, s, #6
+        } else {
+            vmovdqu s, [at]
+            vpsllw s, s, #4
+        }
+        vmovdqu [out], s
+        add at, #(if Bytes { 8 } else { 16 })
+        add out, #16
+        sub left, #8
+        jg part
+    }
+}
+
+package unsafe func rim<const Bytes: Bool>(_ to: *mut i16, _ from: *u8, _ stride: Int, _ width: Int, _ height: Int) {
+    const Row = row_bytes/2
+    rim_line<Bytes>(to,from,width+2)
+    for y in 1..<(height+1) {
+        let p = raw.offset_const(from,by: y*stride); let q = raw.offset(to,by: y*Row)
+        if Bytes { *q = i16(*p)<<6; *raw.offset(q,by: width+1) = i16(*raw.offset_const(p,by: width+1))<<6 }
+        else { let s = raw.cast_const<u8,i16>(p); *q = raw.read_unaligned(s)<<4; *raw.offset(q,by: width+1) = raw.read_unaligned(raw.offset_const(s,by: width+1))<<4 }
+    }
+    rim_line<Bytes>(raw.offset(to,by: (height+1)*Row),raw.offset_const(from,by: (height+1)*stride),width+2)
+}
+
+let ramp: [i16;16] = [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15]
+asm func fill_words(out: ymm, spare: xmm, value: r) {
+    vmovd spare, value.d
+    vpbroadcastw out, spare
+}
+@target_features(.avx2) @inline(.never)
+unsafe func split_strip<const Bytes: Bool, const Size: Int>(_ dst: *mut u8, _ stride: Int, _ a: *i16, _ b: *i16, _ height: Int, _ first: Int, _ across: Int, _ down: Int) {
+    let columns: *i16 = &ramp[0]
+    asm {
+        var s: ymm("ymm15")
+        var s_x: xmm("xmm15")
+        var t: ymm("ymm14")
+        var t_x: xmm("xmm14")
+        var weight, more, eight, zero, round, top, m, n, u, w: ymm
+        var to: r = dst
+        var p: r = a
+        var q: r = b
+        var rows: r = height
+        fill_words(m,s_x,across)
+        vpmullw weight, m, [columns]
+        fill_words(m,s_x,first)
+        vpaddw weight, weight, m
+        fill_words(more,s_x,down)
+        vpcmpeqd top, top, top
+        vpsrlw eight, top, #15
+        vpsllw eight, eight, #3
+        vpsrld round, top, #31
+        vpslld round, round, #(if Bytes { 8 } else { 6 })
+        vpsrlw top, top, #6
+        vpxor zero, zero, zero
+    row:
+        vpsraw m, weight, #3
+        vpmaxsw m, m, zero
+        vpminsw m, m, eight
+        vpsubw n, eight, m
+        final_load(s,s_x,p,Size)
+        final_load(t,t_x,q,Size)
+        vpunpcklwd u, s, t
+        vpunpcklwd w, m, n
+        vpmaddwd u, u, w
+        vpaddd u, u, round
+        vpsrad u, u, #(if Bytes { 9 } else { 7 })
+        vpunpckhwd s, s, t
+        vpunpckhwd w, m, n
+        vpmaddwd s, s, w
+        vpaddd s, s, round
+        vpsrad s, s, #(if Bytes { 9 } else { 7 })
+        vpackusdw s, u, s
+        vpminuw s, s, top
+        const if Bytes {
+            // Results above 255 are at most 1023, so they still clip.
+            const if Size == 16 { vextracti128 t_x, s, #1 }
+            vpackuswb s_x, s_x, t_x
+            const if Size == 16 { vmovdqu [to], s_x }
+            const if Size == 8 { vmovq [to], s_x }
+            const if Size == 4 { vmovd [to], s_x }
+        } else { store(s,s_x,to,Size) }
+        vpaddw weight, weight, more
+        add to, stride
+        add p, #row_bytes
+        add q, #row_bytes
+        sub rows, #1
+        jne row
+        vzeroupper
+    }
+}
+
+package unsafe func split<const Bytes: Bool>(_ dst: *mut u8, _ stride: Int, _ a: *i16, _ b: *i16, _ width: Int, _ height: Int, _ first: Int, _ across: Int, _ down: Int) {
+    let n = if Bytes { 1 } else { 2 }; var x = 0
+    while x+16 <= width { split_strip<Bytes,16>(raw.offset(dst,by: x*n),stride,raw.offset_const(a,by: x),raw.offset_const(b,by: x),height,first+x*across,across,down); x += 16 }
+    if width&8 != 0 { split_strip<Bytes,8>(raw.offset(dst,by: x*n),stride,raw.offset_const(a,by: x),raw.offset_const(b,by: x),height,first+x*across,across,down); x += 8 }
+    if width&4 != 0 { split_strip<Bytes,4>(raw.offset(dst,by: x*n),stride,raw.offset_const(a,by: x),raw.offset_const(b,by: x),height,first+x*across,across,down) }
+}
+
+asm func slope_two(out: xmm, t: xmm, p: r, const offset: Int) {
+    vmovq out, [p + #(offset)]
+    vpinsrq out, out, [p + #(offset+row_bytes)], #1
+    vmovq t, [p - #(offset)]
+    vpinsrq t, t, [p + #(row_bytes-offset)], #1
+    vpsraw out, out, #6
+    vpsraw t, t, #6
+    vpsubw out, out, t
+}
+
+@target_features(.avx2) @inline(.never)
+package unsafe func correct(_ to: *mut i16, _ p: *i16, _ d: *i8) {
+    asm {
+        var s: ymm("ymm15")
+        var s_x: xmm("xmm15")
+        var u_x: xmm("xmm14")
+        var gx, gy, t, low, high: xmm
+        var v: ymm
+        var out: r = to
+        var from: r = p
+        vpcmpeqd low, low, low
+        vpsrlw high, low, #3
+        vpsllw low, low, #13
+        const for half in 0..<2 {
+            slope_two(gx,t,from,2)
+            slope_two(gy,t,from,row_bytes)
+            vpunpcklwd s_x, gx, gy
+            vpunpckhwd gx, gx, gy
+            vinserti128 s, s, gx, #1
+            vpmovsxbw v, [d + #(16*half)]
+            vpmaddwd s, s, v
+            vextracti128 u_x, s, #1
+            vpackssdw s_x, s_x, u_x
+            vpmaxsw s_x, s_x, low
+            vpminsw s_x, s_x, high
+            vmovq t, [from]
+            vpinsrq t, t, [from + #row_bytes], #1
+            vpaddw s_x, s_x, t
+            vmovq [out], s_x
+            vpextrq [out + #row_bytes], s_x, #1
+            const if half == 0 {
+                add out, #(2*row_bytes)
+                add from, #(2*row_bytes)
+            }
+        }
+        vzeroupper
+    }
+}
+
+asm func stamp_strip(at: r, left: r, to: r, stride: r, rows: r, v: xmm, spare: r, const size: Int) {
+    mov at, to
+    mov left, rows
+row:
+    const if size == 16 { movdqu [at], v }
+    const if size == 8 { movq [at], v }
+    const if size == 4 { mov [at], spare.d }
+    const if size == 2 { mov [at], spare.w }
+    const if size == 1 { mov [at], spare.b }
+    add at, stride
+    sub left, #1
+    jne row
+    add to, #size
+}
+
+@inline(.never) package unsafe func stamp(_ dst: *mut u8, _ stride: Int, _ value: u64, _ bytes: Int, _ rows: Int) {
+    asm {
+        var v: xmm
+        var to: r = dst
+        var size: r = bytes
+        var spare: r = value
+        var at, left: r
+        movq v, spare
+        punpcklqdq v, v
+    wide:
+        cmp size, #16
+        jl eight
+        stamp_strip(at,left,to,stride,rows,v,spare,16)
+        sub size, #16
+        jmp wide
+    eight:
+        test size.d, #8
+        je four
+        stamp_strip(at,left,to,stride,rows,v,spare,8)
+    four:
+        test size.d, #4
+        je two
+        stamp_strip(at,left,to,stride,rows,v,spare,4)
+    two:
+        test size.d, #2
+        je one
+        stamp_strip(at,left,to,stride,rows,v,spare,2)
+    one:
+        test size.d, #1
+        je done
+        stamp_strip(at,left,to,stride,rows,v,spare,1)
+    done:
+    }
+}
+
+@inline(.never) package unsafe func cells(_ dst: *mut u8, _ stride: Int, _ from: *u8, _ columns: Int, _ rows: Int) {
+    asm {
+        var a, b, c: xmm
+        var line: r = dst
+        var left: r = rows
+        var at, n: r
+        movdqu a, [from]
+        movq c, [from + 16]
+        pshufd b, a, #0xee
+        punpcklqdq b, c
+        punpcklqdq c, a
+    row:
+        mov at, line
+        mov n, columns
+        cmp n, #1
+        je one
+    pair:
+        movdqu [at], a
+        movdqu [at + 16], c
+        movdqu [at + 32], b
+        add at, #48
+        sub n, #2
+        jne pair
+        jmp next
+    one:
+        movdqu [at], a
+        movq [at + 16], c
+    next:
+        add line, stride
+        sub left, #1
+        jne row
+    }
+}
+
+@inline(.never) package unsafe func copy(_ dst: *mut u8, _ advance: Int, _ src: *u8, _ stride: Int, _ bytes: Int, _ rows: Int) {
+    asm {
+        var s, t: xmm
+        var out: r = dst
+        var from: r = src
+        var left: r = rows
+        var p, q, n, spare: r
+    row:
+        mov p, out
+        mov q, from
+        mov n, bytes
+    wide:
+        cmp n, #32
+        jl half
+        movdqu s, [q]
+        movdqu t, [q + 16]
+        movdqu [p], s
+        movdqu [p + 16], t
+        add q, #32
+        add p, #32
+        sub n, #32
+        jmp wide
+    half:
+        test n.d, #16
+        je quarter
+        movdqu s, [q]
+        movdqu [p], s
+        add q, #16
+        add p, #16
+    quarter:
+        test n.d, #8
+        je eighth
+        movq s, [q]
+        movq [p], s
+        add q, #8
+        add p, #8
+    eighth:
+        test n.d, #4
+        je last
+        mov spare.d, [q]
+        mov [p], spare.d
+        add q, #4
+        add p, #4
+    last:
+        test n.d, #2
+        je next
+        movzx spare.d, [q].w
+        mov [p], spare.w
+    next:
+        add out, advance
+        add from, stride
+        sub left, #1
+        jne row
+    }
+}

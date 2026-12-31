@@ -1,0 +1,146 @@
+unsafe module
+import core
+import raw
+import av1_kernels
+
+struct Random { var state: u64 = 0x9e3779b97f4a7c15 }
+extension Random {
+    mutating func next(_ n: Int) -> Int { self.state ^= self.state<<13; self.state ^= self.state>>7; self.state ^= self.state<<17; return Int((self.state>>20)%u64(n)) }
+}
+func size(_ v: Int) -> Int { return if v < 0 { -v } else { v } }
+func get<const Bytes: Bool>(_ p: *mut u8, _ i: Int) -> Int { return if Bytes { Int(*raw.offset(p,by: i)) } else { Int(raw.read_unaligned(raw.cast_const<u8,u16>(raw.as_const(raw.offset(p,by: 2*i))))) } }
+func set<const Bytes: Bool>(_ p: *mut u8, _ i: Int, _ v: Int) { if Bytes { *raw.offset(p,by: i) = u8(v) } else { raw.write_unaligned(raw.cast<u8,u16>(raw.offset(p,by: 2*i)),value: u16(v)) } }
+
+func constrain(_ d: Int, _ limit: Int, _ shift: Int) -> Int { let a = size(d); let c = core.min(a,core.max(0,limit-(a>>shift))); return if d < 0 { -c } else { c } }
+func cdef<const Primary: Bool, const Secondary: Bool, const Edge: Bool, const Wide: Bool, const Bytes: Bool>(_ r: inout Random) -> Bool {
+    let depth = if Bytes { 8 } else { 10 }; let top = (1<<depth)-1; let w = if Wide { 8 } else { 4 }; let h = if r.next(2) == 0 { 4 } else { 8 }; let pitch = 16; let base = r.next(top); let span = 1+r.next(top)
+    var from = [u16(0);256]; for i in 0..<256 { from[i] = u16(if Edge && r.next(6) == 0 { 30000 } else { core.clamp(base+r.next(span)-span/2,lower: 0,upper: top) }) }
+    let s: *mut u16 = &from[68]; for y in 0..<h { for x in 0..<w { let p = raw.offset(s,by: y*pitch+x); if *p == 30000 { *p = u16(base) } } }
+    var ways = [0;6]; for k in 0..<6 { ways[k] = 2*((r.next(5)-2)*pitch+r.next(5)-2) }
+    let pri = (1+r.next(15))<<(depth-8); let sec = [1,2,4][r.next(3)]<<(depth-8); let ps = r.next(7); let ss = r.next(7); let near = if r.next(2) == 0 { 4 } else { 3 }; let far = if near == 4 { 2 } else { 3 }
+    let values = [i16(pri),i16(-ps),i16(near),i16(far),i16(sec),i16(-ss),i16(30000),i16(0)]; var data = [u8(77);256]; let to: *mut u8 = &data[0]; let step = if Bytes { 1 } else { 2 }
+    av1_kernels.cdef<Primary,Secondary,Edge,Wide,Bytes>(to,12*step,raw.as_const(raw.cast<u16,u8>(s)),2*pitch,h,raw.as_const(&ways[0]),&values[0])
+    for y in 0..<h { for x in 0..<12 {
+        if x >= w { for b in 0..<step { if *raw.offset(to,by: (y*12+x)*step+b) != 77 { return false } }; continue }
+        let at = raw.offset(s,by: y*pitch+x); let c = Int(*at); var sum = 0; var least = c; var most = c
+        for k in 0..<6 {
+            if if k < 2 { !Primary } else { !Secondary } { continue }
+            let weight = if k == 0 { near } else { if k == 1 { far } else { if k < 4 { 2 } else { 1 } } }
+            for side in 0..<2 {
+                let v = Int(*raw.offset(at,by: (if side == 0 { ways[k] } else { -ways[k] })/2)); sum += weight*(if k < 2 { constrain(v-c,pri,ps) } else { constrain(v-c,sec,ss) })
+                least = core.min(least,v); if v != 30000 { most = core.max(most,v) }
+            }
+        }
+        var want = c+((sum+(if sum < 0 { -1 } else { 0 })+8)>>4); if Primary && Secondary { want = core.clamp(want,lower: least,upper: most) }
+        if !Primary && Secondary && Edge { continue }
+        if get<Bytes>(to,y*12+x) != want { return false }
+    } }
+    return true
+}
+func costs(_ r: inout Random) -> Bool {
+    let depth = if r.next(2) == 0 { 8 } else { 10 }; let extreme = r.next(3) == 0; var from = [u16(0);128]
+    for i in 0..<128 { from[i] = u16(if extreme { r.next(2)*((1<<depth)-1) } else { r.next(1<<depth) }) }
+    var got = [i32(0);8]; av1_kernels.direction(raw.cast_const<u16,u8>(raw.as_const(&from[0])),2*16,8-depth,&got[0])
+    for d in 0..<8 {
+        var lines = [0;15]; var counts = [0;15]
+        for y in 0..<8 { for x in 0..<8 {
+            let k = switch d { case 0: x+y; case 1: y+x/2; case 2: y; case 3: 3-x/2+y; case 4: 7-x+y; case 5: 3-y/2+x; case 6: x; default: x+y/2 }
+            lines[k] += (Int(from[16*y+x])>>(depth-8))-128; counts[k] += 1
+        } }
+        var sum = 0; for k in 0..<15 { if counts[k] > 0 { sum += lines[k]*lines[k]*(840/counts[k]) } }
+        if Int(got[d]) != sum { return false }
+    }
+    return true
+}
+
+func edge(_ s: inout [Int;16], _ reach: Int, _ inner: Int, _ outer: Int, _ high: Int, _ depth: Int) {
+    let old = s; let one = 1<<(depth-8); let half = 1<<(depth-1); let top = (1<<depth)-1; var worst = 0; var away = 0; var far = 0
+    for k in 0..<(core.min(reach,4)-1) { worst = core.max(worst,core.max(size(old[7-k]-old[6-k]),size(old[8+k]-old[9+k]))); away = core.max(away,core.max(size(old[7]-old[6-k]),size(old[8]-old[9+k]))) }
+    if worst > inner || 2*size(old[7]-old[8])+(size(old[6]-old[9])>>1) > outer { return }
+    if reach == 2 || away > one {
+        let calm = size(old[7]-old[6]) <= high && size(old[8]-old[9]) <= high
+        let f = core.clamp((if calm { 0 } else { core.clamp(old[6]-old[9],lower: -half,upper: half-1) })+3*(old[8]-old[7]),lower: -half,upper: half-1)
+        let a = core.min(f+4,half-1)>>3; let b = core.min(f+3,half-1)>>3; let c = if calm { (a+1)>>1 } else { 0 }
+        s[8] = core.clamp(old[8]-a,lower: 0,upper: top); s[7] = core.clamp(old[7]+b,lower: 0,upper: top); s[9] = core.clamp(old[9]-c,lower: 0,upper: top); s[6] = core.clamp(old[6]+c,lower: 0,upper: top)
+        return
+    }
+    if reach == 7 { for k in 4..<7 { far = core.max(far,core.max(size(old[7]-old[7-k]),size(old[8]-old[8+k]))) } }
+    let r = if reach == 3 { 2 } else { if reach == 4 || far > one { 3 } else { 6 } }; let limit = if r == 6 { 7 } else { r+1 }; let shift = if r == 6 { 4 } else { 3 }
+    for k in (8-core.min(r,6))..<(8+r) {
+        if r == 2 && (k < 6 || k > 9) { continue }
+        var sum = (1<<shift)>>1
+        for j in (-r)...r { sum += old[core.clamp(k+j,lower: 8-limit,upper: 7+limit)]*(if r == 6 { if size(j) < 2 { 2 } else { 1 } } else { if r == 3 { if j == 0 { 2 } else { 1 } } else { if size(j) < 2 { 2 } else { 1 } } }) }
+        s[k] = sum>>shift
+    }
+}
+func edges<const Reach: Int, const Bytes: Bool, const Columns: Bool>(_ r: inout Random) -> Bool {
+    let depth = if Bytes { 8 } else { 10 }; let up = depth-8; let top = (1<<depth)-1; let bytes = if Bytes { 1 } else { 2 }; let sharpness = r.next(8); let n = av1_kernels.deblock_lanes
+    var limits = [i16(0);32]; var inner = [0;16]; var outer = [0;16]; var high = [0;16]; var levels = 0
+    for k in 0..<(n/4) {
+        let level = if r.next(5) == 0 { 0 } else { 1+r.next(63) }; levels |= level<<(8*k)
+        let limit = core.max(1,core.min(if sharpness > 0 { 9-sharpness } else { 63 },level>>(if sharpness > 4 { 2 } else { if sharpness > 0 { 1 } else { 0 } })))
+        for i in (4*k)..<(4*k+4) { inner[i] = if level == 0 { -1 } else { limit<<up }; outer[i] = (2*(level+2)+limit)<<up; high[i] = (level>>4)<<up }
+    }
+    var data = [u8(0);1024]; let p: *mut u8 = &data[0]; var old = [0;512]; let mode = r.next(4)
+    for i in 0..<n {
+        let base = r.next(top); let jump = r.next(9<<up)-(4<<up); let noise = if mode == 0 { 40<<up } else { if mode == 1 { 1 } else { 1+(1<<up) } }
+        for k in 0..<16 {
+            let rough = if mode == 3 && (k < 4 || k > 11) { r.next(30<<up) } else { r.next(noise) }
+            old[if Columns { 32*i+k } else { 32*k+i }] = core.clamp(base+(if k > 7 { jump } else { 0 })+rough,lower: 0,upper: top)
+        }
+    }
+    for i in 0..<512 { set<Bytes>(p,i,old[i]) }
+    var spare = [i16(0);av1_kernels.deblock_spare]; let first = raw.offset(p,by: bytes*(if Columns { if Reach == 7 { 0 } else { 4 } } else { 32*(8-Reach) }))
+    const if av1_kernels.deblock_lanes == 16 {
+        limits[0] = i16(if sharpness > 0 { 9-sharpness } else { 63 }); limits[1] = i16(1<<up); limits[2] = i16((1<<(depth-1))-1); limits[3] = i16(top)
+        limits[4] = i16(if sharpness > 4 { 2 } else { if sharpness > 0 { 1 } else { 0 } }); limits[8] = i16(up); for i in 0..<16 { limits[16+i] = i16(truncating: 0x8000|(i>>2)) }
+        av1_kernels.deblock_segments<Reach,Bytes,Columns>(first,32*bytes,levels,raw.as_const(&limits[0]),&spare[0])
+    } else {
+        for i in 0..<8 { limits[i] = i16(inner[i]); limits[8+i] = i16(outer[i]); limits[16+i] = i16(high[i]) }
+        limits[24] = i16(1<<up); limits[25] = i16((1<<(depth-1))-1); limits[26] = i16(top)
+        av1_kernels.deblock<Reach,Bytes,Columns>(first,32*bytes,raw.as_const(&limits[0]),&spare[0])
+    }
+    for i in 0..<n {
+        var s = [0;16]; for k in 0..<16 { s[k] = old[if Columns { 32*i+k } else { 32*k+i }] }
+        edge(&s,Reach,inner[i],outer[i],high[i],depth)
+        for k in 0..<16 { old[if Columns { 32*i+k } else { 32*k+i }] = s[k] }
+    }
+    for i in 0..<512 { if get<Bytes>(p,i) != old[i] { return false } }
+    return true
+}
+func cdefs<const Edge: Bool, const Wide: Bool, const Bytes: Bool>(_ r: inout Random) -> Bool {
+    return cdef<true,true,Edge,Wide,Bytes>(&r) && cdef<true,false,false,Wide,Bytes>(&r) && cdef<false,true,false,Wide,Bytes>(&r)
+}
+func all_edges<const Bytes: Bool, const Columns: Bool>(_ r: inout Random) -> Int {
+    if !edges<2,Bytes,Columns>(&r) { return 2 }
+    if !edges<3,Bytes,Columns>(&r) { return 3 }
+    if !edges<4,Bytes,Columns>(&r) { return 4 }
+    return if edges<7,Bytes,Columns>(&r) { 0 } else { 7 }
+}
+
+const cost_mismatch = 1
+const wide_cdef_mismatch = 2
+const narrow_cdef_mismatch = 3
+const byte_row_error = 10
+const byte_column_error = 20
+const word_row_error = 30
+const word_column_error = 40
+
+func main() -> Int {
+    if !av1_kernels.available() { print("The processor has no AVX2."); return 0 }
+    var r = Random()
+    for _ in 0..<120 {
+        const if av1_kernels.has_cdef {
+            if !costs(&r) { return cost_mismatch }
+            if !cdefs<true,true,true>(&r) || !cdefs<false,true,true>(&r) || !cdefs<true,true,false>(&r) || !cdefs<false,true,false>(&r) { return wide_cdef_mismatch }
+            if !cdefs<true,false,true>(&r) || !cdefs<false,false,true>(&r) || !cdefs<true,false,false>(&r) || !cdefs<false,false,false>(&r) { return narrow_cdef_mismatch }
+        }
+        const if av1_kernels.has_deblock {
+            let a = all_edges<true,false>(&r); if a != 0 { return byte_row_error + a }
+            let b = all_edges<true,true>(&r); if b != 0 { return byte_column_error + b }
+            let c = all_edges<false,false>(&r); if c != 0 { return word_row_error + c }
+            let d = all_edges<false,true>(&r); if d != 0 { return word_column_error + d }
+        }
+    }
+    return 0
+}

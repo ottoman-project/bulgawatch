@@ -1,0 +1,201 @@
+import core
+import sync
+import hevc_row_reference
+import codec_picture
+import hevc_samples
+import hevc_filter
+import hevc_params
+
+import hevc_slice
+import media_error
+public typealias List = hevc_slice.List
+public struct Candidates {
+    public var keep: Int = 0; public var long_slots: Int = 0
+    package var count: Int = 0; package var before: Int = 0; package var shorts: Int = 0
+    package var slot: [Int;16] = [0;16]; var distance: [Int;16] = [0;16]
+    public func list(_ b: inout hevc_params.Bits, _ active: Int, _ modification: Bool, _ direction: Int) -> Result<List,i32> {
+        if active < 1 || active > 15 || self.count == 0 { return .err(media_error.invalid_input) }
+        var result = List(count: active,keep: self.keep,long_slots: self.long_slots)
+        let modified = modification && self.count > 1 && b.flag()?
+        let bits = 32-Int(core.leading_zeros(u32(self.count-1)))
+        for i in 0..<active {
+            let entry = if modified { b.u(bits)? } else { i%self.count }
+            if entry >= self.count { return .err(media_error.invalid_input) }
+            let j = if direction == 1 && entry < self.shorts { (entry+self.before)%self.shorts } else { entry }
+            result.slot[i] = self.slot[j]; result.distance[i] = self.distance[j]
+        }; return .ok(result)
+    }
+}
+public func empty_candidates() -> Candidates { return Candidates() }
+// Short-term deltas are built from bounded RPS deltas. This reserved value
+// preserves long-term status without enlarging the eight-byte temporal sample.
+public let long_motion: i32 = hevc_slice.long_motion
+public typealias Sample = hevc_samples.Temporal
+public struct Picture {
+    public var pixels: hevc_samples.Pixels; public var motion: core.Buffer<Sample>
+    public var motion_lists: Int = 0
+}
+struct Identity {
+    var poc: Int; var tid: Int; var sublayer_ref: Bool
+    var width: Int; var height: Int; var depth: Int
+}
+package func empty() -> Picture {
+    return Picture(pixels: hevc_samples.pixels(),motion: core.buffer<Sample>(capacity: 0))
+}
+
+package struct Marking {
+    package var live: Int = 0; var long_: Int = 0
+    var pictures: [Identity;16] = [Identity(poc: 0,tid: 0,sublayer_ref: false,width: 0,height: 0,depth: 8);16]
+    package func poc(_ slot: Int) -> Int { return self.pictures[slot].poc }
+    func destination(_ keep: Int) -> Result<Int,i32> {
+        let free = 65535 & ~keep
+        if free == 0 { return .err(media_error.invalid_input) }
+        let evicted = free & self.live
+        return .ok(Int(core.trailing_zeros(u32(if evicted != 0 { evicted } else { free }))))
+    }
+    mutating func mark(_ slot: Int, _ keep: Int, _ long_slots: Int, _ picture: Identity) {
+        self.pictures[slot] = picture; self.live = keep | (1<<slot); self.long_ = long_slots
+    }
+    package mutating func project(_ refs: borrowing List, _ poc: Int, _ tid: Int, _ f: borrowing codec_picture.Format, _ reference: Bool) -> Result<Int,i32> {
+        let slot = self.destination(refs.keep)?
+        self.mark(slot,refs.keep,refs.long_slots,Identity(poc: poc,tid: tid,sublayer_ref: reference,width: f.coded_width,height: f.coded_height,depth: f.depth))
+        return .ok(slot)
+    }
+    func find(_ poc: Int, _ mask: Int, _ eligible: Int) -> Result<Int,i32> {
+        var bits = eligible; var found = -1
+        while bits != 0 {
+            let i = Int(core.trailing_zeros(u32(bits))); bits &= bits-1
+            if (self.pictures[i].poc & mask) == poc {
+                if mask == -1 { return .ok(i) }
+                if found >= 0 { return .err(media_error.invalid_input) }; found = i
+            }
+        }
+        return .ok(found)
+    }
+    public func candidates(_ set: borrowing hevc_params.RefSet, _ long: borrowing hevc_params.LongSet,
+        _ poc: Int, _ s: borrowing hevc_params.Sequence, _ tid: Int, _ reset: Bool) -> Result<Candidates,i32> {
+        if set.count+long.count > s.max_refs[tid] { return .err(media_error.invalid_input) }
+        var refs = Candidates(); let live = if reset { 0 } else { self.live }; let lsb_mask = (1<<s.poc_bits)-1
+        for i in 0..<(set.count+long.count) {
+            let j = i-set.count; var key = 0; var mask = -1; var used = false; var eligible = live
+            if j < 0 {
+                key = poc+Int(set.delta[i]); used = (set.used&(1<<i)) != 0; eligible &= ~self.long_
+            } else {
+                key = long.poc[j]; used = (long.used&(1<<j)) != 0
+                if (long.full&(1<<j)) == 0 { mask = lsb_mask }
+                for k in 0..<set.count { if ((poc+Int(set.delta[k]))&mask) == key { return .err(media_error.invalid_input) } }
+                for k in 0..<j {
+                    let common = if (long.full&(1<<k)) == 0 { lsb_mask } else { mask }
+                    if (long.poc[k]&common) == (key&common) { return .err(media_error.invalid_input) }
+                }
+            }
+            let slot = self.find(key,mask,eligible)?
+            if slot < 0 { if used { return .err(media_error.invalid_input) }; continue }
+            let pic = self.pictures[slot]
+            let distance = poc-pic.poc
+            if distance == 0 || (j >= 0 && distance >= (1<<24)) { return .err(media_error.invalid_input) }
+            refs.keep |= 1<<slot; if j >= 0 { refs.long_slots |= 1<<slot }
+            if !used { continue }
+            if pic.tid > tid || (pic.tid == tid && !pic.sublayer_ref) { return .err(media_error.invalid_input) }
+            if pic.width != s.format.coded_width || pic.height != s.format.coded_height || pic.depth != s.format.depth { return .err(media_error.invalid_input) }
+            refs.slot[refs.count] = slot; refs.distance[refs.count] = distance; refs.count += 1
+            if j < 0 { refs.shorts += 1; if set.delta[i] < 0 { refs.before += 1 } }
+        }
+        return .ok(refs)
+    }
+}
+
+package func unmarked() -> Marking { return Marking() }
+public struct Buffer {
+    public var frames: core.Buffer<Picture>; package var marking: Marking = Marking(); package var displayed: Int = 0
+    public func pixels() -> ReadSpan<u8> from self { return self.frames.at(self.displayed).pointee.pixels.span<u8>() }
+    package mutating func hold_output(_ dest: inout codec_picture.PlaneBuffer, _ limit: Int) -> Bool {
+        return self.frames.at_mut(self.displayed).pointee.pixels.share_to(&dest,limit)
+    }
+    public mutating func flush() { self.release(0); self.marking.live = 0; self.marking.long_ = 0; self.displayed = 0 }
+    package mutating func keep_displayed() {
+        let keep = self.marking.live & (1<<self.displayed); self.release(keep); self.marking.live = keep
+    }
+    mutating func release(_ keep: Int) {
+        var dropped = self.marking.live & ~keep
+        while dropped != 0 {
+            let i = Int(core.trailing_zeros(u32(dropped))); dropped &= dropped-1
+            self.frames.at_mut(i).pointee = empty()
+        }
+    }
+    public func candidates(_ set: borrowing hevc_params.RefSet, _ long: borrowing hevc_params.LongSet,
+        _ poc: Int, _ s: borrowing hevc_params.Sequence, _ tid: Int, _ reset: Bool) -> Result<Candidates,i32> {
+        return self.marking.candidates(set,long,poc,s,tid,reset)
+    }
+    public mutating func publish(_ regions: ReadSpan<hevc_slice.Region>, _ owners: ReadSpan<Int>, _ ctb_log: Int, _ poc: Int, _ tid: Int, _ sublayer_ref: Bool,
+        _ width: Int, _ height: Int, _ grid: ReadSpan<hevc_filter.Cell>, _ pixels: inout hevc_samples.Pixels, _ depth: Int) -> Result<(),i32> {
+        let keep = regions[0].lists[0].keep; let slot = self.marking.destination(keep)?
+        let target = self.frames.at_mut(slot)
+        prepare(&target.pointee,regions,owners,ctb_log,width,height,grid,&pixels)?
+        self.release(keep | (1<<slot)); self.displayed = slot
+        self.marking.mark(slot,keep,regions[0].lists[0].long_slots,
+            Identity(poc: poc,tid: tid,sublayer_ref: sublayer_ref,width: width,height: height,depth: depth))
+        return .ok(())
+    }
+    package mutating func lend(_ gates: inout [Optional<sync.Shared<hevc_row_reference.Gate>>;16]) -> Bool {
+        for i in 0..<16 {
+            if (self.marking.live&(1<<i)) == 0 { continue }
+            let f = self.frames.at_mut(i); let p = self.marking.pictures[i]
+            gates[i] = hevc_row_reference.adopt(&f.pointee.pixels,&f.pointee.motion,p.width,p.height,(p.depth+7)/8,f.pointee.motion_lists)
+            if case .none = borrow gates[i] { return false }
+        }
+        return true
+    }
+    package mutating func imitate(_ other: borrowing Buffer) {
+        self.marking = other.marking
+        for i in 0..<16 { self.frames.at_mut(i).pointee.motion_lists = other.frames.at(i).pointee.motion_lists }
+    }
+    package mutating func settle(_ gates: inout [Optional<sync.Shared<hevc_row_reference.Gate>>;16], _ spares: inout hevc_row_reference.Spares,
+        _ marking: borrowing Marking, _ displayed: Int) {
+        self.marking = marking; self.displayed = displayed
+        for i in 0..<16 {
+            let f = self.frames.at_mut(i)
+            if ((marking.live | (1<<displayed)) & (1<<i)) == 0 { spares.drop_gate(&gates[i]) }
+            guard case .some(_) = borrow gates[i] else {
+                if f.pointee.pixels.span<u8>().count == 0 { self.marking.live &= ~(1<<i) }
+                continue
+            }
+            f.pointee.motion_lists = spares.settle(&gates[i],&f.pointee.pixels,&f.pointee.motion)
+        }
+    }
+}
+public func buffer() -> Buffer {
+    var frames = core.buffer<Picture>(capacity: 16)
+    for _ in 0..<16 { frames.append(empty()) }
+    return Buffer(frames: consume frames)
+}
+
+package func prepare(_ target: inout Picture, _ regions: ReadSpan<hevc_slice.Region>, _ owners: ReadSpan<Int>, _ ctb_log: Int, _ width: Int, _ height: Int,
+    _ grid: ReadSpan<hevc_filter.Cell>, _ pixels: inout hevc_samples.Pixels) -> Result<(),i32> {
+    var stride = 0
+    for region in regions {
+        if region.lists[1].count > 0 { stride = 2; break }
+        if region.lists[0].count > 0 { stride = 1 }
+    }
+    if stride > 0 {
+        let cols = (width+15)/16; let rows = (height+15)/16
+        if !core.try_resize_buffer(&target.motion,count: cols*rows*stride,fill: Sample()) { return .err(media_error.out_of_memory) }
+        let motion = target.motion.mutable_span()
+        let units = (1<<ctb_log)/16; let ctbs = (cols+units-1)/units
+        var owner = 0; var distance = regions[0].temporal_distances(stride)
+        for y in 0..<rows { for x in 0..<cols {
+            if regions.count > 1 && x%units == 0 {
+                let next = owners[y/units*ctbs+x/units]
+                if next != owner { owner = next; distance = regions[owner].temporal_distances(stride) }
+            }
+            let c = grid[y*width+4*x]
+            for dir in 0..<stride {
+                let v = c.mv[dir]
+                motion[(y*cols+x)*stride+dir] = Sample(x: v.x,y: v.y,distance: distance[dir][1+Int(v.ref_idx)])
+            }
+        } }
+    } else { target.motion.clear() }
+    target.motion_lists = stride
+    core.swap(&target.pixels,&pixels)
+    return .ok(())
+}

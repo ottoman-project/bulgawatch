@@ -1,0 +1,10 @@
+import target
+import codec_kernel_config
+import x86
+
+package const arm64_enabled = target.is_arm64 && codec_kernel_config.enabled
+package const x64_enabled = target.is_x86_64 && codec_kernel_config.enabled
+
+@inline(.always) package func has_avx2() -> Bool {
+    const if target.is_x86_64 { return x86.is_supported(.avx2) } else { return false }
+}

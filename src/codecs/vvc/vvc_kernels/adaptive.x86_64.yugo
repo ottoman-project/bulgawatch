@@ -1,0 +1,492 @@
+import raw
+
+asm func even(out: ymm, first: r, second: r, at: r, const offset: Int) {
+    vmovdqu out, [first + at*4 + #(offset)]
+    vpblendw out, out, [second + at*4 + #(offset)], #0xaa
+}
+asm func bend_pair(out: ymm, t: ymm, twice: ymm, a0: r, a1: r, b0: r, b1: r, at: r, const near: Int, const far: Int) {
+    even(out,a0,a1,at,near)
+    even(t,b0,b1,at,far)
+    vpaddw out, out, t
+    vpsubw out, out, twice
+    vpabsw out, out
+}
+
+asm func bend_store(a: ymm, b: ymm, ones: ymm, to: r, at: r, const offset: Int) {
+    vpmaddwd a, a, ones
+    vpmaddwd b, b, ones
+    vpackusdw a, a, b
+    vpermq a, a, #0xd8
+    vextracti128 [to + at*2 + #(offset)], a, #0
+    vextracti128 [to + at*2 + #(offset+160)], a, #1
+}
+
+@target_features(.avx2) @inline(.never)
+package unsafe func gradients(_ out: *mut u16, _ up0: *i16, _ row0: *i16, _ down0: *i16, _ up1: *i16, _ row1: *i16, _ down1: *i16, _ count: Int) {
+    let last = ((count+3)&(-4))-8
+    asm {
+        var a, b, t, twice, ones: ymm
+        var at: r
+        vpcmpeqd ones, ones, ones
+        vpsrlw ones, ones, #15
+        mov at.d, #0
+    cells:
+        even(twice,row0,row1,at,0)
+        vpaddw twice, twice, twice
+        bend_pair(a,t,twice,up0,up1,down0,down1,at,0,0)
+        bend_pair(b,t,twice,row0,row1,row0,row1,at,-2,2)
+        bend_store(a,b,ones,out,at,0)
+        bend_pair(a,t,twice,up0,up1,down0,down1,at,-2,2)
+        bend_pair(b,t,twice,up0,up1,down0,down1,at,2,-2)
+        bend_store(a,b,ones,out,at,320)
+        cmp at, last
+        jge done
+        add at, #8
+        cmp at, last
+        cmovg at, last
+        jmp cells
+    done:
+        vzeroupper
+    }
+}
+
+asm func window_sum(sum: ymm, ones: ymm, from: r, const direction: Int, const rows: Int) {
+    vmovdqu sum, [from + #(160*direction)]
+    vpaddw sum, sum, [from + #(160*direction+4)]
+    const for row in 1..<rows {
+        vpaddw sum, sum, [from + #(160*direction+640*row)]
+        vpaddw sum, sum, [from + #(160*direction+640*row+4)]
+    }
+    vpmaddwd sum, sum, ones
+}
+
+@target_features(.avx2) @inline(.never)
+package unsafe func classes<const Rows: Int>(_ out: *mut u8, _ sums: *u16, _ count: Int, _ bands: *u8, _ shift: Int) {
+    let down = 0-shift
+    asm {
+        var a: ymm("ymm15")
+        var a_x: xmm("xmm15")
+        var t: ymm("ymm14")
+        var t_x: xmm("xmm14")
+        var v, h, d0, d1, high, low, major, minor, tall, slant, across, ones: ymm
+        var by: xmm
+        var to: r = out
+        var from: r = sums
+        var left: r = count
+        vpcmpeqd ones, ones, ones
+        vpsrlw ones, ones, #15
+        vmovd by, down.d
+    blocks:
+        window_sum(v,ones,from,0,Rows)
+        window_sum(h,ones,from,1,Rows)
+        window_sum(d0,ones,from,2,Rows)
+        window_sum(d1,ones,from,3,Rows)
+        vpcmpgtd tall, v, h
+        vpcmpgtd slant, d0, d1
+        vpmaxsd high, v, h
+        vpminsd low, v, h
+        vpmaxsd major, d0, d1
+        vpminsd minor, d0, d1
+        vpaddd v, v, h
+        vpaddd a, v, v
+        const if Rows == 4 { vmovdqa v, a } else { vpaddd v, v, a }
+        vpsrld v, v, by
+        vpsrld a, ones, #16
+        vpslld t, a, #4
+        vpsubd t, t, a
+        vpminsd v, v, t
+        vbroadcasti128 t, [bands]
+        vpshufb v, t, v
+        vpmulld a, major, low
+        vpmulld t, high, minor
+        vpmaxud a, a, t
+        vpcmpeqd across, a, t
+        vpblendvb high, major, high, across
+        vpblendvb low, minor, low, across
+        vpaddd t, low, low
+        vpcmpgtd h, high, t
+        vpslld t, low, #3
+        vpaddd t, t, low
+        vpaddd high, high, high
+        vpcmpgtd high, high, t
+        vpand across, across, h
+        vpaddd across, across, across
+        vpaddd h, h, high
+        vpaddd h, h, across
+        vpslld t, h, #2
+        vpaddd h, h, t
+        vpsubd v, v, h
+        vpslld v, v, #2
+        vpsrld a, ones, #16
+        vpaddd t, a, a
+        vpaddd a, a, t
+        vpaddd v, v, a
+        vpaddd v, v, tall
+        vpaddd v, v, slant
+        vpaddd v, v, slant
+        vextracti128 t_x, v, #1
+        vpackusdw a, v, t
+        vpackuswb a_x, a_x, a_x
+        vmovq [to], a_x
+        add to, #8
+        add from, #32
+        sub left, #8
+        jg blocks
+        vzeroupper
+    }
+}
+
+asm func pair_store(a: ymm, b: ymm, sum0: ymm, sum1: ymm, t: ymm, table: r, const from: Int, const count: Int, const to: Int) {
+    const for i in 0..<count {
+        vpshufd t, a, #(0x55*i)
+        vpaddw sum0, sum0, t
+        vmovdqu [table + #(64*(to+i))], t
+        vpshufd t, b, #(0x55*i)
+        vpaddw sum1, sum1, t
+        vmovdqu [table + #(64*(to+i)+32)], t
+    }
+}
+asm func two_load(a: ymm, a_x: xmm, first: r, second: r, const at: Int) {
+    vmovdqu a_x, [first + #(at)]
+    vinserti128 a, a, [second + #(at)], #1
+}
+// Coefficients of four blocks. Unpacking works within lanes, so the first and
+// the third block share a vector.
+@target_features(.avx2)
+unsafe func tap_values(_ table: *mut u8, _ f0: *u8, _ f1: *u8, _ f2: *u8, _ f3: *u8) {
+    asm {
+        var a: ymm("ymm15")
+        var a_x: xmm("xmm15")
+        var b: ymm("ymm14")
+        var b_x: xmm("xmm14")
+        var t, sum0, sum1: ymm
+        vpxor sum0, sum0, sum0
+        vpxor sum1, sum1, sum1
+        two_load(a,a_x,f0,f2,0)
+        two_load(b,b_x,f1,f3,0)
+        pair_store(a,b,sum0,sum1,t,table,0,4,0)
+        two_load(a,a_x,f0,f2,16)
+        two_load(b,b_x,f1,f3,16)
+        pair_store(a,b,sum0,sum1,t,table,0,2,4)
+        vpxor t, t, t
+        vpsubw sum0, t, sum0
+        vpsubw sum1, t, sum1
+        vpaddw sum0, sum0, sum0
+        vpaddw sum1, sum1, sum1
+        vmovdqu [table + 384], sum0
+        vmovdqu [table + 416], sum1
+    }
+}
+
+let word_places: [[u8;16];4] = [
+    [0,1,0,1,0,1,0,1,2,3,2,3,2,3,2,3],
+    [4,5,4,5,4,5,4,5,6,7,6,7,6,7,6,7],
+    [8,9,8,9,8,9,8,9,10,11,10,11,10,11,10,11],
+    [12,13,12,13,12,13,12,13,14,15,14,15,14,15,14,15]]
+asm func limit_store(s: ymm, t: ymm, table: r, places: r, const count: Int, const to: Int) {
+    const for i in 0..<count {
+        vbroadcasti128 t, [places + #(16*i)]
+        vpshufb t, s, t
+        vmovdqu [table + #(448+32*(to+i))], t
+    }
+}
+@target_features(.avx2)
+unsafe func tap_limits(_ table: *mut u8, _ k0: *u8, _ k1: *u8, _ k2: *u8, _ k3: *u8) {
+    let places: *u8 = &word_places[0][0]
+    asm {
+        var a: ymm("ymm15")
+        var a_x: xmm("xmm15")
+        var b: ymm("ymm14")
+        var b_x: xmm("xmm14")
+        var s, t: ymm
+        two_load(a,a_x,k0,k2,0)
+        two_load(b,b_x,k1,k3,0)
+        vpunpcklwd s, a, b
+        limit_store(s,t,table,places,4,0)
+        vpunpckhwd s, a, b
+        limit_store(s,t,table,places,4,4)
+        two_load(a,a_x,k0,k2,16)
+        two_load(b,b_x,k1,k3,16)
+        vpunpcklwd s, a, b
+        limit_store(s,t,table,places,4,8)
+    }
+}
+
+asm func tap_clipped(s: ymm, t: ymm, k: ymm, neg: ymm, middle: ymm) {
+    vpxor neg, neg, neg
+    vpsubw neg, neg, k
+    vpsubw s, s, middle
+    vpsubw t, t, middle
+    vpminsw s, s, k
+    vpminsw t, t, k
+    vpmaxsw s, s, neg
+    vpmaxsw t, t, neg
+    vpaddw s, s, t
+}
+asm func tap_at(s: ymm, t: ymm, k: ymm, neg: ymm, middle: ymm, up: r, down: r, table: r, const column: Int, const at: Int, const clip: Bool) {
+    vmovdqu s, [down + #(2*column)]
+    const if clip {
+        vmovdqu t, [up - #(2*column)]
+        vmovdqu k, [table + #(448+32*at)]
+        tap_clipped(s,t,k,neg,middle)
+    } else { vpaddw s, s, [up - #(2*column)] }
+}
+asm func tap_add(lo: ymm, hi: ymm, a: ymm, b: ymm, t: ymm, table: r, const pair: Int) {
+    vpunpcklwd t, a, b
+    vpmaddwd t, t, [table + #(64*pair)]
+    vpaddd lo, lo, t
+    vpunpckhwd t, a, b
+    vpmaddwd t, t, [table + #(64*pair+32)]
+    vpaddd hi, hi, t
+}
+
+asm func tap_finish(lo: ymm, hi: ymm, t: ymm, middle: ymm, edge: ymm, count: xmm) {
+    vpcmpeqd t, t, t
+    vpsrad lo, lo, count
+    vpsrad hi, hi, count
+    vpsubd lo, lo, t
+    vpsubd hi, hi, t
+    vpsrad lo, lo, #1
+    vpsrad hi, hi, #1
+    vpackssdw lo, lo, hi
+    vpaddsw lo, lo, middle
+    vpxor t, t, t
+    vpmaxsw lo, lo, t
+    vpminsw lo, lo, edge
+}
+asm func row_reach(up: r, down: r, y: r, from: r, row: r, const at: Int) {
+    mov y, [row + #(at)]
+    lea down, [from + y]
+    mov up, from
+    sub up, y
+}
+
+@target_features(.avx2)
+unsafe func diamond<const Clip: Bool, const Bytes: Bool>(_ dst: *mut u8, _ stride: Int, _ src: *u8, _ table: *u8, _ reach: *u8, _ top: Int) {
+    asm {
+        var lo: ymm("ymm15")
+        var lo_x: xmm("xmm15")
+        var edge: ymm("ymm14")
+        var edge_x: xmm("xmm14")
+        var hi, middle, a, b, t, k, neg: ymm
+        var count: xmm
+        var to: r = dst
+        var from: r = src
+        var row: r = reach
+        var rows, up, down, y: r
+        vmovd edge_x, top.d
+        vpbroadcastw edge, edge_x
+        mov rows.d, #4
+    line:
+        vmovdqu middle, [from]
+        vpxor lo, lo, lo
+        vpxor hi, hi, hi
+        row_reach(up,down,y,from,row,16)
+        tap_at(a,t,k,neg,middle,up,down,table,0,0,Clip)
+        row_reach(up,down,y,from,row,8)
+        tap_at(b,t,k,neg,middle,up,down,table,1,1,Clip)
+        tap_add(lo,hi,a,b,t,table,0)
+        tap_at(a,t,k,neg,middle,up,down,table,0,2,Clip)
+        tap_at(b,t,k,neg,middle,up,down,table,-1,3,Clip)
+        tap_add(lo,hi,a,b,t,table,1)
+        row_reach(up,down,y,from,row,0)
+        tap_at(a,t,k,neg,middle,up,down,table,2,4,Clip)
+        tap_at(b,t,k,neg,middle,up,down,table,1,5,Clip)
+        tap_add(lo,hi,a,b,t,table,2)
+        tap_at(a,t,k,neg,middle,up,down,table,0,6,Clip)
+        tap_at(b,t,k,neg,middle,up,down,table,-1,7,Clip)
+        tap_add(lo,hi,a,b,t,table,3)
+        tap_at(a,t,k,neg,middle,up,down,table,-2,8,Clip)
+        tap_at(b,t,k,neg,middle,from,from,table,3,9,Clip)
+        tap_add(lo,hi,a,b,t,table,4)
+        tap_at(a,t,k,neg,middle,from,from,table,2,10,Clip)
+        tap_at(b,t,k,neg,middle,from,from,table,1,11,Clip)
+        tap_add(lo,hi,a,b,t,table,5)
+        const if !Clip { tap_add(lo,hi,middle,middle,t,table,6) }
+        mov y, [row + 24]
+        not y
+        vmovd count, y.d
+        tap_finish(lo,hi,t,middle,edge,count)
+        const if Bytes {
+            vpackuswb lo, lo, lo
+            vpermq lo, lo, #0xd8
+            vmovdqu [to], lo_x
+        } else { vmovdqu [to], lo }
+        add to, stride
+        add from, #288
+        add row, #32
+        sub rows, #1
+        jne line
+    }
+}
+@inline(.always) unsafe func narrow_copy(_ to: *mut u8, _ stride: Int, _ from: *u8, _ step: Int, _ bytes: Int, _ rows: Int) {
+    for j in 0..<rows { var i = 0; while i < bytes { raw.write_unaligned(raw.cast<u8,u32>(raw.offset(to,by: j*stride+i)),value: raw.read_unaligned(raw.cast_const<u8,u32>(raw.offset_const(from,by: j*step+i)))); i += 4 } }
+}
+
+@target_features(.avx2) @inline(.never)
+package unsafe func adapt_luma<const Clip: Bool, const Bytes: Bool>(_ dst: *mut u8, _ stride: Int, _ src: *i16, _ kinds: *u8, _ filters: *[i16;16], _ limits: *[i16;16], _ scratch: *mut i16, _ reach: *RowReach, _ width: Int, _ top: Int) {
+    if width < 16 {
+        // Sixteen columns are written, so eight take a detour.
+        var spare = [u64(0);16]; let to = raw.cast<u64,u8>(&spare[0]); let few = [*kinds,*raw.offset_const(kinds,by: 1),0,0]
+        adapt_luma<Clip,Bytes>(to,32,src,&few[0],filters,limits,scratch,reach,16,top)
+        narrow_copy(dst,stride,raw.as_const(to),32,if Bytes { 8 } else { 16 },4); return
+    }
+    let table = raw.cast<i16,u8>(scratch); let n = if Bytes { 1 } else { 2 }
+    let f = raw.cast_const<[i16;16],u8>(filters); let k = raw.cast_const<[i16;16],u8>(limits); let from = raw.cast_const<i16,u8>(src); let rows = raw.cast_const<RowReach,u8>(reach); var x = 0
+    while true {
+        let at = raw.offset_const(kinds,by: x>>2); let k0 = 32*Int(*at); let k1 = 32*Int(*raw.offset_const(at,by: 1)); let k2 = 32*Int(*raw.offset_const(at,by: 2)); let k3 = 32*Int(*raw.offset_const(at,by: 3))
+        tap_values(table,raw.offset_const(f,by: k0),raw.offset_const(f,by: k1),raw.offset_const(f,by: k2),raw.offset_const(f,by: k3))
+        if Clip { tap_limits(table,raw.offset_const(k,by: k0),raw.offset_const(k,by: k1),raw.offset_const(k,by: k2),raw.offset_const(k,by: k3)) }
+        diamond<Clip,Bytes>(raw.offset(dst,by: x*n),stride,raw.offset_const(from,by: 2*x),raw.as_const(table),rows,top)
+        x += 16; if x >= width { break }; if x+16 > width { x = width-16 }
+    }
+    asm { vzeroupper }
+}
+
+asm func small_tap(s: ymm, t: ymm, k: ymm, neg: ymm, middle: ymm, up: r, down: r, at: r, limits: r, const column: Int, const i: Int) {
+    vmovdqu s, [down + at*2 + #(2*column)]
+    vmovdqu t, [up + at*2 - #(2*column)]
+    vbroadcasti128 k, [limits + #(16*i)]
+    tap_clipped(s,t,k,neg,middle)
+}
+asm func small_add(lo: ymm, hi: ymm, a: ymm, b: ymm, t: ymm, c: ymm) {
+    vpunpcklwd t, a, b
+    vpmaddwd t, t, c
+    vpaddd lo, lo, t
+    vpunpckhwd t, a, b
+    vpmaddwd t, t, c
+    vpaddd hi, hi, t
+}
+@target_features(.avx2) @inline(.never)
+unsafe func small_diamond<const Bytes: Bool>(_ dst: *mut u8, _ src: *i16, _ up1: *u8, _ down1: *u8, _ up2: *u8, _ down2: *u8, _ f: *i16, _ limits: *i16, _ count: Int, _ last: Int, _ top: Int) {
+    asm {
+        var lo: ymm("ymm15")
+        var lo_x: xmm("xmm15")
+        var hi, middle, a, b, t, k, neg, c0, c1, c2: ymm
+        var edge: ymm("ymm14")
+        var edge_x: xmm("xmm14")
+        var by: xmm
+        var at: r
+        vpbroadcastd c0, [f]
+        vpbroadcastd c1, [f + 4]
+        vpbroadcastd c2, [f + 8]
+        vmovd edge_x, top.d
+        vpbroadcastw edge, edge_x
+        vmovd by, count.d
+        mov at.d, #0
+    samples:
+        vmovdqu middle, [src + at*2]
+        vpxor lo, lo, lo
+        vpxor hi, hi, hi
+        small_tap(a,t,k,neg,middle,up2,down2,at,limits,0,0)
+        small_tap(b,t,k,neg,middle,up1,down1,at,limits,1,1)
+        small_add(lo,hi,a,b,t,c0)
+        small_tap(a,t,k,neg,middle,up1,down1,at,limits,0,2)
+        small_tap(b,t,k,neg,middle,up1,down1,at,limits,-1,3)
+        small_add(lo,hi,a,b,t,c1)
+        small_tap(a,t,k,neg,middle,src,src,at,limits,2,4)
+        small_tap(b,t,k,neg,middle,src,src,at,limits,1,5)
+        small_add(lo,hi,a,b,t,c2)
+        tap_finish(lo,hi,t,middle,edge,by)
+        const if Bytes {
+            vpackuswb lo, lo, lo
+            vpermq lo, lo, #0xd8
+            vmovdqu [dst + at], lo_x
+        } else { vmovdqu [dst + at*2], lo }
+        cmp at, last
+        jge done
+        add at, #16
+        cmp at, last
+        cmovg at, last
+        jmp samples
+    done:
+        vzeroupper
+    }
+}
+
+package unsafe func adapt_chroma<const Bytes: Bool>(_ dst: *mut u8, _ src: *i16, _ y1: Int, _ y2: Int, _ f: *i16, _ k: *i16, _ shift: Int, _ width: Int, _ top: Int) {
+    let from = raw.cast_const<i16,u8>(src); let narrow = width < 16; var spare = [u64(0);4]; let to = if narrow { raw.cast<u64,u8>(&spare[0]) } else { dst }
+    small_diamond<Bytes>(to,src,raw.offset_const(from,by: -y1),raw.offset_const(from,by: y1),raw.offset_const(from,by: -y2),raw.offset_const(from,by: y2),f,k,-1-shift,if narrow { 0 } else { width-16 },top)
+    if narrow { narrow_copy(dst,0,raw.as_const(to),0,if Bytes { width } else { 2*width },1) }
+}
+
+asm func cross_terms(sum: ymm, t: ymm, from: r, up: r, down: r, below: r, at: r, c0: ymm, c1: ymm, c2: ymm, c3: ymm, c5: ymm, c6: ymm, const half: Int) {
+    vpmaddwd sum, c0, [up + at*4 + #(half)]
+    vpmaddwd t, c1, [from + at*4 + #(half-2)]
+    vpaddd sum, sum, t
+    vpmaddwd t, c2, [from + at*4 + #(half+2)]
+    vpaddd sum, sum, t
+    vpmaddwd t, c3, [down + at*4 + #(half-2)]
+    vpaddd sum, sum, t
+    vpmaddwd t, c5, [down + at*4 + #(half+2)]
+    vpaddd sum, sum, t
+    vpmaddwd t, c6, [below + at*4 + #(half)]
+    vpaddd sum, sum, t
+    vpcmpeqd t, t, t
+    vpsrad sum, sum, #6
+    vpsubd sum, sum, t
+    vpsrad sum, sum, #1
+}
+
+@target_features(.avx2) @inline(.never)
+unsafe func cross_row<const Bytes: Bool>(_ dst: *mut u8, _ old: *u8, _ src: *i16, _ up: *u8, _ down: *u8, _ below: *u8, _ pairs: *u32, _ groups: Int, _ top: Int, _ half: Int) {
+    asm {
+        var lo: ymm("ymm15")
+        var lo_x: xmm("xmm15")
+        var hi: ymm("ymm14")
+        var hi_x: xmm("xmm14")
+        var t, c0, c1, c2, c3, c5, c6, edge, most, least: ymm
+        var at, left: r
+        vpbroadcastd c0, [pairs]
+        vpbroadcastd c1, [pairs + 4]
+        vpbroadcastd c2, [pairs + 8]
+        vpbroadcastd c3, [pairs + 12]
+        vpbroadcastd c5, [pairs + 16]
+        vpbroadcastd c6, [pairs + 20]
+        vmovd lo_x, top.d
+        vpbroadcastw edge, lo_x
+        vmovd lo_x, half.d
+        vpbroadcastw most, lo_x
+        vpxor least, least, least
+        vpsubw least, least, most
+        vpcmpeqd t, t, t
+        vpaddw most, most, t
+        mov at.d, #0
+        mov left, groups
+    samples:
+        cross_terms(lo,t,src,up,down,below,at,c0,c1,c2,c3,c5,c6,0)
+        cross_terms(hi,t,src,up,down,below,at,c0,c1,c2,c3,c5,c6,32)
+        vpackssdw lo, lo, hi
+        vpermq lo, lo, #0xd8
+        vpminsw lo, lo, most
+        vpmaxsw lo, lo, least
+        const if Bytes {
+            vpmovzxbw t, [old + at]
+        } else { vmovdqu t, [old + at*2] }
+        vpaddw lo, lo, t
+        vpxor t, t, t
+        vpmaxsw lo, lo, t
+        vpminsw lo, lo, edge
+        const if Bytes {
+            vextracti128 hi_x, lo, #1
+            vpackuswb lo_x, lo_x, hi_x
+            vmovdqu [dst + at], lo_x
+        } else { vmovdqu [dst + at*2], lo }
+        add at, #16
+        sub left, #1
+        jne samples
+        vzeroupper
+    }
+}
+
+package unsafe func correct_chroma<const Bytes: Bool>(_ dst: *mut u8, _ src: *i16, _ y1: Int, _ y2: Int, _ f: *i16, _ width: Int, _ top: Int, _ half: Int) {
+    let n = if Bytes { 1 } else { 2 }; let from = raw.cast_const<i16,u8>(src); let up = raw.offset_const(from,by: -y1); let down = raw.offset_const(from,by: y1); let below = raw.offset_const(from,by: y2)
+    var c = [u32(0);8]; for i in 0..<8 { c[i] = u32(Int(*raw.offset_const(f,by: i))&65535) }
+    let pairs = [c[0],c[1]|(c[7]<<16),c[2],c[3]|(c[4]<<16),c[5],c[6]]; let p: *u32 = &pairs[0]; let rest = width&15
+    if rest == 0 { cross_row<Bytes>(dst,raw.as_const(dst),src,up,down,below,p,width>>4,top,half); return }
+    var spare = [u64(0);4]; let to = raw.cast<u64,u8>(&spare[0]); let at = width-rest; let last = raw.offset(dst,by: at*n)
+    narrow_copy(to,0,raw.as_const(last),0,rest*n,1)
+    cross_row<Bytes>(to,raw.as_const(to),raw.offset_const(src,by: 2*at),raw.offset_const(up,by: 4*at),raw.offset_const(down,by: 4*at),raw.offset_const(below,by: 4*at),p,1,top,half)
+    narrow_copy(last,0,raw.as_const(to),0,rest*n,1)
+    if at > 0 { cross_row<Bytes>(dst,raw.as_const(dst),src,up,down,below,p,at>>4,top,half) }
+}

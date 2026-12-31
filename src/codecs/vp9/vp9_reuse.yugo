@@ -1,0 +1,52 @@
+import core
+import codec_picture
+import vp9_mask
+import media_error
+
+package let inside: u8 = 1
+package let left: u8 = 2
+package let top: u8 = 4
+
+package typealias Versions = [[u32;3];10]
+let empty: Versions = [[u32(0);3];10]
+package struct History {
+    package var versions: core.Buffer<Versions>
+    package var changes: core.Buffer<u8>
+    var format: codec_picture.Format
+    var generation: u32 = 0; var ready: Bool = false
+    package mutating func reset() { self.versions.clear(); self.generation = 0; self.ready = false }
+    package mutating func begin(_ next: codec_picture.Format) -> Result<Bool,i32> {
+        let same = next.width == self.format.width && next.height == self.format.height && next.depth == self.format.depth &&
+            next.sub_x == self.format.sub_x && next.sub_y == self.format.sub_y
+        let reusable = same && self.ready && self.generation != 0xffffffff
+        self.ready = false
+        if !same || self.generation == 0xffffffff { self.reset() }
+        self.generation += 1; self.format = next
+        let blocks = (next.coded_width/64)*(next.coded_height/64)
+        if !core.try_resize_buffer(&self.versions,count: blocks,fill: empty) ||
+            !core.try_resize_buffer(&self.changes,count: 3*blocks,fill: u8(0)) { return .err(media_error.out_of_memory) }
+        return .ok(reusable)
+    }
+    package mutating func publish(_ slot: Int, _ masks: ReadSpan<vp9_mask.Superblock>, _ stride: Int, _ filtered: Bool) {
+        let total = masks.count; let changes = self.changes.span(); let versions = self.versions.mutable_span()
+        for i in 0..<total {
+            var next = [self.generation;3]
+            let source = Int(masks[i].inherited_slot)
+            if source >= 0 {
+                let prior = versions[i][source]
+                for plane in 0..<3 {
+                    let at = plane*total+i
+                    if prior[plane] != 0 && (!filtered || (changes[at] == 0 &&
+                        ((i+1)%stride == 0 || (changes[at+1] & left) == 0) &&
+                        (i+stride >= total || (changes[at+stride] & top) == 0))) { next[plane] = prior[plane] }
+                }
+            }
+            versions[i][9] = versions[i][slot]
+            versions[i][slot] = next
+        }
+        self.ready = true
+    }
+}
+package func history() -> History {
+    return History(versions: core.buffer<Versions>(capacity: 0),changes: core.buffer<u8>(capacity: 0),format: codec_picture.Format(width: 0,height: 0))
+}

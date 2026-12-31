@@ -1,0 +1,530 @@
+import core
+import media_error
+import vvc_cabac
+import vvc_grids
+import vvc_header
+import vvc_params
+import vvc_records
+import vvc_residual
+import vvc_tables
+
+public struct Rules {
+    public var width: Int = 0; public var height: Int = 0; public var ctb: Int = 7; public var chroma: Bool = true; public var kind: vvc_header.Kind = vvc_header.Kind.i
+    public var slice: Int = 0; public var qp: Int = 26; public var qp_low: Int = 0; public var dual: Bool = false
+    public var luma: vvc_params.Split = vvc_params.Split(); public var other: vvc_params.Split = vvc_params.Split(); public var min_cb: Int = 2; public var max_tb: Int = 5
+    public var qp_delta: Bool = false; public var qp_depth: Int = 0; public var choice: Bool = false; public var choice_depth: Int = 0; public var choices: Int = 0
+    public var max_skip: Int = 2; public var transform_skip: Bool = false; public var bdpcm: Bool = false; public var joint: Bool = false; public var sbt: Bool = false
+    public var mts: Bool = false; public var mts_intra: Bool = false; public var mts_inter: Bool = false; public var lfnst: Bool = false
+    public var dependent: Bool = false; public var hidden: Bool = false; public var plain_skip: Bool = false
+    public var isp: Bool = false; public var mrl: Bool = false; public var mip: Bool = false; public var cclm: Bool = false; public var ibc: Int = 0
+    public var sao: Bool = false; public var sao_chroma: Bool = false; public var sao_limit: Int = 31; public var alf: Bool = false; public var alf_sets: Int = 0; public var alf_cb: Bool = false; public var alf_cr: Bool = false
+    public var alternatives: Int = 1; public var cross: [Int;2] = [0;2]
+    public var active: [Int;2] = [0;2]; public var merges: Int = 0; public var subblock_merges: Int = 0; public var gpm: Int = 0
+    public var affine: Bool = false; public var affine6: Bool = false; public var amvr: Bool = false; public var affine_amvr: Bool = false
+    public var symmetric: Bool = false; public var l1_zero: Bool = false; public var mmvd: Bool = false; public var ciip: Bool = false; public var bcw: Bool = false; public var backward: Bool = true
+    public var weighted: [Int;2] = [0;2]
+}
+public func rules(_ s: borrowing vvc_params.Sequence, _ p: borrowing vvc_params.Parameters, _ h: borrowing vvc_header.Picture, _ q: borrowing vvc_header.Slice) -> Rules {
+    var r = Rules(); let intra = q.kind == .i; r.width = p.width; r.height = p.height; r.ctb = s.ctb; r.chroma = s.chroma; r.kind = q.kind
+    r.qp = q.qp; r.qp_low = 6*(s.depth-8); r.dual = intra && s.dual_tree; r.luma = if intra { h.split_intra } else { h.split_inter }; r.other = if intra { h.split_chroma } else { h.split_inter }
+    r.min_cb = s.min_cb; r.max_tb = s.max_tb; let k = if intra { 0 } else { 1 }
+    r.qp_delta = p.qp_delta; r.qp_depth = h.qp_depth[k]; r.choice = q.chroma_choice; r.choice_depth = h.chroma_qp_depth[k]; r.choices = p.choices
+    r.max_skip = s.max_skip; r.transform_skip = s.transform_skip; r.bdpcm = s.bdpcm; r.joint = s.joint_chroma; r.sbt = s.sbt
+    r.mts = s.mts; r.mts_intra = s.mts_intra; r.mts_inter = s.mts_inter; r.lfnst = s.lfnst
+    r.dependent = q.dependent_quant; r.hidden = q.sign_hiding; r.plain_skip = q.plain_skip
+    r.isp = s.isp; r.mrl = s.mrl; r.mip = s.mip; r.cclm = s.cclm; r.ibc = s.ibc_count
+    r.sao = q.sao; r.sao_chroma = q.sao_chroma; r.sao_limit = (1<<(core.min(s.depth,10)-5))-1
+    r.alf = q.alf.on; r.alf_sets = q.alf.count; r.alf_cb = q.alf.cb; r.alf_cr = q.alf.cr
+    r.active = q.active; r.merges = s.merge_count; r.gpm = s.gpm_count; r.affine = s.affine; r.affine6 = s.affine6; r.amvr = s.amvr; r.affine_amvr = s.affine_amvr
+    r.subblock_merges = if s.affine { s.subblock_merge } else { if s.subblock_temporal && h.temporal { 1 } else { 0 } }
+    r.l1_zero = h.l1_zero; r.mmvd = s.mmvd; r.ciip = s.ciip; r.bcw = s.bcw
+    for x in 0..<2 { for i in 0..<15 { if q.weights.table[x][i].flags != 0 { r.weighted[x] |= 1<<i } } }
+    return r
+}
+
+let quad: Int = 1; let bt_hor: Int = 2; let bt_ver: Int = 3; let tt_hor: Int = 4; let tt_ver: Int = 5
+enum Kinds: core.Equatable { case all; case intra; case inter }
+
+struct Node {
+    let x: Int; let y: Int; let lw: Int; let lh: Int
+    var qg_luma: Bool = true; var qg_chroma: Bool = true; var division: Int = 0; var depth: Int = 0; var mtt: Int = 0; var extra: Int = 0; var part: Int = 0; var above: Int = 0
+    var tree: vvc_records.Tree = vvc_records.Tree.single; var kinds: Kinds = Kinds.all
+    func child(_ x: Int, _ y: Int, _ lw: Int, _ lh: Int, _ division: Int, _ part: Int, _ split: Int) -> Node {
+        var n = self.at(x,y,lw,lh); n.division = self.division+division; n.mtt = self.mtt+1; n.part = part; n.above = split; return n
+    }
+    func at(_ x: Int, _ y: Int, _ lw: Int, _ lh: Int) -> Node {
+        return Node(x: x,y: y,lw: lw,lh: lh,qg_luma: self.qg_luma,qg_chroma: self.qg_chroma,division: self.division,depth: self.depth,mtt: self.mtt,extra: self.extra,part: self.part,above: self.above,tree: self.tree,kinds: self.kinds)
+    }
+}
+
+let is_intra: u16 = 512; let is_ibc: u16 = 1024; let is_skip: u16 = 2048; let is_mip: u16 = 4096; let is_subblock: u16 = 8192; let is_isp: u16 = 16384
+struct Allowed { var qt: Bool = false; var bv: Bool = false; var bh: Bool = false; var tv: Bool = false; var th: Bool = false }
+
+public scoped struct Parser {
+    package let r: Rules; package let stride: Int
+    package var shape: WriteSpan<u16>; package var chroma_shape: WriteSpan<u16>; package var modes: WriteSpan<u8>; package var qps: WriteSpan<i8>
+    package var ctus: WriteSpan<vvc_records.Ctu>; package let wide: Int
+    package var d: vvc_cabac.Decoder; package var work: vvc_residual.Work
+    package var m: vvc_cabac.Models = [u32(0);366]
+    package var left: Bool = false; package var up: Bool = false; package var x0: Int = 0; package var y0: Int = 0
+    package var qp: Int = 0; package var predicted: Int = 0; package var delta: Int = 0; package var delta_done: Bool = false; package var choice: Int = 0; package var choice_done: Bool = false; package var row_start: Bool = false
+    package var first_split: Int = 0; package var second_split: Int = 0
+    package var single: Bool = true; package var secondary: Bool = true; package var low: Bool = true; package var dc: Bool = true
+    package var skipped: Int = 0; package var coded: Int = 0; package var infer: Bool = true; package var previous: Bool = false
+
+    @inline(.always) mutating func ctx(_ i: Int) -> Bool { return self.d.flag(&self.m[i]) }
+    func has_left(_ x: Int) -> Bool { return x > self.x0 || self.left }
+    func has_up(_ y: Int) -> Bool { return y > self.y0 || self.up }
+    func cell(_ x: Int, _ y: Int) -> Int { return (y>>2)*self.stride+(x>>2) }
+    func at(_ chroma: Bool, _ x: Int, _ y: Int) -> Int { let i = self.cell(x,y); return if chroma { Int(self.chroma_shape[i]) } else { Int(self.shape[i]) } }
+    func near(_ chroma: Bool, _ x: Int, _ y: Int, _ flags: u16) -> Int {
+        var n = 0
+        if self.has_left(x) && self.at(chroma,x-1,y)&Int(flags) != 0 { n += 1 }
+        if self.has_up(y) && self.at(chroma,x,y-1)&Int(flags) != 0 { n += 1 }
+        return n
+    }
+    mutating func mark(_ n: Node, _ v: u16) {
+        let first = self.cell(n.x,n.y); let w = core.min(1<<(n.lw-2),self.stride-(n.x>>2)); let h = core.min(1<<(n.lh-2),(self.r.height+3-n.y)>>2)
+        if n.tree != .chroma { vvc_grids.set_cells(inout self.shape[0..<self.shape.count],first,self.stride,w,h,v) }
+        if n.tree != .luma { vvc_grids.set_cells(inout self.chroma_shape[0..<self.chroma_shape.count],first,self.stride,w,h,v) }
+    }
+    mutating func mark_luma(_ n: Node, _ mode: Int, _ qp: Int) {
+        let first = self.cell(n.x,n.y); let w = core.min(1<<(n.lw-2),self.stride-(n.x>>2)); let h = core.min(1<<(n.lh-2),(self.r.height+3-n.y)>>2)
+        vvc_grids.set_bytes(inout self.modes[0..<self.modes.count],first,self.stride,w,h,u8(mode)); vvc_grids.set_signed(inout self.qps[0..<self.qps.count],first,self.stride,w,h,i8(qp))
+    }
+
+    mutating func offsets(_ c: inout vvc_records.Ctu, _ left: vvc_records.Ctu, _ up: vvc_records.Ctu) {
+        if self.left && self.ctx(vvc_tables.sao_merge) { c.sao = left.sao; return }
+        if self.up && self.ctx(vvc_tables.sao_merge) { c.sao = up.sao; return }
+        for i in 0..<(if self.r.chroma { 3 } else { 1 }) {
+            if !(if i == 0 { self.r.sao } else { self.r.sao_chroma }) { continue }
+            var o = vvc_records.Offsets()
+            if i == 2 { o.kind = c.sao[1].kind } else if self.ctx(vvc_tables.sao_type) { o.kind = u8(1+self.d.bypass()) }
+            if o.kind != 0 {
+                for k in 0..<4 { var v = 0; while v < self.r.sao_limit && self.d.bypass() != 0 { v += 1 }; o.offset[k] = i8(v) }
+                if o.kind == 1 {
+                    for k in 0..<4 { if o.offset[k] != 0 && self.d.bypass() != 0 { o.offset[k] = -o.offset[k] } }
+                    o.place = u8(self.d.bypass_bits(5))
+                } else {
+                    o.offset[2] = -o.offset[2]; o.offset[3] = -o.offset[3]
+                    o.place = if i == 2 { c.sao[1].place } else { u8(self.d.bypass_bits(2)) }
+                }
+            }
+            c.sao[i] = o
+        }
+    }
+    mutating func below(_ n: Int) -> Int {
+        var k = 0; while (2<<k) <= n { k += 1 }
+        let u = (2<<k)-n; let v = self.d.bypass_bits(k)
+        return if v < u { v } else { v*2+self.d.bypass()-u }
+    }
+    mutating func filters(_ c: inout vvc_records.Ctu, _ left: vvc_records.Ctu, _ up: vvc_records.Ctu) {
+        if self.r.alf {
+            for i in 0..<3 {
+                if (i == 1 && !self.r.alf_cb) || (i == 2 && !self.r.alf_cr) { continue }
+                let near = (if self.left { Int(left.alf>>u8(i))&1 } else { 0 })+(if self.up { Int(up.alf>>u8(i))&1 } else { 0 })
+                if !self.ctx(vvc_tables.alf_ctb+3*i+near) { continue }
+                c.alf |= u8(1<<i)
+                if i == 0 {
+                    if self.r.alf_sets > 0 && self.ctx(vvc_tables.alf_use_aps) { c.set = u8(16+(if self.r.alf_sets > 1 { self.below(self.r.alf_sets) } else { 0 })) }
+                    else { c.set = u8(self.below(16)) }
+                } else { var v = 0; while v < self.r.alternatives-1 && self.ctx(vvc_tables.alf_alternative+i-1) { v += 1 }; c.alternative[i-1] = u8(v) }
+            }
+        }
+        for i in 0..<2 {
+            let most = self.r.cross[i]; if most == 0 { continue }
+            let near = (if self.left && left.cross[i] != 0 { 1 } else { 0 })+(if self.up && up.cross[i] != 0 { 1 } else { 0 })
+            if !self.ctx((if i == 0 { vvc_tables.alf_cc_cb } else { vvc_tables.alf_cc_cr })+near) { continue }
+            var v = 1; while v < most && self.d.bypass() != 0 { v += 1 }
+            c.cross[i] = u8(v)
+        }
+    }
+    public mutating func ctu(_ rx: Int, _ ry: Int, _ left: Bool, _ up: Bool, _ row_start: Bool, _ s: inout vvc_records.Strip) -> Result<(),i32> {
+        let at = ry*self.wide+rx; let left_ctu = if left { self.ctus[at-1] } else { vvc_records.Ctu() }; let up_ctu = if up { self.ctus[at-self.wide] } else { vvc_records.Ctu() }
+        self.x0 = rx<<self.r.ctb; self.y0 = ry<<self.r.ctb; self.left = left; self.up = up; self.row_start = row_start
+        var c = vvc_records.Ctu(); c.slice = u16(self.r.slice); c.first = u32(s.units.count())
+        if self.r.sao || self.r.sao_chroma { self.offsets(&c,left_ctu,up_ctu) }
+        self.filters(&c,left_ctu,up_ctu)
+        let n = Node(x: self.x0,y: self.y0,lw: self.r.ctb,lh: self.r.ctb)
+        if self.r.dual { self.implicit(n,&s)? } else { self.tree(n,&s)? }
+        c.count = u32(s.units.count())-c.first
+        self.ctus[at] = c
+        return if self.d.overrun() { .err(media_error.invalid_input) } else { .ok(()) }
+    }
+    mutating func groups(_ n: Node) {
+        if self.r.qp_delta && n.qg_luma && n.division <= self.r.qp_depth { self.delta_done = false; self.delta = 0; self.predict(n.x,n.y) }
+        if self.r.choice && n.qg_chroma && n.division <= self.r.choice_depth { self.choice_done = false; self.choice = 0 }
+    }
+    mutating func predict(_ x: Int, _ y: Int) {
+        let first = self.row_start && x == self.x0 && y == self.y0
+        if first && self.up { self.predicted = Int(self.qps[self.cell(x,y-1)]); return }
+        let a = if x > self.x0 { Int(self.qps[self.cell(x-1,y)]) } else { self.qp }
+        let b = if y > self.y0 { Int(self.qps[self.cell(x,y-1)]) } else { self.qp }
+        self.predicted = (a+b+1)>>1
+    }
+    mutating func implicit(_ n: Node, _ s: inout vvc_records.Strip) -> Result<(),i32> {
+        if n.lw > 6 {
+            self.groups(n)
+            let half = 1<<(n.lw-1)
+            for i in 0..<4 {
+                let x = n.x+(i&1)*half; let y = n.y+(i>>1)*half
+                if x >= self.r.width || y >= self.r.height { continue }
+                var c = n.at(x,y,n.lw-1,n.lh-1); c.depth = n.depth+1; c.division = n.division+2; self.implicit(c,&s)?
+            }
+            return .ok(())
+        }
+        var luma = n; luma.tree = .luma; luma.qg_chroma = false; self.tree(luma,&s)?
+        if !self.r.chroma { return .ok(()) }
+        var chroma = n; chroma.tree = .chroma; chroma.qg_luma = false; self.first_split = 0; self.second_split = 0
+        return self.tree(chroma,&s)
+    }
+    func allowed(_ n: Node) -> Allowed {
+        let c = n.tree == .chroma; let p = if c { self.r.other } else { self.r.luma }; let w = 1<<n.lw; let h = 1<<n.lh; var a = Allowed()
+        let depth = p.depth+n.extra; let out_x = n.x+w > self.r.width; let out_y = n.y+h > self.r.height
+        if c && n.kinds == .intra { return a }
+        a.qt = n.lw > p.min_qt && n.mtt == 0 && !(c && n.lw <= 3)
+        let bt = n.lw <= p.max_bt && n.lh <= p.max_bt && n.mtt < depth && !(c && n.lw+n.lh <= 6) && !(n.lw+n.lh == 5 && n.kinds == .inter)
+        let corner = out_x && out_y && n.lw > p.min_qt
+        if bt && !corner {
+            a.bv = n.lw > self.r.min_cb && !(c && n.lw == 3) && !out_y && !(h > 64 && out_x) && !(n.mtt > 0 && n.part == 1 && n.above == tt_ver) && !(w <= 64 && h > 64)
+            a.bh = n.lh > self.r.min_cb && !(w > 64 && out_y) && !(out_x && !out_y) && !(n.mtt > 0 && n.part == 1 && n.above == tt_hor) && !(w > 64 && h <= 64)
+        }
+        let top = core.min(6,p.max_tt)
+        if n.lw <= top && n.lh <= top && n.mtt < depth && !out_x && !out_y && !(c && n.lw+n.lh <= 7) && !(n.lw+n.lh == 6 && n.kinds == .inter) {
+            a.tv = n.lw > self.r.min_cb+1 && !(c && n.lw == 4); a.th = n.lh > self.r.min_cb+1
+        }
+        return a
+    }
+    mutating func split(_ n: Node, _ a: Allowed) -> Int {
+        let c = n.tree == .chroma; let l = self.has_left(n.x); let u = self.has_up(n.y); let sl = if l { self.at(c,n.x-1,n.y) } else { 0 }; let su = if u { self.at(c,n.x,n.y-1) } else { 0 }
+        let v = (if a.bv { 1 } else { 0 })+(if a.tv { 1 } else { 0 }); let h = (if a.bh { 1 } else { 0 })+(if a.th { 1 } else { 0 }); let all = v+h+(if a.qt { 2 } else { 0 })
+        let inside = n.x+(1<<n.lw) <= self.r.width && n.y+(1<<n.lh) <= self.r.height
+        let narrow = (if l && ((sl>>3)&7)+2 < n.lh { 1 } else { 0 })+(if u && (su&7)+2 < n.lw { 1 } else { 0 })
+        if inside { if all == 0 || !self.ctx(vvc_tables.split_cu+narrow+3*((all-1)/2)) { return 0 } }
+        if v+h == 0 { return quad }
+        if a.qt {
+            let deep = (if l && ((sl>>6)&7) > n.depth { 1 } else { 0 })+(if u && ((su>>6)&7) > n.depth { 1 } else { 0 })
+            if self.ctx(vvc_tables.split_qt+deep+(if n.depth >= 2 { 3 } else { 0 })) { return quad }
+        }
+        var vertical = h == 0
+        if v > 0 && h > 0 {
+            var i = if v > h { 4 } else { if v < h { 3 } else { 0 } }
+            // Size ratios round down, so larger neighbours all count the same.
+            if v == h && l && u { let da = core.max(-1,n.lw-(su&7)-2); let dl = core.max(-1,n.lh-((sl>>3)&7)-2); i = if da == dl { 0 } else { if da < dl { 1 } else { 2 } } }
+            vertical = self.ctx(vvc_tables.split_vertical+i)
+        }
+        let two = if vertical { a.bv } else { a.bh }; let three = if vertical { a.tv } else { a.th }; var binary = two
+        if two && three { binary = self.ctx(vvc_tables.split_binary+(if vertical { 2 } else { 0 })+(if n.mtt <= 1 { 1 } else { 0 })) }
+        return if vertical { if binary { bt_ver } else { tt_ver } } else { if binary { bt_hor } else { tt_hor } }
+    }
+    func condition(_ n: Node, _ split: Int) -> Int {
+        if self.r.dual || n.kinds != .all || !self.r.chroma { return 0 }
+        let area = n.lw+n.lh; let ternary = split >= tt_hor; let binary = split == bt_hor || split == bt_ver
+        if (area == 6 && (split == quad || ternary)) || (area == 5 && binary) { return 1 }
+        if (area == 6 && binary) || (area == 7 && ternary) || (n.lw == 3 && split == bt_ver) || (n.lw == 4 && split == tt_ver) { return if self.r.kind == .i { 1 } else { 2 } }
+        return 0
+    }
+    mutating func tree(_ n: Node, _ s: inout vvc_records.Strip) -> Result<(),i32> {
+        let a = self.allowed(n); let split = self.split(n,a); self.groups(n)
+        if split == 0 { return self.unit(n,&s) }
+        if split == quad && !a.qt { return .err(media_error.invalid_input) }
+        if n.tree == .chroma { if n.mtt == 0 { self.first_split = split } else if n.mtt == 1 { self.second_split = split } }
+        var kinds = n.kinds; let condition = self.condition(n,split)
+        if condition == 1 { kinds = .intra }
+        else if condition == 2 { kinds = if self.ctx(vvc_tables.non_inter+(if self.near(n.tree == .chroma,n.x,n.y,is_intra) > 0 { 1 } else { 0 })) { .intra } else { .inter } }
+        var p = n; p.kinds = kinds; if kinds == .intra && n.kinds == .all && n.tree == .single { p.tree = .luma }
+        self.parts(p,split,&s)?
+        if n.kinds == .all && kinds == .intra && self.r.chroma && n.tree == .single {
+            var c = n; c.tree = .chroma; c.kinds = .intra; c.qg_luma = false; c.extra = 0; c.part = 0; return self.tree(c,&s)
+        }
+        return .ok(())
+    }
+    mutating func parts(_ n: Node, _ split: Int, _ s: inout vvc_records.Strip) -> Result<(),i32> {
+        let w = 1<<n.lw; let h = 1<<n.lh
+        if split == quad {
+            if n.lw < 3 { return .err(media_error.invalid_input) }
+            for i in 0..<4 {
+                let x = n.x+(i&1)*(w>>1); let y = n.y+(i>>1)*(h>>1)
+                if x >= self.r.width || y >= self.r.height { continue }
+                var c = n.at(x,y,n.lw-1,n.lh-1); c.division = n.division+2; c.depth = n.depth+1; c.mtt = 0; c.extra = 0; c.part = i; self.tree(c,&s)?
+            }
+            return .ok(())
+        }
+        if split == bt_ver || split == bt_hor {
+            let vertical = split == bt_ver; var p = n
+            if vertical { if n.x+w > self.r.width { p.extra += 1 } } else if n.y+h > self.r.height { p.extra += 1 }
+            for i in 0..<2 {
+                let x = if vertical { n.x+i*(w>>1) } else { n.x }; let y = if vertical { n.y } else { n.y+i*(h>>1) }
+                if x >= self.r.width || y >= self.r.height { continue }
+                self.tree(p.child(x,y,if vertical { n.lw-1 } else { n.lw },if vertical { n.lh } else { n.lh-1 },1,i,split),&s)?
+            }
+            return .ok(())
+        }
+        let vertical = split == tt_ver; var p = n
+        p.qg_luma = n.qg_luma && n.division+2 <= self.r.qp_depth; p.qg_chroma = n.qg_chroma && n.division+2 <= self.r.choice_depth
+        for i in 0..<3 {
+            let quarters = if i == 0 { 0 } else { if i == 1 { 1 } else { 3 } }; let less = if i == 1 { 1 } else { 2 }
+            let c = if vertical { p.child(n.x+quarters*(w>>2),n.y,n.lw-less,n.lh,less,i,split) } else { p.child(n.x,n.y+quarters*(h>>2),n.lw,n.lh-less,less,i,split) }
+            self.tree(c,&s)?
+        }
+        return .ok(())
+    }
+
+    mutating func unit(_ n: Node, _ s: inout vvc_records.Strip) -> Result<(),i32> {
+        var u = vvc_records.Unit(); u.x = u16(n.x); u.y = u16(n.y); u.lw = u8(n.lw); u.lh = u8(n.lh); u.tree = n.tree; u.first = u32(s.pieces.count())
+        let chroma = n.tree == .chroma; let intra_slice = self.r.kind == .i; let tiny = n.lw == 2 && n.lh == 2; let large = n.lw > 6 || n.lh > 6; let ibc = self.r.ibc > 0
+        let kinds = if intra_slice && large { Kinds.intra } else { n.kinds }
+        if !chroma && (!intra_slice || ibc) {
+            if (!tiny && kinds != .intra) || (ibc && !large) { u.skip = self.ctx(vvc_tables.skip_cu+self.near(false,n.x,n.y,is_skip)) }
+            var intra = tiny || kinds == .intra || (kinds != .inter && intra_slice)
+            if !u.skip && !intra_slice && !tiny && kinds == .all { intra = self.ctx(vvc_tables.pred_mode+(if self.near(false,n.x,n.y,is_intra) > 0 { 1 } else { 0 })) }
+            u.mode = if intra { .intra } else { .inter }
+            if ibc && !large && kinds != .inter {
+                // A skipped unit that cannot be inter must copy from the picture.
+                if u.skip && (tiny || kinds == .intra || intra_slice) { u.mode = .ibc }
+                else if (intra_slice && !u.skip) || (!intra_slice && (!intra || ((tiny || kinds == .intra) && !u.skip))) {
+                    if self.ctx(vvc_tables.ibc+self.near(false,n.x,n.y,is_ibc)) { u.mode = .ibc }
+                }
+            }
+        } else if chroma && !self.r.dual && n.kinds == .inter { return .err(media_error.invalid_input) }
+        var flags = u16((n.lw-2)|((n.lh-2)<<3)|(n.depth<<6)); if u.skip { flags |= is_skip }
+        if u.mode == .intra { flags |= is_intra } else if u.mode == .ibc { flags |= is_ibc }
+        if u.mode == .intra {
+            if !chroma { self.intra(n,&u); if u.mip { flags |= is_mip }; if u.isp != 0 { flags |= is_isp } }
+            if chroma || (n.tree == .single && self.r.chroma) { self.chroma(n,&u) }
+        } else {
+            var v = vvc_records.Motion()
+            if u.skip || self.ctx(vvc_tables.merge) { v.merge = true; self.merge(n,&u,&v) } else if u.mode == .ibc { self.copy(&v) } else { self.vectors(n,&v) }
+            if v.subblock || v.affine != 0 { flags |= is_subblock }
+            u.motion = i32(s.motions.count()); vvc_records.push(&s.motions,v)?
+        }
+        self.mark(n,flags)
+        var coded = !u.skip; let ciip = u.motion >= 0 && s.motions.at(Int(u.motion)).pointee.ciip; let merged = u.motion >= 0 && s.motions.at(Int(u.motion)).pointee.merge
+        if coded && u.mode != .intra && !merged { coded = self.ctx(vvc_tables.coded_cu) }
+        if coded { self.residual(n,&u,ciip,&s)? }
+        u.count = u16(s.pieces.count()-Int(u.first)); u.choice = u8(self.choice)
+        if !chroma {
+            let span = 64+self.r.qp_low; let base = if self.r.qp_delta { self.predicted } else { self.r.qp }
+            self.qp = (base+self.delta+64+2*self.r.qp_low)%span-self.r.qp_low; u.qp = i8(self.qp); self.mark_luma(n,if u.mode == .intra { Int(u.luma) } else { if u.mode == .ibc { 1 } else { 0 } },self.qp)
+        } else { u.qp = self.qps[self.cell(n.x+(1<<(n.lw-1)),n.y+(1<<(n.lh-1)))] }
+        return vvc_records.push(&s.units,u)
+    }
+    mutating func intra(_ n: Node, _ u: inout vvc_records.Unit) {
+        if self.r.bdpcm && n.lw <= self.r.max_skip && n.lh <= self.r.max_skip && self.ctx(vvc_tables.bdpcm_luma) {
+            u.bdpcm = true; u.luma = if self.ctx(vvc_tables.bdpcm_luma_dir) { 50 } else { 18 }; return
+        }
+        if self.r.mip {
+            let c = if core.max(n.lw-n.lh,n.lh-n.lw) > 1 { 3 } else { self.near(false,n.x,n.y,is_mip) }
+            if self.ctx(vvc_tables.mip+c) {
+                u.mip = true; u.transposed = self.d.bypass() != 0
+                u.luma = u8(self.below(if n.lw == 2 && n.lh == 2 { 16 } else { if n.lw == 2 || n.lh == 2 || (n.lw == 3 && n.lh == 3) { 8 } else { 6 } })); return
+            }
+        }
+        if self.r.mrl && n.y > self.y0 && self.ctx(vvc_tables.ref_line) { u.line = if self.ctx(vvc_tables.ref_line+1) { 2 } else { 1 } }
+        if self.r.isp && u.line == 0 && n.lw <= self.r.max_tb && n.lh <= self.r.max_tb && n.lw+n.lh > 4 && self.ctx(vvc_tables.isp_mode) { u.isp = if self.ctx(vvc_tables.isp_split) { 2 } else { 1 } }
+        let listed = u.line != 0 || self.ctx(vvc_tables.mpm)
+        if listed && u.line == 0 && !self.ctx(vvc_tables.not_planar+(if u.isp != 0 { 0 } else { 1 })) { return }
+        var c = self.candidates(n)
+        if listed { var i = 0; while i < 4 && self.d.bypass() != 0 { i += 1 }; u.luma = u8(c[i]); return }
+        for i in 0..<4 { for j in (i+1)..<5 { if c[i] > c[j] { let t = c[i]; c[i] = c[j]; c[j] = t } } }
+        var mode = self.below(61)+1
+        for i in 0..<5 { if mode >= c[i] { mode += 1 } }
+        u.luma = u8(mode)
+    }
+    func candidates(_ n: Node) -> [Int;5] {
+        let ax = n.x-1; let ay = n.y+(1<<n.lh)-1; let bx = n.x+(1<<n.lw)-1; let by = n.y-1; var a = 0; var b = 0; let kind = Int(is_intra|is_mip)
+        if self.has_left(n.x) && self.at(false,ax,core.min(ay,self.r.height-1))&kind == Int(is_intra) { a = Int(self.modes[self.cell(ax,core.min(ay,self.r.height-1))]) }
+        if n.y > self.y0 && self.at(false,core.min(bx,self.r.width-1),by)&kind == Int(is_intra) { b = Int(self.modes[self.cell(core.min(bx,self.r.width-1),by)]) }
+        let low = core.min(a,b); let high = core.max(a,b)
+        if high < 2 { return [1,50,18,46,54] }
+        if a == b { return [a,2+(a+61)%64,2+(a-1)%64,2+(a+60)%64,2+a%64] }
+        if low < 2 { return [high,2+(high+61)%64,2+(high-1)%64,2+(high+60)%64,2+high%64] }
+        let gap = high-low
+        if gap == 1 { return [a,b,2+(low+61)%64,2+(high-1)%64,2+(low+60)%64] }
+        if gap >= 62 { return [a,b,2+(low-1)%64,2+(high+61)%64,2+low%64] }
+        if gap == 2 { return [a,b,2+(low-1)%64,2+(low+61)%64,2+(high-1)%64] }
+        return [a,b,2+(low+61)%64,2+(low-1)%64,2+(high+61)%64]
+    }
+    func cross(_ n: Node) -> Bool {
+        if !self.r.cclm { return false }
+        if !self.r.dual || self.r.ctb < 6 { return true }
+        let base = self.r.ctb-6; let x = n.x&(~63); let y = n.y&(~63); let whole = self.at(false,x,y)
+        let fits = n.depth > base || self.first_split == 0 || (self.first_split == bt_hor && (n.lh == 5 && n.lw == 6 || self.second_split == bt_ver))
+        if !fits { return false }
+        let full = whole&63 == 4*9
+        if full && whole&Int(is_isp) != 0 { return false }
+        return full || (whole>>6)&7 != base
+    }
+    mutating func chroma(_ n: Node, _ u: inout vvc_records.Unit) {
+        var luma = Int(u.luma)
+        if n.tree == .chroma {
+            let x = n.x+(1<<(n.lw-1)); let y = n.y+(1<<(n.lh-1)); let kind = self.at(false,x,y)
+            luma = if kind&Int(is_mip) != 0 { 0 } else { Int(self.modes[self.cell(x,y)]) }
+            u.luma = u8(luma)
+        } else if u.mip { luma = 0 }
+        if self.r.bdpcm && n.lw-1 <= self.r.max_skip && n.lh-1 <= self.r.max_skip && self.ctx(vvc_tables.bdpcm_chroma) {
+            u.bdpcm_chroma = true; u.chroma = if self.ctx(vvc_tables.bdpcm_chroma_dir) { 50 } else { 18 }; return
+        }
+        if self.cross(n) && self.ctx(vvc_tables.cclm) { u.chroma = if self.ctx(vvc_tables.cclm_index) { u8(82+self.d.bypass()) } else { 81 }; return }
+        var mode = 4
+        if self.ctx(vvc_tables.chroma_mode) { mode = self.d.bypass_bits(2) }
+        if mode == 4 { u.chroma = u8(luma); return }
+        let table = [0,50,18,1]; u.chroma = u8(if table[mode] == luma { 66 } else { table[mode] })
+    }
+
+    mutating func unary(_ first: Int, _ most: Int) -> Int {
+        if most < 1 || !self.ctx(first) { return 0 }
+        var v = 1; while v < most && self.d.bypass() != 0 { v += 1 }
+        return v
+    }
+    mutating func merge(_ n: Node, _ u: inout vvc_records.Unit, _ v: inout vvc_records.Motion) {
+        if u.mode == .ibc { v.index = u8(self.unary(vvc_tables.merge_index,self.r.ibc-1)); return }
+        if self.r.subblock_merges > 0 && n.lw >= 3 && n.lh >= 3 && self.ctx(vvc_tables.subblock_merge+self.near(false,n.x,n.y,is_subblock)) {
+            v.subblock = true; v.index = u8(self.unary(vvc_tables.subblock_merge_index,self.r.subblock_merges-1)); return
+        }
+        let small = n.lw < 7 && n.lh < 7; let ciip = self.r.ciip && !u.skip && n.lw+n.lh >= 6 && small
+        let gpm = self.r.gpm > 1 && self.r.kind == .b && n.lw >= 3 && n.lh >= 3 && n.lw < n.lh+3 && n.lh < n.lw+3 && small
+        v.regular = true
+        if ciip || gpm { v.regular = self.ctx(vvc_tables.regular_merge+(if u.skip { 0 } else { 1 })) }
+        if v.regular {
+            if self.r.mmvd && self.ctx(vvc_tables.mmvd) {
+                v.mmvd = true; if self.r.merges > 1 && self.ctx(vvc_tables.mmvd_candidate) { v.index = 1 }
+                v.distance = u8(self.unary(vvc_tables.mmvd_distance,7)); v.direction = u8(self.d.bypass_bits(2)); return
+            }
+            v.index = u8(self.unary(vvc_tables.merge_index,self.r.merges-1)); return
+        }
+        v.ciip = if ciip && gpm { self.ctx(vvc_tables.ciip) } else { ciip }
+        if v.ciip { v.index = u8(self.unary(vvc_tables.merge_index,self.r.merges-1)); return }
+        v.gpm = true; v.partition = u8(self.d.bypass_bits(6)); v.index = u8(self.unary(vvc_tables.merge_index,self.r.gpm-1))
+        if self.r.gpm > 2 { v.second = u8(self.unary(vvc_tables.merge_index,self.r.gpm-2)) }
+    }
+    mutating func magnitude() -> Int {
+        var n = 0; while n < 15 && self.d.bypass() != 0 { n += 1 }
+        return (((1<<n)-1)<<1)+self.d.bypass_bits(if n == 15 { 17 } else { n+1 })+2
+    }
+    mutating func difference(_ v: inout vvc_records.Motion, _ at: Int) {
+        let x = self.ctx(vvc_tables.mvd_greater0); let y = self.ctx(vvc_tables.mvd_greater0)
+        let xx = x && self.ctx(vvc_tables.mvd_greater1); let yy = y && self.ctx(vvc_tables.mvd_greater1)
+        if x { let a = if xx { self.magnitude() } else { 1 }; v.difference[at] = i32(if self.d.bypass() != 0 { -a } else { a }) }
+        if y { let a = if yy { self.magnitude() } else { 1 }; v.difference[at+1] = i32(if self.d.bypass() != 0 { -a } else { a }) }
+    }
+    mutating func copy(_ v: inout vvc_records.Motion) {
+        self.difference(&v,0); if self.r.ibc > 1 && self.ctx(vvc_tables.mvp) { v.predictor[0] = 1 }
+        v.shift = 4; if self.r.amvr && (v.difference[0] != 0 || v.difference[1] != 0) && self.ctx(vvc_tables.amvr_precision+1) { v.shift = 6 }
+    }
+    mutating func reference(_ x: Int) -> i8 {
+        let most = self.r.active[x]-1; var v = 0
+        while v < most && (if v < 2 { self.ctx(vvc_tables.ref_idx+v) } else { self.d.bypass() != 0 }) { v += 1 }
+        return i8(v)
+    }
+    mutating func vectors(_ n: Node, _ v: inout vvc_records.Motion) {
+        if self.r.kind == .b {
+            let sum = (1<<n.lw)+(1<<n.lh)
+            if sum > 12 && self.ctx(vvc_tables.inter_pred+7-((1+n.lw+n.lh)>>1)) { v.lists = 2 } else if self.ctx(vvc_tables.inter_pred+5) { v.lists = 1 }
+        }
+        if self.r.affine && n.lw >= 4 && n.lh >= 4 && self.ctx(vvc_tables.affine+self.near(false,n.x,n.y,is_subblock)) { v.affine = if self.r.affine6 && self.ctx(vvc_tables.affine_type) { 2 } else { 1 } }
+        if self.r.symmetric && !self.r.l1_zero && v.lists == 2 && v.affine == 0 { v.symmetric = self.ctx(vvc_tables.symmetric) }
+        for x in 0..<2 {
+            if Int(v.lists) == 1-x { continue }
+            if self.r.active[x] > 1 && !v.symmetric { v.reference[x] = self.reference(x) }
+            if x == 1 && self.r.l1_zero && v.lists == 2 { }
+            else {
+                if x == 1 && v.symmetric { v.difference[6] = -v.difference[0]; v.difference[7] = -v.difference[1] } else { self.difference(&v,6*x) }
+                for k in 1..<(Int(v.affine)+1) { self.difference(&v,6*x+2*k) }
+            }
+            if self.ctx(vvc_tables.mvp) { v.predictor[x] = 1 }
+        }
+        var moved = false; for i in 0..<12 { if v.difference[i] != 0 { moved = true } }
+        let affine = v.affine != 0
+        if moved && (if affine { self.r.affine_amvr } else { self.r.amvr }) && self.ctx(vvc_tables.amvr+(if affine { 1 } else { 0 })) {
+            if affine { v.shift = if self.ctx(vvc_tables.amvr_precision+2) { 4 } else { 0 } }
+            else { v.shift = if self.ctx(vvc_tables.amvr_precision) { if self.ctx(vvc_tables.amvr_precision+1) { 6 } else { 4 } } else { 3 } }
+        }
+        if self.r.bcw && v.lists == 2 && n.lw+n.lh >= 8 && (self.r.weighted[0]>>Int(v.reference[0]))&1 == 0 && (self.r.weighted[1]>>Int(v.reference[1]))&1 == 0 {
+            v.bcw = u8(self.unary(vvc_tables.bcw,if self.r.backward { 2 } else { 4 }))
+        }
+    }
+
+    mutating func residual(_ n: Node, _ u: inout vvc_records.Unit, _ ciip: Bool, _ s: inout vvc_records.Strip) -> Result<(),i32> {
+        let most = self.r.max_tb; let fits = n.lw <= most && n.lh <= most
+        if u.mode == .inter && self.r.sbt && !ciip && fits && (n.lw >= 3 || n.lh >= 3) && self.ctx(vvc_tables.sbt+(if n.lw+n.lh <= 8 { 1 } else { 0 })) {
+            var quarter = false; if n.lw >= 4 || n.lh >= 4 { quarter = self.ctx(vvc_tables.sbt_quad) }
+            let v = n.lw >= (if quarter { 4 } else { 3 }); var h = n.lh >= (if quarter { 4 } else { 3 })
+            if v && h { h = self.ctx(vvc_tables.sbt_horizontal+(if n.lw == n.lh { 0 } else { if n.lw < n.lh { 1 } else { 2 } })) }
+            u.sbt = u8(8|(if h { 1 } else { 0 })|(if quarter { 2 } else { 0 })); if self.ctx(vvc_tables.sbt_position) { u.sbt |= 4 }
+        }
+        self.single = true; self.secondary = true; self.low = true; self.dc = true; self.skipped = 0; self.coded = 0; self.infer = true; self.previous = false
+        if u.sbt != 0 {
+            let horizontal = u.sbt&1 != 0; let size = 1<<(if horizontal { n.lh } else { n.lw }); let quarters = if u.sbt&2 != 0 { 1 } else { 2 }; let second = u.sbt&4 != 0
+            let start = if second { size-size*quarters/4 } else { 0 }; let less = if quarters == 1 { 2 } else { 1 }
+            self.piece(n,&u,if horizontal { n.at(n.x,n.y+start,n.lw,n.lh-less) } else { n.at(n.x+start,n.y,n.lw-less,n.lh) },0,1,&s)?
+        } else if u.isp != 0 {
+            let parts = if n.lw+n.lh == 5 { 2 } else { 4 }; let less = if parts == 2 { 1 } else { 2 }
+            let flat = u.isp == 1
+            for i in 0..<parts { self.piece(n,&u,if flat { n.at(n.x,n.y+(i<<(n.lh-less)),n.lw,n.lh-less) } else { n.at(n.x+(i<<(n.lw-less)),n.y,n.lw-less,n.lh) },i,parts,&s)? }
+        } else { self.divide(n,n,&u,&s)? }
+        let c = n.tree == .chroma; let lw = if c { n.lw-1 } else { if u.isp == 2 { n.lw-(if n.lw+n.lh == 5 { 1 } else { 2 }) } else { n.lw } }; let lh = if c { n.lh-1 } else { if u.isp == 1 { n.lh-(if n.lw+n.lh == 5 { 1 } else { 2 }) } else { n.lh } }
+        if self.r.lfnst && u.mode == .intra && lw >= 2 && lh >= 2 && self.skipped == 0 && (c || !u.mip || (lw >= 4 && lh >= 4)) && fits && (u.isp != 0 || !self.single) && self.secondary {
+            if self.ctx(vvc_tables.lfnst+(if n.tree != .single { 1 } else { 0 })) { u.lfnst = if self.ctx(vvc_tables.lfnst+2) { 2 } else { 1 } }
+        }
+        if !c && u.lfnst == 0 && self.skipped&1 == 0 && n.lw <= 5 && n.lh <= 5 && u.isp == 0 && u.sbt == 0 && self.low && !self.dc && (if u.mode == .intra { self.r.mts_intra } else { u.mode == .inter && self.r.mts_inter }) {
+            var v = 0; while v < 4 && self.ctx(vvc_tables.mts+v) { v += 1 }
+            u.mts = u8(v)
+        }
+        return .ok(())
+    }
+    mutating func divide(_ cu: Node, _ n: Node, _ u: inout vvc_records.Unit, _ s: inout vvc_records.Strip) -> Result<(),i32> {
+        let most = self.r.max_tb
+        if n.lw <= most && n.lh <= most { return self.piece(cu,&u,n,0,1,&s) }
+        let vertical = n.lw > most && n.lw > n.lh
+        for i in 0..<2 { self.divide(cu,if vertical { n.at(n.x+(i<<(n.lw-1)),n.y,n.lw-1,n.lh) } else { n.at(n.x,n.y+(i<<(n.lh-1)),n.lw,n.lh-1) },&u,&s)? }
+        return .ok(())
+    }
+    mutating func piece(_ cu: Node, _ u: inout vvc_records.Unit, _ n: Node, _ part: Int, _ parts: Int, _ s: inout vvc_records.Strip) -> Result<(),i32> {
+        var p = vvc_records.Piece(); p.x = u16(n.x); p.y = u16(n.y); p.lw = u8(n.lw); p.lh = u8(n.lh); p.first = u32(s.levels.count())
+        let area = if u.isp != 0 { cu } else { n }; p.has_luma = cu.tree != .chroma; p.has_chroma = cu.tree != .luma && self.r.chroma && part == parts-1
+        p.cx = u16(area.x>>1); p.cy = u16(area.y>>1)
+        if p.has_chroma { p.clw = u8(area.lw-1); p.clh = u8(area.lh-1) }
+        var cb = false; var cr = false
+        if p.has_chroma {
+            cb = self.ctx(vvc_tables.coded_cb+(if u.bdpcm_chroma { 1 } else { 0 })); cr = self.ctx(vvc_tables.coded_cr+(if u.bdpcm_chroma { 2 } else { if cb { 1 } else { 0 } }))
+        }
+        let big = cu.lw > 6 || cu.lh > 6; let split = cu.lw > self.r.max_tb || cu.lh > self.r.max_tb; var y = p.has_luma
+        if p.has_luma {
+            if (u.isp == 0 && (u.mode == .intra || cb || cr || split)) || (u.isp != 0 && (part < parts-1 || !self.infer)) {
+                y = self.ctx(vvc_tables.coded_y+(if u.bdpcm { 1 } else { if u.isp == 0 { 0 } else { if self.previous { 3 } else { 2 } } }))
+            }
+            if u.isp != 0 && y { self.infer = false }
+            self.previous = y
+        }
+        if self.r.qp_delta && !self.delta_done && p.has_luma && (big || y || cb || cr) {
+            var v = 0; while v < 5 && self.ctx(vvc_tables.delta_qp+(if v == 0 { 0 } else { 1 })) { v += 1 }
+            if v == 5 { var k = 0; while k < 16 && self.d.bypass() != 0 { v += 1<<k; k += 1 }; v += self.d.bypass_bits(k) }
+            if v > 32+self.r.qp_low/2 { return .err(media_error.invalid_input) }
+            self.delta = if v != 0 && self.d.bypass() != 0 { -v } else { v }; self.delta_done = true
+        }
+        if self.r.choice && !self.choice_done && cu.tree != .luma && (big || cb || cr) {
+            self.choice = 0; self.choice_done = true
+            if self.ctx(vvc_tables.chroma_offset) { var v = 1; while v < self.r.choices && self.ctx(vvc_tables.chroma_offset_index) { v += 1 }; self.choice = v }
+        }
+        if self.r.joint && p.has_chroma && (if u.mode == .intra { cb || cr } else { cb && cr }) { p.joint = self.ctx(vvc_tables.joint_chroma+(if cb { 2 } else { 0 })+(if cr { 1 } else { 0 })-1) }
+        p.coded = u8((if y { 1 } else { 0 })|(if cb { 2 } else { 0 })|(if cr { 4 } else { 0 })); self.coded |= Int(p.coded)
+        let clw = Int(p.clw); let clh = Int(p.clh)
+        if y { self.block(&p,u,0,n.lw,n.lh,&s)? }
+        if cb { self.block(&p,u,1,clw,clh,&s)? }
+        if cr && !(cb && p.joint) { self.block(&p,u,2,clw,clh,&s)? }
+        return vvc_records.push(&s.pieces,p)
+    }
+    mutating func block(_ p: inout vvc_records.Piece, _ u: vvc_records.Unit, _ c: Int, _ lw: Int, _ lh: Int, _ s: inout vvc_records.Strip) -> Result<(),i32> {
+        var b = vvc_residual.Block(); b.lw = lw; b.lh = lh; b.zw = core.min(5,lw); b.zh = core.min(5,lh); b.chroma = c > 0; b.bdpcm = if c == 0 { u.bdpcm } else { u.bdpcm_chroma }
+        b.dependent = self.r.dependent; b.hidden = self.r.hidden; b.skip = b.bdpcm
+        if self.r.transform_skip && !b.bdpcm && lw <= self.r.max_skip && lh <= self.r.max_skip && (c > 0 || u.isp == 0) && u.sbt == 0 { b.skip = self.ctx(vvc_tables.transform_skip+(if c == 0 { 0 } else { 1 })) }
+        if b.skip { p.skipped |= u8(1<<c); self.skipped |= 1<<c }
+        if self.r.mts && u.sbt != 0 && c == 0 { if lw == 5 && lh < 6 { b.zw = 4 }; if lh == 5 && lw < 6 { b.zh = 4 } }
+        let f = if b.skip && !self.r.plain_skip { vvc_residual.skipped(&self.d,&self.m,b,&self.work) } else { vvc_residual.regular(&self.d,&self.m,b,&self.work) }
+        if !b.skip || self.r.plain_skip { if !f.single { self.single = false }; if !f.secondary { self.secondary = false }; if c == 0 { if !f.low { self.low = false }; if !f.dc { self.dc = false } } }
+        p.count[c] = u16(f.count); p.columns[c] = u8(f.columns); p.rows[c] = u8(f.rows)
+        let found = core.read_span(self.work.out)
+        return if core.try_append_span(&s.levels,found[0..<f.count]) { .ok(()) } else { .err(media_error.out_of_memory) }
+    }
+}

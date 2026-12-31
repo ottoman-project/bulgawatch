@@ -1,0 +1,257 @@
+import container_probe
+import core
+import isobmff
+import matroska
+import matroska_ebml
+import matroska_metadata
+import media_error
+import media_file
+
+typealias Bytes = core.Buffer<u8>
+const limit: Int = 67108864
+func empty() -> Bytes { return core.buffer<u8>(capacity: 0) }
+func big(_ b: ReadSpan<u8>, _ at: Int, _ width: Int = 4) -> Int {
+    var value = 0
+    for i in 0..<width { value = value<<8 | Int(b[at+i]) }
+    return value
+}
+func little(_ b: ReadSpan<u8>, _ at: Int) -> Int { return Int(b[at]) | Int(b[at+1])<<8 | Int(b[at+2])<<16 | Int(b[at+3])<<24 }
+func copy(_ b: ReadSpan<u8>) -> Result<Bytes,i32> {
+    var out = empty()
+    if !core.try_append_bytes(&out,b) { return .err(media_error.out_of_memory) }
+    return .ok(consume out)
+}
+
+struct Found {
+    var data: Bytes; var front: Bool = false
+    mutating func offer(_ b: ReadSpan<u8>, _ front: Bool) -> Result<(),i32> {
+        if b.count == 0 || self.front || (self.data.count() > 0 && !front) { return .ok(()) }
+        self.data = copy(b)?; self.front = front
+        return .ok(())
+    }
+}
+
+func block(_ b: ReadSpan<u8>, _ out: inout Found) -> Result<(),i32> {
+    var at = 4
+    for field in 0..<3 {
+        if at > b.count-4 { return .err(media_error.invalid_input) }
+        let size = big(b,at); at += 4
+        if size > b.count-at { return .err(media_error.invalid_input) }
+        if field == 2 { return out.offer(b[at..<(at+size)],big(b,0) == 3) }
+        at += size+(if field == 1 { 16 } else { 0 })
+    }
+    return .ok(())
+}
+func flac(_ f: inout media_file.File, _ out: inout Found) -> Result<(),i32> {
+    var at = 4; var body = empty()
+    while at <= f.size-4 && !out.front {
+        var head = [u8(0);4]
+        f.read(at,core.write_span(&head))?
+        let h = core.read_span(head); let size = big(h,1,3)
+        if h[0]&127 == 6 { f.packet(at+4,size,&body)?; block(body.span(),&out)? }
+        if h[0] >= 128 { return .ok(()) }
+        at += 4+size
+    }
+    return .ok(())
+}
+func value(_ c: u8) -> Int {
+    if c >= 65 && c <= 90 { return Int(c)-65 }
+    if c >= 97 && c <= 122 { return Int(c)-71 }
+    if c >= 48 && c <= 57 { return Int(c)+4 }
+    return if c == 43 { 62 } else if c == 47 { 63 } else { -1 }
+}
+func base64(_ b: ReadSpan<u8>) -> Bytes {
+    var out = core.buffer<u8>(capacity: b.count/4*3+3); var word = 0; var bits = 0
+    for c in b {
+        let v = value(c)
+        if v < 0 { break }
+        word = (word<<6 | v)&0xffffff; bits += 6
+        if bits >= 8 { bits -= 8; out.append(u8((word>>bits)&255)) }
+    }
+    return consume out
+}
+func comments(_ b: ReadSpan<u8>, _ start: Int, _ out: inout Found) -> Result<(),i32> {
+    let name = core.string_bytes("METADATA_BLOCK_PICTURE=")
+    if start > b.count-4 { return .ok(()) }
+    var at = start+4+little(b,start)
+    if at > b.count-4 { return .ok(()) }
+    let count = little(b,at); at += 4
+    for _ in 0..<count {
+        if at > b.count-4 { return .ok(()) }
+        let size = little(b,at); at += 4
+        if size > b.count-at { return .ok(()) }
+        if size > name.count {
+            var same = true
+            for i in 0..<name.count { let c = b[at+i]; same = same && (if c >= 97 && c <= 122 { c-32 } else { c }) == name[i] }
+            if same { let picture = base64(b[(at+name.count)..<(at+size)]); block(picture.span(),&out)? }
+        }
+        at += size
+    }
+    return .ok(())
+}
+func begins(_ b: ReadSpan<u8>, _ name: StaticString) -> Bool {
+    let t = core.string_bytes(name)
+    return b.count >= t.count && core.bytes_equal(b[0..<t.count],t)
+}
+
+func ogg(_ f: inout media_file.File, _ out: inout Found) -> Result<(),i32> {
+    var at = 0; var serial = -1; var packet = empty(); var part = empty(); var packets = 0
+    while at <= f.size-27 && packets < 64 {
+        var head = [u8(0);27]
+        f.read(at,core.write_span(&head))?
+        let h = core.read_span(head)
+        if !begins(h,"OggS") { return .ok(()) }
+        let own = little(h,14); let count = Int(h[26]); var sizes = [u8(0);255]
+        let lengths = core.write_span(&sizes)
+        f.read(at+27,inout lengths[0..<count])?
+        at += 27+count
+        if serial < 0 { serial = own }
+        for i in 0..<count {
+            let size = Int(sizes[i])
+            if own == serial {
+                if size > 0 { f.packet(at,size,&part)?; if packet.count()+size > limit || !core.try_append_bytes(&packet,part.span()) { return .err(media_error.too_large) } }
+                if size < 255 {
+                    let b = packet.span()
+                    if begins(b,"OpusTags") { return comments(b,8,&out) }
+                    if b.count > 7 && b[0] == 3 && begins(b[1..<b.count],"vorbis") { return comments(b,7,&out) }
+                    if packets > 0 && b.count > 4 {
+                        if b[0] == 255 { return .ok(()) }
+                        if b[0]&127 == 4 { comments(b,4,&out)? } else if b[0]&127 == 6 { block(b[4..<b.count],&out)? }
+                    }
+                    packet.clear(); packets += 1
+                }
+            }
+            at += size
+        }
+    }
+    return .ok(())
+}
+func region(_ f: inout media_file.File, _ start: Int, _ end: Int, _ kind: StaticString) -> Result<Optional<isobmff.Region>,i32> {
+    var at = start
+    while at <= end-8 {
+        var head = [u8(0);16]; let h = core.write_span(&head)
+        f.read(at,inout h[0..<8])?
+        var size = big(core.read_span(head),0); var body = at+8
+        if size == 1 { if at > end-16 { return .ok(.none) }; f.read(at,core.write_span(&head))?; size = big(core.read_span(head),8,8); body = at+16 }
+        if size == 0 { size = end-at }
+        if size < body-at || size > end-at { return .ok(.none) }
+        if big(core.read_span(head),4) == isobmff.tag(kind) { return .ok(.some(isobmff.Region(start: body,end: at+size))) }
+        at += size
+    }
+    return .ok(.none)
+}
+func mp4(_ f: inout media_file.File, _ out: inout Found) -> Result<(),i32> {
+    var at = isobmff.Region(start: 0,end: f.size)
+    for name in ["moov","udta","meta","ilst","covr","data"] {
+        guard let next = region(&f,at.start,at.end,name)? else { return .ok(()) }
+        at = isobmff.Region(start: next.start+(if core.bytes_equal(core.string_bytes(name),core.string_bytes("meta")) { 4 } else { 0 }),end: next.end)
+    }
+    if at.end-at.start <= 8 { return .ok(()) }
+    var body = empty()
+    f.packet(at.start+8,at.end-at.start-8,&body)?
+    return out.offer(body.span(),true)
+}
+func safe(_ b: ReadSpan<u8>, _ at: Int) -> Int { return Int(b[at]&127)<<21 | Int(b[at+1]&127)<<14 | Int(b[at+2]&127)<<7 | Int(b[at+3]&127) }
+
+func restore(_ b: ReadSpan<u8>) -> Bytes {
+    var out = core.buffer<u8>(capacity: b.count); var i = 0
+    while i < b.count { out.append(b[i]); i += if b[i] == 255 && i+1 < b.count && b[i+1] == 0 { 2 } else { 1 } }
+    return consume out
+}
+func id3(_ f: inout media_file.File, _ out: inout Found) -> Result<(),i32> {
+    if f.size < 20 { return .ok(()) }
+    var head = [u8(0);10]
+    f.read(0,core.write_span(&head))?
+    let h = core.read_span(head); let version = Int(h[3])
+    if !begins(h,"ID3") || version < 2 || version > 4 { return .ok(()) }
+    var tag = empty()
+    f.packet(10,core.min(safe(h,6),f.size-10),&tag)?
+    if h[5]&128 != 0 && version < 4 { tag = restore(tag.span()) }
+    let b = tag.span(); var at = 0
+    if h[5]&64 != 0 && version > 2 && b.count >= 4 { at = if version == 3 { 4+big(b,0) } else { safe(b,0) } }
+    let wide = if version == 2 { 6 } else { 10 }
+    while at <= b.count-wide && b[at] != 0 && !out.front {
+        let size = if version == 2 { big(b,at+3,3) } else if version == 3 { big(b,at+4) } else { safe(b,at+4) }
+        let flags = if version == 2 { 0 } else { Int(b[at+9]) }
+        let wanted = begins(b[at..<b.count],if version == 2 { "PIC" } else { "APIC" })
+        at += wide
+        if size > b.count-at { return .ok(()) }
+        if wanted && flags & (if version == 4 { 0x0c } else { 0xc0 }) == 0 {
+            var body = copy(b[at..<(at+size)])?
+            if version == 4 && flags&2 != 0 { body = restore(body.span()) }
+            let extra = if version == 4 { (if flags&0x40 != 0 { 1 } else { 0 })+(if flags&1 != 0 { 4 } else { 0 }) } else if flags&0x20 != 0 { 1 } else { 0 }
+            frame(body.span(),extra,version == 2,&out)?
+        }
+        at += size
+    }
+    return .ok(())
+}
+
+func frame(_ b: ReadSpan<u8>, _ start: Int, _ short: Bool, _ out: inout Found) -> Result<(),i32> {
+    if b.count < start+6 { return .ok(()) }
+    let step = if b[start] == 1 || b[start] == 2 { 2 } else { 1 }
+    var at = start+1
+    if short { at += 3 } else { while at < b.count && b[at] != 0 { at += 1 }; at += 1 }
+    if at >= b.count { return .ok(()) }
+    let front = b[at] == 3; at += 1
+    while at <= b.count-step && !(b[at] == 0 && b[at+step-1] == 0) { at += step }
+    at += step
+    return if at < b.count { out.offer(b[at..<b.count],front) } else { .ok(()) }
+}
+func words(_ cursor: inout matroska.Cursor, _ e: matroska_ebml.Element) -> Result<Bytes,i32> {
+    var out = empty(); let size = e.end-e.body
+    if size > 4096 || size == 0 { return .ok(consume out) }
+    if !core.try_resize_buffer(&out,count: size,fill: u8(0)) { return .err(media_error.out_of_memory) }
+    cursor.read_data(e,out.mutable_span())?
+    return .ok(consume out)
+}
+unsafe func attached(_ path: ReadSpan<u8>, _ out: inout Found) -> Result<(),i32> {
+    var cursor = matroska.open(path)?
+    for i in 0..<cursor.sections.count() {
+        let section = cursor.sections.at(i).pointee
+        if section.id != 0x1941a469 { continue }
+        var at = section.body
+        while at < section.end && !out.front {
+            let entry = cursor.child(section,at)?
+            at = entry.end
+            if entry.id != 0x61a7 { continue }
+            let file = matroska_metadata.attachment(&cursor,entry)?
+            let kind = words(&cursor,file.media_type)?; let name = words(&cursor,file.name)?
+            let size = file.data.end-file.data.body
+            if !begins(kind.span(),"image/") || size <= 0 || size > limit { continue }
+            let front = begins(name.span(),"cover.")
+            if out.data.count() > 0 && !front { continue }
+            var body = empty()
+            if !core.try_resize_buffer(&body,count: size,fill: u8(0)) { return .err(media_error.out_of_memory) }
+            cursor.read_data(file.data,body.mutable_span())?
+            out.offer(body.span(),front)?
+        }
+    }
+    return .ok(())
+}
+
+public unsafe func embedded(_ path: ReadSpan<u8>, _ container: container_probe.Container) -> core.Buffer<u8> {
+    var out = Found(data: empty())
+    if container == .matroska { _ = attached(path,&out); return core.replace(&out.data,empty()) }
+    guard case .ok(var f) = media_file.open(path) else { return empty() }
+    switch container {
+    case .flac: _ = flac(&f,&out)
+    case .ogg: _ = ogg(&f,&out)
+    case .mp4: _ = mp4(&f,&out)
+    default: _ = id3(&f,&out)
+    }
+    return core.replace(&out.data,empty())
+}
+let names: [StaticString;8] = ["cover.jpg","cover.jpeg","cover.png","cover.webp","folder.jpg","folder.jpeg","folder.png","folder.webp"]
+public const beside_count: Int = 8
+public unsafe func beside(_ path: ReadSpan<u8>, _ index: Int) -> core.Buffer<u8> {
+    var slash = path.count
+    while slash > 0 && path[slash-1] != 47 { slash -= 1 }
+    let name = core.string_bytes(names[index]); var full = core.buffer<u8>(capacity: slash+name.count)
+    for c in path[0..<slash] { full.append(c) }
+    for c in name { full.append(c) }
+    guard case .ok(var f) = media_file.open(full.span()) else { return empty() }
+    var out = empty()
+    if case .err(_) = f.packet(0,f.size,&out) { return empty() }
+    return consume out
+}

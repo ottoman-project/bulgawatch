@@ -1,0 +1,258 @@
+// Inverse transforms. Four rows or columns are processed together, one per
+// vector lane. Arithmetic wraps, so invalid streams cannot trap.
+unsafe module
+import core
+import raw
+import simd
+import av1_tables
+import av1_lanes
+import av1_transform_short
+import av1_kernels
+
+package typealias Lanes = simd.Vector<i32,4>
+// Kept in zeroed heap storage, so every default must be zero.
+package struct Scratch {
+    var input: [Lanes;256] = [[i32(0);4];256]
+    var line: [Lanes;64] = [[i32(0);4];64]; var work: [Lanes;64] = [[i32(0);4];64]
+    var middle: [Lanes;1024] = [[i32(0);4];1024]
+    var short: av1_transform_short.Scratch = av1_transform_short.Scratch()
+}
+
+@inline(.always) func rotate(_ t: *mut Lanes, _ a: Int, _ b: Int, _ angle: Int, _ flip: Bool) {
+    let c = av1_transform_short.cosine[angle&255]; let s = av1_transform_short.cosine[(angle-64)&255]
+    let p = *raw.offset(t,by: a); let q = *raw.offset(t,by: b); var x = p; var y = p
+    for i in 0..<4 {
+        x.lanes[i] = (p.lanes[i] &* c &- q.lanes[i] &* s &+ 2048)>>12
+        y.lanes[i] = (p.lanes[i] &* s &+ q.lanes[i] &* c &+ 2048)>>12
+    }
+    *raw.offset(t,by: a) = if flip { y } else { x }; *raw.offset(t,by: b) = if flip { x } else { y }
+}
+@inline(.always) func butterfly(_ t: *mut Lanes, _ i: Int, _ j: Int, _ flip: Bool, _ top: i32) {
+    let a = if flip { j } else { i }; let b = if flip { i } else { j }
+    let p = *raw.offset(t,by: a); let q = *raw.offset(t,by: b); var x = p; var y = p
+    for i in 0..<4 {
+        x.lanes[i] = core.clamp(p.lanes[i] &+ q.lanes[i],lower: -top-1,upper: top)
+        y.lanes[i] = core.clamp(p.lanes[i] &- q.lanes[i],lower: -top-1,upper: top)
+    }
+    *raw.offset(t,by: a) = x; *raw.offset(t,by: b) = y
+}
+
+func cosine_line<const N: Int>(_ s: *Lanes, _ t: *mut Lanes, _ top: i32) {
+    for i in 0..<(1<<N) { *raw.offset(t,by: i) = *raw.offset_const(s,by: av1_transform_short.reversed(N,i)) }
+    if N == 6 { for i in 0..<16 { rotate(t,32+i,63-i,63-4*av1_transform_short.reversed(4,i),false) } }
+    if N >= 5 { for i in 0..<8 { rotate(t,16+i,31-i,6+(av1_transform_short.reversed(3,7-i)<<3),false) } }
+    if N == 6 { for i in 0..<16 { butterfly(t,32+2*i,33+2*i,(i&1) != 0,top) } }
+    if N >= 4 { for i in 0..<4 { rotate(t,8+i,15-i,12+(av1_transform_short.reversed(2,3-i)<<4),false) } }
+    if N >= 5 { for i in 0..<8 { butterfly(t,16+2*i,17+2*i,(i&1) != 0,top) } }
+    if N == 6 { for i in 0..<4 { for j in 0..<2 { rotate(t,62-4*i-j,33+4*i+j,60-16*av1_transform_short.reversed(2,i)+64*j,true) } } }
+    if N >= 3 { for i in 0..<2 { rotate(t,4+i,7-i,56-32*i,false) } }
+    if N >= 4 { for i in 0..<4 { butterfly(t,8+2*i,9+2*i,(i&1) != 0,top) } }
+    if N >= 5 { for i in 0..<2 { for j in 0..<2 { rotate(t,30-4*i-j,17+4*i+j,24+(j<<6)+((1-i)<<5),true) } } }
+    if N == 6 { for i in 0..<8 { for j in 0..<2 { butterfly(t,32+4*i+j,35+4*i-j,(i&1) != 0,top) } } }
+    for i in 0..<2 { rotate(t,2*i,2*i+1,32+16*i,i == 0) }
+    if N >= 3 { for i in 0..<2 { butterfly(t,4+2*i,5+2*i,i != 0,top) } }
+    if N >= 4 { for i in 0..<2 { rotate(t,14-i,9+i,48+64*i,true) } }
+    if N >= 5 { for i in 0..<4 { for j in 0..<2 { butterfly(t,16+4*i+j,19+4*i-j,(i&1) != 0,top) } } }
+    if N == 6 { for i in 0..<2 { for j in 0..<4 { rotate(t,61-8*i-j,34+8*i+j,56-32*i+(j>>1)*64,true) } } }
+    for i in 0..<2 { butterfly(t,i,3-i,false,top) }
+    if N >= 3 { rotate(t,6,5,32,true) }
+    if N >= 4 { for i in 0..<2 { for j in 0..<2 { butterfly(t,8+4*i+j,11+4*i-j,i != 0,top) } } }
+    if N >= 5 { for i in 0..<4 { rotate(t,29-i,18+i,48+(i>>1)*64,true) } }
+    if N == 6 { for i in 0..<4 { for j in 0..<4 { butterfly(t,32+8*i+j,39+8*i-j,(i&1) != 0,top) } } }
+    if N >= 3 { for i in 0..<4 { butterfly(t,i,7-i,false,top) } }
+    if N >= 4 { for i in 0..<2 { rotate(t,13-i,10+i,32,true) } }
+    if N >= 5 { for i in 0..<2 { for j in 0..<4 { butterfly(t,16+8*i+j,23+8*i-j,i != 0,top) } } }
+    if N == 6 { for i in 0..<8 { rotate(t,59-i,36+i,if i < 4 { 48 } else { 112 },true) } }
+    if N >= 4 { for i in 0..<8 { butterfly(t,i,15-i,false,top) } }
+    if N >= 5 { for i in 0..<4 { rotate(t,27-i,20+i,32,true) } }
+    if N == 6 { for i in 0..<8 { butterfly(t,32+i,47-i,false,top); butterfly(t,48+i,63-i,true,top) } }
+    if N >= 5 { for i in 0..<16 { butterfly(t,i,31-i,false,top) } }
+    if N == 6 { for i in 0..<8 { rotate(t,55-i,40+i,32,true) }; for i in 0..<32 { butterfly(t,i,63-i,false,top) } }
+}
+func sine4(_ s: *Lanes, _ t: *mut Lanes) {
+    let p = *s; let q = *raw.offset_const(s,by: 1); let r = *raw.offset_const(s,by: 2); let u = *raw.offset_const(s,by: 3)
+    var x = [p;4]
+    for i in 0..<4 {
+        let a = p.lanes[i]; let b = 3344 &* q.lanes[i]; let c = r.lanes[i]; let d = u.lanes[i]
+        let e = 1321 &* a &+ 3803 &* c &+ 2482 &* d; let f = 2482 &* a &- 1321 &* c &- 3803 &* d
+        x[0].lanes[i] = (e &+ b &+ 2048)>>12; x[1].lanes[i] = (f &+ b &+ 2048)>>12
+        x[2].lanes[i] = (3344 &* (a &- c &+ d) &+ 2048)>>12; x[3].lanes[i] = (e &+ f &- b &+ 2048)>>12
+    }
+    for i in 0..<4 { *raw.offset(t,by: i) = x[i] }
+}
+func sine_line<const N: Int>(_ s: *Lanes, _ t: *mut Lanes, _ top: i32) {
+    if N == 2 { sine4(s,t); return }
+    var v = [*s;16]; let p: *mut Lanes = &v[0]; let n = 1<<N
+    for i in 0..<n { *raw.offset(p,by: i) = *raw.offset_const(s,by: if (i&1) != 0 { i-1 } else { n-i-1 }) }
+    if N == 3 {
+        for i in 0..<4 { rotate(p,2*i,2*i+1,60-16*i,true) }
+        for i in 0..<4 { butterfly(p,i,4+i,false,top) }
+        for i in 0..<2 { rotate(p,4+3*i,5+i,48-32*i,true) }
+        for i in 0..<2 { for j in 0..<2 { butterfly(p,4*j+i,2+4*j+i,false,top) } }
+        for i in 0..<2 { rotate(p,2+4*i,3+4*i,32,true) }
+    } else {
+        for i in 0..<8 { rotate(p,2*i,2*i+1,62-8*i,true) }
+        for i in 0..<8 { butterfly(p,i,8+i,false,top) }
+        for i in 0..<2 { rotate(p,8+2*i,9+2*i,56-32*i,true); rotate(p,13+2*i,12+2*i,8+32*i,true) }
+        for i in 0..<4 { for j in 0..<2 { butterfly(p,8*j+i,4+8*j+i,false,top) } }
+        for i in 0..<2 { for j in 0..<2 { rotate(p,4+8*j+3*i,5+8*j+i,48-32*i,true) } }
+        for i in 0..<2 { for j in 0..<4 { butterfly(p,4*j+i,2+4*j+i,false,top) } }
+        for i in 0..<4 { rotate(p,2+4*i,3+4*i,32,true) }
+    }
+    for i in 0..<n {
+        let a = (i>>3)&1; let b = ((i>>2)^(i>>3))&1; let c = ((i>>1)^(i>>2))&1; let d = (i^(i>>1))&1
+        var x = *raw.offset(p,by: ((d<<3) | (c<<2) | (b<<1) | a)>>(4-N))
+        if (i&1) != 0 { for k in 0..<4 { x.lanes[k] = 0 &- x.lanes[k] } }
+        *raw.offset(t,by: i) = x
+    }
+}
+func identity_line<const N: Int>(_ s: *Lanes, _ t: *mut Lanes) {
+    for i in 0..<(1<<N) {
+        var x = *raw.offset_const(s,by: i)
+        for k in 0..<4 {
+            let v = x.lanes[k]
+            x.lanes[k] = if N == 2 { (v &* 5793 &+ 2048)>>12 } else { if N == 3 { v &* 2 } else { if N == 4 { (v &* 11586 &+ 2048)>>12 } else { v &* 4 } } }
+        }
+        *raw.offset(t,by: i) = x
+    }
+}
+func line(_ kind: Int, _ n: Int, _ s: *Lanes, _ t: *mut Lanes, _ top: i32) {
+    if kind == 0 {
+        switch n {
+        case 2: cosine_line<2>(s,t,top)
+        case 3: cosine_line<3>(s,t,top)
+        case 4: cosine_line<4>(s,t,top)
+        case 5: cosine_line<5>(s,t,top)
+        default: cosine_line<6>(s,t,top)
+        }
+    } else if kind == 3 {
+        switch n { case 2: identity_line<2>(s,t); case 3: identity_line<3>(s,t); case 4: identity_line<4>(s,t); default: identity_line<5>(s,t) }
+    } else {
+        switch n { case 2: sine_line<2>(s,t,top); case 3: sine_line<3>(s,t,top); default: sine_line<4>(s,t,top) }
+    }
+}
+@inline(.always) func add4<T: core.UnsignedInteger, const Depth: Int>(_ dst: *mut T, _ v: Lanes) {
+    let to = raw.cast<T,[T;4]>(dst); var p = raw.read_unaligned(raw.as_const(to))
+    for i in 0..<4 { p[i] = T(truncating: core.clamp(i32(p[i]) &+ v.lanes[i],lower: 0,upper: i32((1<<Depth)-1))) }
+    raw.write_unaligned(to,value: p)
+}
+func hadamard(_ v: inout [i32;16], _ at: Int, _ step: Int, _ shift: i32) {
+    var a = v[at]>>shift; var c = v[at+step]>>shift; var d = v[at+2*step]>>shift; var b = v[at+3*step]>>shift
+    a = a &+ c; d = d &- b
+    let e = (a &- d)>>1
+    b = e &- b; c = e &- c; a = a &- b; d = d &+ c
+    v[at] = a; v[at+step] = b; v[at+2*step] = c; v[at+3*step] = d
+}
+
+package func add<T: core.UnsignedInteger, const Depth: Int>(_ dst: *mut T, _ stride: Int, _ tx: Int, _ kind: Int, _ tokens: *u32, _ count: Int, _ lossless: Bool, _ s: *mut Scratch) {
+    if lossless {
+        var v = [i32(0);16]
+        for i in 0..<count { let token = *raw.offset_const(tokens,by: i); v[Int(token&15)] = i32(truncating: token)>>12 }
+        for i in 0..<4 { hadamard(&v,4*i,1,2) }
+        for i in 0..<4 { hadamard(&v,i,4,0) }
+        for y in 0..<4 { add4<T,Depth>(raw.offset(dst,by: y*stride),[v[4*y],v[4*y+1],v[4*y+2],v[4*y+3]]) }
+        return
+    }
+    let lw = Int(av1_tables.tx_width_log2[tx]); let lh = Int(av1_tables.tx_height_log2[tx]); let w = 1<<lw; let h = 1<<lh
+    let shift = i32(av1_tables.transform_row_shift[tx]); let half = if shift > 0 { i32(1)<<(shift-1) } else { i32(0) }
+    let rect = lw-lh == 1 || lh-lw == 1
+    let column_top = i32((1<<(core.max(Depth+6,16)-1))-1)
+    if kind == 0 && count == 1 && (*tokens&4095) == 0 {
+        var v = i32(truncating: *tokens)>>12
+        if rect { v = (v &* 2896 &+ 2048)>>12 }
+        v = (((v &* 2896 &+ 2048)>>12) &+ half)>>shift
+        v = (core.clamp(v,lower: -column_top-1,upper: column_top) &* 2896 &+ 2048)>>12
+        v = (v &+ 8)>>4
+        const if av1_kernels.has_flat { if av1_kernels.available() {
+            let to = raw.cast<T,u8>(dst); let pitch = raw.size_of<T>() &* stride
+            const if Depth == 8 { av1_kernels.add_flat<true>(to,pitch,w,h,Int(v),255) } else { av1_kernels.add_flat<false>(to,pitch,w,h,Int(v),(1<<Depth)-1) }
+            return
+        } }
+        let k = i16(truncating: v)
+        for y in 0..<h {
+            let line = raw.offset(dst,by: y &* stride)
+            if w == 4 { add4<T,Depth>(line,[v,v,v,v]); continue }
+            var x = 0
+            while x < w {
+                let to = raw.offset(line,by: x); var p = av1_lanes.load<T>(raw.as_const(to))
+                for i in 0..<8 { p.lanes[i] = core.clamp(p.lanes[i] &+ k,lower: 0,upper: i16((1<<Depth)-1)) }
+                av1_lanes.store<T>(to,p); x = x &+ 8
+            }
+        }
+        return
+    }
+    var done = 0
+    const if av1_kernels.has_transform { if av1_kernels.available() {
+        var total = i32(0); var used = u32(0); var most = i32(0)
+        var first = 0
+        const if av1_kernels.has_survey { if count >= 8 {
+            var sums = [i32(0);4]; first = count& ~7; av1_kernels.survey(tokens,first,&sums[0])
+            total = sums[0]; most = sums[1]; used = u32(truncating: sums[2])
+        } }
+        for i in first..<count {
+            let token = raw.read_unaligned(raw.offset_const(tokens,by: i)); let v = i32(truncating: token)>>12; let size = if v < 0 { 0 &- v } else { v }
+            total = total &+ size; most = core.max(most,size); used |= token
+        }
+        if most < av1_transform_short.plain_limit {
+            let checked = total >= (if kind >= 9 { av1_transform_short.identity_limit } else { av1_transform_short.plain_limit })
+            done = av1_transform_short.add<T,Depth>(dst,stride,tx,kind,tokens,count,Int(used&4095),&(*s).short,checked)
+            if done == 2 { return }
+        }
+    } }
+    long<T,Depth>(dst,stride,tx,kind,tokens,count,s,done)
+}
+
+package func long<T: core.UnsignedInteger, const Depth: Int>(_ dst: *mut T, _ stride: Int, _ tx: Int, _ kind: Int, _ tokens: *u32, _ count: Int, _ s: *mut Scratch, _ done: Int) {
+    let lw = Int(av1_tables.tx_width_log2[tx]); let lh = Int(av1_tables.tx_height_log2[tx]); let w = 1<<lw; let h = 1<<lh
+    let bwl = core.min(lw,5); let tw = 1<<bwl; let shift = i32(av1_tables.transform_row_shift[tx]); let half = if shift > 0 { i32(1)<<(shift-1) } else { i32(0) }
+    let rect = lw-lh == 1 || lh-lw == 1
+    let row_top = i32((1<<(Depth+7))-1); let column_top = i32((1<<(core.max(Depth+6,16)-1))-1)
+    let input: *mut Lanes = &(*s).input[0]; let line_in: *mut Lanes = &(*s).line[0]; let work: *mut Lanes = &(*s).work[0]; let middle: *mut Lanes = &(*s).middle[0]
+    let zero: Lanes = [i32(0);4]
+    let rows = Int(av1_transform_short.row_kind[kind]); let columns = Int(av1_transform_short.column_kind[kind])
+    if done == 0 {
+    let flat = raw.cast<Lanes,i32>(input); var last = 0
+    for i in 0..<count {
+        let token = *raw.offset_const(tokens,by: i); let pos = Int(token&4095); let row = pos>>bwl; let col = pos&(tw-1)
+        last = core.max(last,row)
+        *raw.offset(flat,by: 4*(((row>>2)<<bwl)+col)+(row&3)) = i32(truncating: token)>>12
+    }
+    let groups = (last>>2)+1
+    for g in 0..<(h>>2) {
+        if g >= groups {
+            for c in 0..<(w>>2) { let at = raw.offset(middle,by: c*h+4*g); for y in 0..<4 { *raw.offset(at,by: y) = zero } }
+            continue
+        }
+        let source = raw.offset(input,by: g<<bwl)
+        for x in 0..<tw {
+            var v = *raw.offset(source,by: x)
+            if rect { for k in 0..<4 { v.lanes[k] = (v.lanes[k] &* 2896 &+ 2048)>>12 } }
+            *raw.offset(line_in,by: x) = v; *raw.offset(source,by: x) = zero
+        }
+        for x in tw..<w { *raw.offset(line_in,by: x) = zero }
+        line(if rows == 2 { 1 } else { rows },lw,raw.as_const(line_in),work,row_top)
+        for c in 0..<(w>>2) {
+            var tile = [zero;4]
+            for x in 0..<4 {
+                let v = *raw.offset(work,by: if rows == 2 { w-1-(4*c+x) } else { 4*c+x })
+                for k in 0..<4 { tile[x].lanes[k] = core.clamp((v.lanes[k] &+ half)>>shift,lower: -column_top-1,upper: column_top) }
+            }
+            for y in 0..<4 { *raw.offset(middle,by: c*h+4*g+y) = [tile[0].lanes[y],tile[1].lanes[y],tile[2].lanes[y],tile[3].lanes[y]] }
+        }
+    }
+    } else {
+        const if av1_kernels.has_transform { for c in 0..<(w>>2) { for y in 0..<h {
+            let from = av1_transform_short.finished(&(*s).short,h,c,y); var r = zero
+            for i in 0..<4 { r.lanes[i] = i32(raw.read_unaligned(raw.offset_const(from,by: i))) }
+            *raw.offset(middle,by: c*h+y) = r
+        } } }
+    }
+    for c in (4*(done>>4))..<(w>>2) {
+        line(if columns == 2 { 1 } else { columns },lh,raw.as_const(raw.offset(middle,by: c*h)),work,column_top)
+        for y in 0..<h {
+            var v = *raw.offset(work,by: if columns == 2 { h-1-y } else { y })
+            for k in 0..<4 { v.lanes[k] = (v.lanes[k] &+ 8)>>4 }
+            add4<T,Depth>(raw.offset(dst,by: y &* stride &+ 4*c),v)
+        }
+    }
+}

@@ -1,0 +1,151 @@
+import avc_kernels
+import bits
+import cabac
+import cabac_models
+import core
+import raw
+
+package struct ResidualWindow {
+    package var active: Bool = false
+    var range: u32 = 510
+    // With a full window, gap = (range << 55) - 1 - ((codIOffset << 55) | lookahead).
+    // The LPS occupies the lowest values of gap, so its width is the split point.
+    var gap: u64 = 0
+    var used: Int = 0
+
+    @inline(.always) mutating func refill(_ b: ReadSpan<u8>, _ p: inout Int) {
+        p += self.used; self.used = 0
+        let word = bits.from_big(raw.read_value<u64>(b,at: p>>3))
+        self.gap = (self.gap & (u64(511)<<55)) | ((~(word<<u64(p&7)))>>9)
+    }
+    @inline(.always) mutating func flag(_ model: u64, _ state: inout u8) -> Bool {
+        let slot = u64((self.range>>3)&24)
+        let cut = ((model>>slot) | (model<<((64 &- slot)&63))) & (u64(255)<<55)
+        let lps = u32(truncating: cut>>55)
+        let next_mps = u8(truncating: model>>23)
+        if self.gap < cut {
+            let n = core.leading_zeros(lps) &- 23
+            self.range = lps << u32(truncating: n)
+            self.gap <<= u64(truncating: n); self.used &+= n
+            state = u8(truncating: model>>31)
+            return (next_mps&1) == 0
+        }
+        let mps = self.range &- lps; let n = if mps < 256 { 1 } else { 0 }
+        self.range = mps << u32(n)
+        self.gap = (self.gap &- cut) << u64(n); self.used &+= n
+        state = next_mps
+        return (next_mps&1) != 0
+    }
+    @inline(.always) mutating func reserve(_ b: ReadSpan<u8>, _ p: inout Int, _ n: Int) {
+        if self.used > 55-n { self.refill(b,&p) }
+    }
+    @inline(.always) mutating func bypass_bit() -> Int {
+        let half = u64(self.range)<<54
+        let one = self.gap < half
+        self.gap = (if one { self.gap } else { self.gap &- half })<<1
+        self.used &+= 1
+        return if one { 1 } else { 0 }
+    }
+    // Each magnitude decision uses at most seven bits, followed by one sign
+    // bit for a unit. Reserve 16 bits for up to two coefficients.
+    @inline(.always) package mutating func start_unit_pair(_ b: ReadSpan<u8>, _ p: inout Int, _ state: inout u8) -> Int {
+        self.reserve(b,&p,16)
+        return self.signed_unit_cached(&state)
+    }
+    @inline(.always) package mutating func signed_unit_cached(_ state: inout u8) -> Int {
+        if self.flag(cabac_models.rows[Int(state)],&state) { return 0 }
+        return 1-2*self.bypass_bit()
+    }
+    @inline(.always) package mutating func signed_unit(_ b: ReadSpan<u8>, _ p: inout Int, _ state: inout u8) -> Result<Int,i32> {
+        self.reserve(b,&p,8)
+        return .ok(self.signed_unit_cached(&state))
+    }
+    @inline(.always) package mutating func decision(_ b: ReadSpan<u8>, _ p: inout Int, _ state: inout u8) -> Result<Int,i32> {
+        self.reserve(b,&p,7)
+        return .ok(if self.flag(cabac_models.rows[Int(state)],&state) { 1 } else { 0 })
+    }
+    @inline(.always) package mutating func bypass(_ b: ReadSpan<u8>, _ p: inout Int) -> Result<Int,i32> {
+        self.reserve(b,&p,1)
+        return .ok(self.bypass_bit())
+    }
+    @inline(.always) mutating func read(_ b: ReadSpan<u8>, _ p: inout Int, _ sig: WriteSpan<u8>, _ last: WriteSpan<u8>) -> u64 {
+        const if avc_kernels.has_linear_scan {
+            unsafe {
+                let result = avc_kernels.linear_scan(self.range,self.gap,p&7,b[(p>>3)..<b.count],
+                    inout sig[0..<sig.count],inout last[0..<last.count],cabac_models.rows[0..<128])
+                self.range = result.range; self.gap = result.gap; self.used = result.used
+                p = (p & ~7)+result.cursor
+                return result.mask
+            }
+        } else {
+            var mask = u64(0); var bit = u64(1)<<63
+            for i in 0..<sig.count {
+                self.reserve(b,&p,14)
+                if self.flag(cabac_models.rows[Int(sig[i])],&sig[i]) {
+                    mask |= bit
+                    if self.flag(cabac_models.rows[Int(last[i])],&last[i]) { return mask }
+                }
+                bit >>= 1
+            }
+            return mask|bit
+        }
+    }
+    package mutating func finish(_ engine: inout cabac.Engine, _ p: inout Int) {
+        if !self.active { return }
+        self.active = false
+        p += self.used
+        engine.resume_residual_window(self.range,self.gap,self.used)
+    }
+}
+
+extension ResidualWindow: cabac.LevelBins {}
+
+func open_window(_ engine: borrowing cabac.Engine, _ b: ReadSpan<u8>, _ p: inout Int) -> ResidualWindow {
+    let (range,gap) = engine.residual_window_state()
+    var scan = ResidualWindow(active: true,range: range,gap: gap)
+    scan.refill(b,&p)
+    return scan
+}
+
+package func level_window(_ engine: borrowing cabac.Engine, _ b: ReadSpan<u8>, _ p: inout Int, _ count: Int) -> ResidualWindow {
+    assert(count > 0 && count <= 64)
+    // Each level prefix takes at most 14 decisions of seven bits and one sign.
+    // Include the eight bytes of the last possible unaligned refill.
+    if b.count-(p>>3) < 8+(99*count+7)/8 { return ResidualWindow() }
+    return open_window(engine,b,&p)
+}
+
+package func linear_significance(_ engine: inout cabac.Engine, _ b: ReadSpan<u8>, _ p: inout Int, _ sig: WriteSpan<u8>,
+    _ last: WriteSpan<u8>) -> Optional<u64> {
+    let count = sig.count
+    assert(count > 0 && count <= 15 && last.count == count)
+    // Each pair consumes at most 14 bits. Prove the final possible
+    // eight-byte load fits before changing either the engine or contexts.
+    if b.count-(p>>3) < 8+(14*(count-1)+7)/8 { return .none }
+    var scan = open_window(engine,b,&p)
+    let mask = scan.read(b,&p,consume sig,consume last)
+    scan.finish(&engine,&p)
+    return .some(mask)
+}
+// The 8x8 scan revisits probability contexts. Look them up in scan order
+// so each flag sees the state written by the preceding positions.
+package func mapped_significance(_ engine: inout cabac.Engine, _ b: ReadSpan<u8>, _ p: inout Int, _ sig: WriteSpan<u8>,
+    _ last: WriteSpan<u8>, _ contexts: borrowing [u8;63]) -> Optional<u64> {
+    // Before the last explicit position at most 62 flag pairs have
+    // consumed 14 bits each. Every refill loads eight bytes.
+    if b.count-(p>>3) < 8+(14*62+7)/8 { return .none }
+    var scan = open_window(engine,b,&p)
+    var mask = u64(0); var bit = u64(1)<<63
+    for i in 0..<63 {
+        scan.reserve(b,&p,14)
+        let pair = contexts[i]; let pos = Int(pair&15)
+        if scan.flag(cabac_models.rows[Int(sig[pos])],&sig[pos]) {
+            mask |= bit
+            let end = Int(pair>>4)
+            if scan.flag(cabac_models.rows[Int(last[end])],&last[end]) { bit = 0; break }
+        }
+        bit >>= 1
+    }
+    scan.finish(&engine,&p)
+    return .some(mask|bit)
+}

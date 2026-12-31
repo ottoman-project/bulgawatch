@@ -1,0 +1,167 @@
+// H.264, HEVC and H.266 elementary streams. They carry no times, so pictures are
+// numbered in output order and shown at the rate that the headers state.
+import access_units
+import avc_reference
+import core
+import media_file
+import nal_stream
+import packet_stream
+import timestamps
+import media_error
+
+let window: Int = 16
+let chunk: Int = 262144
+struct Item { let key: Bool; let pos: Int; let order: Int; var pts: Int = -1; var data: core.Buffer<u8> }
+struct Point { let pts: Int; let pos: Int }
+struct Reader: packet_stream.Reader {
+    var file: media_file.File; let codec: packet_stream.Codec
+    var units: access_units.Splitter; var version: Int = 0; var revision: Int = 0
+    var pos: Int = 0; var shift: Int = 0; var chunk_: core.Buffer<u8>; var ended: Bool = false
+    var info: core.Buffer<packet_stream.StreamInfo>
+    var queue: core.Deque<Item>; var held: Int = 0; var size: Int = 0; var data: core.Buffer<u8>
+    var state: avc_reference.State = avc_reference.State(); var msb: Int = 0; var lsb: Int = 0
+    var waiting: Bool = true; var leading: Bool = false; var closed: Bool = false; var first: Int = 0
+    var count: Int = 0; var known: Int = -1; var offset: Int = 0
+    var points: core.Buffer<Point>; var through: Int = -1
+    func streams() -> ReadSpan<packet_stream.StreamInfo> from self { return self.info.span() }
+    func bytes() -> ReadSpan<u8> from self { return self.data.span() }
+    func configuration() -> Int { return self.revision }
+
+    func resets(_ s: access_units.Slice) -> Bool { return s.idr || (self.codec == .hevc && s.kind >= 16 && s.kind <= 18) }
+    mutating func order(_ s: access_units.Slice) -> Result<Int,i32> {
+        let seq = self.units.sets.sequences.at(core.max(0,s.sequence)).pointee
+        if self.codec != .h264 {
+            let modulus = 1<<seq.poc_bits; let start = self.waiting || self.resets(s)
+            var msb = if start { 0 } else { self.msb }
+            if !start {
+                if s.lsb < self.lsb && self.lsb-s.lsb >= modulus/2 { msb += modulus }
+                else if s.lsb > self.lsb && s.lsb-self.lsb > modulus/2 { msb -= modulus }
+            }
+            if s.msb >= 0 { msb = s.msb*modulus }
+            if s.ref { self.msb = msb; self.lsb = s.lsb }
+            return .ok(msb+s.lsb)
+        }
+        if s.idr { self.state = avc_reference.State() }
+        let lsb = if seq.poc_type == 1 { s.offset } else { s.lsb }
+        let o = avc_reference.order(self.state,s.idr,s.ref,s.frame,1<<seq.frame_bits,seq.poc_type,1<<seq.poc_bits,lsb,s.delta,seq.cycle)?
+        if s.ref { self.state.prev_msb = o.msb; self.state.prev_lsb = o.lsb }
+        self.state.prev_frame = s.frame; self.state.frame_offset = o.frame_offset
+        return .ok(o.poc)
+    }
+    mutating func release() {
+        var best = -1; var order = 0
+        for i in 0..<self.queue.count() {
+            let e = self.queue.at(i)
+            if e.pointee.pts < 0 && (best < 0 || e.pointee.order < order) { best = i; order = e.pointee.order }
+        }
+        if best < 0 { return }
+        self.queue.at_mut(best).pointee.pts = self.count; self.count += 1; self.held -= 1
+    }
+    mutating func pull() -> Result<Bool,i32> {
+        while true {
+            guard let u = self.units.next(self.ended)? else {
+                if self.ended { return .ok(false) }
+                let size = core.min(chunk,self.file.size-self.pos)
+                if size <= 0 { self.ended = true; continue }
+                self.file.packet(self.pos,size,&self.chunk_)?; self.pos += size
+                self.units.push(self.chunk_.span())?
+                continue
+            }
+            if (self.waiting && !u.key) || !self.units.sets.ready() || u.slice.sequence < 0 { continue }
+            var out = core.buffer<u8>(capacity: 0); nal_stream.pack(self.units.bytes(u),self.codec,&out)?
+            if out.count() == 0 { continue }
+            let changed = self.units.configure(u,&self.info.at_mut(0).pointee,&self.version)?
+            if changed { self.revision += 1 }
+            let s = u.slice; let order = self.order(s)?
+            if self.resets(s) { while self.held > 0 { self.release() } }
+            if self.waiting { self.waiting = false; self.leading = true; self.closed = u.closed; self.first = order }
+            else if self.leading {
+                if order > self.first || u.key { self.leading = false }
+                else if !self.closed && nal_stream.is_skipped(self.codec,s.kind) { continue }
+            }
+            self.size += out.count()
+            if case .err(_) = self.queue.try_push_back(Item(key: u.key,pos: u.start+self.shift,order: order,data: consume out)) { return .err(media_error.out_of_memory) }
+            self.held += 1
+            while self.held > window { self.release() }
+            return .ok(true)
+        }
+    }
+    mutating func next() -> Result<Optional<packet_stream.Packet>,i32> {
+        while true {
+            if let e = self.queue.front() {
+                if e.pointee.pts >= 0 { break }
+                if self.size > 67108864 || self.queue.count() > 64 { self.release(); continue }
+            }
+            if !self.pull()? {
+                if self.held == 0 { return .ok(.none) }
+                while self.held > 0 { self.release() }
+            }
+        }
+        guard var e = self.queue.pop_front() else { return .ok(.none) }
+        self.data = core.replace(&e.data,core.buffer<u8>(capacity: 0)); self.size -= self.data.count()
+        if self.known >= 0 { self.offset = self.known-e.pts; self.known = -1 }
+        let pts = e.pts+self.offset; let n = self.points.count()
+        if e.key && (n == 0 || pts > self.points.at(n-1).pointee.pts) {
+            if case .err(_) = self.points.try_append(Point(pts: pts,pos: e.pos)) { return .err(media_error.out_of_memory) }
+        }
+        self.through = core.max(self.through,pts)
+        return .ok(.some(packet_stream.Packet(pts: pts,duration: 1,key: e.key)))
+    }
+    mutating func resume(_ tick: Int) {
+        var lo = 0; var hi = self.points.count()
+        while lo < hi { let mid = (lo+hi)/2; if self.points.at(mid).pointee.pts <= tick { lo = mid+1 } else { hi = mid } }
+        let point = if lo == 0 { Point(pts: -1,pos: 0) } else { self.points.at(lo-1).pointee }
+        self.units.reset(); self.pos = point.pos; self.shift = point.pos-self.units.position(); self.ended = false
+        self.queue.clear(); self.held = 0; self.size = 0
+        self.state = avc_reference.State(); self.msb = 0; self.lsb = 0; self.waiting = true; self.leading = false
+        self.count = 0; self.offset = 0; self.known = point.pts
+    }
+    mutating func seek(_ seconds: f64) -> Result<(),i32> {
+        if !core.is_finite(seconds) || seconds < 0 || seconds >= 9e9 { return .err(media_error.invalid_input) }
+        let tick = Int(seconds*f64(self.info.at(0).pointee.den)/f64(self.info.at(0).pointee.num)+1e-6)
+        if self.through < tick {
+            self.resume(self.through)
+            while self.through <= tick { if case .none = self.next()? { break } }
+        }
+        self.resume(tick)
+        return .ok(())
+    }
+}
+
+func identify(_ f: inout media_file.File) -> Result<packet_stream.Codec,i32> {
+    var at = 0
+    while at < core.min(f.size,4096) && f.byte(at)? == 0 { at += 1 }
+    if at < 2 || at >= f.size-4 || f.byte(at)? != 1 { return .ok(.unknown) }
+    var data = core.buffer<u8>(capacity: 0); f.packet(0,core.min(f.size,1048576),&data)?
+    let b = data.span()
+    for codec in [packet_stream.Codec.vvc,.hevc,.h264] {
+        var sets = nal_stream.parameter_sets(codec)?; var pos = 0; var valid = true
+        while valid && !sets.ready() {
+            guard let r = nal_stream.next_unit(b,&pos) else { break }
+            let head = b[r.start]
+            if (head&128) != 0 || (codec != .h264 && (r.end-r.start < 3 || (b[r.start+1]&7) == 0)) ||
+                (codec == .hevc && (head&1) != 0) || (codec == .vvc && (head&64) != 0) { valid = false; break }
+            if core.is_err(sets.add(b[r.start..<r.end])) { valid = false }
+        }
+        if valid && sets.ready() { return .ok(codec) }
+    }
+    return .ok(.unknown)
+}
+public func matches(_ f: inout media_file.File) -> Result<Bool,i32> { return .ok(identify(&f)? != .unknown) }
+public func open(_ input: media_file.File) -> Result<Unique<any packet_stream.Reader & Send>,i32> {
+    var file = consume input; let codec = identify(&file)?
+    if codec == .unknown { return .err(media_error.invalid_input) }
+    var streams = core.buffer<packet_stream.StreamInfo>(capacity: 1); streams.append(packet_stream.info(codec,1,25))
+    var out = Reader(file: consume file,codec: codec,units: access_units.splitter(codec)?,
+        chunk_: core.buffer<u8>(capacity: 0),info: consume streams,queue: core.deque<Item>(capacity: 0),data: core.buffer<u8>(capacity: 0),points: core.buffer<Point>(capacity: 0))
+    if !out.pull()? { return .err(media_error.invalid_input) }
+    out.info.at_mut(0).pointee.duration = 1
+    if let s = out.units.sets.sequence() {
+        if s.fps_num > 0 && s.fps_den > 0 && s.fps_num <= 1000*s.fps_den && s.fps_num >= s.fps_den {
+            let common = timestamps.divisor(s.fps_den,s.fps_num)
+            out.info.at_mut(0).pointee.num = s.fps_den/common; out.info.at_mut(0).pointee.den = s.fps_num/common
+        }
+    }
+    out.resume(-1)
+    return .ok(Unique<any packet_stream.Reader & Send>(core.unique(consume out)))
+}

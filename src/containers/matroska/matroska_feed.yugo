@@ -1,0 +1,138 @@
+import codec_picture
+import core
+import flac_frame
+import isobmff
+import matroska
+import matroska_tracks
+import mp3_frame
+import sample_cursor
+import media_error
+
+struct TrackFeed: sample_cursor.Feed {
+    var cursor: matroska.Cursor
+    let coding_: Int; let config_: core.Buffer<u8>
+    let audio: Bool
+    var ended: Bool = false
+    var target: Optional<Int> = .none; var beyond: Int = 0
+    let first: Int
+    var bound: Int = Int.max_value
+    func timescale() -> Int { return 1000000000 }
+    func descriptions() -> Int { return 1 }
+    func coding(_ description: Int) -> Int { return self.coding_ }
+    func config(_ description: Int) -> ReadSpan<u8> from self { return self.config_.span() }
+    func complete() -> Bool { return false }
+    func adjust(_ format: inout codec_picture.Format) {
+        let t = self.cursor.tracks.at(self.cursor.selected()).pointee
+        matroska_tracks.metadata(t,&format)
+    }
+    mutating func read(_ sample: sample_cursor.Sample, _ at: Int, _ out: WriteSpan<u8>) -> Result<(),i32> {
+        return self.cursor.read_at(sample.offset+at,consume out)
+    }
+    mutating func append(_ samples: inout core.Columns<sample_cursor.Sample>) -> Result<Bool,i32> {
+        guard let p = self.cursor.next_packet_header()? else { self.ended = true; return .ok(false) }
+        if p.lost {
+            let n = samples.count()
+            if n > 0 && samples[n-1].size == 0 { return .ok(true) }
+            let pts = if n > 0 { samples[n-1].pts } else { 0 }
+            if case .err(_) = samples.try_append(sample_cursor.Sample(offset: p.offset,size: 0,dts: pts,pts: pts,duration: 0,description: 1,sync: false)) { return .err(media_error.out_of_memory) }
+            return .ok(true)
+        }
+        if p.size < 1 { return .ok(true) }
+        let s = sample_cursor.Sample(offset: p.offset,size: p.size,dts: p.pts,pts: p.pts,duration: p.duration,
+            description: 1,sync: p.key || self.audio,discard: core.max(0,p.discard_padding_ns))
+        if case .err(_) = samples.try_append(s) { return .err(media_error.out_of_memory) }
+        return .ok(true)
+    }
+    mutating func fill(_ samples: inout core.Columns<sample_cursor.Sample>, _ position: inout Int) -> Result<sample_cursor.Fill,i32> {
+        if let tick = self.target {
+            if self.cursor.scan_batch()? { return .ok(.pending) }
+            var more = 64
+            // Reordered pictures after the wanted sync sample can precede it in
+            // time, so a few samples past the target settle the search.
+            while !self.ended && self.beyond <= 16 {
+                if more == 0 { return .ok(.pending) }
+                more -= 1
+                if !self.append(&samples)? { break }
+                if samples.count() > 0 && samples[samples.count()-1].pts > tick { self.beyond += 1 }
+            }
+            var at = samples.count()-1
+            while at >= 0 && !(samples[at].sync && samples[at].pts <= tick) { at -= 1 }
+            if at < 0 && self.retreat(&samples) { return .ok(.pending) }
+            position = core.max(at,0); self.target = .none
+        }
+        while !self.ended && samples.count()-position < sample_cursor.ahead { if !self.append(&samples)? { break } }
+        return .ok(.ready)
+    }
+    mutating func restart(_ samples: inout core.Columns<sample_cursor.Sample>, _ tick: Int, _ from: Int) {
+        samples.clear(); self.target = .some(tick); self.beyond = 0; self.ended = false
+        _ = self.cursor.seek(core.max(0.0,f64(from)*1e-9))
+    }
+    mutating func seek(_ samples: inout core.Columns<sample_cursor.Sample>, _ tick: Int) -> Int {
+        self.bound = Int.max_value; self.restart(&samples,tick,tick); return 0
+    }
+    mutating func retreat(_ samples: inout core.Columns<sample_cursor.Sample>) -> Bool {
+        var i = 0
+        while i+1 < samples.count() && samples[i].size == 0 { i += 1 }
+        if samples.count() == 0 || samples[0].offset <= self.first || samples[0].offset >= self.bound { return false }
+        let start = samples[i].pts; let offset = samples[0].offset
+        self.bound = offset
+        let tick = if let wanted = self.target { core.min(wanted,start-1) } else { start-1 }
+        self.restart(&samples,tick,start-1-self.cursor.scale)
+        if self.cursor.position_offset() >= offset { self.cursor.go_to_start() }
+        return true
+    }
+}
+
+public func coding(_ track: borrowing matroska_tracks.Track) -> Int {
+    if track.is_codec("h264") { return isobmff.tag("avc1") }
+    if track.is_codec("hevc") { return isobmff.tag("hvc1") }
+    if track.is_codec("vvc") { return isobmff.tag("vvc1") }
+    if track.is_codec("vp9") { return isobmff.tag("vp09") }
+    if track.is_codec("mjpeg") { return isobmff.tag("jpeg") }
+    if track.is_codec("aac") { return isobmff.tag("mp4a") }
+    if track.is_codec("flac") { return isobmff.tag("fLaC") }
+    if track.is_codec("alac") { return isobmff.tag("alac") }
+    if track.is_codec("mp2") || track.is_codec("mp1") { return isobmff.tag(".mp2") }
+    if track.is_codec("ac3") { return isobmff.tag("ac-3") }
+    if track.is_codec("eac3") { return isobmff.tag("ec-3") }
+    if track.is_codec("mp3") { return isobmff.tag(".mp3") }
+    return 0
+}
+
+public func flac_config(_ b: ReadSpan<u8>) -> Result<core.Buffer<u8>,i32> {
+    if b.count < 4 || !core.bytes_equal(b[0..<4],core.string_bytes("fLaC")) { return .err(media_error.invalid_input) }
+    return flac_frame.configuration(b[4..<b.count])
+}
+public func private_data(_ cursor: inout matroska.Cursor, _ index: Int) -> Result<core.Buffer<u8>,i32> {
+    var out = core.buffer<u8>(capacity: 0)
+    guard let e = cursor.tracks.at(index).pointee.private_data else { return .ok(consume out) }
+    let size = e.end-e.body
+    if size > 1048576 { return .err(media_error.too_large) }
+    if !core.try_resize_buffer(&out,count: size,fill: u8(0)) { return .err(media_error.out_of_memory) }
+    if size > 0 { cursor.read_data(e,out.mutable_span())? }
+    if cursor.tracks.at(index).pointee.is_codec("flac") { return flac_config(out.span()) }
+    return .ok(consume out)
+}
+public func select(_ input: matroska.Cursor, _ index: Int) -> Result<sample_cursor.Cursor,i32> {
+    var cursor = consume input
+    if index < 0 || index >= cursor.tracks.count() || cursor.tracks.at(index).pointee.encoded() { return .err(media_error.unsupported) }
+    let kind = coding(cursor.tracks.at(index).pointee); let audio = cursor.tracks.at(index).pointee.kind == 2
+    if kind == 0 { return .err(media_error.unsupported) }
+    var config = private_data(&cursor,index)?
+    cursor.select_track(index)?
+    if kind == isobmff.tag(".mp3") {
+        config.clear()
+        if let p = cursor.next_packet()? {
+            let b = cursor.bytes.span()
+            if p.size < 4 || !core.try_append_bytes(&config,b[0..<4]) { return .err(media_error.invalid_input) }
+        }
+        cursor.select_track(index)?
+    }
+    let start = if let p = cursor.next_packet_header()? { p.offset } else { 0 }
+    cursor.select_track(index)?
+    let length = cursor.duration; let resolution = cursor.scale
+    let feed = TrackFeed(cursor: consume cursor,coding_: kind,config_: consume config,audio: audio,first: start)
+    var out = sample_cursor.cursor(consume feed,core.columns<sample_cursor.Sample>(capacity: 0),length)
+    out.resolution = resolution
+    return .ok(consume out)
+}

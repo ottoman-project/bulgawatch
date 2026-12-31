@@ -1,0 +1,401 @@
+import raw
+import system
+import avc_cabac
+import avc_tables
+import avc_cabac_scan
+import cabac
+import cabac_tables
+import core
+import media_error
+
+func check<const N: Int, const M: Int>(_ bytes: borrowing [u8; N], _ category: Int, _ ctx: Int,
+    _ mode: Int, _ qp: Int, _ result: Int, _ end: Int, _ pairs: borrowing [[Int; 2]; M]) {
+    var reader = avc_cabac.reader(); var p = 0
+    let input = core.read_span(bytes)
+    guard case .ok(_) = reader.start(input, &p, mode, qp) else { assert(false); return }
+    let max = [16, 15, 16, 4, 15, 64][category]
+    var coeff = [-12345; 64]; var expected = [-12345; 64]
+    for i in 0..<M { expected[pairs[i][0]] = pairs[i][1] }
+    switch reader.residual(input, &p, category, ctx, max, core.write_span(&coeff)) {
+    case .ok(let n): assert(n == result && n >= 0)
+    case .err(let e): assert(Int(e) == result && e == media_error.invalid_input)
+    }
+    assert(p == end)
+    for i in 0..<64 { assert(coeff[i] == expected[i]) }
+    if result < 0 { return }
+
+    var padded = [u8(0xa5);1024]
+    for i in 0..<N { padded[i] = bytes[i] }
+    let full = core.read_span(padded)
+    var wide = avc_cabac.reader(); var q = 0; var output = [-12345;64]
+    guard case .ok(_) = wide.start(full,&q,mode,qp) else { core.panic("invalid initial offset") }
+    assert(bin(wide.residual(full,&q,category,ctx,max,core.write_span(&output))) == result && q == p)
+    for i in 0..<64 { assert(output[i] == expected[i]) }
+    let base = [227,237,247,257,266,426][category]
+    for i in 0..<32 {
+        let model = base+i%(if category == 3 { 9 } else { 10 })
+        assert(bin(reader.bin(full,&p,model)) == bin(wide.bin(full,&q,model)) && p == q)
+        assert(bin(reader.engine.bypass(full,&p)) == bin(wide.engine.bypass(full,&q)) && p == q)
+    }
+}
+
+func bin(_ result: Result<Int,i32>) -> Int {
+    switch result { case .ok(let n): return n; case .err(let e): return Int(e) }
+}
+func check_level_bound(_ align: Int, _ count: Int, _ data: WriteSpan<u8>, _ fits: Bool) {
+    // An initial offset of 509 and an all-ones tail select the width-two LPS
+    // on every state-63 decision. Force seven shifts per bin across refills.
+    for i in 0..<data.count { data[i] = 255 }
+    let zero = align+7
+    data[zero>>3] &= ~(u8(1)<<u8(7-(zero&7)))
+    var engine = cabac.engine(); var p = align; let b = core.read_only(consume data)
+    guard case .ok(_) = engine.start(b,&p) else { core.panic("invalid initial offset") }
+    var ref = engine; var q = p
+    var window = avc_cabac_scan.level_window(engine,b,&p,count)
+    assert(window.active == fits && p == q)
+    if fits {
+        var state = u8(126); var expected = state
+        for _ in 0..<count {
+            assert(window.start_unit_pair(b,&p,&state) == bin(ref.signed_unit(b,&q,&expected)))
+            for _ in 0..<13 {
+                assert(bin(window.decision(b,&p,&state)) == bin(ref.decision(b,&q,&expected)))
+            }
+            assert(bin(window.bypass(b,&p)) == bin(ref.bypass(b,&q)))
+        }
+        assert(state == expected && q == align+9+99*count)
+    }
+    window.finish(&engine,&p)
+    assert(!window.active && p == q)
+    for _ in 0..<32 { assert(bin(engine.bypass(b,&p)) == bin(ref.bypass(b,&q)) && p == q) }
+}
+
+func check_unit_pairs(_ align: Int, _ shared: Bool) {
+    var seen = [false;7]
+    for seed in 0..<256 {
+        var data = [u8(255);209]; var random = u32(seed)
+        if seed != 0 { for i in 0..<core.read_span(data).count {
+            random = random &* 1664525 &+ 1013904223
+            data[i] = u8(random>>24)
+        } }
+        let offset = if seed == 0 { 509 } else { Int(random%510) }
+        for j in 0..<9 {
+            let bit = align+j; let mask = u8(1)<<u8(7-(bit&7))
+            if ((offset>>(8-j))&1) != 0 { data[bit>>3] |= mask } else { data[bit>>3] &= ~mask }
+        }
+        let b = core.read_span(data); var p = align; var e = cabac.engine()
+        guard case .ok(_) = e.start(b,&p) else { core.panic("invalid initial offset") }
+        var ref = e; var q = p; var window = avc_cabac_scan.level_window(e,b,&p,16)
+        assert(window.active)
+        let second = if shared { 0 } else { 1 }
+        var states = [if seed == 0 { u8(127) } else { u8(seed&127) },u8((127-seed)&127)]
+        var expected = states
+        for _ in 0..<8 {
+            let a = window.start_unit_pair(b,&p,&states[0])
+            assert(a == bin(ref.signed_unit(b,&q,&expected[0])))
+            if a == 0 { seen[0] = true; continue }
+            let z = window.signed_unit_cached(&states[second])
+            assert(z == bin(ref.signed_unit(b,&q,&expected[second])))
+            let first_sign = if a > 0 { 3 } else { 0 }
+            seen[1+first_sign+(z+1)] = true
+        }
+        window.finish(&e,&p)
+        assert(p == q && states[0] == expected[0] && states[1] == expected[1])
+        // State 63 with MPS one and an all-ones tail consumes all 16
+        // reserved bits per pair, crossing two window refills.
+        if seed == 0 { assert(p == align+9+8*16) }
+        for _ in 0..<16 {
+            assert(bin(e.decision(b,&p,&states[0])) == bin(ref.decision(b,&q,&expected[0])) && p == q)
+            assert(bin(e.bypass(b,&p)) == bin(ref.bypass(b,&q)) && p == q)
+        }
+    }
+    for covered in seen { assert(covered) }
+}
+func check_scan(_ align: Int, _ seed: Int, _ longest: Bool, _ bytes: WriteSpan<u8>,
+    _ sig_page: WriteSpan<u8>, _ last_page: WriteSpan<u8>) {
+    let length = bytes.count; let count = sig_page.count-1
+    var data = [u8(255);64]
+    var sig = [u8(77);17]; var last = [u8(91);17]; var random = u32(seed)
+    for i in 0..<64 {
+        random = random &* 1664525 &+ 1013904223
+        if !longest { data[i] = u8(random >> 24) }
+        if i >= 1 && i <= count {
+            sig[i] = if longest { u8(126) } else { u8((random>>12)&127) }
+            last[i] = if longest { u8(127) } else { u8((random>>5)&127) }
+        }
+    }
+    let initial = if longest { 509 } else { seed%510 }
+    for j in 0..<9 {
+        let bit = u8(1)<<u8(7-((align+j)&7)); let byte = (align+j)>>3
+        if ((initial>>(8-j))&1) != 0 { data[byte] |= bit } else { data[byte] &= ~bit }
+    }
+    for i in 0..<length { bytes[i] = data[i] }
+    for i in 0..<(count+1) { sig_page[i] = sig[i]; last_page[i] = last[i] }
+    var e = cabac.engine(); var p = align; let b = core.read_only(inout bytes[0..<length])
+    guard case .ok(_) = e.start(b,&p) else { core.panic("invalid initial offset") }
+    var reference = e; var q = p; var a = sig; var z = last
+    let fits = b.count-(p>>3) >= 8+(14*(count-1)+7)/8
+    if let mask = avc_cabac_scan.linear_significance(&e,b,&p,inout sig_page[1..<(count+1)],inout last_page[1..<(count+1)]) {
+        assert(fits)
+        var bit = u64(1)<<63; var expected = u64(0)
+        for i in 1..<(count+1) {
+            let present = bin(reference.decision(b,&q,&a[i])); assert(present >= 0)
+            if present != 0 {
+                expected |= bit
+                let end = bin(reference.decision(b,&q,&z[i])); assert(end >= 0)
+                if end != 0 { bit = 0; break }
+            }
+            bit >>= 1
+        }
+        assert(mask == (expected | bit))
+        // The uppermost initial offset and these contexts always select an
+        // LPS of width two. Each flag pair consumes the maximum 14 bits.
+        if longest { assert(p == align+9+14*count) }
+    } else { assert(!fits) }
+    for i in 0..<(count+1) { sig[i] = sig_page[i]; last[i] = last_page[i] }
+    assert(p == q && core.bytes_equal(core.read_span(sig),core.read_span(a)) &&
+        core.bytes_equal(core.read_span(last),core.read_span(z)))
+    for i in 0..<32 {
+        let x = bin(e.decision(b,&p,&sig[i%17])); let y = bin(reference.decision(b,&q,&a[i%17]))
+        assert(x == y && p == q && sig[i%17] == a[i%17])
+        if x < 0 { break }
+        let sign = bin(e.bypass(b,&p)); assert(sign == bin(reference.bypass(b,&q)) && p == q)
+        if sign < 0 { break }
+    }
+}
+// A zero arithmetic offset and zero lookahead always select the MPS. Choose
+// each context's MPS to force the scan to end at one specific position.
+func check_scan_ends(_ count: Int) {
+    let bytes = [u8(0);48]; let input = core.read_span(bytes)
+    for end in 0..<(count+1) {
+        var sig = [u8(20);15]; var last = [u8(26);15]
+        for i in 0..<count {
+            if i == end || i%3 == 1 { sig[i] |= 1 }
+            if i == end { last[i] |= 1 }
+        }
+        var expected_sig = sig; var expected_last = last
+        var expected_mask = u64(1) << u64(63-end)
+        for i in 0..<count {
+            if i > end { break }
+            expected_sig[i] = cabac_tables.next_state[2*Int(sig[i])]
+            if (sig[i]&1) != 0 {
+                expected_mask |= u64(1) << u64(63-i)
+                expected_last[i] = cabac_tables.next_state[2*Int(last[i])]
+            }
+        }
+        var engine = cabac.engine(); var p = 0
+        guard case .ok(_) = engine.start(input,&p) else { core.panic("invalid initial offset") }
+        guard let mask = avc_cabac_scan.linear_significance(&engine,input,&p,inout sig[0..<count],inout last[0..<count])
+            else { core.panic("short scan") }
+        assert(mask == expected_mask)
+        assert(core.bytes_equal(core.read_span(sig),core.read_span(expected_sig)))
+        assert(core.bytes_equal(core.read_span(last),core.read_span(expected_last)))
+    }
+}
+// One MPS from range 510 gives 270, 352, 406 or 465 without consuming
+// any bits. Exercise both sides of the next split in every range class.
+func check_interval_boundary(_ slot: Int, _ state: Int, _ lps: Bool) {
+    var prefix = [u8(0),16,32,64][slot]
+    let range = 510-Int(cabac_tables.lps_range[4*Int(prefix>>1)+3])
+    assert(((range>>6)&3) == slot)
+    let cut = range-Int(cabac_tables.lps_range[4*(state>>1)+slot])
+    let offset = if lps { cut } else { cut-1 }
+    var bytes = [if lps { u8(0) } else { u8(255) };32]
+    bytes[0] = u8(offset>>1)
+    bytes[1] = (u8(offset&1)<<7) | (bytes[1]&127)
+    let input = core.read_span(bytes)
+    var e = cabac.engine(); var p = 0
+    guard case .ok(_) = e.start(input,&p) else { core.panic("invalid initial offset") }
+    assert(bin(e.decision(input,&p,&prefix)) == 0 && p == 9)
+    var ref = e; var q = p; var sig = [u8(state)]; var last = [u8(127-state)]
+    var a = sig[0]; var b = last[0]
+    let present = bin(ref.decision(input,&q,&a))
+    assert(present == ((state&1) ^ (if lps { 1 } else { 0 })))
+    let high = u64(1)<<63; var expected = high>>1
+    if present != 0 { expected = if bin(ref.decision(input,&q,&b)) != 0 { high } else { high | (high>>1) } }
+    guard let mask = avc_cabac_scan.linear_significance(&e,input,&p,core.write_span(&sig),core.write_span(&last)) else { core.panic("short scan") }
+    assert(mask == expected && sig[0] == a && last[0] == b && p == q)
+    for _ in 0..<40 { assert(bin(e.bypass(input,&p)) == bin(ref.bypass(input,&q)) && p == q) }
+}
+
+func check_zero_pair(_ slot: Int, _ first: Int, _ second: Int, _ below: Bool) {
+    var prefix = [u8(0),16,32,64][slot]
+    let range = 510-Int(cabac_tables.lps_range[4*Int(prefix>>1)+3])
+    let mps0 = range-Int(cabac_tables.lps_range[4*first+slot])
+    let shift = if mps0 < 256 { 1 } else { 0 }
+    let lps1 = Int(cabac_tables.lps_range[4*second+(((mps0<<shift)>>6)&3)])
+    let split = 2*mps0-(lps1<<(1-shift))
+    let offset = split-(if below { 1 } else { 0 })
+    var bytes = [if below { u8(255) } else { u8(0) };32]
+    bytes[0] = u8(offset>>2); bytes[1] = u8((offset&3)<<6) | (bytes[1]&63)
+    let input = core.read_span(bytes)
+    var e = cabac.engine(); var p = 0
+    guard case .ok(_) = e.start(input,&p) else { core.panic("invalid initial offset") }
+    assert(bin(e.decision(input,&p,&prefix)) == 0 && p == 9)
+    var ref = e; var q = p
+    var sig = [u8(2*first),u8(2*second)]; var last = [u8(17),103]
+    var a = sig; var z = last
+    assert(bin(ref.decision(input,&q,&a[0])) == 0)
+    let present = bin(ref.decision(input,&q,&a[1]))
+    assert(present == (if below { 0 } else { 1 }))
+    var expected = u64(1)<<61
+    if present != 0 {
+        let set = u64(1)<<62
+        expected = if bin(ref.decision(input,&q,&z[1])) != 0 { set } else { set | expected }
+    }
+    guard let mask = avc_cabac_scan.linear_significance(&e,input,&p,core.write_span(&sig),core.write_span(&last)) else { core.panic("short scan") }
+    assert(mask == expected && p == q && core.bytes_equal(core.read_span(sig),core.read_span(a)) &&
+        core.bytes_equal(core.read_span(last),core.read_span(z)))
+    for _ in 0..<24 { assert(bin(e.bypass(input,&p)) == bin(ref.bypass(input,&q)) && p == q) }
+}
+
+func check_last_split(_ slot: Int, _ state: Int, _ last_state: Int, _ below: Bool) {
+    var prefix = [u8(0),16,32,64][slot]
+    let range = 510-Int(cabac_tables.lps_range[4*Int(prefix>>1)+3])
+    assert(((range>>6)&3) == slot)
+    let lps = Int(cabac_tables.lps_range[4*(state>>1)+slot])
+    let one_is_mps = (state&1) != 0
+    let width = if one_is_mps { range-lps } else { lps }
+    let shift = core.leading_zeros(u32(width))-23
+    let normalized = width<<shift
+    let last_lps = Int(cabac_tables.lps_range[4*(last_state>>1)+((normalized>>6)&3)])
+    let one_start = if one_is_mps { 0 } else { (range-lps)<<7 }
+    let offset_q7 = one_start+((normalized-last_lps)<<(7-shift))-(if below { 1 } else { 0 })
+    var bytes = [if below { u8(255) } else { u8(0) };64]
+    bytes[0] = u8(offset_q7>>8); bytes[1] = u8(truncating: offset_q7)
+    let input = core.read_span(bytes)
+    var engine = cabac.engine(); var p = 0
+    guard case .ok(_) = engine.start(input,&p) else { core.panic("invalid initial offset") }
+    assert(bin(engine.decision(input,&p,&prefix)) == 0 && p == 9)
+    var ref = engine; var q = p
+    var sig = [u8(1);15]; var last = [u8(2);15]
+    sig[0] = u8(state); last[0] = u8(last_state)
+    var a = sig; var z = last
+    var bit = u64(1)<<63; var expected = u64(0)
+    for i in 0..<15 {
+        let present = bin(ref.decision(input,&q,&a[i]))
+        if i == 0 { assert(present == 1) }
+        if present != 0 {
+            expected |= bit
+            let end = bin(ref.decision(input,&q,&z[i]))
+            if i == 0 { assert(end == ((last_state&1) ^ (if below { 0 } else { 1 }))) }
+            if end != 0 { bit = 0; break }
+        }
+        bit >>= 1
+    }
+    guard let mask = avc_cabac_scan.linear_significance(&engine,input,&p,core.write_span(&sig),core.write_span(&last)) else { core.panic("short scan") }
+    assert(mask == (expected|bit) && p == q && core.bytes_equal(core.read_span(sig),core.read_span(a)) &&
+        core.bytes_equal(core.read_span(last),core.read_span(z)))
+    for _ in 0..<32 { assert(bin(engine.bypass(input,&p)) == bin(ref.bypass(input,&q)) && p == q) }
+}
+
+func check_mapped_scan(_ align: Int, _ seed: Int, _ data: WriteSpan<u8>, _ sig: WriteSpan<u8>, _ last: WriteSpan<u8>) {
+    var expected_sig = [u8(126);15]; var expected_last = [u8(127);9]
+    var random = u32(seed)
+    for i in 0..<data.count {
+        random = random &* 1664525 &+ 1013904223
+        data[i] = if seed == 0 { u8(255) } else { u8(random>>24) }
+    }
+    for i in 0..<15 {
+        if seed != 0 { random = random &* 1664525 &+ 1013904223; expected_sig[i] = u8((random>>16)&127) }
+        sig[i] = expected_sig[i]
+    }
+    for i in 0..<9 {
+        if seed != 0 { random = random &* 1664525 &+ 1013904223; expected_last[i] = u8((random>>16)&127) }
+        last[i] = expected_last[i]
+    }
+    let initial = if seed == 0 { 509 } else { Int(random%510) }
+    for j in 0..<9 {
+        let bit = align+j; let mask = u8(1)<<u8(7-(bit&7))
+        if ((initial>>(8-j))&1) != 0 { data[bit>>3] |= mask } else { data[bit>>3] &= ~mask }
+    }
+    let b = core.read_only(consume data); var e = cabac.engine(); var p = align
+    guard case .ok(_) = e.start(b,&p) else { core.panic("invalid initial offset") }
+    var ref = e; var q = p; let fits = b.count-(p>>3) >= 8+(14*62+7)/8
+    if let mask = avc_cabac_scan.mapped_significance(&e,b,&p,inout sig[0..<15],inout last[0..<9],avc_cabac.scan8_contexts) {
+        assert(fits)
+        var bit = u64(1)<<63; var expected = u64(0)
+        for i in 0..<63 {
+            let present = bin(ref.decision(b,&q,&expected_sig[Int(avc_tables.sig8[i])]))
+            assert(present >= 0)
+            if present != 0 {
+                expected |= bit
+                let end = bin(ref.decision(b,&q,&expected_last[Int(avc_tables.last8[i])]))
+                assert(end >= 0)
+                if end != 0 { bit = 0; break }
+            }
+            bit >>= 1
+        }
+        assert(mask == (expected|bit))
+        if seed == 0 { assert(mask == ~u64(0) && p == align+9+14*63) }
+    } else { assert(!fits) }
+    assert(p == q)
+    for i in 0..<15 { assert(sig[i] == expected_sig[i]) }
+    for i in 0..<9 { assert(last[i] == expected_last[i]) }
+    for _ in 0..<24 { assert(bin(e.bypass(b,&p)) == bin(ref.bypass(b,&q)) && p == q) }
+}
+
+// End each span at an inaccessible page. An odd tail must load a single
+// context byte and the final refill must stay inside the declared input.
+func check_scan_windows() -> Result<(),system.Error> {
+    let page = system.page_size()
+    var mapping = system.map_anonymous(size: 6*page,protection: .read_write)?
+    unsafe {
+        for i in [1,3,5] { mapping.protect_range(offset: i*page,size: page,protection: .none)? }
+        let data = raw.write_span(mapping.data(),count: page)
+        let flags = raw.write_span(raw.offset(mapping.data(),by: 2*page),count: page)
+        let ends = raw.write_span(raw.offset(mapping.data(),by: 4*page),count: page)
+        for align in 0..<8 {
+            let minimum = ((align+9)>>3)+8+(14*62+7)/8
+            for length in [minimum-1,minimum,192] { for seed in 0..<128 {
+                check_mapped_scan(align,seed,inout data[(page-length)..<page],inout flags[(page-15)..<page],
+                    inout ends[(page-9)..<page])
+            } }
+        }
+        for align in 0..<8 { for count in [1,4,15,16,64] {
+            let minimum = ((align+9)>>3)+8+(99*count+7)/8
+            check_level_bound(align,count,inout data[(page-minimum+1)..<page],false)
+            check_level_bound(align,count,inout data[(page-minimum)..<page],true)
+        } }
+        for align in 0..<8 { for count in 1..<16 {
+            let minimum = ((align+9)>>3)+8+(14*(count-1)+7)/8
+            for length in [minimum-1,minimum,64] {
+                let start = page-count-1
+                for i in 0..<65 {
+                    check_scan(align,if i == 0 { 0 } else { 61*(i-1)+align },i == 0,
+                        inout data[(page-length)..<page],inout flags[start..<page],inout ends[start..<page])
+                }
+            }
+        } }
+    }
+    return .ok(())
+}
+
+func main() {
+    for count in 1..<16 { check_scan_ends(count) }
+    for align in 0..<8 { check_unit_pairs(align,false); check_unit_pairs(align,true) }
+    for slot in 0..<4 { for state in 0..<128 {
+        check_interval_boundary(slot,state,false)
+        check_interval_boundary(slot,state,true)
+        for last in [0,1,38,39,78,79,126,127] {
+            check_last_split(slot,state,last,true); check_last_split(slot,state,last,false)
+        }
+    } }
+    for slot in 0..<4 { for first in [0,1,7,16,31,47,62,63] { for second in 0..<64 {
+        check_zero_pair(slot,first,second,true); check_zero_pair(slot,first,second,false)
+    } } }
+    guard case .ok(_) = check_scan_windows() else { core.panic("could not map CABAC test pages") }
+    check<6,6>([0xf6,0xd3,0xb5,0xca,0x34,0x1c], 0,0,0,0, 6,41, [[2,-1],[4,-3],[5,-1],[8,-2],[12,1],[14,-1]])
+    check<5,4>([0x75,0x74,0x39,0x7d,0x07], 1,1,3,15, 4,35, [[1,10],[4,-1],[8,4],[12,-1]])
+    check<2,1>([0x4a,0xa6], 2,0,2,34, 1,15, [[4,1]])
+    check<4,3>([0xfa,0x43,0x3b,0x15], 4,0,0,16, 3,26, [[2,-1],[8,1],[9,1]])
+    check<2,0>([0xe1,0xa2], 4,3,1,26, 0,10, [])
+    check<4,4>([0x1c,0xd0,0x03,0x04], 5,2,1,37, 4,30, [[0,1],[3,1],[4,1],[63,1]])
+    check<4,4>([0x0e,0xa2,0xb4,0xc3], 3,0,3,3, 4,29, [[0,-1],[1,5],[2,15],[3,-1]])
+    check<2,0>([0x1c,0xd0], 5,2,1,37, Int(media_error.invalid_input),16, [])
+    check<2,1>([0x0e,0xa2], 3,0,3,3, Int(media_error.invalid_input),16, [[3,-1]])
+    check<3,2>([0x0e,0xa2,0xb4], 3,0,3,3, Int(media_error.invalid_input),23, [[2,15],[3,-1]])
+    check<3,1>([0x5a,0xdf,0xa4], 1,1,1,1, 1,17, [[5,-1]])
+    check<2,0>([0x5a,0xdf], 1,1,1,1, Int(media_error.invalid_input),16, [])
+    check<4,4>([0x21,0x67,0xf0,0xea], 2,0,0,26, 4,25, [[0,2],[1,-1],[4,2],[8,-1]])
+    check<3,3>([0x21,0x67,0xf0], 2,0,0,26, Int(media_error.invalid_input),24, [[1,-1],[4,2],[8,-1]])
+}

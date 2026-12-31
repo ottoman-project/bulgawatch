@@ -1,0 +1,127 @@
+import vp9_reuse
+import vp9_residual
+import vp9_mask
+import codec_workers
+import vp9_tile
+import core
+import codec_picture
+import vp9_header
+import vp9_entropy
+import vp9_tables
+import vp9_block
+import vp9_filter
+import vp9_predict
+import media_error
+
+let empty: codec_picture.Format = codec_picture.Format(width: 0,height: 0)
+public struct Decoder {
+    private var team: codec_workers.Team; private let parallel: Bool
+    private var columns: core.Buffer<vp9_tile.Column>
+    public var format: codec_picture.Format
+    private var previous: codec_picture.Format
+    private var bank: vp9_predict.Pictures; private var output: Int = -1; private var previous_inter_show: Bool = false
+    private var reuse: vp9_reuse.History
+    private var work: core.Buffer<u8>; private var grid: vp9_block.Frame
+    private var features: vp9_header.Features = vp9_header.Features()
+    private var contexts: [vp9_entropy.Probs;4]; private var previous_key: Bool = false
+    public func pixels() -> ReadSpan<u8> from self {
+        if self.output < 0 { let s = self.work.span(); return s[0..<0] }
+        return self.bank.frames.at(self.output).pointee.span()
+    }
+    public mutating func flush() {
+        self.reuse.reset()
+        self.bank.slots = [-1;8]; self.bank.formats = [empty;8]; self.previous = empty; self.format = empty
+        self.features = vp9_header.Features(); self.contexts = [vp9_tables.defaults;4]; self.output = -1; self.previous_key = false
+    }
+    public mutating func decode(_ b: ReadSpan<u8>) -> Result<codec_picture.Decoded,i32> {
+        var features = self.features; var h = vp9_header.parse(b,self.bank.formats,self.previous,&features)?
+        if h.tag.existing >= 0 {
+            self.output = self.bank.slots[h.tag.existing]; self.format = h.format
+            return .ok(codec_picture.Decoded(format: h.format))
+        }
+        if !h.intra && self.previous.width == 0 { return .err(media_error.invalid_input) }
+        let reset_all = h.tag.key || h.tag.resilient || (h.intra && h.reset == 3)
+        let past_independent = h.intra || h.tag.resilient
+        let context = if past_independent { 0 } else { h.context }
+        let base = if reset_all || (past_independent && h.reset == 2 && h.context == 0) { vp9_tables.defaults } else { self.contexts[context] }
+        var probs = base; let coding = vp9_entropy.parse(b,h,&probs)?
+        h.format.coded_width = (h.format.width+63)& ~63; h.format.coded_height = (h.format.height+63)& ~63
+        let last = h.format.plane(2)
+        let bytes = last.offset+last.stride*h.format.coded_height/h.format.sub_y
+        if bytes > 50331648 { return .err(media_error.too_large) }
+        let reusable = self.reuse.begin(h.format)?
+        if !self.grid.resize(h.format.width,h.format.height) || !core.try_resize_buffer(&self.work,count: bytes,fill: u8(0)) { return .err(media_error.out_of_memory) }
+        let use_prior = self.previous_inter_show && !h.tag.resilient && h.format.width == self.previous.width && h.format.height == self.previous.height
+        let use_segments = !past_independent && h.format.width == self.previous.width && h.format.height == self.previous.height && self.grid.saved_segments.count() == 64*self.grid.modes.count()
+        if h.map && !self.grid.saved_segments.try_reserve(capacity: 64*self.grid.modes.count()) { return .err(media_error.out_of_memory) }
+        let nx = 1<<h.tile_x; let ny = 1<<h.tile_y
+        while self.columns.count() < nx {
+            if case .err(_) = self.columns.try_append(vp9_tile.column()) { return .err(media_error.out_of_memory) }
+        }
+        var offset = h.compressed_end
+        for ty in 0..<ny { for tx in 0..<nx {
+            var end = b.count
+            if tx+1 < nx || ty+1 < ny {
+                if b.count-offset < 4 { return .err(media_error.invalid_input) }
+                let n = (Int(b[offset])<<24)|(Int(b[offset+1])<<16)|(Int(b[offset+2])<<8)|Int(b[offset+3])
+                offset += 4; end = offset+n
+            }
+            if end <= offset || end > b.count { return .err(media_error.invalid_input) }
+            let job = self.columns.at_mut(tx); job.pointee.from[ty] = offset; job.pointee.to[ty] = end; offset = end
+        } }
+        var counts: vp9_entropy.Counts = [[u32(0);2];vp9_tables.prob_count]
+        let old = self.grid.old.span(); let segments = self.grid.saved_segments.span()
+        let settings = vp9_mask.settings(h,features)
+        let refs = vp9_predict.references(self.bank,h)
+        let models = vp9_residual.token_models(probs,h.frame_parallel || h.tag.resilient)
+        let dequants = vp9_block.dequants(h,features)
+        let versions = self.reuse.versions.span()
+        let inputs = vp9_block.TileInputs(modes: old[0..<(if use_prior { old.count } else { 0 })],
+            segments: segments[0..<(if use_segments && h.segmented { segments.count } else { 0 })],levels: core.read_span(settings.levels),refs: core.read_span(refs),
+            token_models: core.read_span(models),dequants: core.read_span(dequants),versions: versions[0..<(if reusable && !h.intra { versions.count } else { 0 })])
+        let jobs = self.columns.mutable_span()
+        var writes = vp9_filter.Writes(first: nil,count: 0)
+        if reusable && !h.intra {
+            let changes = self.reuse.changes.mutable_span()
+            assert(changes.count == 3*self.grid.masks.count())
+            unsafe { writes = vp9_filter.Writes(first: &changes[0],count: self.grid.masks.count()) }
+        }
+        let filtered = vp9_tile.reconstruct(inout jobs[0..<nx],self.work.mutable_span(),self.grid.modes.mutable_span(),self.grid.masks.mutable_span(),inputs,
+            b,h,coding,features,probs,self.bank,settings,&self.team,self.parallel,&counts,writes)?
+        if !filtered { vp9_filter.apply(self.work.mutable_span(),self.grid,h,settings,&self.team,self.parallel,writes) }
+        if h.map {
+            let blocks = self.grid.modes.span(); let stride = self.grid.stride
+            if !core.try_resize_buffer(&self.grid.saved_segments,count: 64*blocks.count,fill: u8(0)) { return .err(media_error.out_of_memory) }
+            let segments = self.grid.saved_segments.mutable_span()
+            for by in 0..<(h.format.coded_height/64) { for bx in 0..<(stride/8) {
+                let block = borrow blocks[by*(stride/8)+bx]
+                for y in 0..<8 { for x in 0..<8 { segments[(8*by+y)*stride+8*bx+x] = block.pointee.at(x,y).pointee.segment } }
+            } }
+        } else if !use_segments { self.grid.saved_segments.clear() }
+        var slot = 0
+        for i in 0..<9 {
+            var used = false
+            for j in 0..<8 { if self.bank.slots[j] == i { used = true } }
+            if !used { slot = i; break }
+        }
+        self.reuse.publish(slot,self.grid.masks.span(),h.format.coded_width/64,h.level != 0)
+        self.bank.frames.at_mut(slot).pointee.exchange(&self.work)
+        for j in 0..<8 { if ((h.refresh>>j)&1) != 0 { self.bank.slots[j] = slot; self.bank.formats[j] = h.format } }
+        if reset_all { self.contexts = [vp9_tables.defaults;4] }
+        else if past_independent && h.reset == 2 { self.contexts[h.context] = vp9_tables.defaults }
+        if h.save {
+            self.contexts[context] = if h.frame_parallel { probs } else { vp9_entropy.adapt(base,probs,counts,h.intra,self.previous_key,h.high_mv) }
+        }
+        core.swap(&self.grid.old,&self.grid.modes)
+        self.previous_inter_show = !h.intra && h.tag.show
+        self.features = features; self.format = h.format; self.previous = h.format
+        self.previous_key = h.tag.key; self.output = slot
+        return .ok(codec_picture.Decoded(format: h.format,show: h.tag.show))
+    }
+}
+public func create(parallel: Bool = true) -> Result<Decoder,i32> {
+    var frames = core.buffer<codec_picture.PlaneBuffer>(capacity: 0)
+    for _ in 0..<9 { switch frames.try_append(codec_picture.storage()) { case .ok(_): case .err(_): return .err(media_error.out_of_memory) } }
+    return .ok(Decoder(team: codec_workers.team(),parallel: parallel,columns: core.buffer<vp9_tile.Column>(capacity: 0),format: empty,previous: empty,bank: vp9_predict.Pictures(formats: [empty;8],frames: consume frames),
+        reuse: vp9_reuse.history(),work: core.buffer<u8>(capacity: 0),grid: vp9_block.frame(),contexts: [vp9_tables.defaults;4]))
+}

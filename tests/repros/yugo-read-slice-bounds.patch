@@ -1,0 +1,99 @@
+diff --git a/src/backend/llvm/llvm.cpp b/src/backend/llvm/llvm.cpp
+index 825f8fd..bc3f531 100644
+--- a/src/backend/llvm/llvm.cpp
++++ b/src/backend/llvm/llvm.cpp
+@@ -3358,10 +3358,13 @@ class Emitter {
+         case SliceRead: {
+             auto view = operand(0), start = operand(1), count = operand(2);
+             auto length = builder_.CreateExtractValue(view, 1);
+-            guard(
+-                builder_.CreateOr(builder_.CreateICmpUGT(start, length),
+-                                  builder_.CreateICmpUGT(count, builder_.CreateSub(length, start))),
+-                in.span, YUGO_TRAP_BOUNDS, "span slice out of bounds");
++            // Range syntax supplies count as (upper - start) modulo the index width.
++            // Recovering the end exposes the caller's upper bound after inlining.
++            // Test unsigned wrap as well so direct (start, count) calls stay checked.
++            auto end = builder_.CreateAdd(start, count);
++            guard(builder_.CreateOr(builder_.CreateICmpULT(end, start),
++                                    builder_.CreateICmpUGT(end, length)),
++                  in.span, YUGO_TRAP_BOUNDS, "span slice out of bounds");
+             auto pointer =
+                 builder_.CreateGEP(type(element), builder_.CreateExtractValue(view, 0), start);
+             auto result = builder_.CreateInsertValue(view, pointer, 0);
+diff --git a/tests/slicing.cpp b/tests/slicing.cpp
+index ab4d11d..7609c5c 100644
+--- a/tests/slicing.cpp
++++ b/tests/slicing.cpp
+@@ -73,6 +73,31 @@ TEST_CASE("slice bounds are checked in every profile", "[slicing][native]") {
+                             "span split index out of bounds");
+ }
+ 
++TEST_CASE("read slice bounds reject wrapped counts and short SIMD windows", "[slicing][native]") {
++    concurrency_test::traps(R"(
++import builtin
++import core
++func main() -> Int {
++    let niz = [u8(67); 9]
++    return builtin.slice_read<u8>(core.read_span(niz), 4, -2).count
++}
++)",
++                            "span slice out of bounds");
++    concurrency_test::traps(R"(
++import core
++import simd
++func zadnji(_ niz: ReadSpan<u8>, _ i: Int) -> Int {
++    if niz.count < 8 || i < 0 || i > niz.count - 8 { return 0 }
++    return Int(simd.load<u8, 8>(niz, at: i + 1).lanes[7])
++}
++func main() -> Int {
++    let niz = [u8(67); 8]
++    return zadnji(core.read_span(niz), 0)
++}
++)",
++                            "span slice out of bounds");
++}
++
+ TEST_CASE("slices are diagnosed precisely", "[slicing][diagnostics]") {
+     CHECK(errors("func f() -> [Int; 3] { return [1, 2, 3] }\n"
+                  "func main() -> Int { let s = f()[0..<2]; return s.count }") ==
+diff --git a/tests/subscripts.cpp b/tests/subscripts.cpp
+index 697dc46..4de4e70 100644
+--- a/tests/subscripts.cpp
++++ b/tests/subscripts.cpp
+@@ -755,6 +755,36 @@ std::string function_ir(const std::string& ir, std::string_view symbol) {
+ }
+ }
+ 
++TEST_CASE("overlapping SIMD loads share a proven read span bound", "[subscripts][codegen][simd]") {
++    const std::string source = R"(
++import raw
++import simd
++@export("C", name: "mostar_par")
++unsafe func par(_ bajti: *u8, _ duzina: Int, _ pocetak: Int) -> u32 {
++    if duzina < 0 { return 0 }
++    let red = raw.read_span(bajti, count: duzina)
++    if red.count < 9 || pocetak < 0 || pocetak > red.count - 9 { return 0 }
++    let lijevo = simd.load<u8, 8>(red, at: pocetak)
++    let desno = simd.load<u8, 8>(red, at: pocetak + 1)
++    var zbir = u32(0)
++    for i in 0..<8 { zbir &+= u32(lijevo.lanes[i]) &* u32(desno.lanes[i]) }
++    return zbir
++}
++func main() -> Int { return 0 }
++)";
++    for (auto profile : {Profile::Debug, Profile::Release}) {
++        auto c = collection_test::compile_source(source, true, profile);
++        INFO(c->diagnostics.render_text(c->sources));
++        REQUIRE(c->ok());
++        auto emitted =
++            emit_llvm(c->module, c->sources, c->diagnostics, {OutputKind::LLVM, 2, true});
++        REQUIRE(emitted.success);
++        auto body = function_ir(emitted.bytes, "mostar_par");
++        REQUIRE(body.find("load ") != std::string::npos);
++        CHECK(body.find("@_yugo_rt_trap(") == std::string::npos);
++    }
++}
++
+ TEST_CASE("subscript loops compile to span loads", "[subscripts][codegen]") {
+     auto c = collection_test::compile_source(R"(
+ import core

@@ -1,0 +1,28 @@
+import core
+import media_error
+import raw
+import system
+
+public unsafe func write(_ bytes: ReadSpan<u8>) -> Result<(), i32> {
+    var at = 0
+    while at < bytes.count {
+        guard case .ok(let written) = system.write(1, bytes[at..<bytes.count]) else {
+            return .err(media_error.io_error)
+        }
+        if written <= 0 { return .err(media_error.io_error) }
+        at += written
+    }
+    return .ok(())
+}
+
+public unsafe func pcm(_ samples: ReadSpan<f32>) -> Result<(), i32> {
+    if samples.count == 0 { return .ok(()) }
+    return write(raw.read_span(raw.cast_const<f32, u8>(&samples[0]), count: samples.count * 4))
+}
+
+public unsafe func plane(_ start: *u8, _ stride: Int, _ row_bytes: Int, _ rows: Int) -> Result<(), i32> {
+    for y in 0..<rows {
+        write(raw.read_span(raw.offset_const(start, by: y * stride), count: row_bytes))?
+    }
+    return .ok(())
+}

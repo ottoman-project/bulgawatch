@@ -1,0 +1,290 @@
+unsafe module
+import core
+import math
+import media_error
+
+struct FloorClass {
+    var dim: Int = 0
+    var bits: Int = 0
+    var master: Int = -1
+    var books: [Int; 8] = [-1; 8]
+}
+struct Floor {
+    var kind: Int = 0
+    var order: Int = 0
+    var amplitude_bits: Int = 0
+    var amplitude_offset: Int = 0
+    var book_count: Int = 0
+    var books: [Int; 16] = [0; 16]
+    var bark_cos: core.Buffer<f64>
+    var partitions: Int = 0
+    var part: [Int; 31] = [0; 31]
+    var classes: [FloorClass; 16] = [FloorClass(); 16]
+    var multiplier: Int = 0
+    var count: Int = 2
+    var x: [Int; 250] = [0; 250]
+    var low: [Int; 250] = [0; 250]
+    var high: [Int; 250] = [0; 250]
+    var sorted: [Int; 250] = [0; 250]
+}
+let pi: f64 = 3.14159265358979323846
+func bark(_ f: f64) -> f64 {
+    return 13.1 * math.atan(0.00074 * f) + 2.24 * math.atan(1.85e-8 * f * f) + 0.0001 * f
+}
+
+func read_floor(
+    _ r: inout Reader,
+    _ books: borrowing core.Buffer<Book>,
+    _ short: Int,
+    _ long: Int
+) -> Result<Floor, i32> {
+    var floor = Floor(kind: r.take(16), bark_cos: core.buffer<f64>(capacity: 0))
+    if floor.kind == 0 {
+        floor.order = r.take(8)
+        let rate = r.take(16)
+        let bands = r.take(16)
+        floor.amplitude_bits = r.take(6)
+        floor.amplitude_offset = r.take(8)
+        floor.book_count = r.take(4) + 1
+        if floor.order == 0 || rate == 0 || bands == 0 {
+            return .err(media_error.invalid_input)
+        }
+        for i in 0..<floor.book_count {
+            let b = r.take(8)
+            if b >= books.count() || books.at(b).pointee.values.count() == 0 {
+                return .err(media_error.invalid_input)
+            }
+            floor.books[i] = b
+        }
+        floor.bark_cos = storage((short + long) / 2, 0.0)?
+        let map = floor.bark_cos.mutable_span()
+        var offset = 0
+        for size in [short, long] {
+            for i in 0..<(size / 2) {
+                let k = core.min(
+                    bands - 1,
+                    Int(
+                        bark(f64(rate * i) / f64(size)) * f64(bands) / bark(f64(rate) * 0.5)
+                    )
+                )
+                map[offset + i] = 2.0 * math.cos(pi * f64(k) / f64(bands))
+            }
+            offset += size / 2
+        }
+    } else if floor.kind == 1 {
+        floor.partitions = r.take(5)
+        var highest = -1
+        for i in 0..<floor.partitions {
+            floor.part[i] = r.take(4)
+            highest = core.max(highest, floor.part[i])
+        }
+        for i in 0..<(highest + 1) {
+            var c = FloorClass(dim: r.take(3) + 1, bits: r.take(2))
+            if c.bits > 0 {
+                c.master = r.take(8)
+                if c.master >= books.count() {
+                    return .err(media_error.invalid_input)
+                }
+            }
+            for j in 0..<(1 << c.bits) {
+                c.books[j] = r.take(8) - 1
+                if c.books[j] >= books.count() {
+                    return .err(media_error.invalid_input)
+                }
+            }
+            floor.classes[i] = c
+        }
+        floor.multiplier = r.take(2) + 1
+        let bits = r.take(4)
+        floor.x[1] = 1 << bits
+        floor.sorted[1] = 1
+        for p in 0..<floor.partitions {
+            for _ in 0..<floor.classes[floor.part[p]].dim {
+                let i = floor.count
+                let x = r.take(bits)
+                var j = i
+                while j > 0 && floor.x[floor.sorted[j - 1]] > x {
+                    floor.sorted[j] = floor.sorted[j - 1]
+                    j -= 1
+                }
+                if j == 0 || j == i || floor.x[floor.sorted[j - 1]] == x {
+                    return .err(media_error.invalid_input)
+                }
+                floor.low[i] = floor.sorted[j - 1]
+                floor.high[i] = floor.sorted[j + 1]
+                floor.sorted[j] = i
+                floor.x[i] = x
+                floor.count += 1
+            }
+        }
+    } else {
+        return .err(media_error.invalid_input)
+    }
+    if r.failed {
+        return .err(media_error.invalid_input)
+    }
+    return .ok(consume floor)
+}
+
+func floor_zero(
+    _ f: borrowing Floor,
+    _ r: inout Reader,
+    _ books: borrowing core.Buffer<Book>,
+    _ map_start: Int,
+    _ out: WriteSpan<f32>
+) -> Result<Bool, i32> {
+    let low = r.take(core.min(32, f.amplitude_bits))
+    let high = r.take(core.max(0, f.amplitude_bits - 32))
+    let amp = f64(low) + 4294967296.0 * f64(high)
+    if amp == 0 || r.failed {
+        return .ok(false)
+    }
+    let b = r.take(ilog(f.book_count))
+    if r.failed {
+        return .ok(false)
+    }
+    if b >= f.book_count {
+        return .err(media_error.invalid_input)
+    }
+    let book = books.at(f.books[b])
+    var coefficients = [f64(0); 255]
+    var i = 0
+    var last = f32(0)
+    while i < f.order {
+        let symbol = book.pointee.scalar(&r)
+        if symbol < 0 {
+            return .ok(false)
+        }
+        var value = last
+        for j in 0..<core.min(f.order - i, book.pointee.dimension) {
+            value = last + book.pointee.values.span()[symbol * book.pointee.dimension + j]
+            coefficients[i] = 2.0 * math.cos(f64(value))
+            i += 1
+        }
+        last = value
+    }
+    let amplitude = amp * f64(f.amplitude_offset) / (math.exp2(f64(f.amplitude_bits)) - 1.0)
+    let map = f.bark_cos.span()
+    i = 0
+    while i < out.count {
+        let w = map[map_start + i]
+        var p = 0.5
+        var q = 0.5
+        var j = 0
+        while j + 1 < f.order {
+            q *= w - coefficients[j]
+            p *= w - coefficients[j + 1]
+            j += 2
+        }
+        if j < f.order {
+            q *= w - coefficients[j]
+            q *= q
+            p *= p * (4.0 - w * w)
+        } else {
+            q *= q * (2.0 + w)
+            p *= p * (2.0 - w)
+        }
+        let gain = f32(
+            math.exp(0.11512925 * (amplitude / core.sqrt(p + q) - f64(f.amplitude_offset)))
+        )
+        if !core.is_finite(gain) {
+            return .err(media_error.invalid_input)
+        }
+        while i < out.count && map[map_start + i] == w {
+            out[i] = gain
+            i += 1
+        }
+    }
+    return .ok(true)
+}
+
+func floor_one(
+    _ f: borrowing Floor,
+    _ r: inout Reader,
+    _ books: borrowing core.Buffer<Book>,
+    _ table: ReadSpan<f32>,
+    _ out: WriteSpan<f32>
+) -> Result<Bool, i32> {
+    if r.take(1) == 0 {
+        return .ok(false)
+    }
+    let range = [256, 128, 86, 64][f.multiplier - 1]
+    var y = [Int(0); 250]
+    var active = [false; 250]
+    active[0] = true
+    active[1] = true
+    y[0] = r.take(ilog(range - 1))
+    y[1] = r.take(ilog(range - 1))
+    var i = 2
+    for p in 0..<f.partitions {
+        let c = f.classes[f.part[p]]
+        var selector = if c.bits == 0 { 0 } else { books.at(c.master).pointee.scalar(&r) }
+        if r.failed {
+            return .ok(false)
+        }
+        for _ in 0..<c.dim {
+            let b = c.books[selector & ((1 << c.bits) - 1)]
+            selector >>= c.bits
+            let val = if b < 0 { 0 } else { books.at(b).pointee.scalar(&r) }
+            if r.failed {
+                return .ok(false)
+            }
+            let lo = f.low[i]
+            let hi = f.high[i]
+            let predicted = y[lo] + (y[hi] - y[lo]) * (f.x[i] - f.x[lo]) / (f.x[hi] - f.x[lo])
+            let above = range - predicted
+            let room = 2 * core.min(above, predicted)
+            if val == 0 {
+                y[i] = predicted
+            } else {
+                active[lo] = true
+                active[hi] = true
+                active[i] = true
+                if val >= room {
+                    y[i] = if above > predicted { val } else { range - 1 - val }
+                } else {
+                    y[i] = predicted + (if (val & 1) == 0 { val / 2 } else { -(val + 1) / 2 })
+                }
+            }
+            i += 1
+        }
+    }
+    if r.failed {
+        return .ok(false)
+    }
+    var x0 = 0
+    var y0 = core.clamp(y[0] * f.multiplier, lower: 0, upper: 255)
+    for j in 1..<f.count {
+        let k = f.sorted[j]
+        if !active[k] {
+            continue
+        }
+        let x1 = f.x[k]
+        let y1 = core.clamp(y[k] * f.multiplier, lower: 0, upper: 255)
+        let dx = x1 - x0
+        let dy = y1 - y0
+        let base = dy / dx
+        let step = if dy < 0 { -1 } else { 1 }
+        let remainder = step * (dy - base * dx)
+        var error = 0
+        var gain = y0
+        for x in x0..<core.min(out.count, x1) {
+            out[x] = table[gain]
+            gain += base
+            error += remainder
+            if error >= dx {
+                gain += step
+                error -= dx
+            }
+        }
+        if x1 >= out.count {
+            return .ok(true)
+        }
+        x0 = x1
+        y0 = y1
+    }
+    for x in x0..<out.count {
+        out[x] = table[y0]
+    }
+    return .ok(true)
+}

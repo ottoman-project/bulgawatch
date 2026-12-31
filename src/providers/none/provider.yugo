@@ -1,0 +1,25 @@
+import audio_source
+import media_cancel
+import media_engine
+import media_error
+import video_source
+
+public const enabled = false
+public const interrupted = media_error.cancelled
+
+public func open_audio(
+    _ path: ReadSpan<u8>, _ cancel: media_cancel.Token, _ generation: Int, _ selected: Int
+) -> Result<audio_source.Input, i32> {
+    return .err(media_error.unsupported)
+}
+
+public func open_video(
+    _ path: ReadSpan<u8>, _ cancel: media_cancel.Token, _ generation: Int,
+    _ hardware: media_engine.Hardware, _ direct: Bool
+) -> Result<video_source.Input, i32> {
+    return .err(media_error.unsupported)
+}
+
+public unsafe func list(_ path: *i8) -> Result<(), i32> {
+    return .err(media_error.unsupported)
+}

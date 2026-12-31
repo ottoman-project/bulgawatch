@@ -1,0 +1,2815 @@
+import audio_rate
+import audio_session
+import audio_controls
+import container_file
+import container_probe
+import core
+import cli
+import cover_art
+import config
+import overlay
+import osd
+import osd_notice
+import osd_text
+import menu
+import native_io
+import now_playing
+import osd_ui
+import playlist
+import subtitles
+import subtitle_controls
+import subtitle_files
+import subtitle_input
+import subtitle_session
+import video_input
+import media_cancel
+import mp4
+import matroska
+import matroska_catalogue
+import provider
+import io
+import mp3_file
+import diagnostics
+import media_error
+import packet_audio
+import platform
+import raw
+import rebuffer
+import recent
+import resume
+import render_config
+import render_plan
+import shader_input
+import lut_input
+import image
+import state_folder
+import system
+import video_frame
+import video_session
+
+enum ExitStatus: core.Equatable {
+    case success
+    case failure
+    case usage
+
+    func code() -> Int {
+        switch self {
+            case .success: return 0
+            case .failure: return 1
+            case .usage: return 2
+        }
+    }
+}
+
+func now() -> Result<f64, system.Error> uses system.Clock {
+    let value = system.Clock.monotonic()?
+    return .ok(f64(value.seconds) + f64(value.nanoseconds) / 1000000000.0)
+}
+
+unsafe func report_window_error() {
+    native_io.puts(platform.bw_window_error())
+}
+
+unsafe func inspect(_ input: inout video_input.Input) -> ExitStatus {
+    var count = 0
+    while true {
+        switch input.next() {
+            case .err(let error):
+                print(error)
+                return .failure
+            case .ok(let available):
+                if !available {
+                    break
+                }
+        }
+        count += 1
+    }
+    print(count)
+    return .success
+}
+
+enum Leaving: core.Equatable {
+    case quit
+    case next
+    case previous
+    case open
+}
+
+struct Playback {
+    var lut: lut_input.State
+    var stats: diagnostics.Stats
+    var renderer: render_plan.Cache
+    var recovery: rebuffer.Policy
+    var leaving: Leaving
+    var opened: playlist.List
+    var waiting_files: Int
+    var waiting_subtitle: core.Buffer<u8>
+    var audio_language: core.Buffer<u8>
+    var subtitle_habit: subtitle_controls.Choice
+    var subtitle_language: core.Buffer<u8>
+    var subtitle_switched: Bool
+    var subtitles_visible: Bool
+    var audio_notice_revision: Int
+    var audio_generation: Int
+    var audio_finished: Bool
+    var audio_target: f64
+    var volume: f32
+    var muted: Bool
+    var paused: Bool
+    var displayed_paused: Bool
+    var speed: f64
+    var preserve_pitch: Bool
+    var frames: core.Buffer<video_frame.Frame>
+    var video_generation: Int
+    var seek_pending: Bool
+    var ready: Bool
+    var ended: Bool
+    var anchored: Bool
+    var anchor: f64
+    var paused_at: f64
+    var seek_target: f64
+    var last_pts: f64
+    var shown_at: f64
+    var subtitle_time: f64
+    var width: Int
+    var height: Int
+    var aspect: f64
+    var redraw: Bool
+    var present_deferred: Bool
+    var displayed: Bool
+    var stepped: Bool
+    var back_from: f64
+    var back_span: f64
+    var back_found: f64
+    var frame_gap: f64
+    var hold_picture: Bool
+    var loop_start: f64
+    var loop_end: f64
+    var audio_delay: Int
+    var subtitle_scale: f64
+    var subtitle_raise: Int
+    var recents_cleared: Bool
+    var sound: Bool
+    var image: Bool
+    var title: core.Buffer<u8>
+    var screenshots: core.Buffer<u8>
+}
+
+func set_paused(
+    _ state: inout Playback,
+    _ paused: Bool,
+    _ audio: borrowing audio_session.Session,
+    _ time: f64
+) {
+    if state.paused == paused {
+        return
+    }
+    state.stats.reset_pacing()
+    if state.paused {
+        state.anchor += time - state.paused_at
+    } else {
+        state.paused_at = time
+    }
+    state.paused = paused
+    audio.pause(paused)
+    state.displayed_paused = paused && state.displayed
+    state.redraw = true
+    state.back_from = -1.0
+    if !paused && state.stepped {
+        let target = state.last_pts
+        let speed = state.speed
+        let pitch = state.preserve_pitch
+        retime_to(&state, target, speed, pitch, audio, time)
+    }
+}
+
+func seek_to(
+    _ state: inout Playback,
+    _ target: f64,
+    _ input: borrowing video_session.Session,
+    _ audio: borrowing audio_session.Session
+) {
+    state.stats.seeked(state.ready)
+    if state.recovery.cancel() && state.stats.enabled {
+        state.stats.rebuffer_cancelled += 1
+    }
+    state.frames.clear()
+    state.video_generation = input.seek(target)
+    state.audio_generation = audio.retime(
+        target,
+        speed: state.speed,
+        preserve_pitch: state.preserve_pitch,
+        wait_for_video: true
+    )
+    state.seek_pending = true
+    state.audio_finished = false
+    state.audio_target = target
+    state.seek_target = target
+    state.subtitle_time = target
+    state.ready = false
+    state.ended = false
+    state.anchored = false
+    state.displayed_paused = false
+    state.redraw = true
+    state.displayed = false
+    state.stepped = false
+    state.back_from = -1.0
+}
+
+func seek_by(
+    _ state: inout Playback,
+    _ amount: f64,
+    _ input: borrowing video_session.Session,
+    _ audio: borrowing audio_session.Session,
+    _ time: f64
+) {
+    var target = if state.anchored { state.last_pts } else { state.seek_target }
+    if state.ended && state.anchored && !playback_ended(state, audio.snapshot()) {
+        target = audio_target(&state, input, audio, time)
+    }
+    target += amount
+    let duration = input.snapshot().duration
+    if duration > 0.0 && target > duration - 0.1 {
+        target = duration - 0.1
+    }
+    seek_to(&state, core.max(0.0, target), input, audio)
+}
+
+// Looks for the picture before the one stepped back from. The time between
+// pictures may be unknown or vary, so a short look can find the same one again.
+func step_back(
+    _ state: inout Playback,
+    _ from: f64,
+    _ span: f64,
+    _ input: borrowing video_session.Session,
+    _ audio: borrowing audio_session.Session
+) {
+    seek_to(&state, core.max(0.0, from - span), input, audio)
+    state.back_from = from
+    state.back_span = span
+    state.back_found = -1.0
+    state.hold_picture = true
+}
+
+func settle_step(
+    _ state: inout Playback,
+    _ input: borrowing video_session.Session,
+    _ audio: borrowing audio_session.Session
+) {
+    let from = state.back_from
+    let span = state.back_span
+    let found = state.back_found
+    state.stepped = true
+    if state.last_pts < from - 0.0005 {
+        if span <= core.max(0.012, state.frame_gap * 1.5) {
+            state.back_from = -1.0
+        } else {
+            state.back_found = state.last_pts
+            state.displayed_paused = false
+        }
+    } else if found >= 0.0 {
+        seek_to(&state, core.max(0.0, found - 0.0004), input, audio)
+        state.stepped = true
+        state.hold_picture = true
+    } else if span < 3.0 && span < from {
+        step_back(&state, from, span * 2.0, input, audio)
+    } else {
+        state.back_from = -1.0
+    }
+}
+
+func waiting_audio(_ state: borrowing Playback, _ sound: audio_session.Snapshot) -> Bool {
+    return sound.state != .absent && (
+        sound.generation != state.audio_generation || sound.state == .opening || sound.state ==
+            .buffering
+    )
+}
+
+func playback_ended(_ state: borrowing Playback, _ sound: audio_session.Snapshot) -> Bool {
+    return state.ended && (
+        sound.state == .absent || (
+            sound.generation == state.audio_generation && sound.state == .ended
+        )
+    )
+}
+
+func retime_to(
+    _ state: inout Playback,
+    _ target: f64,
+    _ speed: f64,
+    _ pitch: Bool,
+    _ audio: borrowing audio_session.Session,
+    _ time: f64
+) {
+    state.stats.retimed()
+    state.speed = speed
+    state.preserve_pitch = pitch
+    state.anchor = time - target / speed
+    state.paused_at = time
+    state.audio_target = target
+    if state.recovery.active {
+        state.recovery.retimed(target)
+    }
+    state.audio_generation = audio.retime(
+        target,
+        speed: speed,
+        preserve_pitch: pitch,
+        wait_for_video: state.seek_pending || state.recovery.active
+    )
+    state.audio_finished = false
+    state.stepped = false
+    state.redraw = true
+}
+
+unsafe func handle_event(
+    _ state: inout Playback,
+    _ event: i32,
+    _ input: borrowing video_session.Session,
+    _ audio: borrowing audio_session.Session
+) -> Result<(), system.Error> uses system.Clock {
+    if event == i32(platform.BW_EVENT_PAUSE) {
+        let paused = !state.paused
+        if playback_ended(state, audio.snapshot()) {
+            seek_to(&state, 0.0, input, audio)
+            set_paused(&state, false, audio, now()?)
+        } else {
+            set_paused(&state, paused, audio, now()?)
+        }
+    }
+    if event == i32(platform.BW_EVENT_VOLUME_UP) || event == i32(platform.BW_EVENT_VOLUME_DOWN) {
+        state.volume += if event == i32(platform.BW_EVENT_VOLUME_UP) { 0.05 } else { -0.05 }
+        if state.volume < 0.0 {
+            state.volume = 0.0
+        }
+        if state.volume > 1.0 {
+            state.volume = 1.0
+        }
+        audio.volume(if state.muted { 0.0 } else { state.volume })
+    }
+    if event == i32(platform.BW_EVENT_MUTE) {
+        state.muted = !state.muted
+        audio.volume(if state.muted { 0.0 } else { state.volume })
+    }
+    return timing_event(&state, event, input, audio)
+}
+
+func audio_target(
+    _ state: inout Playback,
+    _ input: borrowing video_session.Session,
+    _ audio: borrowing audio_session.Session,
+    _ time: f64
+) -> f64 {
+    let sound = audio.snapshot()
+    // Repeated commands during audio buffering must use the requested
+    // position, never a stale generation or the previous displayed PTS.
+    var target = state.audio_target
+    if state.stepped {
+        target = state.last_pts
+    } else if state.recovery.active {
+        target = if sound.generation == state.audio_generation &&
+            sound.video_held { sound.position } else { state.recovery.target }
+    } else if state.anchored && !waiting_audio(state, sound) {
+        let sample_time = if state.paused { state.paused_at } else { time }
+        target = playback_position(&state, sound, sample_time)
+    }
+    let duration = input.snapshot().duration
+    if duration > 0.0 && target > duration {
+        target = duration
+    }
+    if target < 0.0 {
+        target = 0.0
+    }
+    return target
+}
+
+unsafe func timing_event(
+    _ state: inout Playback,
+    _ event: i32,
+    _ input: borrowing video_session.Session,
+    _ audio: borrowing audio_session.Session
+) -> Result<(), system.Error> uses system.Clock {
+    var speed = state.speed
+    var pitch = state.preserve_pitch
+    if event == i32(platform.BW_EVENT_SPEED_DOWN) {
+        speed -= 0.1
+    }
+    if event == i32(platform.BW_EVENT_SPEED_UP) {
+        speed += 0.1
+    }
+    if event == i32(platform.BW_EVENT_SPEED_RESET) {
+        speed = 1.0
+    }
+    if event == i32(platform.BW_EVENT_PITCH) {
+        pitch = !pitch
+    }
+    speed = audio_rate.clamp(speed)
+    if core.abs(speed - 1.0) < 0.000000001 {
+        speed = 1.0
+    }
+    let retime = speed != state.speed || pitch != state.preserve_pitch
+    let seek = event == i32(platform.BW_EVENT_BACK) || event == i32(platform.BW_EVENT_FORWARD)
+    if retime {
+        let time = now()?
+        let target = audio_target(&state, input, audio, time)
+        retime_to(&state, target, speed, pitch, audio, time)
+    }
+    if seek {
+        let time = now()?
+        seek_by(&state, if event == i32(platform.BW_EVENT_BACK) { -5.0 } else { 5.0 }, input, audio, time)
+    }
+    return .ok(())
+}
+
+func playback_position(_ state: inout Playback, _ sound: audio_session.Snapshot, _ time: f64)
+    -> f64 {
+    var position = (time - state.anchor) * state.speed
+    if sound.state != .absent {
+        if sound.state == .ended {
+            if !state.audio_finished {
+                state.anchor = time - sound.position / state.speed
+                state.paused_at = time
+                state.audio_finished = true
+            }
+            position = (time - state.anchor) * state.speed
+        } else {
+            position = sound.position
+            if sound.state == .playing {
+                position += (time - sound.measured_at) * sound.speed
+                if position > sound.buffered_until {
+                    position = sound.buffered_until
+                }
+            }
+        }
+    }
+    return position
+}
+
+unsafe func update_subtitles(
+    _ state: borrowing Playback,
+    _ track: borrowing subtitles.Track,
+    _ window: *mut platform.BWWindow
+) -> Bool {
+    let result = overlay.update(
+        track,
+        window,
+        state.subtitle_time,
+        width: state.width,
+        height: state.height,
+        aspect: state.aspect,
+        scale: state.subtitle_scale,
+        raise: state.subtitle_raise
+    )
+    if result < 0 {
+        print("Subtitle overlay failed")
+        print(result)
+        return false
+    }
+    return true
+}
+
+func take_frame(_ state: inout Playback, _ input: borrowing video_session.Session) -> Bool {
+    if state.ready {
+        return true
+    }
+    switch input.take() {
+        case .none:
+            return false
+        case .some(let frame):
+            assert(frame.generation == state.video_generation)
+            state.frames.append(consume frame)
+    }
+    state.ready = true
+    if state.stats.enabled {
+        state.stats.decoded += 1
+        if state.frames[0].pts < 0.0 {
+            state.stats.fallback_pts += 1
+        }
+    }
+    return true
+}
+
+func advance_rebuffer(
+    _ state: inout Playback,
+    _ input: borrowing video_session.Session,
+    _ audio: borrowing audio_session.Session,
+    _ sound: audio_session.Snapshot,
+    _ time: f64
+) -> Result<(), system.Error> uses system.Clock {
+    if sound.state == .absent {
+        audio.release_video(state.audio_generation)
+        state.anchor = time - state.recovery.target / state.speed
+        state.paused_at = time
+        if state.recovery.cancel() && state.stats.enabled {
+            state.stats.rebuffer_cancelled += 1
+        }
+        return .ok(())
+    }
+    if sound.generation != state.audio_generation || (!sound.video_held && sound.state != .ended) {
+        system.Clock.sleep(seconds: 0, nanoseconds: 2000000)?
+        return .ok(())
+    }
+    if !state.recovery.acknowledged {
+        state.anchor = time - sound.position / state.speed
+        state.paused_at = time
+    }
+    state.recovery.acknowledge(sound.position)
+    state.audio_target = state.recovery.target
+    if take_frame(&state, input) {
+        let pts = state.frames[0].pts
+        if pts < 0.0 {
+            audio.release_video(state.audio_generation)
+            if state.recovery.cancel() && state.stats.enabled {
+                state.stats.rebuffer_cancelled += 1
+            }
+            return .ok(())
+        }
+        if pts < state.recovery.target {
+            if state.stats.enabled {
+                state.stats.rebuffer_discarded += 1
+            }
+            state.frames.clear()
+            state.ready = false
+            return .ok(())
+        }
+    }
+    let status = input.snapshot()
+    let ended = status.generation == state.video_generation && status.state == .ended
+    let filled = state.ready && (
+        status.queued >= 3 || (status.queued > 0 && status.capacity_wait)
+    )
+    if ended || (filled && time - state.recovery.started_at >= 0.15) {
+        audio.release_video(state.audio_generation)
+        let elapsed = state.recovery.finish(time)
+        state.stats.reset_pacing()
+        state.redraw = true
+        if state.stats.enabled {
+            state.stats.rebuffer_completed += 1
+            state.stats.rebuffer_time.add(elapsed)
+        }
+        return .ok(())
+    }
+    system.Clock.sleep(seconds: 0, nanoseconds: 2000000)?
+    return .ok(())
+}
+
+unsafe func frame_tick(
+    _ state: inout Playback,
+    _ input: borrowing video_session.Session,
+    _ audio: borrowing audio_session.Session,
+    _ track: borrowing subtitles.Track,
+    _ window: *mut platform.BWWindow
+) -> Result<Optional<ExitStatus>, system.Error> uses system.Clock {
+    let deferred = state.present_deferred
+    state.present_deferred = false
+    let status = input.snapshot()
+    if status.state == .failed {
+        print("Video worker failed (decode, seek, unsupported format or frame over 64 MiB)")
+        print(status.error)
+        if status.seek_failed && state.stats.enabled {
+            state.stats.seek_failed += 1
+        }
+        return .ok(.some(.failure))
+    }
+    // Release audio before waiting for its buffer, even at video EOF. A paused
+    // preview may have consumed the only eligible frame since the last snapshot.
+    // seek_to clears these flags so old frames cannot release a new audio generation.
+    let video_ready = state.ready || state.displayed || (
+        status.generation == state.video_generation && (
+            status.queued > 0 || status.state == .ended
+        )
+    )
+    if state.seek_pending && video_ready {
+        audio.release_video(state.audio_generation)
+        state.seek_pending = false
+    }
+    let sound = audio.snapshot()
+    state.stats.observe_audio(sound)
+    if sound.state == .failed {
+        print("Audio playback failed")
+        print(sound.error)
+        return .ok(.some(.failure))
+    }
+    let observed_at = now()?
+    let eligible = !state.paused && !state.ended && !state.seek_pending && state.anchored &&
+        state.displayed && status.generation == state.video_generation && status.state ==
+        .running && sound.generation == state.audio_generation && sound.state == .playing
+    var observed_position = sound.position
+    if eligible {
+        observed_position = playback_position(&state, sound, observed_at)
+    }
+    if state.recovery.observe(
+        observed_at,
+        observed_position,
+        status.decoded_until,
+        status.queued,
+        status.capacity_wait,
+        eligible,
+        deferred
+    ) {
+        audio.hold_video(state.audio_generation)
+        state.audio_target = observed_position
+        state.redraw = true
+        state.stats.reset_pacing()
+        state.stats.av_generation = -1
+        if state.stats.enabled {
+            state.stats.rebuffer_events += 1
+        }
+    }
+    if state.recovery.active {
+        advance_rebuffer(&state, input, audio, sound, observed_at)?
+        return .ok(.none)
+    }
+    if waiting_audio(state, sound) {
+        system.Clock.sleep(seconds: 0, nanoseconds: 2000000)?
+        return .ok(.none)
+    }
+    if state.ended || (state.paused && state.displayed_paused) {
+        if !state.paused && state.anchored {
+            let previous = Int(core.floor(state.subtitle_time * 10.0))
+            state.subtitle_time = playback_position(&state, sound, now()?)
+            if status.duration > 0.0 && state.subtitle_time > status.duration {
+                state.subtitle_time = status.duration
+            }
+            if previous != Int(core.floor(state.subtitle_time * 10.0)) {
+                state.redraw = true
+            }
+        }
+        return .ok(.none)
+    }
+    if !take_frame(&state, input) {
+        let current = input.snapshot()
+        if current.state == .ended && current.queued == 0 && current.generation ==
+            state.video_generation {
+            state.ended = true
+            state.redraw = true
+            // A seek can land beyond the last video picture while audio
+            // still has content. Keep its timeline and later rate changes
+            // live even though no frame can establish the video anchor.
+            if !state.anchored {
+                let time = now()?
+                state.anchor = time - state.seek_target / state.speed
+                state.paused_at = time
+                state.last_pts = state.seek_target
+                state.anchored = true
+            }
+        } else {
+            system.Clock.sleep(seconds: 0, nanoseconds: 2000000)?
+        }
+        return .ok(.none)
+    }
+    var pts = state.frames[0].pts
+    if pts < 0.0 {
+        pts = state.last_pts + 1.0 / 25.0
+    }
+    if pts < state.seek_target {
+        if state.stats.enabled {
+            state.stats.seek_discarded += 1
+        }
+        state.ready = false
+        state.frames.clear()
+        return .ok(.none)
+    }
+    let time = now()?
+    if !state.anchored {
+        state.anchor = time - pts / state.speed
+        state.paused_at = time
+        state.anchored = true
+    }
+    let position = playback_position(&state, sound, time)
+    let delay = pts - position
+    if !state.paused && delay > 0.001 {
+        let wall_delay = delay / state.speed
+        let cap = if platform.bw_window_pending(window) > 0 { 0.002 } else { 0.01 }
+        let wait = if wall_delay < cap { wall_delay } else { cap }
+        system.Clock.sleep(seconds: 0, nanoseconds: Int(wait * 1000000000.0))?
+        return .ok(.none)
+    }
+    if !state.paused && sound.state == .playing {
+        state.stats.observe_av(delay, sound.generation)
+        if delay < -0.1 && state.displayed && time - state.shown_at < 0.25 {
+            if state.stats.enabled {
+                state.stats.late_dropped += 1
+            }
+            state.ready = false
+            state.frames.clear()
+            return .ok(.none)
+        }
+    }
+    let before = if state.stats.enabled { now()? } else { 0.0 }
+    // Preserve the previous frame's render state while its replacement waits
+    // for a drawable. A late drop or pause may still redraw that previous frame.
+    let surface = platform.bw_window_ready(window)
+    if surface < 0 {
+        report_window_error()
+        return .ok(.some(.failure))
+    }
+    if surface > 0 {
+        state.present_deferred = true
+        if state.stats.enabled {
+            state.stats.present.add(now()? - before)
+            state.stats.present_deferred += 1
+        }
+        system.Clock.sleep(seconds: 0, nanoseconds: 2000000)?
+        return .ok(.none)
+    }
+    let frame = state.frames[0].view()
+    state.width = frame.color.width
+    state.height = frame.color.height
+    state.aspect = frame.display_aspect
+    state.renderer.follow(frame)
+    if !prepare_render(&state, window) {
+        return .ok(.some(.failure))
+    }
+    state.subtitle_time = if state.paused { pts } else { position }
+    if !update_subtitles(state, track, window) {
+        return .ok(.some(.failure))
+    }
+    if state.renderer.frame(frame, window) < 0 {
+        report_window_error()
+        return .ok(.some(.failure))
+    }
+    platform.bw_window_frame_timing(
+        window,
+        pts,
+        i64(state.video_generation),
+        state.speed,
+        if state.paused { 1 } else { 0 }
+    )
+    let presented = platform.bw_window_present(window, &frame)
+    let completed = if state.stats.enabled { now()? } else { 0.0 }
+    if state.stats.enabled {
+        state.stats.present.add(completed - before)
+    }
+    if presented < 0 {
+        report_window_error()
+        return .ok(.some(.failure))
+    }
+    if presented > 0 {
+        state.present_deferred = true
+        if state.stats.enabled {
+            state.stats.present_deferred += 1
+        }
+        system.Clock.sleep(seconds: 0, nanoseconds: 2000000)?
+        return .ok(.none)
+    }
+    if state.stats.enabled {
+        state.stats.presented += 1
+        state.stats.present_success.add(completed - before)
+    }
+    state.frames.clear()
+    let gap = pts - state.last_pts
+    if state.displayed && gap > 0.001 && (state.frame_gap == 0.0 || gap < state.frame_gap) {
+        state.frame_gap = gap
+    }
+    state.last_pts = pts
+    state.shown_at = now()?
+    state.displayed = true
+    state.ready = false
+    state.displayed_paused = state.paused
+    state.redraw = false
+    return .ok(.none)
+}
+
+unsafe func subtitle_event(
+    _ track: inout subtitles.Track,
+    _ event: i32,
+    _ window: *mut platform.BWWindow
+) {
+    if !track.enabled() {
+        return
+    }
+    if event == i32(platform.BW_EVENT_SUBTITLES) {
+        track.visible = !track.visible
+        return
+    }
+    if event == i32(platform.BW_EVENT_SUB_EARLIER) {
+        track.set_delay(track.delay_ms() - 100)
+    } else if event == i32(platform.BW_EVENT_SUB_LATER) {
+        track.set_delay(track.delay_ms() + 100)
+    } else if event == i32(platform.BW_EVENT_SUB_RESET) {
+        track.set_delay(0)
+    } else {
+        return
+    }
+    platform.bw_window_subtitle_delay(window, track.delay_ms())
+}
+
+unsafe func paint_ui(
+    _ state: inout Playback,
+    _ ui: inout osd_ui.Interface,
+    _ view: osd.View,
+    _ time: f64,
+    _ window: *mut platform.BWWindow
+) -> Bool {
+    if view.loading != ui.stage {
+        platform.bw_window_loading(window, i32(view.loading))
+        ui.stage = view.loading
+    }
+    if !prepare_render(&state, window) {
+        return false
+    }
+    switch ui.update(view, time, window) {
+        case .err(let error):
+            print("OSD update failed")
+            print(error)
+            return false
+        case .ok(let changed):
+            if changed {
+                state.redraw = true
+            }
+    }
+    return true
+}
+
+unsafe func prepare_render(_ state: inout Playback, _ window: *mut platform.BWWindow) -> Bool {
+    switch state.renderer.update(state.width, state.height, state.aspect, window) {
+        case .ok(_):
+            return true
+        case .err(_):
+            report_window_error()
+            return false
+    }
+}
+
+func basic_view(_ state: borrowing Playback) -> osd.View {
+    var view = osd.view()
+    view.position = if state.anchored { state.last_pts } else { state.seek_target }
+    view.paused = state.paused
+    view.ended = state.ended
+    return view
+}
+
+unsafe func startup_event(
+    _ state: inout Playback,
+    _ ui: inout osd_ui.Interface,
+    _ window: *mut platform.BWWindow,
+    _ timeout: f64 = 0.01
+) -> Result<Optional<ExitStatus>, system.Error> uses system.Clock {
+    let input = platform.bw_window_poll_event(window, timeout)
+    if input.kind == i32(platform.BW_EVENT_METRICS) {
+        state.redraw = true
+        platform.bw_window_invalidate(window, 0)
+    }
+    while true {
+        let finished = platform.bw_window_complete(window)
+        if finished.kind < 0 {
+            report_window_error()
+            return .ok(.some(.failure))
+        }
+        if finished.kind == i32(platform.BW_PRESENT_NONE) {
+            break
+        }
+    }
+    let time = now()?
+    var view = basic_view(state)
+    view.loading = ui.stage
+    let action = ui.policy.input(input, ui.layout(view), view, time)
+    let event = if action.kind == .event { action.event } else { input.kind }
+    if event == i32(platform.BW_EVENT_QUIT) {
+        return .ok(.some(.success))
+    }
+    if event == i32(platform.BW_EVENT_FULLSCREEN) {
+        toggle_fullscreen(&ui, time, window)
+    }
+    if event == i32(platform.BW_EVENT_OPEN) {
+        state.waiting_files = Int(input.x)
+    }
+    if event == i32(platform.BW_EVENT_PAUSE) {
+        state.paused = !state.paused
+        view.paused = state.paused
+        menu.opening(window, state.paused, state.speed)
+        let message = osd_notice.text(if state.paused { "Paused" } else { "Playing" })
+        ui.notify(message.span(), time)
+    }
+    if event > 0 && event <= i32(platform.BW_EVENT_OSD) {
+        ui.policy.feedback(event, time)
+    }
+    if !paint_ui(&state, &ui, view, time, window) {
+        return .ok(.some(.failure))
+    }
+    if state.redraw {
+        let redrawn = platform.bw_window_redraw(window)
+        if redrawn < 0 {
+            report_window_error()
+            return .ok(.some(.failure))
+        }
+        if redrawn == 0 {
+            if state.stats.enabled {
+                state.stats.redraws += 1
+            }
+            state.redraw = false
+        } else if state.stats.enabled {
+            state.stats.redraw_deferred += 1
+        }
+    }
+    return .ok(.none)
+}
+
+struct SubtitleRequest {
+    var stream: Int
+    var file: Int
+    var optional: Bool
+}
+
+unsafe func load_subtitles(
+    _ path: ReadSpan<u8>,
+    _ request: SubtitleRequest,
+    _ languages: ReadSpan<u8>,
+    _ begin: f64,
+    _ input: borrowing video_session.Session,
+    _ state: inout Playback,
+    _ track: inout subtitles.Track,
+    _ controls: inout subtitle_controls.Controls,
+    _ ui: inout osd_ui.Interface,
+    _ window: *mut platform.BWWindow
+) -> Result<Optional<ExitStatus>, system.Error> uses system.Clock {
+    let loader = subtitle_session.start(
+        path,
+        stream: request.stream,
+        origin: input.snapshot().origin,
+        begin: begin,
+        languages: .some(languages)
+    )
+    let external = request.stream == subtitle_input.external_file
+    let refusal: Optional<ExitStatus> = if request.optional { .none } else { .some(.failure) }
+    var opened = -1.0
+    while true {
+        let event = startup_event(&state, &ui, window)?
+        if case .some(_) = event {
+            input.request_stop()
+            loader.request_stop()
+            return .ok(event)
+        }
+        if input.snapshot().state == .failed {
+            print(input.snapshot().error)
+            loader.request_stop()
+            return .ok(.some(.failure))
+        }
+        let status = loader.snapshot()
+        if status.state == .failed && (external || opened < 0.0) {
+            if !request.optional {
+                print("Could not load subtitles; use --list-tracks to choose a supported text stream")
+                print(status.error)
+            } else if status.error != media_error.stream_not_found {
+                print("Could not load the automatic subtitles (\(status.error))")
+            }
+            return .ok(refusal)
+        }
+        if status.state == .ready && opened < 0.0 {
+            opened = now()?
+        }
+        if status.state == .finished || status.state == .failed ||
+            (!external && opened >= 0.0 && now()? - opened >= 0.25) {
+            break
+        }
+    }
+    platform.bw_window_loading(window, 3)
+    ui.stage = 3
+    var stream = -1
+    if let header = loader.take_header() {
+        stream = header.stream
+        switch subtitles.prepare(header.bytes.span(), header.fonts) {
+            case .err(let code):
+                print("Could not initialize subtitles")
+                print(code)
+                return .ok(.some(.failure))
+            case .ok(let prepared):
+                track = consume prepared
+        }
+    }
+    controls.attach(consume loader, if external { .file } else { .embedded }, if external { request.file } else { stream })
+    let started = now()?
+    while true {
+        let event = startup_event(&state, &ui, window, 0.0)?
+        if case .some(_) = event {
+            input.request_stop()
+            return .ok(event)
+        }
+        switch controls.deliver(track, 128) {
+            case .err(let code):
+                print("Subtitles are incomplete (\(code))")
+                if !request.optional && external {
+                    return .ok(.some(.failure))
+                }
+                break
+            case .ok(let count):
+                if count == 0 || (!external && now()? - started >= 0.25) {
+                    break
+                }
+        }
+    }
+    if external && track.event_count() == 0 {
+        print("No subtitle events")
+        if request.optional {
+            controls.clear(&track)
+        }
+        return .ok(refusal)
+    }
+    return .ok(.none)
+}
+
+func screenshot_folder(_ options: cli.Options, _ arguments: borrowing core.Array<core.Array<u8>>)
+    -> core.Buffer<u8> uses system.Environment {
+    var folder = core.buffer<u8>(capacity: 128)
+    if options.screenshots >= 0 {
+        let _ = core.try_append_bytes(&folder, arguments[options.screenshots].span())
+    } else {
+        if case .ok(let home) = state_folder.variable("HOME") {
+            let _ = core.try_append_bytes(&folder, home.span())
+        }
+        let _ = core.try_append_bytes(&folder, core.string_bytes("/Pictures/BulgaWatch"))
+    }
+    folder.append(0)
+    return consume folder
+}
+
+unsafe func play(
+    _ list: inout playlist.List,
+    _ index: inout Int,
+    _ options: cli.Options,
+    _ arguments: borrowing core.Array<core.Array<u8>>
+) -> Result<ExitStatus, system.Error> uses system.Clock, system.Files, system.Environment {
+    let stats_enabled = options.stats
+    var begun = begin_video(list.items[index].span(), options)
+    let window = platform.bw_window_open()
+    if window == nil {
+        report_window_error()
+        return .ok(.failure)
+    }
+    defer {
+        platform.bw_window_close(window)
+    }
+    platform.bw_media_open()
+    defer {
+        platform.bw_media_close()
+    }
+    let quality = platform.BWQualityOptions(
+        strength: options.render.deband_strength,
+        grain: options.render.deband_grain,
+        radius: options.render.deband_radius,
+        cubic: if options.render.chroma_cubic { 1 } else { 0 },
+        output: if options.render.native_hdr { 2 } else if options.render.output_float { 1 } else { 0 },
+        percentile: options.render.percentile
+    )
+    if platform.bw_window_quality(window, quality) < 0 {
+        report_window_error()
+        return .ok(.failure)
+    }
+    if !lut_input.load(window, options, arguments) {
+        return .ok(.failure)
+    }
+    if !shader_input.load(window, options, arguments) {
+        report_window_error()
+        return .ok(.failure)
+    }
+    if platform.bw_window_frame_limit(window, options.gpu_frames) < 0 {
+        report_window_error()
+        return .ok(.failure)
+    }
+    platform.bw_window_display_feedback(window, if stats_enabled { 1 } else { 0 })
+    let scaler: i32 = if options.render.scaler == .ewa_lanczossharp {
+        2
+    } else if options.render.scaler == .lanczos3 { 1 } else { 0 }
+    if platform.bw_window_scaler(window, scaler) < 0 {
+        report_window_error()
+        return .ok(.failure)
+    }
+    if platform.bw_window_dither(
+        window,
+        if options.render.dither == .blue_noise {
+            2
+        } else if options.render.dither == .ordered { 1 } else { 0 }
+    ) < 0 {
+        report_window_error()
+        return .ok(.failure)
+    }
+    platform.bw_window_loading(window, 1)
+    var ui = osd_ui.create(enabled: options.osd, time: now()?, window: window)
+    let start_time = if stats_enabled { now()? } else { 0.0 }
+    var state = Playback(
+        lut: lut_input.state(options),
+        stats: diagnostics.start(enabled: stats_enabled, time: start_time),
+        renderer: render_plan.create(options.render),
+        recovery: rebuffer.create(),
+        leaving: .quit,
+        opened: playlist.empty(),
+        waiting_files: 0,
+        waiting_subtitle: core.buffer<u8>(capacity: 0),
+        audio_language: core.buffer<u8>(capacity: 0),
+        subtitle_habit: .off,
+        subtitle_language: core.buffer<u8>(capacity: 0),
+        subtitle_switched: false,
+        subtitles_visible: true,
+        audio_notice_revision: 0,
+        audio_generation: 0,
+        audio_finished: false,
+        audio_target: 0.0,
+        volume: options.volume,
+        muted: false,
+        paused: false,
+        displayed_paused: false,
+        speed: options.speed,
+        preserve_pitch: options.preserve_pitch,
+        frames: core.buffer<video_frame.Frame>(capacity: 1),
+        video_generation: 0,
+        seek_pending: false,
+        ready: false,
+        ended: false,
+        anchored: false,
+        anchor: 0.0,
+        paused_at: 0.0,
+        seek_target: 0.0,
+        last_pts: 0.0,
+        shown_at: -1.0,
+        subtitle_time: 0.0,
+        width: 0,
+        height: 0,
+        aspect: 16.0 / 9.0,
+        redraw: true,
+        present_deferred: false,
+        displayed: false,
+        stepped: false,
+        back_from: -1.0,
+        back_span: 0.0,
+        back_found: -1.0,
+        frame_gap: 0.0,
+        hold_picture: false,
+        loop_start: -1.0,
+        loop_end: -1.0,
+        audio_delay: options.audio_delay_ms,
+        subtitle_scale: options.subtitle_scale,
+        subtitle_raise: options.subtitle_raise,
+        recents_cleared: false,
+        sound: false,
+        image: false,
+        title: core.buffer<u8>(capacity: 0),
+        screenshots: screenshot_folder(options, arguments)
+    )
+    var failed = false
+    var skipped = 0
+    var step = 1
+    var fresh = true
+    var replaced = false
+    var former = playlist.empty()
+    var former_index = 0
+    var former_replaced = false
+    while index < list.items.count() {
+        if !fresh {
+            start_video(&state, stats_enabled, now()?)
+            platform.bw_window_invalidate(window, 1)
+            if overlay.update(subtitles.empty(), window, 0.0, width: 0, height: 0, aspect: state.aspect) < 0 {
+                report_window_error()
+                return .ok(.failure)
+            }
+            platform.bw_window_subtitle_delay(window, 0)
+            ui.stage = 1
+        }
+        fresh = false
+        var own = options
+        if replaced {
+            own.audio_stream = -1
+            own.audio_chosen = false
+            if options.subtitle_stream >= 0 {
+                own.subtitle_stream = -1
+                own.subtitle_chosen = false
+                own.subtitle_delay_ms = 0
+                own.delay_chosen = false
+            }
+        }
+        if (replaced || index != list.start) && options.subtitle >= 0 {
+            own.subtitle = -1
+            own.subtitle_chosen = false
+            own.subtitle_delay_ms = 0
+            own.delay_chosen = false
+        }
+        let code = play_video(list, index, own, arguments, skipped, &state, &ui, window, core.replace(&begun, .none))?
+        skipped = 0
+        if code != .success {
+            failed = true
+            if former.items.count() > 0 && (!list.chosen || index + 1 == list.items.count()) {
+                list = core.replace(&former, playlist.empty())
+                index = former_index
+                replaced = former_replaced
+                state.waiting_subtitle.clear()
+                skipped = 1
+                step = 1
+                continue
+            }
+            if !list.chosen && index == list.start {
+                index = list.items.count()
+                break
+            }
+            skipped = 1
+        } else if state.leaving == .open {
+            former = core.replace(&list, core.replace(&state.opened, playlist.empty()))
+            former_index = index
+            former_replaced = replaced
+            index = list.start
+            step = 1
+            replaced = true
+            state.paused = false
+            continue
+        } else if state.leaving == .quit {
+            index = list.items.count()
+            break
+        } else {
+            step = if state.leaving == .next { 1 } else { -1 }
+            former = playlist.empty()
+        }
+        index += step
+        if index < 0 {
+            index = 1
+            step = 1
+        }
+    }
+    return .ok(if failed { .failure } else { .success })
+}
+
+func start_video(_ state: inout Playback, _ stats: Bool, _ time: f64) {
+    state.stats = diagnostics.start(enabled: stats, time: if stats { time } else { 0.0 })
+    state.recovery = rebuffer.create()
+    state.leaving = .quit
+    state.audio_notice_revision = 0
+    state.audio_generation = 0
+    state.audio_finished = false
+    state.audio_target = 0.0
+    state.displayed_paused = false
+    state.frames.clear()
+    state.video_generation = 0
+    state.seek_pending = false
+    state.ready = false
+    state.ended = false
+    state.anchored = false
+    state.anchor = 0.0
+    state.paused_at = 0.0
+    state.seek_target = 0.0
+    state.last_pts = 0.0
+    state.subtitle_time = 0.0
+    state.width = 0
+    state.height = 0
+    state.aspect = 16.0 / 9.0
+    state.redraw = true
+    state.present_deferred = false
+    state.displayed = false
+    state.stepped = false
+    state.back_from = -1.0
+    state.frame_gap = 0.0
+    state.hold_picture = false
+    state.recents_cleared = false
+    state.loop_start = -1.0
+    state.loop_end = -1.0
+}
+
+func remember_language(_ out: inout core.Buffer<u8>, _ tag: [u8; 16]) {
+    out.clear()
+    for byte in tag {
+        if byte == 0 {
+            break
+        }
+        out.append(byte)
+    }
+}
+
+unsafe func open_video(
+    _ path: ReadSpan<u8>,
+    _ options: cli.Options,
+    direct: Bool,
+    picture: video_session.Picture,
+    image: Bool
+) -> video_session.Session {
+    return video_session.start(
+        path,
+        timing: options.stats,
+        hdr: options.render.hdr || options.render.hdr_auto,
+        engine: options.engine,
+        hardware: options.hardware,
+        direct: direct,
+        picture: .some(consume picture),
+        image: image
+    )
+}
+
+unsafe func begin_video(_ path: ReadSpan<u8>, _ options: cli.Options) -> Optional<video_session.Session> {
+    if video_input.is_image(path) {
+        return .none
+    }
+    if options.mode == .playback {
+        if case .ok(let container) = container_probe.detect(path) {
+            if case .some(_) = container_file.sound_length(path, container) {
+                return .none
+            }
+        }
+    }
+    return .some(open_video(path, options, direct: true, picture: video_session.no_picture(), image: false))
+}
+
+unsafe func cover(_ path: ReadSpan<u8>) -> video_session.Picture {
+    var result = video_session.no_picture()
+    guard case .ok(let container) = container_probe.detect(path) else { return consume result }
+    guard case .some(let length) = container_file.sound_length(path, container) else { return consume result }
+    var name = core.buffer<u8>(capacity: path.count + 1)
+    let _ = core.try_append_bytes(&name, path)
+    name.append(0)
+    let terminated = name.span()
+    let size = 3 * Int(platform.BW_COVER_WIDTH) * Int(platform.BW_COVER_HEIGHT)
+    var pixels = core.buffer<u8>(capacity: size)
+    for _ in 0..<size {
+        pixels.append(32)
+    }
+    var art = core.buffer<u8>(capacity: 0)
+    var width = 0
+    var height = 0
+    for i in -1..<cover_art.beside_count {
+        let data = if i < 0 { cover_art.embedded(path, container) } else { cover_art.beside(path, i) }
+        if case .ok(let decoded) = image.decode(data.span()) {
+            if case .ok(let ready) = image.packed(decoded) {
+                art = consume ready
+                width = decoded.format.width
+                height = decoded.format.height
+                break
+            }
+        }
+    }
+    let drawn = if width > 0 { art.span() } else { path[0..<0] }
+    let _ = platform.bw_cover(
+        raw.cast_const<u8, i8>(&terminated[0]),
+        &pixels[0],
+        if width > 0 { &drawn[0] } else { nil },
+        i32(width),
+        i32(height)
+    )
+    result.pixels = consume pixels
+    result.width = Int(platform.BW_COVER_WIDTH)
+    result.height = Int(platform.BW_COVER_HEIGHT)
+    result.duration = length
+    return consume result
+}
+
+func needs_time(_ event: i32) -> Bool {
+    let kind = UInt(event)
+    return (kind >= UInt(platform.BW_EVENT_PAUSE) && kind <= UInt(platform.BW_EVENT_FORWARD)) ||
+        (kind >= UInt(platform.BW_EVENT_SPEED_DOWN) && kind <= UInt(platform.BW_EVENT_PITCH)) ||
+        kind == UInt(platform.BW_EVENT_RESTART) || kind == UInt(platform.BW_EVENT_AUDIO_TRACK) ||
+        kind == UInt(platform.BW_EVENT_MENU_SPEED) || kind == UInt(platform.BW_EVENT_MEDIA_SEEK) ||
+        (kind >= UInt(platform.BW_EVENT_SKIP) && kind <= UInt(platform.BW_EVENT_LOOP)) ||
+        (kind >= UInt(platform.BW_EVENT_AUDIO_EARLIER) && kind <= UInt(platform.BW_EVENT_AUDIO_RESET))
+}
+
+unsafe func play_video(
+    _ list: borrowing playlist.List,
+    _ index: Int,
+    _ options: cli.Options,
+    _ arguments: borrowing core.Array<core.Array<u8>>,
+    _ skipped: Int,
+    _ state: inout Playback,
+    _ ui: inout osd_ui.Interface,
+    _ window: *mut platform.BWWindow,
+    _ begun: Optional<video_session.Session>
+) -> Result<ExitStatus, system.Error> uses system.Clock, system.Files, system.Environment {
+    let path = list.items[index].span()
+    let stats_enabled = options.stats
+    let name = now_playing.title(path)
+    let title = name.span()
+    platform.bw_window_name(window, raw.cast_const<u8, i8>(&title[0]))
+    state.title.clear()
+    let _ = core.try_append_bytes(&state.title, title)
+    menu.opening(window, state.paused, state.speed)
+    platform.bw_window_loading(window, 1)
+    state.image = video_input.is_image(path)
+    let picture = if options.mode == .playback && !state.image {
+        cover(path)
+    } else { video_session.no_picture() }
+    state.sound = picture.pixels.count() > 0
+    let direct = platform.bw_window_takes_surfaces(window) != 0
+    var early = consume begun
+    if !direct || state.image || state.sound {
+        early = .none
+    }
+    var input = if let session = consume early { consume session } else {
+        open_video(path, options, direct: direct, picture: consume picture, image: state.image)
+    }
+    defer {
+        input.request_stop()
+    }
+    while true {
+        let event = startup_event(&state, &ui, window)?
+        if let status = event {
+            input.request_stop()
+            return .ok(status)
+        }
+        let status = input.snapshot()
+        if status.state == .failed {
+            print("Could not open video")
+            print(status.error)
+            return .ok(.failure)
+        }
+        if status.state != .opening {
+            break
+        }
+    }
+    var saved = resume.open(path, input.snapshot().duration, enabled: options.resume && !state.image, time: now()?)
+    var choice = resumed_streams(&saved, options)
+    if saved.found && !options.audio_delay_chosen {
+        state.audio_delay = saved.entry.audio_delay
+    }
+    saved.entry.audio_delay = state.audio_delay
+    var habit: subtitle_controls.Choice = .file
+    var habit_language = core.buffer<u8>(capacity: 16)
+    if !saved.found {
+        choice.visible = state.subtitles_visible
+        if choice.automatic && state.subtitle_switched {
+            habit = state.subtitle_habit
+            let _ = core.try_append_bytes(&habit_language, state.subtitle_language.span())
+            if habit == .off {
+                choice.automatic = false
+                saved.entry.subtitle = resume.no_subtitles
+            }
+        }
+    }
+    let languages = list_argument(arguments, options.subtitle_languages)
+    var controls = subtitle_controls.create(
+        path,
+        input.snapshot().origin,
+        if options.subtitle_files {
+            subtitle_files.find(path, languages)
+        } else { core.buffer<subtitle_files.File>(capacity: 0) }
+    )
+    var track = subtitles.empty()
+    let begin = if saved.found { saved.entry.position } else { 0.0 }
+    for attempt in 0..<(if state.image { 0 } else { 3 }) {
+        var request = SubtitleRequest(stream: choice.subtitle, file: -1, optional: index != list.start)
+        var source = path
+        if choice.automatic {
+            request.optional = true
+            if attempt == 0 && habit == .embedded {
+                request.stream = if habit_language.count() > 0 {
+                    subtitle_input.by_language
+                } else { subtitle_input.after(-1) }
+            } else if attempt == 1 && controls.files.count() > 0 && controls.files[0].automatic {
+                request.stream = subtitle_input.external_file
+                request.file = 0
+                source = controls.files[0].path.span()
+            } else if attempt == 2 && options.subtitle_languages >= 0 {
+                request.stream = subtitle_input.by_language
+            } else {
+                continue
+            }
+        } else if attempt > 0 || (choice.subtitle < 0 && options.subtitle < 0) {
+            break
+        } else if choice.subtitle < 0 {
+            source = arguments[options.subtitle].span()
+            request.file = subtitle_files.include(&controls.files, source)
+        }
+        var owned = core.buffer<u8>(capacity: source.count)
+        let _ = core.try_append_bytes(&owned, source)
+        platform.bw_window_loading(window, 2)
+        ui.stage = 2
+        let loaded = load_subtitles(
+            owned.span(),
+            request,
+            if attempt == 0 && habit == .embedded { habit_language.span() } else { languages },
+            begin,
+            input,
+            &state,
+            &track,
+            &controls,
+            &ui,
+            window
+        )?
+        if let status = loaded {
+            return .ok(status)
+        }
+        if track.enabled() {
+            break
+        }
+    }
+    track.set_delay(choice.delay)
+    track.visible = choice.visible
+    if choice.automatic {
+        note_subtitles(&saved, controls)
+    }
+    platform.bw_window_loading(window, 0)
+    ui.stage = 0
+    if track.enabled() {
+        platform.bw_window_subtitle_delay(window, track.delay_ms())
+    }
+    platform.bw_window_speed(window, state.speed, if state.preserve_pitch { 1 } else { 0 })
+    var audio_list = core.buffer<u8>(capacity: 32)
+    let _ = core.try_append_bytes(&audio_list, state.audio_language.span())
+    if options.audio_languages >= 0 {
+        if audio_list.count() > 0 {
+            audio_list.append(44)
+        }
+        let _ = core.try_append_bytes(&audio_list, arguments[options.audio_languages].span())
+    }
+    var audio = audio_session.start(
+        path,
+        enabled: options.mode !=
+            .video_only && !state.image,
+        speed: state.speed,
+        preserve_pitch: state.preserve_pitch,
+        stream: choice.audio,
+        engine: options.engine,
+        speakers: options.speakers,
+        languages: .some(audio_list.span()),
+        delay: f64(state.audio_delay) / 1000.0,
+        wait_for_video: true
+    )
+    state.seek_pending = true
+    audio.volume(state.volume)
+    audio.pause(state.paused)
+    var message = core.buffer<u8>(capacity: 128)
+    if index != list.start || list.chosen || skipped > 0 {
+        if skipped > 0 {
+            osd_text.literal(&message, "Skipped a video that could not be played  -  ")
+        }
+        osd_text.integer(&message, index + 1)
+        osd_text.literal(&message, "/")
+        osd_text.integer(&message, list.items.count())
+        osd_text.literal(&message, "  ")
+        osd_text.file_name(&message, path)
+    }
+    if saved.found {
+        seek_to(&state, saved.entry.position, input, audio)
+        if message.count() > 0 {
+            osd_text.literal(&message, "  -  ")
+        }
+        osd_text.literal(&message, "Resumed at ")
+        osd_text.timestamp(&message, saved.entry.position)
+        osd_text.literal(&message, "  (Backspace to start over)")
+    }
+    if message.count() > 0 {
+        ui.notify(message.span(), now()?)
+    }
+    if state.waiting_subtitle.count() > 0 {
+        controls.add(state.waiting_subtitle.span(), begin)
+        state.waiting_subtitle.clear()
+    }
+    if options.resume && !state.image {
+        recent.note(path, begin, input.snapshot().duration, window)
+    }
+    let result = play_loop(
+        &state,
+        input,
+        audio,
+        &track,
+        &controls,
+        &ui,
+        &saved,
+        window,
+        previous: index > 0,
+        next: index + 1 < list.items.count(),
+        media: now_playing.start(
+            path,
+            input.snapshot().duration,
+            previous: index > 0,
+            next: index + 1 < list.items.count()
+        ),
+        series: options.auto_next
+    )
+    if track.enabled() {
+        state.subtitles_visible = track.visible
+    }
+    if case .ok(let code) = result {
+        let time = now()?
+        let view = current_view(&state, input, audio, track, time)
+        if code == .success && options.resume && !state.recents_cleared && !state.image {
+            recent.note(path, if view.ended { view.duration } else { view.position }, view.duration, window)
+        }
+        if code == .success && saved.active() {
+            remember(&saved, view, audio, track, time)
+            saved.prune(system.Clock.wall()?.seconds)
+        }
+    }
+    platform.bw_window_invalidate(window, 0)
+    audio.request_stop()
+    input.request_stop()
+    controls.stop()
+    audio.stop()
+    input.stop()
+    let gpu_ok = finish_presentations(&state, audio, window)
+    state.stats.observe_video(input.snapshot())
+    state.stats.observe_render(platform.bw_window_render_stats(window))
+    state.stats.observe_audio(audio.snapshot())
+    state.stats.pending = if state.ready { 1 } else { 0 }
+    state.stats.paused = state.paused
+    state.stats.video_ended = state.ended
+    state.stats.rebuffer_active = state.recovery.active
+    if stats_enabled {
+        let _ = state.stats.due(now()?)
+    }
+    state.stats.report(final: true)
+    if !gpu_ok || audio.snapshot().state == .failed || input.snapshot().state == .failed {
+        return .ok(.failure)
+    }
+    return result
+}
+
+func list_argument(_ arguments: borrowing core.Array<core.Array<u8>>, _ index: Int) -> ReadSpan<u8> from arguments {
+    let program = arguments[0].span()
+    return if index >= 0 { arguments[index].span() } else { program[0..<0] }
+}
+
+struct StreamChoice {
+    var audio: Int
+    var subtitle: Int
+    var automatic: Bool
+    var delay: Int
+    var visible: Bool
+}
+
+func resumed_streams(_ saved: inout resume.Store, _ options: cli.Options) -> StreamChoice {
+    var choice = StreamChoice(
+        audio: options.audio_stream,
+        subtitle: options.subtitle_stream,
+        automatic: false,
+        delay: options.subtitle_delay_ms,
+        visible: true
+    )
+    let engine = if options.engine == .native || !provider.enabled { 1 } else { 0 }
+    let usable = saved.found && saved.entry.engine == engine
+    if usable && !options.audio_chosen {
+        choice.audio = saved.entry.audio
+    }
+    if usable && !options.subtitle_chosen {
+        choice.subtitle = core.max(-1, saved.entry.subtitle)
+        choice.visible = saved.entry.subtitle_visible
+    }
+    if usable && !options.delay_chosen && choice.subtitle >= 0 &&
+        choice.subtitle == saved.entry.subtitle {
+        choice.delay = saved.entry.subtitle_delay
+    }
+    let refused = if options.subtitle_chosen { options.subtitle < 0 && options.subtitle_stream < 0 } else {
+        usable && saved.entry.subtitle == resume.no_subtitles
+    }
+    choice.automatic = !options.subtitle_chosen && !refused && choice.subtitle < 0
+    saved.entry.engine = engine
+    saved.entry.audio = choice.audio
+    if options.subtitle < 0 {
+        saved.entry.subtitle = if refused { resume.no_subtitles } else { choice.subtitle }
+    } else if !usable {
+        saved.entry.subtitle = -1
+    }
+    saved.external = options.subtitle >= 0
+    return choice
+}
+
+func note_subtitles(_ saved: inout resume.Store, _ controls: borrowing subtitle_controls.Controls) {
+    saved.external = controls.choice == .file
+    saved.entry.subtitle = if controls.choice == .embedded { controls.index } else { -1 }
+}
+
+unsafe func remember(
+    _ saved: inout resume.Store,
+    _ view: osd.View,
+    _ audio: borrowing audio_session.Session,
+    _ track: borrowing subtitles.Track,
+    _ time: f64
+) {
+    let sound = audio.snapshot()
+    if sound.state != .absent && sound.stream >= 0 {
+        saved.entry.audio = sound.stream
+    }
+    if !saved.external && track.enabled() {
+        saved.entry.subtitle_delay = track.delay_ms()
+        saved.entry.subtitle_visible = track.visible
+    }
+    saved.entry.position = if view.ended { view.duration } else { view.position }
+    saved.save(time)
+}
+
+unsafe func current_view(
+    _ state: inout Playback,
+    _ input: borrowing video_session.Session,
+    _ audio: borrowing audio_session.Session,
+    _ track: borrowing subtitles.Track,
+    _ time: f64
+) -> osd.View {
+    var view = basic_view(state)
+    let sound = audio.snapshot()
+    view.ready = true
+    view.speed = state.speed
+    view.audio = sound.state != .absent
+    view.muted = state.muted
+    view.tracks = audio.track_count()
+    view.subtitles = track.enabled()
+    view.subtitles_visible = track.visible
+    view.duration = input.snapshot().duration
+    view.ended = playback_ended(state, sound)
+    let waiting = waiting_audio(state, sound) || state.recovery.active
+    if waiting {
+        view.position = state.audio_target
+    }
+    if state.recovery.active {
+        view.position = state.recovery.target
+    }
+    let moving = !state.paused || (state.ended && !view.ended)
+    if moving && state.anchored && !waiting && !state.stepped {
+        let sampled = if state.paused { state.paused_at } else { time }
+        view.position = playback_position(&state, sound, sampled)
+    }
+    view.loop_start = state.loop_start
+    view.loop_end = state.loop_end
+    if !core.is_finite(view.position) || view.position < 0.0 {
+        view.position = 0.0
+    }
+    if view.duration > 0.0 && view.position > view.duration {
+        view.position = view.duration
+    }
+    view.loading = if waiting || (!state.anchored && !state.ended) { 4 } else { 0 }
+    if state.image {
+        view.image = true
+        view.ended = false
+        view.position = 0.0
+        view.duration = 0.0
+    }
+    return view
+}
+
+unsafe func command(
+    _ state: inout Playback,
+    _ input: borrowing video_session.Session,
+    _ audio: borrowing audio_session.Session,
+    _ track: inout subtitles.Track,
+    _ ui: inout osd_ui.Interface,
+    _ event: i32,
+    _ value: Int,
+    _ time: f64,
+    _ window: *mut platform.BWWindow
+) -> Result<(), system.Error> uses system.Clock {
+    if event == i32(platform.BW_EVENT_AUDIO_TRACK) || event == i32(platform.BW_EVENT_MENU_AUDIO) {
+        let target = audio_target(&state, input, audio, time)
+        let waiting = state.seek_pending || state.recovery.active
+        let chosen = event == i32(platform.BW_EVENT_MENU_AUDIO)
+        if chosen && value == audio.requested_track() {
+            return .ok(())
+        }
+        var message = osd_notice.text("No alternative audio tracks")
+        if let generation = if chosen {
+            audio.select(value, at: target, wait_for_video: waiting)
+        } else { audio.cycle(at: target, wait_for_video: waiting) } {
+            state.audio_generation = generation
+            state.audio_target = target
+            state.audio_finished = false
+            state.stepped = false
+            state.anchor = time - target / state.speed
+            state.paused_at = time
+            if state.recovery.active {
+                state.recovery.retimed(target)
+            }
+            state.stats.reset_pacing()
+            state.stats.av_generation = -1
+            message = audio_controls.notice(
+                audio,
+                audio.requested_track(),
+                pending: true,
+                failed: false
+            )
+        }
+        ui.notify(message.span(), time)
+        ui.policy.feedback(event, time)
+        state.redraw = true
+        return .ok(())
+    }
+    if event == i32(platform.BW_EVENT_RESTART) {
+        abort_scrub(&state, audio, &ui, time)
+        seek_to(&state, 0.0, input, audio)
+        let message = osd_notice.text("Playing from the start")
+        ui.notify(message.span(), time)
+        ui.policy.feedback(event, time)
+        return .ok(())
+    }
+    if let message = lut_input.command(&state.lut, window, event) {
+        ui.notify(message.span(), time)
+        ui.policy.feedback(event, time)
+        state.redraw = true
+        return .ok(())
+    }
+    if let notice = shader_input.command(window, event) {
+        let message = osd_notice.text(notice)
+        ui.notify(message.span(), time)
+        ui.policy.feedback(event, time)
+        state.redraw = true
+        return .ok(())
+    }
+    if event <= 0 || event > i32(platform.BW_EVENT_OSD) {
+        return .ok(())
+    }
+    let transport = event == i32(platform.BW_EVENT_PAUSE) || event ==
+        i32(platform.BW_EVENT_BACK) || event == i32(platform.BW_EVENT_FORWARD) || (
+            event >= i32(platform.BW_EVENT_SPEED_DOWN) && event <= i32(platform.BW_EVENT_PITCH)
+        )
+    if transport {
+        abort_scrub(&state, audio, &ui, time)
+    }
+    if event == i32(platform.BW_EVENT_FULLSCREEN) {
+        toggle_fullscreen(&ui, time, window)
+    }
+    subtitle_event(&track, event, window)
+    let old_speed = state.speed
+    let old_pitch = state.preserve_pitch
+    handle_event(&state, event, input, audio)?
+    if state.speed != old_speed || state.preserve_pitch != old_pitch {
+        platform.bw_window_speed(window, state.speed, if state.preserve_pitch { 1 } else { 0 })
+    }
+    if event == i32(platform.BW_EVENT_DEBAND) {
+        state.renderer.settings.deband = !state.renderer.settings.deband
+        state.renderer.dirty = true
+    }
+    setting_notice(state, track, &ui, event, time)
+    ui.policy.feedback(event, time)
+    state.redraw = true
+    return .ok(())
+}
+
+unsafe func save_screenshot(
+    _ state: inout Playback,
+    _ track: borrowing subtitles.Track,
+    _ plain: Bool,
+    _ window: *mut platform.BWWindow
+) -> Bool {
+    var width = f64(state.width)
+    var height = f64(state.height)
+    if height * state.aspect >= width {
+        width = height * state.aspect
+    } else {
+        height = width / state.aspect
+    }
+    if platform.bw_window_capture(window, i32(width + 0.5), i32(height + 0.5)) < 0 {
+        return false
+    }
+    defer {
+        let _ = platform.bw_window_capture(window, 0, 0)
+        state.redraw = true
+    }
+    if !prepare_render(&state, window) {
+        return false
+    }
+    if plain {
+        if platform.bw_window_overlay(window, nil, 0, 0, 0) < 0 {
+            return false
+        }
+    } else if !update_subtitles(state, track, window) {
+        return false
+    }
+    var name = core.buffer<u8>(capacity: state.title.count() + 16)
+    let title = state.title.span()
+    let _ = core.try_append_bytes(&name, title[0..<title.count - 1])
+    name.append(32)
+    let from = name.count()
+    osd_text.timestamp(&name, core.max(0.0, state.subtitle_time))
+    for i in from..<name.count() {
+        if name[i] == 58 {
+            name[i] = 45
+        }
+    }
+    name.append(0)
+    let folder = state.screenshots.span()
+    let file = name.span()
+    return platform.bw_window_capture_save(
+        window,
+        raw.cast_const<u8, i8>(&folder[0]),
+        raw.cast_const<u8, i8>(&file[0])
+    ) >= 0
+}
+
+unsafe func screenshot_command(
+    _ state: inout Playback,
+    _ event: i32,
+    _ value: f64,
+    _ track: borrowing subtitles.Track,
+    _ ui: inout osd_ui.Interface,
+    _ time: f64,
+    _ window: *mut platform.BWWindow
+) {
+    if event < i32(platform.BW_EVENT_SCREENSHOT) || event > i32(platform.BW_EVENT_SCREENSHOT_DONE) {
+        return
+    }
+    var message = core.buffer<u8>(capacity: 64)
+    if event == i32(platform.BW_EVENT_SCREENSHOT_DONE) {
+        message = osd_notice.text(if value > 0.0 { "Screenshot saved" } else { "Could not save the screenshot" })
+    } else if !state.displayed {
+        message = osd_notice.text("No picture to save yet")
+    } else if !save_screenshot(&state, track, event == i32(platform.BW_EVENT_SCREENSHOT_PLAIN), window) {
+        report_window_error()
+        message = osd_notice.text("Could not save the screenshot")
+    }
+    if message.count() > 0 {
+        ui.notify(message.span(), time)
+    }
+}
+
+unsafe func set_loop(_ state: inout Playback, _ position: f64) -> core.Buffer<u8> {
+    if state.loop_end >= 0.0 {
+        state.loop_start = -1.0
+        state.loop_end = -1.0
+        return osd_notice.text("Repeat: off")
+    }
+    var message = osd_notice.text("Repeat from ")
+    if state.loop_start < 0.0 {
+        state.loop_start = position
+        osd_text.timestamp(&message, position)
+        osd_text.literal(&message, "  (B again sets the end)")
+        return consume message
+    }
+    if core.abs(position - state.loop_start) < 0.2 {
+        return osd_notice.text("Repeat: move on before setting the end")
+    }
+    state.loop_end = core.max(position, state.loop_start)
+    state.loop_start = core.min(position, state.loop_start)
+    osd_text.timestamp(&message, state.loop_start)
+    osd_text.literal(&message, " to ")
+    osd_text.timestamp(&message, state.loop_end)
+    return consume message
+}
+
+unsafe func style_subtitles(_ state: inout Playback, _ event: i32) -> core.Buffer<u8> {
+    let sizing = event == i32(platform.BW_EVENT_SUB_LARGER) || event == i32(platform.BW_EVENT_SUB_SMALLER)
+    if event == i32(platform.BW_EVENT_SUB_STYLE_RESET) {
+        state.subtitle_scale = 1.0
+        state.subtitle_raise = 0
+        return osd_notice.text("Subtitle size and position: normal")
+    }
+    if sizing {
+        let step = if event == i32(platform.BW_EVENT_SUB_LARGER) { 1.0 } else { -1.0 }
+        let tenths = core.floor(state.subtitle_scale * 10.0 + 0.5) + step
+        state.subtitle_scale = core.max(5.0, core.min(30.0, tenths)) / 10.0
+    } else {
+        let step = if event == i32(platform.BW_EVENT_SUB_UP) { 5 } else { -5 }
+        state.subtitle_raise = core.max(0, core.min(90, state.subtitle_raise + step))
+    }
+    var message = osd_notice.text(if sizing { "Subtitle size: " } else { "Subtitles raised: " })
+    osd_text.integer(&message, if sizing { Int(state.subtitle_scale * 100.0 + 0.5) } else { state.subtitle_raise })
+    osd_text.literal(&message, "%")
+    return consume message
+}
+
+unsafe func extra_command(
+    _ state: inout Playback,
+    _ event: i32,
+    _ value: f64,
+    _ input: borrowing video_session.Session,
+    _ audio: borrowing audio_session.Session,
+    _ saved: inout resume.Store,
+    _ track: borrowing subtitles.Track,
+    _ ui: inout osd_ui.Interface,
+    _ time: f64
+) {
+    if event < i32(platform.BW_EVENT_SKIP) || event > i32(platform.BW_EVENT_AUDIO_RESET) {
+        return
+    }
+    var message = core.buffer<u8>(capacity: 64)
+    if event == i32(platform.BW_EVENT_SKIP) {
+        abort_scrub(&state, audio, &ui, time)
+        seek_by(&state, value, input, audio, time)
+    } else if event == i32(platform.BW_EVENT_FRAME_NEXT) || event == i32(platform.BW_EVENT_FRAME_BACK) {
+        abort_scrub(&state, audio, &ui, time)
+        if state.sound {
+            message = osd_notice.text("A sound file has no pictures to step through")
+        } else {
+            set_paused(&state, true, audio, time)
+        }
+        if !state.sound && state.displayed_paused && state.back_from < 0.0 {
+            if event == i32(platform.BW_EVENT_FRAME_BACK) {
+                if state.last_pts > 0.0005 {
+                    let span = if state.frame_gap > 0.0 { state.frame_gap * 1.5 } else { 0.012 }
+                    let from = state.last_pts
+                    step_back(&state, from, span, input, audio)
+                }
+            } else if !state.ended {
+                state.stepped = true
+                state.displayed_paused = false
+            }
+        }
+    } else if event == i32(platform.BW_EVENT_LOOP) {
+        let position = audio_target(&state, input, audio, time)
+        message = set_loop(&state, position)
+    } else if event >= i32(platform.BW_EVENT_AUDIO_EARLIER) {
+        var delay = 0
+        if event != i32(platform.BW_EVENT_AUDIO_RESET) {
+            delay = state.audio_delay + (if event == i32(platform.BW_EVENT_AUDIO_LATER) { 50 } else { -50 })
+        }
+        delay = core.max(-10000, core.min(10000, delay))
+        if delay != state.audio_delay {
+            let target = audio_target(&state, input, audio, time)
+            let speed = state.speed
+            let pitch = state.preserve_pitch
+            state.audio_delay = delay
+            saved.entry.audio_delay = delay
+            audio.delay(f64(delay) / 1000.0)
+            retime_to(&state, target, speed, pitch, audio, time)
+        }
+        message = osd_notice.number("Sound delay: ", f64(delay) / 1000.0, "s")
+    } else {
+        message = if track.enabled() {
+            style_subtitles(&state, event)
+        } else { osd_notice.text("No subtitles shown. Press S to choose") }
+    }
+    if message.count() > 0 {
+        ui.notify(message.span(), time)
+    }
+    ui.policy.feedback(event, time)
+    state.redraw = true
+}
+
+func abort_scrub(
+    _ state: inout Playback,
+    _ audio: borrowing audio_session.Session,
+    _ ui: inout osd_ui.Interface,
+    _ time: f64
+) {
+    if ui.policy.busy() && ui.policy.abort() {
+        set_paused(&state, false, audio, time)
+    }
+}
+
+unsafe func choose_speed(
+    _ state: inout Playback,
+    _ speed: f64,
+    _ input: borrowing video_session.Session,
+    _ audio: borrowing audio_session.Session,
+    _ ui: inout osd_ui.Interface,
+    _ time: f64,
+    _ window: *mut platform.BWWindow
+) {
+    abort_scrub(&state, audio, &ui, time)
+    let target = audio_target(&state, input, audio, time)
+    let pitch = state.preserve_pitch
+    retime_to(&state, target, audio_rate.clamp(speed), pitch, audio, time)
+    platform.bw_window_speed(window, state.speed, if pitch { 1 } else { 0 })
+    let message = osd_notice.number("Speed: ", state.speed, "x")
+    ui.notify(message.span(), time)
+}
+
+unsafe func toggle_fullscreen(
+    _ ui: inout osd_ui.Interface,
+    _ time: f64,
+    _ window: *mut platform.BWWindow
+) {
+    let requested = platform.bw_window_fullscreen(window) != 0
+    let message = osd_notice.toggle("Fullscreen: ", requested)
+    ui.notify(message.span(), time)
+}
+
+unsafe func setting_notice(
+    _ state: borrowing Playback,
+    _ track: borrowing subtitles.Track,
+    _ ui: inout osd_ui.Interface,
+    _ event: i32,
+    _ time: f64
+) {
+    if !ui.policy.enabled {
+        return
+    }
+    var message = core.buffer<u8>(capacity: 64)
+    if event == i32(platform.BW_EVENT_SPEED_DOWN) || event == i32(platform.BW_EVENT_SPEED_UP) ||
+        event == i32(platform.BW_EVENT_SPEED_RESET) {
+        message = osd_notice.number("Speed: ", state.speed, "x")
+    } else if event == i32(platform.BW_EVENT_DEBAND) {
+        message = osd_notice.toggle("Debanding: ", state.renderer.settings.deband)
+    } else if event == i32(platform.BW_EVENT_PITCH) {
+        message = osd_notice.toggle("Pitch correction: ", state.preserve_pitch)
+    } else if event == i32(platform.BW_EVENT_VOLUME_UP) || event ==
+        i32(platform.BW_EVENT_VOLUME_DOWN) {
+        message = osd_notice.volume(state.volume, muted: state.muted)
+    } else if event == i32(platform.BW_EVENT_MUTE) {
+        message = osd_notice.toggle("Mute: ", state.muted)
+    } else if event == i32(platform.BW_EVENT_PAUSE) {
+        message = osd_notice.text(if state.paused { "Paused" } else { "Playing" })
+    } else if event == i32(platform.BW_EVENT_SUBTITLES) {
+        message = if track.enabled() {
+            osd_notice.toggle("Subtitles: ", track.visible)
+        } else { osd_notice.text("No subtitles shown. Press S to choose") }
+    } else if event == i32(platform.BW_EVENT_SUB_EARLIER) || event ==
+        i32(platform.BW_EVENT_SUB_LATER) || event == i32(platform.BW_EVENT_SUB_RESET) {
+        message = if track.enabled() {
+            osd_notice.number("Subtitle delay: ", f64(track.delay_ms()) /
+                    1000.0, "s")
+        } else { osd_notice.text("No subtitles shown. Press S to choose") }
+    }
+    if message.count() > 0 {
+        ui.notify(message.span(), time)
+    }
+}
+
+func pointer_action(
+    _ state: inout Playback,
+    _ action: osd.Action,
+    _ input: borrowing video_session.Session,
+    _ audio: borrowing audio_session.Session,
+    _ time: f64
+) {
+    if action.kind == .begin_scrub {
+        set_paused(&state, true, audio, time)
+    }
+    if action.kind == .resume {
+        set_paused(&state, false, audio, time)
+    }
+    if action.kind == .seek {
+        seek_to(&state, action.value, input, audio)
+    }
+}
+
+unsafe func finish_presentations(
+    _ state: inout Playback,
+    _ audio: borrowing audio_session.Session,
+    _ window: *mut platform.BWWindow
+) -> Bool {
+    let sound = audio.snapshot()
+    while true {
+        let finished = platform.bw_window_complete(window)
+        if finished.kind < 0 {
+            report_window_error()
+            return false
+        }
+        if finished.kind == i32(platform.BW_PRESENT_NONE) {
+            return true
+        }
+        if finished.kind == i32(platform.BW_PRESENT_VIDEO) && finished.displayed != 0 && finished.generation ==
+            i64(state.video_generation) && finished.speed == state.speed {
+            state.stats.completed(
+                finished.time,
+                finished.pts,
+                Int(finished.generation),
+                finished.speed,
+                finished.paused != 0 || state.paused
+            )
+            if !state.paused && finished.paused == 0 && sound.generation == state.audio_generation {
+                state.stats.completed_av(finished.time, finished.pts, sound)
+            }
+        }
+    }
+}
+
+unsafe func play_step(
+    _ given: platform.BWEvent,
+    _ state: inout Playback,
+    _ input: borrowing video_session.Session,
+    _ audio: borrowing audio_session.Session,
+    _ track: inout subtitles.Track,
+    _ controls: inout subtitle_controls.Controls,
+    _ ui: inout osd_ui.Interface,
+    _ saved: inout resume.Store,
+    _ window: *mut platform.BWWindow,
+    _ panel: inout now_playing.State,
+    _ pointer: inout osd.Pointer,
+    _ bar: inout menu.State,
+    previous: Bool,
+    next: Bool
+) -> Result<Optional<ExitStatus>, system.Error> uses system.Clock {
+    if state.stats.enabled {
+        state.stats.observe_render(platform.bw_window_render_stats(window))
+        state.stats.observe_video(input.snapshot())
+        state.stats.pending = if state.ready { 1 } else { 0 }
+        state.stats.paused = state.paused
+        state.stats.video_ended = state.ended
+        state.stats.rebuffer_active = state.recovery.active
+        if state.stats.due(now()?) {
+            state.stats.report()
+        }
+    }
+    var event = given
+    if event.kind == i32(platform.BW_EVENT_NONE) {
+        event = platform.bw_media_poll()
+    }
+    if event.kind == i32(platform.BW_EVENT_MEDIA_PLAY) || event.kind == i32(platform.BW_EVENT_MEDIA_PAUSE) {
+        let pausing = event.kind == i32(platform.BW_EVENT_MEDIA_PAUSE)
+        event.kind = if pausing != state.paused && !ui.policy.busy() {
+            i32(platform.BW_EVENT_PAUSE)
+        } else { i32(platform.BW_EVENT_NONE) }
+    }
+    if event.kind == i32(platform.BW_EVENT_METRICS) {
+        state.redraw = true
+    }
+    if event.kind == i32(platform.BW_EVENT_QUIT) {
+        return .ok(.some(.success))
+    }
+    if state.image && needs_time(event.kind) {
+        event.kind = i32(platform.BW_EVENT_NONE)
+        let message = osd_notice.text("A picture has nothing to play")
+        ui.notify(message.span(), now()?)
+    }
+    let time = now()?
+    let sound = audio.snapshot()
+    pointer.input(event.kind, time)
+    if pointer.expired(time) {
+        platform.bw_window_hide_pointer(window)
+    }
+    if sound.generation == state.audio_generation &&
+        sound.track_revision > state.audio_notice_revision {
+        state.audio_notice_revision = sound.track_revision
+        if sound.track_error == 0 {
+            if let chosen = audio.track(sound.stream) {
+                remember_language(&state.audio_language, chosen.language)
+            }
+        }
+        if sound.track_error != 0 {
+            print(
+                "Audio track switch failed (\(sound.track_error)); restored stream \(sound.stream)"
+            )
+        }
+        let message = audio_controls.notice(
+            audio,
+            sound.stream,
+            pending: false,
+            failed: sound.track_error != 0
+        )
+        ui.notify(message.span(), time)
+        state.redraw = true
+    }
+    let reload = platform.bw_window_shader_poll(window)
+    if reload != 0 {
+        if reload < 0 {
+            report_window_error()
+        }
+        let message = osd_notice.text(shader_input.completion(reload))
+        ui.notify(message.span(), time)
+        state.redraw = true
+    }
+    let generation = state.video_generation
+    let view = current_view(&state, input, audio, track, time)
+    let action = ui.policy.input(event, ui.layout(view), view, time)
+    pointer_action(&state, action, input, audio, time)
+    if action.kind == .speed {
+        choose_speed(&state, action.value, input, audio, &ui, time, window)
+    }
+    let value = if core.is_finite(event.x) && core.abs(event.x) < 1000000.0 { event.x } else { 0.0 }
+    var key = if action.kind == .event { action.event } else { event.kind }
+    if state.image && needs_time(key) {
+        key = i32(platform.BW_EVENT_NONE)
+    }
+    command(&state, input, audio, &track, &ui, key, Int(value), time, window)?
+    let forward = key == i32(platform.BW_EVENT_NEXT)
+    if forward || key == i32(platform.BW_EVENT_PREVIOUS) {
+        if if forward { next } else { previous } {
+            abort_scrub(&state, audio, &ui, time)
+            state.leaving = if forward { .next } else { .previous }
+            return .ok(.some(.success))
+        }
+        let message = osd_notice.text(if forward { "No next video" } else { "No previous video" })
+        ui.notify(message.span(), time)
+    }
+    screenshot_command(&state, key, value, track, &ui, time, window)
+    extra_command(&state, key, value, input, audio, &saved, track, &ui, time)
+    if state.loop_end >= 0.0 && !state.paused && !ui.policy.busy() && view.loading == 0 &&
+        !state.seek_pending && (view.position >= state.loop_end || view.ended) {
+        seek_to(&state, state.loop_start, input, audio)
+        state.hold_picture = true
+    }
+    if state.back_from >= 0.0 && state.displayed_paused {
+        settle_step(&state, input, audio)
+    }
+    if next && !state.image && !state.paused && !ui.policy.busy() && playback_ended(state, sound) {
+        state.leaving = .next
+        return .ok(.some(.success))
+    }
+    if key == i32(platform.BW_EVENT_MENU_SPEED) && value > 0.0 {
+        choose_speed(&state, value, input, audio, &ui, time, window)
+        state.redraw = true
+    }
+    if key == i32(platform.BW_EVENT_MEDIA_SEEK) && core.is_finite(event.x) {
+        let length = input.snapshot().duration
+        let target = core.max(0.0, event.x)
+        abort_scrub(&state, audio, &ui, time)
+        seek_to(&state, if length > 0.0 { core.min(target, length) } else { target }, input, audio)
+    }
+    if key == i32(platform.BW_EVENT_SUBTITLE_TRACK) {
+        controls.next(audio_target(&state, input, audio, time))
+        ui.policy.feedback(key, time)
+    }
+    if let message = controls.poll(&track, audio_target(&state, input, audio, time)) {
+        if !controls.refused {
+            note_subtitles(&saved, controls)
+            state.subtitle_switched = true
+            state.subtitle_habit = controls.choice
+            remember_language(&state.subtitle_language, controls.language)
+            if controls.choice == .off {
+                saved.entry.subtitle = resume.no_subtitles
+            }
+        }
+        ui.notify(message.span(), time)
+        state.redraw = true
+    }
+    controls.hold(state.recovery.active || (!state.anchored && !state.ended))
+    switch controls.deliver(track, 64) {
+        case .err(let code):
+            print("Subtitles are incomplete (\(code))")
+            let message = osd_notice.text("Some subtitles could not be loaded")
+            ui.notify(message.span(), time)
+        case .ok(let count):
+            if count > 0 && (state.paused || state.ended) {
+                state.redraw = true
+            }
+    }
+    let step = ui.policy.tick(time, preview_ready: state.displayed_paused || state.ended)
+    pointer_action(&state, step, input, audio, time)
+    if state.video_generation != generation {
+        platform.bw_window_invalidate(window, if state.hold_picture || state.sound { 0 } else { 1 })
+        state.hold_picture = false
+        controls.seek(state.seek_target)
+    } else if event.kind == i32(platform.BW_EVENT_METRICS) {
+        platform.bw_window_invalidate(window, 0)
+    }
+    if !finish_presentations(&state, audio, window) {
+        return .ok(.some(.failure))
+    }
+    let updated = current_view(&state, input, audio, track, time)
+    let playing = !updated.paused && !updated.ended
+    platform.bw_window_keep_awake(window, if playing && !state.sound && !state.image { 1 } else { 0 })
+    if !ui.policy.busy() {
+        panel.update(updated, time)
+    }
+    if !ui.policy.busy() {
+        menu.update(
+            &bar,
+            updated,
+            audio,
+            window,
+            previous: previous,
+            next: next,
+            pitch: state.preserve_pitch,
+            deband: state.renderer.settings.deband,
+            lut: state.lut.status()
+        )
+    }
+    if saved.due(updated.paused && !ui.policy.busy(), time) {
+        remember(&saved, updated, audio, track, time)
+    }
+    if !paint_ui(&state, &ui, updated, time, window) {
+        return .ok(.some(.failure))
+    }
+    let result = frame_tick(&state, input, audio, track, window)?
+    if case .some(_) = result {
+        return .ok(result)
+    }
+    if state.redraw && !state.present_deferred {
+        if state.width > 0 && !update_subtitles(state, track, window) {
+            return .ok(.some(.failure))
+        }
+        let redrawn = platform.bw_window_redraw(window)
+        if redrawn < 0 {
+            report_window_error()
+            return .ok(.some(.failure))
+        }
+        if redrawn == 0 {
+            if state.stats.enabled {
+                state.stats.redraws += 1
+            }
+            state.redraw = false
+        } else {
+            state.present_deferred = true
+            if state.stats.enabled {
+                state.stats.redraw_deferred += 1
+            }
+            system.Clock.sleep(seconds: 0, nanoseconds: 2000000)?
+        }
+    }
+    return .ok(.none)
+}
+
+// Reached through pointers, because AppKit can call back from inside the poll.
+// Nothing may be borrowed from here while events are polled.
+struct Loop {
+    let state: *mut Playback
+    let input: *video_session.Session
+    let audio: *audio_session.Session
+    let track: *mut subtitles.Track
+    let controls: *mut subtitle_controls.Controls
+    let ui: *mut osd_ui.Interface
+    let saved: *mut resume.Store
+    let window: *mut platform.BWWindow
+    let previous: Bool
+    let next: Bool
+    var panel: now_playing.State
+    var pointer: osd.Pointer
+    var bar: menu.State
+    var result: Optional<ExitStatus>
+}
+
+unsafe func advance(_ loop: *mut Loop, _ event: platform.BWEvent) -> Result<Optional<ExitStatus>, system.Error>
+    uses system.Clock {
+    return play_step(
+        event,
+        &loop.pointee.state.pointee,
+        loop.pointee.input.pointee,
+        loop.pointee.audio.pointee,
+        &loop.pointee.track.pointee,
+        &loop.pointee.controls.pointee,
+        &loop.pointee.ui.pointee,
+        &loop.pointee.saved.pointee,
+        loop.pointee.window,
+        &loop.pointee.panel,
+        &loop.pointee.pointer,
+        &loop.pointee.bar,
+        previous: loop.pointee.previous,
+        next: loop.pointee.next
+    )
+}
+
+unsafe func tick(_ context: *mut Void, _ event: platform.BWEvent) {
+    let loop = raw.from_void<Loop>(context)
+    if case .some(_) = loop.pointee.result {
+        return
+    }
+    provide system.Clock = system.os_clock() {
+        switch advance(loop, event) {
+            case .ok(let code):
+                loop.pointee.result = code
+            case .err(let error):
+                print(error.native_code)
+                loop.pointee.result = .some(.failure)
+        }
+    }
+}
+
+unsafe func open_files(
+    _ count: Int,
+    _ state: inout Playback,
+    _ input: borrowing video_session.Session,
+    _ audio: borrowing audio_session.Session,
+    _ controls: inout subtitle_controls.Controls,
+    _ ui: inout osd_ui.Interface,
+    _ window: *mut platform.BWWindow,
+    series: Bool
+) -> Result<Bool, system.Error> uses system.Clock, system.Files {
+    let time = now()?
+    var list = playlist.empty()
+    var subtitle = core.buffer<u8>(capacity: 0)
+    for i in 0..<count {
+        let name = platform.bw_window_opened(window, i32(i))
+        if name == nil {
+            break
+        }
+        var length = 0
+        while name[length] != 0 {
+            length += 1
+        }
+        let path = raw.read_span(raw.cast_const<i8, u8>(name), count: length)
+        if !subtitle_files.recognized(path) {
+            let _ = playlist.add(&list, path, listening: false)
+        } else if subtitle.count() == 0 {
+            let _ = core.try_append_bytes(&subtitle, path)
+        }
+    }
+    ui.policy.feedback(i32(platform.BW_EVENT_OPEN), time)
+    if list.items.count() == 0 && subtitle.count() > 0 {
+        controls.add(subtitle.span(), audio_target(&state, input, audio, time))
+        return .ok(false)
+    }
+    if list.items.count() == 0 {
+        let message = osd_notice.text("Nothing to open there")
+        ui.notify(message.span(), time)
+        return .ok(false)
+    }
+    if series || playlist.shows_image(list) {
+        playlist.extend(&list)
+    }
+    abort_scrub(&state, audio, &ui, time)
+    state.opened = consume list
+    state.waiting_subtitle = consume subtitle
+    state.leaving = .open
+    return .ok(true)
+}
+
+unsafe func play_loop(
+    _ state: inout Playback,
+    _ input: borrowing video_session.Session,
+    _ audio: borrowing audio_session.Session,
+    _ track: inout subtitles.Track,
+    _ controls: inout subtitle_controls.Controls,
+    _ ui: inout osd_ui.Interface,
+    _ saved: inout resume.Store,
+    _ window: *mut platform.BWWindow,
+    previous: Bool,
+    next: Bool,
+    media: now_playing.State,
+    series: Bool
+) -> Result<ExitStatus, system.Error> uses system.Clock, system.Files, system.Environment {
+    var loop = Loop(
+        state: &state,
+        input: &input,
+        audio: &audio,
+        track: &track,
+        controls: &controls,
+        ui: &ui,
+        saved: &saved,
+        window: window,
+        previous: previous,
+        next: next,
+        panel: media,
+        pointer: osd.pointer(now()?),
+        bar: menu.state(),
+        result: .none
+    )
+    let place: *mut Loop = &loop
+    platform.bw_window_ticker(window, tick, raw.erase(place))
+    defer {
+        platform.bw_window_ticker(window, nil, nil)
+    }
+    while true {
+        let idle = place.pointee.state.pointee.paused || place.pointee.state.pointee.ended
+        let event = platform.bw_window_poll_event(window, if idle { 0.02 } else { 0.0 })
+        if let status = place.pointee.result {
+            return .ok(status)
+        }
+        let count = if event.kind == i32(platform.BW_EVENT_OPEN) {
+            Int(event.x)
+        } else { place.pointee.state.pointee.waiting_files }
+        if count > 0 {
+            place.pointee.state.pointee.waiting_files = 0
+            if open_files(
+                count,
+                &place.pointee.state.pointee,
+                place.pointee.input.pointee,
+                place.pointee.audio.pointee,
+                &place.pointee.controls.pointee,
+                &place.pointee.ui.pointee,
+                window,
+                series: series
+            )? {
+                return .ok(.success)
+            }
+        }
+        if event.kind == i32(platform.BW_EVENT_CLEAR_RECENT) {
+            place.pointee.state.pointee.recents_cleared = true
+            recent.clear(window)
+        }
+        if let status = advance(place, event)? {
+            return .ok(status)
+        }
+    }
+}
+
+func listen(
+    _ path: ReadSpan<u8>,
+    _ options: cli.Options,
+    _ arguments: borrowing core.Array<core.Array<u8>>
+) -> Result<ExitStatus, system.Error> uses system.Clock {
+    let stats_enabled = options.stats
+    var audio = audio_session.start(
+        path,
+        speed: options.speed,
+        preserve_pitch: options.preserve_pitch,
+        stream: options.audio_stream,
+        engine: options.engine,
+        speakers: options.speakers,
+        languages: .some(list_argument(arguments, options.audio_languages)),
+        delay: f64(options.audio_delay_ms) / 1000.0
+    )
+    audio.volume(options.volume)
+    var stats = diagnostics.start(
+        enabled: stats_enabled,
+        time: if stats_enabled { now()? } else { 0.0 }
+    )
+    let result = listen_loop(audio, &stats)
+    audio.stop()
+    stats.observe_audio(audio.snapshot())
+    if stats_enabled {
+        let _ = stats.due(now()?)
+    }
+    stats.report(final: true)
+    if audio.snapshot().state == .failed {
+        return .ok(.failure)
+    }
+    return result
+}
+
+func listen_loop(_ audio: borrowing audio_session.Session, _ stats: inout diagnostics.Stats)
+    -> Result<ExitStatus, system.Error> uses system.Clock {
+    while true {
+        let state = audio.snapshot()
+        stats.observe_audio(state)
+        if stats.enabled && stats.due(now()?) {
+            stats.report()
+        }
+        if state.state == .failed {
+            print("Audio playback failed")
+            print(state.error)
+            return .ok(.failure)
+        }
+        if state.state == .absent {
+            print("No audio stream")
+            return .ok(.failure)
+        }
+        if state.state == .ended {
+            print("Audio playback complete")
+            return .ok(.success)
+        }
+        system.Clock.sleep(seconds: 0, nanoseconds: 10000000)?
+    }
+}
+
+unsafe func inspect_audio(_ path: ReadSpan<u8>, _ mode: cli.Mode) -> Result<(), i32> {
+    let container = container_probe.detect(path)?
+    if container != .mp3 {
+        if mode == .list_tracks {
+            return container_file.list(path, container)
+        }
+        let cursor = container_file.select(path, container, .audio)?
+        var stream = packet_audio.open(consume cursor)?
+        var samples = 0
+        while true {
+            switch stream.step()? {
+                case .again:
+                    continue
+                case .frame:
+                    samples += stream.pcm().count / stream.channels()
+                case .end:
+                    print(samples)
+                    return .ok(())
+            }
+        }
+    }
+    var stream = mp3_file.open(path)?
+    if mode == .list_tracks {
+        print("[0] audio codec=mp3 track_id=0 demuxer=native-mp3")
+        print("    selectable with --aid")
+        let declared = stream.declared_samples()
+        if declared >= 0 {
+            print("    samples=\(declared) rate=\(stream.format.rate)")
+        }
+        return .ok(())
+    }
+
+    var samples = 0
+    while true {
+        switch stream.step()? {
+            case .again:
+                continue
+            case .frame:
+                samples += stream.pcm().count / stream.channels()
+            case .end:
+                print(samples)
+                return .ok(())
+        }
+    }
+}
+
+unsafe func audio_only(_ path: ReadSpan<u8>) -> Bool {
+    switch container_probe.detect(path) {
+        case .ok(let container):
+            return container_file.audio_only(path, container)
+        case .err(_):
+            return false
+    }
+}
+
+unsafe func list_native_tracks(_ path: ReadSpan<u8>) -> Result<(), i32> {
+    let container = container_probe.detect(path)?
+    if container == .matroska {
+        switch matroska.open(path) {
+            case .err(let error):
+                print("Could not index Matroska or WebM")
+                return .err(error)
+            case .ok(var cursor):
+                return matroska_catalogue.list(&cursor)
+        }
+    }
+
+    if container_file.supports(container) || container == .mpeg || container == .image {
+        return container_file.list(path, container)
+    }
+    switch mp4.open(path) {
+        case .err(let error):
+            print("Could not index MP4")
+            return .err(error)
+        case .ok(let movie):
+            mp4.list(movie)
+            return .ok(())
+    }
+}
+
+func play_list(_ options: cli.Options, _ arguments: borrowing core.Array<core.Array<u8>>)
+    -> Result<ExitStatus, system.Error> uses system.Clock, system.Files, system.Environment {
+    var list = playlist.empty()
+    let given = cli.files(arguments)
+    for i in 0..<given.count() {
+        if case .err(let error) = playlist.add(
+            &list,
+            arguments[given[i]].span(),
+            listening: options.mode == .audio_only
+        ) {
+            print("Could not read a folder (\(error.native_code))")
+            return .ok(.failure)
+        }
+    }
+    if list.items.count() == 0 {
+        print("No media files in the folder")
+        return .ok(.failure)
+    }
+    if (options.auto_next || playlist.shows_image(list)) && options.mode != .audio_only {
+        playlist.extend(&list)
+    }
+    var index = list.start
+    var failed = false
+    unsafe {
+        while index < list.items.count() {
+            let path = list.items[index].span()
+            if options.mode == .audio_only {
+                failed = listen(path, options, arguments)? != .success || failed
+                index += 1
+            } else {
+                let started = index
+                failed = play(&list, &index, options, arguments)? != .success || failed
+                if failed && index == started {
+                    break
+                }
+            }
+        }
+    }
+    return .ok(if failed { .failure } else { .success })
+}
+
+func run_command(_ options: cli.Options, _ arguments: borrowing core.Array<core.Array<u8>>)
+    -> Result<ExitStatus, system.Error> uses system.Clock, system.Files, system.Environment {
+    if options.help {
+        cli.print_help(provider.enabled)
+        return .ok(.success)
+    }
+
+    if !provider.enabled && options.engine == .provider {
+        print("This build has no media provider. Use --media-engine auto or native.")
+        return .ok(.usage)
+    }
+    if options.mode == .playback || options.mode == .video_only || options.mode == .audio_only {
+        return play_list(options, arguments)
+    }
+    let path = arguments[options.file].span()
+    var terminated = core.buffer<u8>(capacity: path.count + 1)
+    for byte in path {
+        if byte == 0 {
+            return .ok(.usage)
+        }
+        terminated.append(byte)
+    }
+    terminated.append(0)
+    let bytes = terminated.span()
+
+    unsafe {
+        if (options.engine == .native || !provider.enabled) && audio_only(path) {
+            switch inspect_audio(path, options.mode) {
+                case .ok(_):
+                    return .ok(.success)
+                case .err(let error):
+                    print(error)
+                    return .ok(.failure)
+            }
+        }
+
+        if options.mode == .list_tracks {
+            if options.engine == .native || !provider.enabled {
+                switch list_native_tracks(path) {
+                    case .ok(_):
+                        return .ok(.success)
+                    case .err(let error):
+                        print(error)
+                        return .ok(.failure)
+                }
+            }
+            switch provider.list(raw.cast_const<u8, i8>(&bytes[0])) {
+                case .ok(_):
+                    return .ok(.success)
+                case .err(let error):
+                    print("Could not list media tracks")
+                    print(error)
+                    return .ok(.failure)
+            }
+        }
+
+        switch video_input.open(bytes, options.engine, media_cancel.token(), 0, hardware: options.hardware) {
+            case .err(let error):
+                print("Could not open video")
+                print(error)
+                return .ok(.failure)
+            case .ok(var probe):
+                return .ok(inspect(&probe))
+        }
+    }
+}
+
+func run() -> Result<ExitStatus, system.Error> uses system.Environment, system.Clock, system.Files {
+    let given = system.Environment.arguments(allocator: core.system_allocator())?
+    switch config.apply(given) {
+        case .err(let message):
+            print(message)
+            return .ok(.usage)
+        case .ok(let arguments):
+            switch cli.parse(arguments) {
+                case .err(let message):
+                    print(message)
+                    return .ok(.usage)
+                case .ok(let options):
+                    return run_command(options, arguments)
+            }
+    }
+}
+
+func main() -> Int {
+    switch run() {
+        case .ok(let status):
+            return status.code()
+        case .err(let error):
+            print(error.native_code)
+            return ExitStatus.failure.code()
+    }
+}

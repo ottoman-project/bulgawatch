@@ -1,0 +1,172 @@
+unsafe module
+import audio_tracks
+import core
+import language
+import media
+import io
+import raw
+import text
+import media_error
+
+public func supported_subtitle(_ codec: u32) -> Bool {
+    let text_codec = codec == media.AV_CODEC_ID_ASS || codec == media.AV_CODEC_ID_SSA || codec ==
+        media.AV_CODEC_ID_SUBRIP || codec == media.AV_CODEC_ID_MOV_TEXT || codec ==
+        media.AV_CODEC_ID_WEBVTT
+    return text_codec && media.avcodec_find_decoder(codec) != nil
+}
+
+struct Input {
+    var format: *mut media.AVFormatContext
+    deinit {
+        unsafe {
+            media.avformat_close_input(&self.format)
+        }
+    }
+}
+
+func label(_ value: *i8) -> Result<text.MutableString, i32> {
+    var bytes = core.buffer<u8>(capacity: 512)
+    if value == nil {
+        bytes.append(45)
+    } else {
+        for i in 0..<512 {
+            if value[i] == 0 {
+                break
+            }
+            let byte = raw.cast_const<i8, u8>(value)[i]
+            bytes.append(if byte < 32 || byte == 127 { 32 } else { byte })
+        }
+    }
+    let allocator = core.system_allocator()
+    switch text.from_utf8(bytes.span(), allocator: allocator) {
+        case .ok(let result):
+            return .ok(consume result)
+        case .err(_):
+            switch text.copy(text.literal("[invalid or truncated UTF-8]"), allocator: allocator) {
+                case .ok(let result):
+                    return .ok(consume result)
+                case .err(_):
+                    return .err(media_error.out_of_memory)
+            }
+    }
+}
+
+public func tag(_ stream: *media.AVStream, _ key: StaticString) -> *i8 {
+    let entry = media.bw_dict_get(
+        stream.pointee.metadata,
+        raw.cast_const<u8, i8>(raw.c_string(key))
+    )
+    return if entry == nil { nil } else { raw.as_const(entry.pointee.value) }
+}
+
+// The best text subtitle in a preferred language, or -1. Forced tracks hold
+// only foreign dialogue, so a full track of the same language comes first.
+public func preferred_subtitle(_ format: *media.AVFormatContext, _ languages: ReadSpan<u8>) -> Int {
+    var best = -1
+    var choice = -1
+    for i in 0..<Int(format.pointee.nb_streams) {
+        let stream = raw.as_const(format.pointee.streams[i])
+        let p = stream.pointee.codecpar
+        let name = tag(stream, "language")
+        if name == nil || p.pointee.codec_type != media.AVMEDIA_TYPE_SUBTITLE ||
+            !supported_subtitle(p.pointee.codec_id) {
+            continue
+        }
+        var count = 0
+        while count < 16 && name[count] != 0 {
+            count += 1
+        }
+        let place = language.rank(languages, raw.read_span(raw.cast_const<i8, u8>(name), count: count))
+        if place < 0 {
+            continue
+        }
+        let forced = (stream.pointee.disposition & media.AV_DISPOSITION_FORCED) != 0
+        let score = 2 * place + (if forced { 1 } else { 0 })
+        if best < 0 || score < best {
+            best = score
+            choice = i
+        }
+    }
+    return choice
+}
+
+func show(_ stream: *media.AVStream, _ index: Int) -> Result<(), i32> {
+    let p = stream.pointee.codecpar
+    var kind: StaticString = "other"
+    if p.pointee.codec_type == media.AVMEDIA_TYPE_VIDEO {
+        kind = "video"
+    } else if p.pointee.codec_type == media.AVMEDIA_TYPE_AUDIO {
+        kind = "audio"
+    } else if p.pointee.codec_type == media.AVMEDIA_TYPE_SUBTITLE {
+        kind = "subtitle"
+    } else if p.pointee.codec_type == media.AVMEDIA_TYPE_ATTACHMENT {
+        kind = "attachment"
+    } else if p.pointee.codec_type == media.AVMEDIA_TYPE_DATA {
+        kind = "data"
+    }
+    let codec = label(media.avcodec_get_name(p.pointee.codec_id))?
+    let spoken = label(tag(stream, "language"))?
+    let title = label(tag(stream, "title"))?
+    let is_default = (stream.pointee.disposition & media.AV_DISPOSITION_DEFAULT) != 0
+    let forced = (stream.pointee.disposition & media.AV_DISPOSITION_FORCED) != 0
+    print(
+        "[\(index)] \(kind) codec=\(codec) language=\(spoken) title=\(title) default=\(is_default) forced=\(forced)"
+    )
+    if p.pointee.codec_type == media.AVMEDIA_TYPE_SUBTITLE {
+        if supported_subtitle(p.pointee.codec_id) {
+            print("    selectable with --sid")
+        } else {
+            print("    unsupported subtitle codec or decoder unavailable")
+        }
+    }
+    if p.pointee.codec_type == media.AVMEDIA_TYPE_AUDIO {
+        if media.avcodec_find_decoder(p.pointee.codec_id) != nil {
+            print("    selectable with --aid")
+        } else {
+            print("    audio decoder unavailable")
+        }
+    }
+    return .ok(())
+}
+
+public func list(_ path: *i8) -> Result<(), i32> {
+    var input = Input(format: nil)
+    let opened = media.avformat_open_input(&input.format, path, nil, nil)
+    if opened < 0 {
+        return .err(opened)
+    }
+    let found = media.avformat_find_stream_info(input.format, nil)
+    if found < 0 {
+        return .err(found)
+    }
+    if input.format.pointee.nb_streams > 4096 {
+        return .err(media_error.limit_exceeded)
+    }
+    for i in 0..<Int(input.format.pointee.nb_streams) {
+        show(raw.as_const(input.format.pointee.streams[i]), i)?
+    }
+    return .ok(())
+}
+
+public func audio(_ format: *media.AVFormatContext) -> Result<core.Buffer<audio_tracks.Track>, i32> {
+    if format.pointee.nb_streams > 4096 {
+        return .err(media_error.limit_exceeded)
+    }
+    var tracks = core.buffer<audio_tracks.Track>(capacity: 8)
+    for i in 0..<Int(format.pointee.nb_streams) {
+        let stream = raw.as_const(format.pointee.streams[i])
+        let p = stream.pointee.codecpar
+        if p.pointee.codec_type != media.AVMEDIA_TYPE_AUDIO ||
+            media.avcodec_find_decoder(p.pointee.codec_id) == nil {
+            continue
+        }
+        let track = audio_tracks.named(
+            i,
+            tag(stream, "language"),
+            tag(stream, "title"),
+            media.avcodec_get_name(p.pointee.codec_id)
+        )
+        tracks.append(track)
+    }
+    return .ok(consume tracks)
+}

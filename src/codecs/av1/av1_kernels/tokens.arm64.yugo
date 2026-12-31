@@ -1,0 +1,263 @@
+asm func token_refill(next: x, left: x, window: x, spare: x, have: x, word: x, n: x) {
+    tbz spare, #63, ready
+    add have, spare, #16
+    cmp left, #8
+    b.lt tail
+    ldr word, [next]
+    rev word, word
+    mvn word, word
+    lsr word, word, have
+    orr window, window, word
+    mov n, #63
+    sub n, n, have
+    lsr n, n, #3
+    add next, next, n
+    sub left, left, n
+    add spare, spare, n, lsl #3
+    b ready
+tail:
+    mov n, #56
+    sub n, n, have
+byte:
+    // Bytes missing past the end read as zeros, which are ones here.
+    mov word, #255
+    cmp left, #0
+    b.le missing
+    ldrb word.w, [next], #1
+    eor word, word, #255
+missing:
+    sub left, left, #1
+    lsl word, word, n
+    orr window, window, word
+    add spare, spare, #8
+    subs n, n, #8
+    b.ge byte
+ready:
+}
+
+asm func token_advance(next: x, left: x, window: x, range: x, spare: x, low: x, size: x, shift: x) {
+    clz shift.w, size.w
+    sub shift, shift, #16
+    sub window, window, low, lsl #48
+    lsl window, window, shift
+    lsl range.w, size.w, shift.w
+    sub spare, spare, shift
+    token_refill(next,left,window,spare,low,size,shift)
+}
+
+asm func token_symbol(s: x, cdf: x, next: x, left: x, window: x, range: x, spare: x, half: v, full: v) {
+    var a, b, c, low, high, value: x
+    var v, up, down, rate, mask: v
+    ldr s, [cdf]
+    ldr v.d, [cdf]
+    lsr high, range, #8
+    ubfx a, s, #6, #10
+    ubfx b, s, #22, #10
+    ubfx c, s, #38, #10
+    mul a, a, high
+    mul b, b, high
+    mul c, c, high
+    lsr s, s, #52
+    add s, s, #4
+    mvn s, s
+    dup rate.4h, s.w
+    lsr a, a, #1
+    lsr b, b, #1
+    lsr c, c, #1
+    add a, a, #12
+    add b, b, #8
+    add c, c, #4
+    lsr value, window, #48
+    cmp value, c
+    csel low, c, xzr, hs
+    csel high, b, c, hs
+    cset s, lo
+    cmp value, b
+    csel low, b, low, hs
+    csel high, a, high, hs
+    cinc s, s, lo
+    cmp value, a
+    csel low, a, low, hs
+    csel high, range, high, hs
+    cinc s, s, lo
+    sub high, high, low
+    token_advance(next,left,window,range,spare,low,high,value)
+    lsl value, s, #4
+    mov a, #-1
+    lsl a, a, value
+    mvn a, a
+    fmov mask.d, a
+    sub up.4h, half.4h, v.4h
+    ushl down.4h, v.4h, rate.4h
+    ushl up.4h, up.4h, rate.4h
+    sub down.4h, v.4h, down.4h
+    add up.4h, v.4h, up.4h
+    cmhi v.4h, full.4h, v.4h
+    bsl mask.8b, up.8b, down.8b
+    sub mask.4h, mask.4h, v.4h
+    str mask.d, [cdf]
+}
+
+@repr("C") package struct Levels {
+    package var reader: *mut u8; package var map: *mut u8; package var scan: *u16; package var base: *mut u16
+    package var count: Int; package var bwl: Int; package var more: *mut u16; package var offsets: *u8
+}
+package unsafe func levels(_ work: *mut Levels) {
+    asm {
+        let w: x = work
+        var grid, order, cdfs, n, log, next, left, window, range, spare, pos, row, col, at, near, pitch, s, t, cdf: x
+        var half, full: v
+        ldr t, [w]
+        ldp next, left, [t]
+        ldp window, range, [t, #16]
+        ldr spare, [t, #32]
+        ldp grid, order, [w, #8]
+        ldp cdfs, n, [w, #24]
+        ldr log, [w, #40]
+        mov t, #32768
+        dup half.4h, t.w
+        mov t, #32
+        lsl t, t, #48
+        fmov full.d, t
+        mov pitch, #1
+        lsl pitch, pitch, log
+        add pitch, pitch, #4
+    position:
+        sub n, n, #1
+        ldrh pos.w, [order, n, lsl #1]
+        lsr row, pos, log
+        add at, grid, pos
+        add at, at, row, lsl #2
+        lsl col, row, log
+        sub col, pos, col
+        add t, at, pitch
+        ldrb near.w, [at, #1]
+        ldrb s.w, [t]
+        ldrb cdf.w, [t, #1]
+        add near, near, s
+        ldrb s.w, [t, pitch]
+        add near, near, cdf
+        ldrb cdf.w, [at, #2]
+        add s, s, cdf
+        add s, s, near
+        add s, s, #64
+        lsr s, s, #7
+        mov t, #4
+        cmp s, #4
+        csel s, s, t, lo
+        cmp row, #4
+        csel cdf, row, t, lo
+        add cdf, cdf, cdf, lsl #2
+        cmp col, #4
+        csel t, col, t, lo
+        add t, t, cdf
+        ldr cdf, [w, #56]
+        ldrb t.w, [cdf, t]
+        add s, s, t
+        cmp pos, #0
+        csel s, xzr, s, eq
+        add cdf, cdfs, s, lsl #3
+        token_symbol(s,cdf,next,left,window,range,spare,half,full)
+        cmp s, #3
+        b.eq large
+        add s, s, s, lsl #6
+        strb s.w, [at]
+        cbnz n, position
+        b done
+    large:
+        and near, near, #63
+        add near, near, #1
+        lsr near, near, #1
+        mov t, #6
+        cmp near, #6
+        csel near, near, t, lo
+        cbz pos, first
+        orr t, row, col
+        add near, near, #7
+        cmp t, #2
+        b.lo first
+        add near, near, #7
+    first:
+        ldr cdf, [w, #48]
+        add cdf, cdf, near, lsl #3
+        mov t, #0
+    again:
+        token_symbol(s,cdf,next,left,window,range,spare,half,full)
+        add t, t, s
+        cmp s, #3
+        b.ne enough
+        cmp t, #12
+        b.ne again
+    enough:
+        add t, t, #195
+        strb t.w, [at]
+        cbnz n, position
+    done:
+        ldr t, [w]
+        stp next, left, [t]
+        stp window, range, [t, #16]
+        str spare, [t, #32]
+    }
+}
+
+@repr("C") package struct Signs {
+    package var map: *u8; package var scan: *u16; package var out: *mut u32
+    package var at: Int; package var end: Int; package var bwl: Int; package var scale: Int; package var shift: Int
+    package var most: Int; package var sum: Int
+}
+
+package unsafe func signs(_ reader: *mut u8, _ work: *mut Signs) {
+    asm {
+        let r: x = reader
+        let w: x = work
+        var next, left, window, range, spare, map, order, to, n, end, log, scale, shift, most, sum, pos, v, low, size, negative, t: x
+        ldp next, left, [r]
+        ldp window, range, [r, #16]
+        ldr spare, [r, #32]
+        ldp map, order, [w]
+        ldp to, n, [w, #16]
+        ldp end, log, [w, #32]
+        ldp scale, shift, [w, #48]
+        ldp most, sum, [w, #64]
+    position:
+        ldrh pos.w, [order, n, lsl #1]
+        lsr t, pos, log
+        add t, pos, t, lsl #2
+        ldrb v.w, [map, t]
+        and v, v, #63
+        cbz v, zero
+        cmp v, #14
+        b.hi done
+        add sum, sum, v
+        mul v, v, scale
+        and v, v, #0xffffff
+        lsr v, v, shift
+        lsr low, range, #8
+        lsl low, low, #7
+        add low, low, #4
+        sub size, range, low
+        lsr t, window, #48
+        cmp t, low
+        csel size, low, size, lo
+        csel low, xzr, low, lo
+        cset negative, lo
+        token_advance(next,left,window,range,spare,low,size,t)
+        add t, most, negative
+        cmp v, t
+        csel v, v, t, lo
+        cmp negative, #0
+        cneg v, v, ne
+        orr pos, pos, v, lsl #12
+        str pos.w, [to], #4
+    zero:
+        add n, n, #1
+        cmp n, end
+        b.lo position
+    done:
+        stp to, n, [w, #16]
+        str sum, [w, #72]
+        stp next, left, [r]
+        stp window, range, [r, #16]
+        str spare, [r, #32]
+    }
+}

@@ -1,0 +1,126 @@
+import core
+import media
+import platform
+import raw
+import video
+import video_frame
+import media_error
+
+unsafe func reuse(_ view: platform.BWVideoFrame) {
+    var count = 0
+    switch video_frame.size(view) { case .ok(let value): count = value case .err(_): core.panic("size failed") }
+    let storage = video_frame.pool(limit: count * 2)
+    var held = core.buffer<video_frame.Frame>(capacity: 2)
+    for i in 0..<2 {
+        switch video_frame.copy_pooled(view, pts: f64(i), generation: i, limit: count, storage: storage) {
+        case .err(_): core.panic("pooled copy failed")
+        case .ok(let frame): held.append(consume frame)
+        }
+    }
+    let first = held[0].view().planes[0]
+    let second = held[1].view().planes[0]
+    assert(first != second && storage.snapshot().allocations == 2)
+    switch video_frame.copy_pooled(view, pts: 2.0, generation: 2, limit: count, storage: storage) {
+    case .ok(_): core.panic("exceeded total storage budget")
+    case .err(let code): assert(code == media_error.would_block && storage.snapshot().waits == 1)
+    }
+    held.truncate(count: 1)
+    assert(storage.snapshot().cached_bytes == count)
+    switch video_frame.copy_pooled(view, pts: 2.0, generation: 2, limit: count, storage: storage) {
+    case .err(_): core.panic("reuse failed")
+    case .ok(let frame):
+        assert(frame.view().planes[0] == second && frame.pts == 2.0 && frame.generation == 2)
+        held.append(consume frame)
+    }
+    assert(held[0].view().planes[0] == first && held[0].pts == 0.0 && held[0].generation == 0)
+    assert(storage.snapshot().allocations == 2 && storage.snapshot().reuses == 1)
+    assert(storage.snapshot().copies == 3 && storage.snapshot().copied_bytes == count * 3)
+    storage.close()
+    assert(storage.snapshot().bytes == count * 2 && storage.snapshot().cached_bytes == 0)
+    assert(held[0].pixels()[0] == held[1].pixels()[0])
+    held.clear()
+    assert(storage.snapshot().bytes == 0 && storage.snapshot().buffers == 0 && storage.snapshot().frees == 2)
+    let changed = video_frame.pool(limit: count * 3)
+    switch video_frame.copy_pooled(view, pts: 0.0, generation: 0, limit: count, storage: changed) {
+    case .err(_): core.panic("allocation failed") case .ok(let frame): assert(frame.size() == count)
+    }
+    var smaller = view; smaller.color.height = 1; smaller.color.chroma_height = 1
+    let smaller_count = (smaller.color.width + 2 * smaller.color.chroma_width) * Int(smaller.color.sample_bytes)
+    switch video_frame.copy_pooled(smaller, pts: 0.0, generation: 0, limit: count, storage: changed) {
+    case .err(_): core.panic("resize failed") case .ok(let frame): assert(frame.size() == smaller_count)
+    }
+    assert(changed.snapshot().evictions == 1 && changed.snapshot().bytes == smaller_count)
+    changed.close(); assert(changed.snapshot().bytes == 0)
+}
+
+unsafe func check(_ format: i32, _ sample_bytes: Int, _ negative: Bool, _ padding: Int) {
+    let native = media.av_frame_alloc()
+    assert(native != nil)
+    defer { var owned = native; media.av_frame_free(&owned) }
+    native.pointee.width = 3; native.pointee.height = 3; native.pointee.format = format
+    let stride = 3 * sample_bytes + padding
+    // Last row has no trailing padding. All three planes borrow this storage.
+    var source = core.buffer<u8>(capacity: stride * 2 + 3 * sample_bytes)
+    for i in 0..<(stride * 2 + 3 * sample_bytes) { source.append(u8(i)) }
+    let bytes = source.mutable_span()
+    for plane in 0..<3 {
+        native.pointee.data[plane] = &bytes[if negative { stride * 2 } else { 0 }]
+        native.pointee.linesize[plane] = i32(if negative { -stride } else { stride })
+    }
+    let light = media.av_content_light_metadata_create_side_data(native); assert(light != nil)
+    light.pointee.MaxCLL = 1200; light.pointee.MaxFALL = 300
+    switch video.describe(raw.as_const(native)) {
+    case .err(_): core.panic("metadata rejected")
+    case .ok(var view):
+        switch video_frame.copy(view, pts: 0.25, generation: 7, limit: 100) {
+        case .err(_): core.panic("copy rejected")
+        case .ok(let frame):
+            light.pointee.MaxCLL = 9000
+            assert(frame.hdr.max_cll == 1200.0 && frame.view().hdr.max_fall == 300.0)
+            assert(frame.pts == 0.25 && frame.generation == 7 && frame.aspect == 1.0)
+            assert(frame.color.sample_bytes == u32(sample_bytes))
+            if sample_bytes == 2 { assert(frame.color.big_endian == 1) }
+            var offset = 0
+            let packed = frame.view()
+            for plane in 0..<3 {
+                let width = if plane == 0 { 3 } else { view.color.chroma_width }
+                let height = if plane == 0 { 3 } else { view.color.chroma_height }
+                assert(packed.strides[plane] == i32(width * sample_bytes))
+                for y in 0..<height {
+                    for x in 0..<(width * sample_bytes) {
+                        let row = if negative { 2 - y } else { y }
+                        let expected = u8(row * stride + x)
+                        assert(frame.pixels()[offset] == expected)
+                        assert(packed.planes[plane][y * width * sample_bytes + x] == expected)
+                        offset += 1
+                    }
+                }
+            }
+            assert(frame.size() == offset)
+        }
+        reuse(view)
+        switch video_frame.copy(view, pts: 0.0, generation: 0, limit: 1) {
+        case .ok(_): core.panic("accepted oversize frame") case .err(let code): assert(code == media_error.too_large)
+        }
+        view.strides[0] = 1
+        switch video_frame.copy(view, pts: 0.0, generation: 0, limit: 100) {
+        case .ok(_): core.panic("accepted short stride") case .err(let code): assert(code == media_error.invalid_input)
+        }
+        view.planes[0] = nil
+        switch video_frame.copy(view, pts: 0.0, generation: 0, limit: 100) {
+        case .ok(_): core.panic("accepted null plane") case .err(let code): assert(code == media_error.invalid_input)
+        }
+    }
+}
+func main() -> Int {
+    unsafe {
+        for negative in [false, true] {
+            for padding in [0, 5] {
+                check(media.AV_PIX_FMT_YUV420P, 1, negative, padding)
+                check(media.av_get_pix_fmt(raw.cast_const<u8, i8>(raw.c_string("yuv444p16be"))), 2, negative, padding)
+            }
+        }
+    }
+    print("owned bulk/row copies, bounded reuse, format changes and retained ownership passed")
+    return 0
+}

@@ -1,0 +1,138 @@
+import aac_lc
+import audio_frames
+import core
+import isobmff
+import mp4
+import mp4_cursor
+import packet_stream
+import stream_config
+import timestamps
+import media_error
+
+struct Lane { var meter: audio_frames.Meter; var width: Int = 4; var position: Int = 0; var description: Int = 1 }
+struct Reader: packet_stream.Reader {
+    var movie: mp4.Movie; var info: core.Buffer<packet_stream.StreamInfo>; var lanes: core.Buffer<Lane>
+    var raw: core.Buffer<u8>; var data: core.Buffer<u8>; var wanted: Int = -1; var version: Int = 0
+    func streams() -> ReadSpan<packet_stream.StreamInfo> from self { return self.info.span() }
+    func bytes() -> ReadSpan<u8> from self { return self.data.span() }
+    func configuration() -> Int { return self.version }
+    func duration() -> f64 {
+        var longest = 0.0
+        for i in 0..<self.movie.tracks.count() { longest = core.max(longest,mp4_cursor.length(self.movie,i)) }
+        return longest
+    }
+    mutating func select(_ stream: Int) { self.wanted = stream }
+    mutating func load(_ track: Int, _ index: Int) -> Result<(),i32> {
+        let s = self.movie.tracks.at(track).pointee.samples[index]
+        if s.size > 67108864 { return .err(media_error.too_large) }
+        if !core.try_resize_buffer(&self.raw,count: s.size,fill: u8(0)) { return .err(media_error.out_of_memory) }
+        return self.movie.read(s,into: self.raw.mutable_span())
+    }
+    mutating func next() -> Result<Optional<packet_stream.Packet>,i32> {
+        var i = -1; var earliest = 0.0
+        for k in 0..<self.lanes.count() {
+            let t = self.movie.tracks.at(k); let at = self.lanes.at(k).pointee.position
+            if at >= t.pointee.samples.count() || (self.wanted >= 0 && self.wanted != k) { continue }
+            let time = f64(t.pointee.samples[at].dts)/f64(t.pointee.timescale)
+            if i < 0 || time < earliest { i = k; earliest = time }
+        }
+        if i < 0 { return .ok(.none) }
+        let index = self.lanes.at(i).pointee.position
+        let s = self.movie.tracks.at(i).pointee.samples[index]; let last = index == self.movie.tracks.at(i).pointee.samples.count()-1
+        self.load(i,index)?
+        self.lanes.at_mut(i).pointee.position += 1
+        if s.description != self.lanes.at(i).pointee.description {
+            configure(self.movie,i,s.description,&self.info.at_mut(i).pointee,&self.lanes.at_mut(i).pointee)?
+            stream_config.complete(&self.info.at_mut(i).pointee,self.raw.span()); self.version += 1
+        }
+        let info = self.info.at(i); let lane = self.lanes.at_mut(i)
+        stream_config.canonical(info.pointee.codec,lane.pointee.width,self.raw.span(),&self.data)?
+        var p = packet_stream.Packet(stream: i,pts: s.pts,dts: .some(s.dts),duration: s.duration,key: s.sync || info.pointee.kind != .video)
+        if last && info.pointee.kind == .audio && lane.pointee.meter.rate > 0 {
+            let whole = timestamps.rescale(lane.pointee.meter.count(self.data.span()),info.pointee.den,lane.pointee.meter.rate)?
+            if whole > s.duration { p.duration = whole; p.discard_ns = timestamps.rescale(whole-s.duration,1000000000,info.pointee.den)? }
+        }
+        return .ok(.some(p))
+    }
+    func find(_ track: Int, _ seconds: f64) -> Int {
+        let t = self.movie.tracks.at(track); let samples = t.pointee.samples.columns(); let tick = Int(seconds*f64(t.pointee.timescale)+1e-6)
+        let video = self.info.at(track).pointee.kind == .video
+        var at = samples.pts.count-1
+        while at > 0 && !((samples.sync[at] || !video) && samples.pts[at] <= tick) { at -= 1 }
+        return core.max(0,at)
+    }
+    mutating func seek(_ seconds: f64) -> Result<(),i32> {
+        if !core.is_finite(seconds) || seconds < 0 || seconds >= 9e9 { return .err(media_error.invalid_input) }
+        var time = seconds
+        for i in 0..<self.lanes.count() {
+            if self.info.at(i).pointee.kind != .video || (self.wanted >= 0 && self.wanted != i) { continue }
+            let at = self.find(i,time); self.lanes.at_mut(i).pointee.position = at
+            let t = self.movie.tracks.at(i)
+            if t.pointee.samples.count() > 0 { time = core.max(0.0,core.min(time,f64(t.pointee.samples[at].pts)/f64(t.pointee.timescale))) }
+        }
+        for i in 0..<self.lanes.count() {
+            if self.info.at(i).pointee.kind == .video { continue }
+            let at = self.find(i,time); self.lanes.at_mut(i).pointee.position = at
+        }
+        return .ok(())
+    }
+}
+func codec(_ coding: Int) -> packet_stream.Codec {
+    for name in ["avc1","avc3"] { if coding == isobmff.tag(name) { return .h264 } }
+    for name in ["hvc1","hev1"] { if coding == isobmff.tag(name) { return .hevc } }
+    for name in ["vvc1","vvi1"] { if coding == isobmff.tag(name) { return .vvc } }
+    if coding == isobmff.tag("av01") { return .av1 }
+    if coding == isobmff.tag("vp09") { return .vp9 }
+    if mp4.is_jpeg(coding) { return .mjpeg }
+    if coding == isobmff.tag("mp4a") { return .aac }
+    if coding == isobmff.tag(".mp3") { return .mp3 }
+    if coding == isobmff.tag(".mp2") { return .mp2 }
+    if coding == isobmff.tag("ac-3") { return .ac3 }
+    if coding == isobmff.tag("ec-3") { return .eac3 }
+    if coding == isobmff.tag("Opus") { return .opus }
+    if coding == isobmff.tag("fLaC") { return .flac }
+    if coding == isobmff.tag("alac") { return .alac }
+    return .unknown
+}
+
+func configure(_ movie: borrowing mp4.Movie, _ track: Int, _ description: Int, _ s: inout packet_stream.StreamInfo, _ lane: inout Lane) -> Result<(),i32> {
+    let d = movie.tracks.at(track).pointee.descriptions.at(description-1); let b = d.pointee.config.span()
+    s.codec = codec(d.pointee.coding); s.config.clear(); lane.description = description
+    s.video = d.pointee.video; s.video.width = d.pointee.width; s.video.height = d.pointee.height; s.audio.channels = d.pointee.channels
+    switch s.codec {
+    case .h264, .hevc: packet_stream.append(&s.config,b)?; lane.width = stream_config.length_size(s)
+    case .av1, .opus, .flac, .alac, .ac3, .eac3: packet_stream.append(&s.config,b)?
+    case .vvc: if b.count > 4 { packet_stream.append(&s.config,b[4..<b.count])?; lane.width = stream_config.length_size(s) }
+    case .vp9: if b.count > 4 { packet_stream.append(&s.config,b[4..<b.count])? }
+    case .aac:
+        if case .ok(let c) = aac_lc.specific_range(b) { packet_stream.append(&s.config,b[c.start..<c.end])? } else { s.codec = .unknown }
+    default:
+    }
+    return .ok(())
+}
+public unsafe func open(_ path: ReadSpan<u8>) -> Result<Unique<any packet_stream.Reader & Send>,i32> {
+    let movie = mp4.open(path)?; let count = movie.tracks.count()
+    var out = Reader(movie: consume movie,info: core.buffer<packet_stream.StreamInfo>(capacity: count),lanes: core.buffer<Lane>(capacity: count),
+        raw: core.buffer<u8>(capacity: 0),data: core.buffer<u8>(capacity: 0))
+    for i in 0..<count {
+        let kind = out.movie.tracks.at(i).pointee.kind; let scale = out.movie.tracks.at(i).pointee.timescale; let language = out.movie.tracks.at(i).pointee.language
+        var s = packet_stream.info(.unknown,1,scale); s.id = out.movie.tracks.at(i).pointee.id
+        s.kind = if kind == isobmff.tag("vide") { .video } else if kind == isobmff.tag("soun") { .audio }
+            else if kind == isobmff.tag("subt") || kind == isobmff.tag("sbtl") || kind == isobmff.tag("text") { .subtitle } else { .other }
+        if language >= 0x421 && language < 0x8000 && language != 0x55c4 {
+            for shift in [10,5,0] { packet_stream.put(&s.language,96+((language>>shift)&31),1)? }
+        }
+        var lane = Lane(meter: audio_frames.meter(s)); let empty = out.movie.tracks.at(i).pointee.samples.count() == 0
+        let first = if empty { 1 } else { out.movie.tracks.at(i).pointee.samples[0].description }
+        configure(out.movie,i,first,&s,&lane)?
+        if s.codec == .unknown { packet_stream.put(&s.source_id,out.movie.tracks.at(i).pointee.descriptions.at(first-1).pointee.coding,4)? }
+        if packet_stream.kind(s.codec) != .other && packet_stream.kind(s.codec) != s.kind { s.codec = .unknown }
+        out.raw.clear()
+        if !empty { out.load(i,0)? }
+        stream_config.complete(&s,out.raw.span()); s.duration = 0
+        lane.meter = audio_frames.meter(s)
+        if s.kind == .audio && !empty { s.audio.delay = timestamps.rescale(core.max(0,-out.movie.tracks.at(i).pointee.samples[0].pts),core.max(1,s.audio.rate),scale)? }
+        out.info.append(consume s); out.lanes.append(consume lane)
+    }
+    return .ok(Unique<any packet_stream.Reader & Send>(core.unique(consume out)))
+}

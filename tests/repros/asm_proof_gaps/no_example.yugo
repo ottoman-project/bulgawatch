@@ -1,0 +1,16 @@
+// yugoc --verify: one byte too short. The report names the store but no failing input.
+import core
+@verify unsafe func fill4(_ dst: WriteSpan<u8>, _ stride: Int, _ v: u64)
+    requires stride >= 4 && stride <= 65536 && dst.count >= 3*stride+3
+    modifies dst
+{
+    asm {
+        var x: v
+        var row: x
+        dup x.16b, v
+        mov row, dst
+        const for line in 0..<3 { st1 {x.s}[0], [row], stride }
+        st1 {x.s}[0], [row]
+    }
+}
+func main() { }

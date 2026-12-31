@@ -1,0 +1,300 @@
+import core
+import system
+
+public struct List {
+    public var items: core.Buffer<core.Array<u8>>
+    public var start: Int
+    public var chosen: Bool
+}
+
+func lower(_ byte: u8) -> u8 {
+    return if byte >= 65 && byte <= 90 { byte + 32 } else { byte }
+}
+
+func digit(_ byte: u8) -> Bool {
+    return byte >= 48 && byte <= 57
+}
+
+func stem_end(_ name: ReadSpan<u8>) -> Int {
+    var i = name.count - 1
+    while i > 0 && name[i] != 46 {
+        i -= 1
+    }
+    return if i > 0 { i } else { name.count }
+}
+
+func listed(_ name: ReadSpan<u8>, _ extensions: StaticString) -> Bool {
+    let all = core.string_bytes(extensions)
+    let kind = stem_end(name) + 1
+    let count = name.count - kind
+    if count < 1 || name[0] == 46 {
+        return false
+    }
+    for i in kind..<name.count {
+        if name[i] == 32 {
+            return false
+        }
+    }
+    for i in 0..<all.count - count - 1 {
+        var same = all[i] == 32 && all[i + count + 1] == 32
+        for j in 0..<count {
+            same = same && all[i + 1 + j] == lower(name[kind + j])
+        }
+        if same {
+            return true
+        }
+    }
+    return false
+}
+
+public func video(_ name: ReadSpan<u8>) -> Bool {
+    return listed(name, " mkv mp4 m4v mov webm avi ts m2ts mts mpg mpeg vob flv wmv ogv 3gp ")
+}
+
+public func sound(_ name: ReadSpan<u8>) -> Bool {
+    return listed(name, " mp3 m4a flac ogg oga opus wav aac ac3 eac3 mka mp2 ")
+}
+
+public func image(_ name: ReadSpan<u8>) -> Bool {
+    return listed(name, " jpg jpeg png webp ")
+}
+
+struct Number {
+    var value: Int
+    var end: Int
+}
+
+func number(_ name: ReadSpan<u8>, _ start: Int) -> Number {
+    var result = Number(value: 0, end: start)
+    while result.end < name.count && digit(name[result.end]) {
+        if result.value < 100000000000000 {
+            result.value = result.value * 10 + Int(name[result.end]) - 48
+        }
+        result.end += 1
+    }
+    return result
+}
+
+public func before(_ a: ReadSpan<u8>, _ b: ReadSpan<u8>) -> Bool {
+    let a_end = stem_end(a)
+    let b_end = stem_end(b)
+    var i = 0
+    var j = 0
+    while i < a_end && j < b_end {
+        if digit(a[i]) && digit(b[j]) {
+            let left = number(a, i)
+            let right = number(b, j)
+            if left.value != right.value {
+                return left.value < right.value
+            }
+            i = left.end
+            j = right.end
+        } else {
+            if lower(a[i]) != lower(b[j]) {
+                return lower(a[i]) < lower(b[j])
+            }
+            i += 1
+            j += 1
+        }
+    }
+    if a_end - i != b_end - j {
+        return a_end - i < b_end - j
+    }
+    for k in 0..<core.min(a.count, b.count) {
+        if a[k] != b[k] {
+            return a[k] < b[k]
+        }
+    }
+    return a.count < b.count
+}
+
+func year(_ value: Number, _ start: Int) -> Bool {
+    return value.end - start == 4 && value.value >= 1900 && value.value <= 2099
+}
+
+public func related(_ a: ReadSpan<u8>, _ b: ReadSpan<u8>) -> Bool {
+    let left = a[0..<stem_end(a)]
+    let right = b[0..<stem_end(b)]
+    var i = 0
+    var j = 0
+    while i < left.count && j < right.count {
+        if digit(left[i]) && digit(right[j]) {
+            let x = number(left, i)
+            let y = number(right, j)
+            if x.value != y.value {
+                let lines = x.end < left.count && y.end < right.count && lower(left[x.end]) == 112 &&
+                    lower(right[y.end]) == 112
+                let codec = (x.value == 264 || x.value == 265) && (y.value == 264 || y.value == 265)
+                return !year(x, i) && !year(y, j) && !lines && !codec
+            }
+            i = x.end
+            j = y.end
+        } else {
+            if lower(left[i]) != lower(right[j]) {
+                return false
+            }
+            i += 1
+            j += 1
+        }
+    }
+    return false
+}
+
+func names(_ folder: borrowing system.Directory) -> Result<core.Buffer<core.Array<u8>>, system.Error> {
+    var all = core.buffer<core.Array<u8>>(capacity: 32)
+    var entries = folder.entries()?
+    while let entry = entries.next(allocator: core.system_allocator())? {
+        let name = entry.name.span()
+        if entry.kind != .directory && all.count() < 10000 && (video(name) || sound(name) || image(name)) {
+            all.append(entry.name)
+        }
+    }
+    var width = 1
+    while width < all.count() {
+        var merged = core.buffer<core.Array<u8>>(capacity: all.count())
+        var start = 0
+        while start < all.count() {
+            let middle = core.min(start + width, all.count())
+            let end = core.min(start + 2 * width, all.count())
+            var i = start
+            var j = middle
+            while i < middle || j < end {
+                if j >= end || (i < middle && !before(all[j].span(), all[i].span())) {
+                    merged.append(all[i])
+                    i += 1
+                } else {
+                    merged.append(all[j])
+                    j += 1
+                }
+            }
+            start = end
+        }
+        all = consume merged
+        width *= 2
+    }
+    return .ok(consume all)
+}
+
+func join(_ folder: ReadSpan<u8>, _ name: ReadSpan<u8>) -> core.Array<u8> {
+    var path = core.buffer<u8>(capacity: folder.count + name.count + 1)
+    for byte in folder {
+        path.append(byte)
+    }
+    if folder.count > 0 && folder[folder.count - 1] != 47 {
+        path.append(47)
+    }
+    for byte in name {
+        path.append(byte)
+    }
+    return core.freeze(consume path)
+}
+
+func episodes(_ path: ReadSpan<u8>, _ list: inout List) -> Result<(), system.Error> uses system.Files {
+    var slash = path.count
+    while slash > 0 && path[slash - 1] != 47 {
+        slash -= 1
+    }
+    let own = path[slash..<path.count]
+    if !video(own) && !image(own) {
+        return .ok(())
+    }
+    let folder = if slash == 0 {
+        system.Files.directory(core.string_bytes("."), allocator: core.system_allocator())?
+    } else { system.Files.directory(path[0..<slash], allocator: core.system_allocator())? }
+    let all = names(folder)?
+    var place = -1
+    for i in 0..<all.count() {
+        if core.bytes_equal(all[i].span(), own) {
+            place = i
+        }
+    }
+    if place < 0 {
+        return .ok(())
+    }
+    var used = core.buffer_repeating(false, count: all.count())
+    used[place] = true
+    if image(own) {
+        for i in 0..<all.count() {
+            used[i] = image(all[i].span())
+        }
+    }
+    for direction in [-1, 1] {
+        var last = place
+        var i = place + direction
+        while i >= 0 && i < all.count() {
+            let name = all[i].span()
+            if video(name) && related(own, name) && related(all[last].span(), name) {
+                used[i] = true
+                last = i
+            }
+            i += direction
+        }
+    }
+    list.items.clear()
+    for i in 0..<all.count() {
+        if used[i] {
+            if i == place {
+                list.start = list.items.count()
+            }
+            list.items.append(join(path[0..<slash], all[i].span()))
+        }
+    }
+    return .ok(())
+}
+
+func add_folder(
+    _ path: ReadSpan<u8>,
+    _ folder: borrowing system.Directory,
+    _ list: inout List,
+    _ listening: Bool
+) -> Result<(), system.Error> {
+    let all = names(folder)?
+    var videos = 0
+    var sounds = 0
+    for i in 0..<all.count() {
+        if video(all[i].span()) {
+            videos += 1
+        } else if sound(all[i].span()) {
+            sounds += 1
+        }
+    }
+    for i in 0..<all.count() {
+        let name = all[i].span()
+        let wanted = if image(name) {
+            !listening && videos == 0 && sounds == 0
+        } else { listening || videos == 0 || video(name) }
+        if wanted {
+            list.items.append(join(path, all[i].span()))
+        }
+    }
+    return .ok(())
+}
+
+public func add(_ list: inout List, _ path: ReadSpan<u8>, listening: Bool) -> Result<(), system.Error>
+    uses system.Files {
+    if case .ok(let folder) = system.Files.directory(path, allocator: core.system_allocator()) {
+        list.chosen = true
+        return add_folder(path, folder, &list, listening)
+    }
+    if list.items.count() > 0 {
+        list.chosen = true
+    }
+    list.items.append(join(path[0..<0], path))
+    return .ok(())
+}
+
+public func empty() -> List {
+    return List(items: core.buffer<core.Array<u8>>(capacity: 4), start: 0, chosen: false)
+}
+
+public func shows_image(_ list: borrowing List) -> Bool {
+    return list.items.count() == 1 && image(list.items[0].span())
+}
+
+public func extend(_ list: inout List) uses system.Files {
+    if list.chosen || list.items.count() != 1 {
+        return
+    }
+    let path = list.items[0]
+    let _ = episodes(path.span(), &list)
+}

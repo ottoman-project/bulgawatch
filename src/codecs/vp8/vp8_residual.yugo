@@ -1,0 +1,92 @@
+import core
+import simd
+import vp8_kernels
+import vp8_bits
+import vp8_header
+
+let bands: [Int;16] = [0,1,2,3,6,4,5,6,6,6,6,6,6,6,6,7]
+let scan: [Int;16] = [0,1,4,8,5,2,3,6,9,12,13,10,7,11,14,15]
+let extra: [u8;26] = [159,145,165,140,148,173,135,140,155,176,130,134,141,157,180,129,130,133,140,153,177,196,230,243,254,254]
+let category_offset: [Int;6] = [0,1,3,6,10,15]
+let category_bits: [Int;6] = [1,2,3,4,5,11]
+let category_base: [Int;6] = [5,7,11,19,35,67]
+func magnitude(_ r: inout vp8_bits.Reader, _ b: ReadSpan<u8>, _ p: ReadSpan<u8>) -> Int {
+    if r.bit(b,p[2]) == 0 { return 1 }
+    if r.bit(b,p[3]) == 0 {
+        if r.bit(b,p[4]) == 0 { return 2 }
+        return 3+r.bit(b,p[5])
+    }
+    var cat = 0
+    if r.bit(b,p[6]) == 0 { cat = r.bit(b,p[7]) }
+    else { let hi = r.bit(b,p[8]); cat = 2+2*hi+r.bit(b,p[9+hi]) }
+    let start = category_offset[cat]; let n = category_bits[cat]; var v = 0
+    for i in 0..<n { v = 2*v+r.bit(b,extra[start+n-1-i]) }
+    return category_base[cat]+v
+}
+
+@inline(.always) public func block(_ r: inout vp8_bits.Reader, _ b: ReadSpan<u8>, _ e: borrowing vp8_header.Entropy,
+    _ kind: Int, _ initial: Int, _ dc: Int, _ ac: Int, _ coeff: inout [i16;16]) -> Int {
+    let first = if kind == 0 { 1 } else { 0 }
+    let base = kind*(8*3*11)
+    let at = base+(3*first+initial)*11
+    if r.bit(b,e.coeff[at]) == 0 { return 0 }
+    return nonempty(&r,b,e,base,at,first,dc,ac,&coeff)
+}
+func nonempty(_ reader: inout vp8_bits.Reader, _ b: ReadSpan<u8>, _ e: borrowing vp8_header.Entropy,
+    _ base: Int, _ start: Int, _ first: Int, _ dc: Int, _ ac: Int, _ coeff: inout [i16;16]) -> Int {
+    var r = reader; var at = start; var last = 0
+    for n in first..<16 {
+        let p = e.coeff[at..<(at+11)]
+        var ctx = 0
+        if r.bit(b,p[1]) != 0 {
+            let value = magnitude(&r,b,p); let sign = r.half(b)
+            let q = value*(if n == 0 { dc } else { ac })
+            coeff[scan[n]] = i16(truncating: if sign == 0 { q } else { -q })
+            ctx = core.min(2,value); last = n+1
+        }
+        if n == 15 { break }
+        at = base+(3*bands[n+1]+ctx)*11
+        if ctx != 0 && r.bit(b,e.coeff[at]) == 0 { break }
+    }
+    reader = r
+    return last
+}
+// Each lane transforms a separate column. The first pass wraps to a signed
+// halfword before the row pass, as required by VP8.
+typealias Line = simd.Vector<i32,4>
+typealias Tile = [Line;4]
+@inline(.always) func inverse(_ input: borrowing Tile, _ walsh: Bool) -> Tile {
+    var out: Tile = [[0;4];4]
+    for i in 0..<4 {
+        let a = input[0].lanes[i]; let b = input[1].lanes[i]
+        let c = input[2].lanes[i]; let d = input[3].lanes[i]
+        if walsh {
+            let ab = a &+ b; let cd = c &+ d; let diff_ab = a &- b; let diff_cd = c &- d
+            out[0].lanes[i] = ab &+ cd; out[1].lanes[i] = ab &- cd
+            out[2].lanes[i] = diff_ab &- diff_cd; out[3].lanes[i] = diff_ab &+ diff_cd
+        } else {
+            let s = ((b &* 35468)>>16) &- d &- ((d &* 20091)>>16)
+            let t = b &+ ((b &* 20091)>>16) &+ ((d &* 35468)>>16)
+            let sum_ac = a &+ c; let diff_ac = a &- c
+            out[0].lanes[i] = sum_ac &+ t; out[1].lanes[i] = diff_ac &+ s
+            out[2].lanes[i] = diff_ac &- s; out[3].lanes[i] = sum_ac &- t
+        }
+    }
+    return out
+}
+public func transform(_ coeff: inout [i16;16], _ walsh: Bool) {
+    var rows: Tile = [[0;4];4]
+    for y in 0..<4 { for x in 0..<4 { rows[y].lanes[x] = i32(coeff[4*y+x]) } }
+    let first = inverse(rows,walsh)
+    var columns: Tile = [[0;4];4]
+    for y in 0..<4 { for x in 0..<4 { columns[x].lanes[y] = i32(i16(truncating: first[y].lanes[x])) } }
+    let second = inverse(columns,walsh); let round: i32 = if walsh { 3 } else { 4 }
+    for y in 0..<4 { for x in 0..<4 { coeff[4*y+x] = i16(truncating: (second[x].lanes[y] &+ round)>>3) } }
+}
+public func add(_ dst: WriteSpan<u8>, _ at: Int, _ stride: Int, _ coeff: inout [i16;16], _ last: Int) {
+    let dc = i16((i32(coeff[0])+4)>>3)
+    if last <= 1 && dc == 0 { return }
+    if last > 1 { transform(&coeff,false) }
+    assert(stride >= 4)
+    unsafe { vp8_kernels.vp8_add4(inout dst[at..<(at+3*stride+4)],stride,coeff[0..<16],Int(dc),last>1) }
+}

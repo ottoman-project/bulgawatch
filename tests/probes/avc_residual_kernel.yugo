@@ -1,0 +1,195 @@
+import avc_intra
+import core
+import avc_block
+import codec_bits
+import raw
+import system
+import media_error
+
+func code(_ golomb: Bool, _ start: Int, _ zeros: Int, _ suffix: Int) {
+    let limit = if golomb { 31 } else { 24 }
+    let width = if golomb { zeros } else if zeros < 14 { suffix }
+        else if zeros == 14 { if suffix == 0 { 4 } else { suffix } } else { zeros-3 }
+    let tail = 0x595a5a5a & ((1<<width)-1)
+    var bytes = [u8(0);12]
+    let stop = start+zeros
+    bytes[stop/8] |= u8(128>>(stop&7))
+    for k in 0..<width {
+        let pos = stop+1+k
+        if (tail & (1<<(width-k-1))) != 0 { bytes[pos/8] |= u8(128>>(pos&7)) }
+    }
+    for n in 0..<13 {
+        let available = core.max(0,8*n-start)
+        var p = start
+        let input = bytes[0..<n]
+        let result = if golomb { codec_bits.ue(input,&p) } else { avc_block.level_code(input,&p,suffix) }
+        if zeros > limit || available < zeros+1+width {
+            guard case .err(let e) = result else { core.panic("incomplete or overlong code accepted") }
+            assert(e == media_error.invalid_input && p == start+core.min(available,core.min(zeros,limit)+1))
+        } else {
+            var expected = (1<<zeros)-1+tail
+            if !golomb {
+                expected = (core.min(zeros,15)<<suffix)+tail
+                if zeros >= 15 && suffix == 0 { expected += 15 }
+                if zeros >= 16 { expected += (1<<(zeros-3))-4096 }
+            }
+            guard case .ok(let v) = result else { core.panic("complete code rejected") }
+            assert(v == expected && p == start+zeros+1+width)
+        }
+    }
+}
+
+func output(_ a: Int, _ b: Int, _ c: Int, _ d: Int, _ x: Int) -> Int {
+    if x == 0 { return a+b+c+(d>>1) }
+    if x == 1 { return a+(b>>1)-c-d }
+    if x == 2 { return a-(b>>1)-c+d }
+    return a-b+c-(d>>1)
+}
+func transform(_ qp: Int, _ pattern: Int, _ raw: Bool) {
+    let scales = [[10,13,16],[11,14,18],[13,16,20],[14,18,23],[16,20,25],[18,23,29]]
+    var weights = [u8(16);16]; var c = [0;16]; var count = 0
+    var scaled = [0;16]; var horizontal = [0;16]
+    for i in 0..<16 {
+        if pattern == 0 { c[i] = if i == 0 { -33 } else { 0 } }
+        else if pattern == 1 { c[i] = if i == 7 { 9 } else { 0 } }
+        else if pattern == 2 { c[i] = (i*19)%11-5 }
+        else if pattern == 3 { c[i] = if i%3 == 0 { -16777215 } else { 16777213 } }
+        else if i == 2 { c[i] = if pattern == 4 { 1<<20 } else { -(1<<20) } }
+        if pattern >= 2 { weights[i] = u8(1+(127*i)%255) }
+        if raw && i == 0 && pattern == 3 { c[i] = -(1<<36) }
+        if c[i] != 0 && (!raw || i != 0) { count += 1 }
+        let factor = scales[qp%6][(i&1)+((i>>2)&1)]*Int(weights[i])
+        scaled[i] = if raw && i == 0 { c[i] } else { ((c[i]*factor*(1<<(qp/6)))+8)>>4 }
+    }
+    if raw && pattern >= 4 {
+        // At high QP the two terms exceed i32. Two output columns cancel
+        // to just below or exactly at the final rounding boundary.
+        c[0] = -scaled[2]+(if pattern == 4 { 31 } else { 32 })
+        scaled[0] = c[0]
+    }
+    for y in 0..<4 { for x in 0..<4 {
+        let k = 4*y
+        horizontal[k+x] = output(scaled[k],scaled[k+1],scaled[k+2],scaled[k+3],x)
+    } }
+    var pixels = [u8(0);64]
+    for k in 0..<64 { pixels[k] = u8((53*k+43)%256) }
+    var expected = pixels
+    for y in 0..<4 { for x in 0..<4 {
+        let v = output(horizontal[x],horizontal[4+x],horizontal[8+x],horizontal[12+x],y)
+        let k = 3+13*y+x
+        expected[k] = u8(core.clamp(Int(expected[k])+((v+32)>>6),lower: 0,upper: 255))
+    } }
+    var lists = [u8(1);96]; let offset = ((qp+pattern)%6)*16
+    for i in 0..<16 { lists[offset+i] = weights[i] }
+    let factors = avc_block.factors4(core.read_span(lists))
+    var decoded = pixels
+    avc_block.reconstruct4(core.write_span(&decoded),3,13,c,qp,raw,count,factors.list(offset,qp))
+    assert(core.bytes_equal(core.read_span(decoded),core.read_span(expected)))
+    var prepared_pixels = pixels; var prepared_coeff = c
+    avc_block.add4<u16,1>(core.write_span(&prepared_pixels),3,13,&prepared_coeff,qp,raw,count,factors.list(offset,qp))
+    avc_block.add(core.write_span(&pixels),3,13,&c,qp,raw,count,core.read_span(weights))
+    assert(core.bytes_equal(core.read_span(pixels),core.read_span(prepared_pixels)))
+    for i in 0..<16 { assert(prepared_coeff[i] == c[i]) }
+    for i in 0..<64 { assert(pixels[i] == expected[i]) }
+    for i in 0..<16 { assert(c[i] == (if pattern == 0 { scaled[i] } else { horizontal[i] })) }
+}
+
+func transform_extents() -> Result<(),system.Error> {
+    let page = system.page_size()
+    var mapping = system.map_anonymous(size: 7*page,protection: .read_write)?
+    unsafe {
+        for i in [0,2,4,6] { mapping.protect_range(offset: i*page,size: page,protection: .none)? }
+        for leading in [false,true] { for stride in [4,17] {
+            let size = 3*stride+4
+            let c_at = if leading { page } else { 2*page-raw.size_of<[Int;16]>() }
+            let f_at = if leading { 3*page } else { 4*page-32 }
+            let p_at = if leading { 5*page } else { 6*page-size }
+            let c = raw.cast<u8,[Int;16]>(raw.offset(mapping.data(),by: c_at))
+            let f = raw.write_span(raw.cast<u8,u16>(raw.offset(mapping.data(),by: f_at)),count: 16)
+            let dst = raw.write_span(raw.offset(mapping.data(),by: p_at),count: size)
+            var expected = [u8(0);55]
+            for i in 0..<16 { c.pointee[i] = (i*7)%11-5; f[i] = u16(37+3*i) }
+            for i in 0..<size { dst[i] = u8(i*3); expected[i] = dst[i] }
+            let factors = core.read_only(inout f[0..<16])
+            var copy = c.pointee
+            avc_block.add4<u16,1>(inout expected[0..<size],0,stride,&copy,23,false,16,factors)
+            avc_block.reconstruct4(inout dst[0..<size],0,stride,c.pointee,23,false,16,factors)
+            for i in 0..<size { assert(dst[i] == expected[i]) }
+            for i in 0..<16 { assert(c.pointee[i] == (i*7)%11-5) }
+        } }
+    }
+    return .ok(())
+}
+func axial4() {
+    let upper = [u8(23),176,41,239]; let left = [u8(111),7,222,29]
+    let stride = 9; let at = 10
+    var input = [u8(213);45]
+    for i in 0..<4 { input[at-stride+i] = upper[i]; input[at+i*stride-1] = left[i] }
+    for above in [false,true] { for side in [false,true] { for mode in 0..<3 {
+        var actual = input; var expected = input
+        let result = avc_intra.small(core.write_span(&actual),at,stride,mode,above,side,false,false)
+        if (mode == 0 && !above) || (mode == 1 && !side) {
+            guard case .err(let e) = result else { core.panic("missing intra reference accepted") }; assert(e == media_error.invalid_input)
+        } else {
+            guard case .ok(_) = result else { core.panic("available intra reference rejected") }
+            let dc = if above && side { 106 } else if above { 120 } else if side { 92 } else { 128 }
+            for y in 0..<4 { for x in 0..<4 {
+                expected[at+y*stride+x] = if mode == 0 { upper[x] } else if mode == 1 { left[y] } else { u8(dc) }
+            } }
+        }
+        assert(core.bytes_equal(core.read_span(actual),core.read_span(expected)))
+    } } }
+}
+
+func directional4() -> Result<(),system.Error> {
+    let expected: [[[u8;16];6];2] = [
+        [[147,148,162,190,148,162,190,190,162,190,190,190,190,190,190,190],
+            [138,106,147,148,169,138,106,147,105,169,138,106,101,105,169,138],
+            [80,133,162,135,138,106,147,148,169,80,133,162,105,138,106,147],
+            [195,138,106,147,144,169,195,138,67,105,144,169,136,101,67,105],
+            [133,162,135,190,147,148,162,190,162,135,190,190,148,162,190,190],
+            [144,105,67,101,67,101,136,155,136,155,174,174,174,174,174,174]],
+        [[147,148,116,80,148,116,80,120,116,80,120,148,80,120,148,63],
+            [138,106,147,148,169,138,106,147,105,169,138,106,101,105,169,138],
+            [80,133,162,135,138,106,147,148,169,80,133,162,105,138,106,147],
+            [195,138,106,147,144,169,195,138,67,105,144,169,136,101,67,105],
+            [133,162,135,97,147,148,116,80,162,135,97,63,148,116,80,120],
+            [144,105,67,101,67,101,136,155,136,155,174,174,174,174,174,174]]]
+    let stride = 13; let at = stride+1
+    let upper = [u8(21),244,79,190,3,122,231,7]; let left = [u8(251),36,97,174]
+    var input = [u8(211);65]; input[0] = 139
+    for i in 0..<8 { input[1+i] = upper[i] }; for y in 0..<4 { input[at+y*stride-1] = left[y] }
+    let size = at+3*stride+4; let page = system.page_size()
+    var mapping = system.map_anonymous(size: 3*page,protection: .read_write)?
+    unsafe {
+        mapping.protect_range(offset: 0,size: page,protection: .none)?
+        mapping.protect_range(offset: 2*page,size: page,protection: .none)?
+        for start in [page,2*page-size] { for extra in 0..<2 { for mode in 3..<9 {
+            let actual = raw.write_span(raw.offset(mapping.data(),by: start),count: size)
+            _ = core.copy_bytes(inout actual[0..<size],from: input[0..<size])
+            var want = input
+            for i in 0..<16 { want[at+(i/4)*stride+i%4] = expected[extra][mode-3][i] }
+            guard case .ok(_) = avc_intra.small(inout actual[0..<size],at,stride,mode,true,true,extra != 0,true) else { core.panic("directional intra prediction failed") }
+            assert(core.bytes_equal(core.read_only(inout actual[0..<size]),want[0..<size]))
+        } } }
+    }
+    return .ok(())
+}
+
+func main() {
+    axial4()
+    guard case .ok(_) = transform_extents() else { core.panic("could not map transform test pages") }
+    guard case .ok(_) = directional4() else { core.panic("could not map intra prediction test pages") }
+    let blank = [u8(0);12]
+    for start in 0..<16 {
+        var p = start; var q = start
+        guard case .err(let e) = avc_block.level_code(core.read_span(blank),&p,6) else { core.panic("missing level stop bit") }
+        guard case .err(let f) = codec_bits.ue(core.read_span(blank),&q) else { core.panic("missing Golomb stop bit") }
+        assert(e == media_error.invalid_input && f == media_error.invalid_input && p == start+25 && q == start+32)
+        for zeros in 0..<34 { code(true,start,zeros,0) }
+        for zeros in 0..<27 { for suffix in 0..<7 { code(false,start,zeros,suffix) } }
+    }
+    for qp in 0..<52 { for pattern in 0..<6 {
+        transform(qp,pattern,false); transform(qp,pattern,true)
+    } }
+}

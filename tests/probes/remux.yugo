@@ -1,0 +1,31 @@
+unsafe module
+import container_file
+import container_probe
+import container_writer
+import core
+import probe_status
+import io
+import media_output
+import system
+import media_error
+
+func remux(_ name: ReadSpan<u8>, _ input: ReadSpan<u8>, _ output: ReadSpan<u8>, _ skip: Bool, _ force: Bool) -> Result<(),i32> {
+    guard let format = container_writer.named(name) else { return .err(media_error.unsupported) }
+    var reader = container_file.open(input,container_probe.detect(input)?)?
+    let sink = if core.bytes_equal(output,core.string_bytes("-")) { media_output.stream(1) } else { media_output.create(output,replace: force)? }
+    var writer = container_writer.open(format,consume sink)
+    _ = container_writer.copy(&reader,&writer,skip: skip)?
+    return .ok(())
+}
+func run() -> Result<Int, i32> uses system.Environment {
+    let args = probe_status.arguments()?
+    if args.count() < 4 { return .ok(probe_status.usage) }
+    var skip = false; var force = false
+    for i in 4..<args.count() {
+        if core.bytes_equal(args[i].span(),core.string_bytes("--skip")) { skip = true } else if core.bytes_equal(args[i].span(),core.string_bytes("--force")) { force = true } else { return .ok(probe_status.usage) }
+    }
+    remux(args[1].span(),args[2].span(),args[3].span(),skip,force)?
+    return .ok(probe_status.success)
+}
+
+func main() -> Int { return probe_status.exit_code(run()) }

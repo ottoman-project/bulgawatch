@@ -1,0 +1,133 @@
+diff --git a/src/codecs/avc/avc.yugo b/src/codecs/avc/avc.yugo
+--- a/src/codecs/avc/avc.yugo
++++ b/src/codecs/avc/avc.yugo
+@@ -73,6 +73,8 @@
+     }
+     public mutating func flush() { self.refs_ = avc_reference.State(); self.shown_ = -1 }
+     public mutating func decode(_ packet: ReadSpan<u8>) -> Result<(), i32> {
++        let began = avc_row_trace.now()
++        defer { avc_row_trace.event(avc_row_trace.serial,0,0,0,began,avc_row_trace.now()) }
+         var pos = 0; var next_mb = 0; var previous = -1
+         var parallel = false; var pending = 0
+         var key = PictureKey(); var marking = avc_reference.Marking(state: self.refs_, slot: -1)
+@@ -548,7 +550,9 @@
+         self.links.inputs = [.none;16]
+     }
+     mutating func run(_ pictures: borrowing core.Buffer<codec_picture.PlaneBuffer>, _ history: borrowing core.Buffer<core.Buffer<avc_motion.Colocated>>) {
++        let began = avc_row_trace.now(); let used = avc_row_trace.cpu()
+         self.result = self.decode(pictures,history)
++        avc_row_trace.event(avc_row_trace.job,avc_row_trace.worker(),Int(avc_row_trace.cpu()-used),self.slice_count,began,avc_row_trace.now())
+         if case .err(_) = self.result {
+             if case .some(let gate) = borrow self.links.output { gate.pointee.pointee.progress.signal(-1) }
+         }
+@@ -623,6 +627,8 @@
+ unsafe extension FrameQueue: Sync {}
+ func dispatch_frames(_ jobs: WriteSpan<FrameJob>, _ lanes: Int, _ workers: inout codec_workers.Team,
+     _ pictures: borrowing core.Buffer<codec_picture.PlaneBuffer>, _ history: borrowing core.Buffer<core.Buffer<avc_motion.Colocated>>) {
++    let count = jobs.count; let began = avc_row_trace.now()
++    defer { avc_row_trace.event(avc_row_trace.batch,0,lanes,count,began,avc_row_trace.now()) }
+     let (active,tail) = core.split_write(consume jobs,at: lanes)
+     let (caller,helpers) = core.split_write(consume active,at: 1)
+     unsafe {
+diff --git a/src/codecs/avc/avc_row_trace.yugo b/src/codecs/avc/avc_row_trace.yugo
+--- a/src/codecs/avc/avc_row_trace.yugo
++++ b/src/codecs/avc/avc_row_trace.yugo
+@@ -2,6 +2,13 @@
+ @extern("C") unsafe func bw_row_gate() -> Int
+ @extern("C") unsafe func bw_row_actor(_ id: Int)
+ @extern("C") unsafe func bw_row_event(_ kind: Int, _ gate: Int, _ value: Int, _ extra: Int, _ begin: u64, _ end: u64)
++
++@extern("C") unsafe func bw_worker_cpu() -> u64
++@extern("C") unsafe func bw_worker_id() -> Int
++package func cpu() -> u64 { unsafe { return bw_worker_cpu() } }
++package func worker() -> Int { unsafe { return bw_worker_id() } }
++package let batch: Int = 8; package let job: Int = 9; package let serial: Int = 10
++package let row_wait: Int = 11; package let budget_stop: Int = 12; package let plan: Int = 13
+-
++
+ package let producer: Int = 1; package let advance: Int = 2; package let copy: Int = 3
+ package let release: Int = 4; package let slow_read: Int = 5; package let odd_row: Int = 6; package let finish: Int = 7
+diff --git a/src/codecs/avc/avc_rows.yugo b/src/codecs/avc/avc_rows.yugo
+--- a/src/codecs/avc/avc_rows.yugo
++++ b/src/codecs/avc/avc_rows.yugo
+@@ -57,22 +57,22 @@
+     }
+     package func motion_row(_ row: Int, _ cached: inout Int) -> Result<ReadSpan<Colocated>,i32> from self {
+         assert(row >= 0 && row < self.height/16)
+-        self.wait(16*(row+1),&cached)?
++        self.wait(16*(row+1),&cached,true)?
+         unsafe {
+             return .ok(raw.anchored_read_span<Colocated,Gate>(raw.offset_const(raw.as_const(self.motion),by: row*self.per_row),
+                 anchor: self,count: self.per_row))
+         }
+     }
+-    func wait(_ end: Int, _ cached: inout Int) -> Result<(),i32> {
++    func wait(_ end: Int, _ cached: inout Int, _ motion: Bool) -> Result<(),i32> {
+         // A consumer's slot always names the same producer during this group.
+         if cached < end {
+-            cached = self.progress.read(end)
++            cached = self.progress.read(end,motion: motion)
+             if cached < 0 { return .err(media_error.invalid_input) }
+         }
+         return .ok(())
+     }
+     package func read(_ end: Int, _ cached: inout Int) -> Result<Planes,i32> from self {
+-        self.wait(end,&cached)?
++        self.wait(end,&cached,false)?
+         return .ok(self.prefix(cached))
+     }
+     func prefix(_ n: Int) -> Planes from self {
+diff --git a/src/codecs/common/codec_row_progress.yugo b/src/codecs/common/codec_row_progress.yugo
+--- a/src/codecs/common/codec_row_progress.yugo
++++ b/src/codecs/common/codec_row_progress.yugo
+@@ -16,13 +16,14 @@
+         drop(lock); self.changed.notify_all()
+         avc_row_trace.event(avc_row_trace.release,self.trace_id,end,0,released,avc_row_trace.now())
+     }
+-    package func read(_ end: Int) -> Int {
++    package func read(_ end: Int, motion: Bool = false) -> Int {
+         let n = self.ready.load(ordering: .acquiring)
+         if n < 0 || n >= end { return n }
+-        let began = avc_row_trace.now()
++        let began = avc_row_trace.now(); let used = avc_row_trace.cpu()
+         var pending = { [end] mutating (value: borrowing Int) -> Bool in return value >= 0 && value < end }
+         let lock = self.changed.wait_while(core.lock_mutex(self.state),self.state,&pending)
+         let resumed = avc_row_trace.now(); let observed = lock.pointee; drop(lock)
++        avc_row_trace.event(avc_row_trace.row_wait,avc_row_trace.worker(),Int(avc_row_trace.cpu()-used),if motion { 1 } else { 0 },began,resumed)
+         avc_row_trace.event(avc_row_trace.slow_read,self.trace_id,end,observed,began,resumed)
+         return observed
+     }
+diff --git a/src/containers/mp4/mp4_avc.yugo b/src/containers/mp4/mp4_avc.yugo
+--- a/src/containers/mp4/mp4_avc.yugo
++++ b/src/containers/mp4/mp4_avc.yugo
+@@ -1,6 +1,7 @@
+ // Decode pictures against committed references or finalized rows of an earlier reference picture.
+ import core
+ import avc
++import avc_row_trace
+ import avc_rolling
+ import mp4_cursor
+ import mp4_tables
+@@ -31,6 +32,8 @@
+         switch self.cache.jobs.try_append(avc.frame_job()) { case .ok(_): return true; case .err(_): return false }
+     }
+     mutating func plan(_ d: inout avc.Decoder, _ cursor: inout mp4_cursor.Cursor, _ index: Int) -> Int {
++        let began = avc_row_trace.now()
++        defer { avc_row_trace.event(avc_row_trace.plan,0,index,0,began,avc_row_trace.now()) }
+         if self.width != d.format.coded_width || self.height != d.format.coded_height {
+             self.cache.jobs.clear(); self.width = d.format.coded_width; self.height = d.format.coded_height
+         }
+@@ -58,7 +61,12 @@
+             let at = index+count; let size = samples.size[at]
+             if size < 1 || size > lookahead_bytes-bytes || !self.reserve_job(count) { break }
+             let job = self.cache.jobs.at_mut(count)
+-            if !read_job(&job.pointee,d,&cursor,at,size,&plan) || !d.fits_window(count+1,plan.producers,forward_only: plan.chain && !plan.bidir) { break }
++            if !read_job(&job.pointee,d,&cursor,at,size,&plan) { break }
++            if !d.fits_window(count+1,plan.producers,forward_only: plan.chain && !plan.bidir) {
++                let t = avc_row_trace.now()
++                avc_row_trace.event(avc_row_trace.budget_stop,0,count,at,t,t)
++                break
++            }
+             bytes += size; count += 1
+         }
+         if count < 2 { return 0 }

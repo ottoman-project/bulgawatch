@@ -1,0 +1,215 @@
+import codec_kernels
+import core
+import target
+
+func abs(_ x: Int) -> Int { return if x < 0 { -x } else { x } }
+func sat(_ x: Int) -> Int { return core.clamp(x,lower: -128,upper: 127) }
+func clip(_ x: Int) -> u8 { return u8(core.clamp(x,lower: 0,upper: 255)) }
+package unsafe func vp8_edge8_portable(_ d: WriteSpan<u8>, _ stride: Int, _ vertical: Bool,
+    _ limit: Int, _ interior: Int, _ hev: Int, _ macro: Bool, _ simple: Bool) {
+    let step = if vertical { 1 } else { stride }; let along = if vertical { stride } else { 1 }
+    for j in 0..<8 {
+        let i = 4*step+j*along
+        let p = Int(d[i-step]); let q = Int(d[i])
+        let p1 = Int(d[i-2*step]); let q1 = Int(d[i+step])
+        if (p == q && p1 == q1) || 2*abs(p-q)+(abs(p1-q1)>>1) > limit { continue }
+        var outer = simple
+        if !simple {
+            let p2 = Int(d[i-3*step]); let q2 = Int(d[i+2*step])
+            if abs(p1-p) > interior || abs(q1-q) > interior || abs(p2-p1) > interior ||
+                abs(q2-q1) > interior || abs(Int(d[i-4*step])-p2) > interior || abs(Int(d[i+3*step])-q2) > interior { continue }
+            outer = abs(p1-p) > hev || abs(q1-q) > hev
+            if macro && !outer {
+                let f = sat(sat(p1-q1)+3*(q-p))
+                let a = (27*f+63)>>7; let b = (18*f+63)>>7; let c = (9*f+63)>>7
+                d[i-step] = clip(p+a); d[i] = clip(q-a)
+                d[i-2*step] = clip(p1+b); d[i+step] = clip(q1-b)
+                d[i-3*step] = clip(p2+c); d[i+2*step] = clip(q2-c)
+                continue
+            }
+        }
+        let f = sat(3*(q-p)+(if outer { sat(p1-q1) } else { 0 }))
+        let a = sat(f+4)>>3; let b = sat(f+3)>>3
+        d[i-step] = clip(p+b); d[i] = clip(q-a)
+        if !outer { let c = (a+1)>>1; d[i-2*step] = clip(p1+c); d[i+step] = clip(q1-c) }
+    }
+}
+
+package unsafe func vp8_edge16_portable(_ d: WriteSpan<u8>, _ stride: Int, _ vertical: Bool,
+    _ limit: Int, _ interior: Int, _ hev: Int, _ macro: Bool, _ simple: Bool) {
+    let offset = if vertical { 8*stride } else { 8 }
+    let extent = 7*stride+8
+    vp8_edge8_portable(inout d[0..<extent],stride,vertical,limit,interior,hev,macro,simple)
+    vp8_edge8_portable(inout d[offset..<(offset+extent)],stride,vertical,limit,interior,hev,macro,simple)
+}
+
+asm func vp8_adjust_pair(p: v, q: v, plus: v, minus: v, sign: v) {
+    eor p.16b, p.16b, sign.16b
+    eor q.16b, q.16b, sign.16b
+    sqadd p.16b, p.16b, plus.16b
+    sqsub q.16b, q.16b, minus.16b
+    eor p.16b, p.16b, sign.16b
+    eor q.16b, q.16b, sign.16b
+}
+
+asm func vp8_wide_adjust(p: v, q: v, delta: v, sign: v, const weight: Int, const wide: Bool) {
+    var scaled, coefficient, adjustment: v
+    movi scaled.8h, #63
+    movi coefficient.16b, #weight
+    smlal scaled.8h, delta.8b, coefficient.8b
+    shrn adjustment.8b, scaled.8h, #7
+    const if wide {
+        movi scaled.8h, #63
+        smlal2 scaled.8h, delta.16b, coefficient.16b
+        shrn2 adjustment.16b, scaled.8h, #7
+    }
+    vp8_adjust_pair(p,q,adjustment,adjustment,sign)
+}
+
+asm func vp8_any(mask: v, scratch: v, result: x, const wide: Bool) {
+    const if wide {
+        umaxv scratch.b, mask.16b
+        fmov result.w, scratch.s
+    } else { fmov result, mask.d }
+}
+
+asm func vp8_filter_tile(tile: x, stride: x, vertical: x, limit: x, interior: x, hev: x,
+    macro: x, simple: x, const wide: Bool, done: label) {
+    var p3,p2,p1,p0,q0,q1,q2,q3: v
+    var mask, outer, delta, cross, a, b, t, sign: v
+    var cursor, any: x
+    mov cursor, tile
+    const if wide {
+        cbnz vertical, load_columns
+        codec_kernels.load_tile_rows(p3,p2,p1,p0,q0,q1,q2,q3,cursor,stride,true,false)
+        b loaded
+    }
+load_columns:
+    codec_kernels.load_tile_rows(p3,p2,p1,p0,q0,q1,q2,q3,cursor,stride,false,false)
+    const if wide { codec_kernels.load_tile_rows(p3,p2,p1,p0,q0,q1,q2,q3,cursor,stride,false,true) }
+    cbz vertical, loaded
+    codec_kernels.transpose_8x8(p3,p2,p1,p0,q0,q1,q2,q3)
+loaded:
+    eor a.16b, p0.16b, q0.16b
+    eor b.16b, p1.16b, q1.16b
+    orr a.16b, a.16b, b.16b
+    vp8_any(a,t,any,wide)
+    cbz any, done
+
+    // Saturation preserves the comparison: the maximum boundary limit is 193.
+    uabd a.16b, p0.16b, q0.16b
+    uabd b.16b, p1.16b, q1.16b
+    ushr b.16b, b.16b, #1
+    uqadd a.16b, a.16b, a.16b
+    uqadd a.16b, a.16b, b.16b
+    dup t.16b, limit.w
+    cmhs mask.16b, t.16b, a.16b
+    movi outer.16b, #255
+    cbnz simple, strength_ready
+
+    uabd a.16b, p1.16b, p0.16b
+    uabd b.16b, q1.16b, q0.16b
+    umax a.16b, a.16b, b.16b
+    dup t.16b, hev.w
+    cmhi outer.16b, a.16b, t.16b
+    uabd b.16b, p2.16b, p1.16b
+    umax a.16b, a.16b, b.16b
+    uabd b.16b, q2.16b, q1.16b
+    umax a.16b, a.16b, b.16b
+    uabd b.16b, p3.16b, p2.16b
+    umax a.16b, a.16b, b.16b
+    uabd b.16b, q3.16b, q2.16b
+    umax a.16b, a.16b, b.16b
+    dup t.16b, interior.w
+    cmhs a.16b, t.16b, a.16b
+    and mask.16b, mask.16b, a.16b
+strength_ready:
+    vp8_any(mask,t,any,wide)
+    cbz any, done
+    usubl delta.8h, q0.8b, p0.8b
+    shl a.8h, delta.8h, #1
+    add delta.8h, delta.8h, a.8h
+    usubl cross.8h, p1.8b, q1.8b
+    sqxtn cross.8b, cross.8h
+    const if wide {
+        usubl2 t.8h, p1.16b, q1.16b
+        sqxtn2 cross.16b, t.8h
+    }
+    cbnz macro, with_cross
+    and cross.16b, cross.16b, outer.16b
+with_cross:
+    saddw delta.8h, delta.8h, cross.8b
+    sqxtn delta.8b, delta.8h
+    const if wide {
+        usubl2 b.8h, q0.16b, p0.16b
+        shl a.8h, b.8h, #1
+        add b.8h, b.8h, a.8h
+        saddw2 b.8h, b.8h, cross.16b
+        sqxtn2 delta.16b, b.8h
+    }
+    and delta.16b, delta.16b, mask.16b
+    movi sign.16b, #128
+    cbz macro, narrow
+    cbnz simple, narrow
+    bic t.16b, delta.16b, outer.16b
+    and delta.16b, delta.16b, outer.16b
+    vp8_wide_adjust(p0,q0,t,sign,27,wide)
+    vp8_wide_adjust(p1,q1,t,sign,18,wide)
+    vp8_wide_adjust(p2,q2,t,sign,9,wide)
+narrow:
+    movi a.16b, #3
+    movi b.16b, #4
+    sqadd a.16b, delta.16b, a.16b
+    sqadd b.16b, delta.16b, b.16b
+    sshr a.16b, a.16b, #3
+    sshr b.16b, b.16b, #3
+    vp8_adjust_pair(p0,q0,a,b,sign)
+    srshr b.16b, b.16b, #1
+    bic b.16b, b.16b, outer.16b
+    vp8_adjust_pair(p1,q1,b,b,sign)
+
+    mov cursor, tile
+    cbnz vertical, columns
+    add cursor, cursor, stride
+    codec_kernels.store_middle_rows(p2,p1,p0,q0,q1,q2,cursor,stride,wide,false)
+    b done
+columns:
+    codec_kernels.transpose_8x8(p3,p2,p1,p0,q0,q1,q2,q3)
+    codec_kernels.store_tile_columns(p3,p2,p1,p0,q0,q1,q2,q3,cursor,stride,false)
+    const if wide { codec_kernels.store_tile_columns(p3,p2,p1,p0,q0,q1,q2,q3,cursor,stride,true) }
+}
+
+@verify @inline(.always) @reference(vp8_edge8_portable, asm_on: target.is_arm64 || target.is_x86_64)
+package unsafe func vp8_edge8(_ tile: WriteSpan<u8>, _ stride: Int, _ vertical: Bool,
+    _ limit: Int, _ interior: Int, _ hev: Int, _ macro: Bool, _ simple: Bool)
+    requires stride >= 8 && MathInt(tile.count) >= 7*MathInt(stride)+8
+    modifies tile
+{
+    const if target.is_x86_64 {
+        if codec_kernels.has_avx2() { vp8_edge8_avx2(consume tile,stride,vertical,limit,interior,hev,macro,simple) }
+        else { vp8_edge8_portable(consume tile,stride,vertical,limit,interior,hev,macro,simple) }
+    } else {
+        asm {
+            vp8_filter_tile(tile,stride,vertical,limit,interior,hev,macro,simple,false,done)
+        done:
+        }
+    }
+}
+
+@verify @inline(.always) @reference(vp8_edge16_portable, asm_on: target.is_arm64 || target.is_x86_64)
+package unsafe func vp8_edge16(_ tile: WriteSpan<u8>, _ stride: Int, _ vertical: Bool,
+    _ limit: Int, _ interior: Int, _ hev: Int, _ macro: Bool, _ simple: Bool)
+    requires stride >= 8
+    requires if vertical { MathInt(tile.count) >= 15*MathInt(stride)+8 } else { MathInt(tile.count) >= 7*MathInt(stride)+16 }
+    modifies tile
+{
+    const if target.is_x86_64 {
+        if codec_kernels.has_avx2() { vp8_edge16_avx2(consume tile,stride,vertical,limit,interior,hev,macro,simple) }
+        else { vp8_edge16_portable(consume tile,stride,vertical,limit,interior,hev,macro,simple) }
+    } else {
+        asm {
+            vp8_filter_tile(tile,stride,vertical,limit,interior,hev,macro,simple,true,done)
+        done:
+        }
+    }
+}

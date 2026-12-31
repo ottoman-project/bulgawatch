@@ -1,0 +1,137 @@
+import simd
+
+asm func sao_load(v: ymm, v_x: xmm, at: r, const width: Int) {
+    const if width == 32 { vmovdqu v, [at] }
+    const if width == 16 { vmovdqu v_x, [at] }
+    const if width == 8 { vmovq v_x, [at] }
+}
+asm func sao_load_at(v: ymm, v_x: xmm, at: r, step: r, const width: Int) {
+    const if width == 32 { vmovdqu v, [at + step] }
+    const if width == 16 { vmovdqu v_x, [at + step] }
+    const if width == 8 { vmovq v_x, [at + step] }
+}
+
+asm func add_sign(index: ymm, s: ymm, a: ymm, t: ymm, const bytes: Bool) {
+    const if bytes {
+        vpmaxub t, s, a
+        vpcmpeqb a, t, a
+        vpcmpeqb t, t, s
+        vpaddb index, index, a
+        vpsubb index, index, t
+    } else {
+        vpcmpgtw t, s, a
+        vpcmpgtw a, a, s
+        vpsubw index, index, t
+        vpaddw index, index, a
+    }
+}
+asm func sao_step(to: r, from: r, step: r, back: r, table: ymm, base: ymm, five: ymm, top: ymm,
+    s: ymm, s_x: xmm, a: ymm, a_x: xmm, index: ymm, t: ymm, high: ymm, by: xmm, const edge: Bool, const bytes: Bool, const width: Int) {
+    sao_load(s,s_x,from,width)
+    const if edge {
+        vmovdqu index, base
+        sao_load_at(a,a_x,from,back,width)
+        add_sign(index,s,a,t,bytes)
+        sao_load_at(a,a_x,from,step,width)
+        add_sign(index,s,a,t,bytes)
+        const if !bytes {
+            vpsllw t, index, #8
+            vpor index, index, t
+        }
+    } else {
+        const if bytes {
+            vpsrlw index, s, #3
+            vpand index, index, five
+        } else {
+            vpsrlw index, s, by
+            vpsllw t, index, #8
+            vpor index, index, t
+        }
+        vpsubb index, index, base
+        vpand index, index, five
+        vpaddusb index, index, top
+    }
+    vpshufb index, table, index
+    const if bytes {
+        // Signed saturation around the middle clips to a byte.
+        vpcmpeqb a, a, a
+        vpabsb a, a
+        vpsllw a, a, #7
+        vpxor s, s, a
+        vpaddsb s, s, index
+        vpxor s, s, a
+    } else {
+        vpsraw index, index, #8
+        vpaddw s, s, index
+        vpxor a, a, a
+        vpmaxsw s, s, a
+        vpminsw s, s, high
+    }
+    const if width == 32 { vmovdqu [to], s }
+    const if width == 16 { vmovdqu [to], s_x }
+    const if width == 8 { vmovq [to], s_x }
+    add from, #width
+    add to, #width
+}
+
+@inline(.always) package unsafe func sao_run<const Depth: Int, const Edge: Bool>(_ dst: *mut u8, _ src: *u8, _ step: Int, _ count: Int,
+    _ base: Int, _ offsets: simd.Vector<u8,16>) {
+    const if Depth == 8 { sao_line<true,Edge>(dst,src,step,count,base,offsets,Depth) }
+    else { sao_line<false,Edge>(dst,src,step,count,base,offsets,Depth) }
+}
+@target_features(.avx2) @inline(.never)
+unsafe func sao_line<const Bytes: Bool, const Edge: Bool>(_ dst: *mut u8, _ src: *u8, _ step: Int, _ count: Int,
+    _ base: Int, _ offsets: simd.Vector<u8,16>, _ depth: Int) {
+    let limit = (1<<depth)-1; let down = depth-5
+    let bytes = if Bytes { count } else { 2*count }; let back = 0-step
+    let low = if Edge { if Bytes { 0x02020202 } else { 0x00020002 } } else { base*0x01010101 }
+    let entries = &offsets
+    asm {
+        var table, first, five, top, index, t, high: ymm
+        var by: xmm
+        var s: ymm("ymm15")
+        var s_x: xmm("xmm15")
+        var a: ymm("ymm14")
+        var a_x: xmm("xmm14")
+        var from: r = src
+        var to: r = dst
+        var left: r = bytes
+        vbroadcasti128 table, [entries]
+        const if !Bytes {
+            vmovd a_x, limit.d
+            vpbroadcastw high, a_x
+            vmovd by, down.d
+        }
+        vmovd a_x, low.d
+        vpbroadcastd first, a_x
+        const if !Edge {
+            var value: r
+            mov value.d, #0x1f1f1f1f
+            vmovd a_x, value.d
+            vpbroadcastd five, a_x
+            mov value.d, #0x70707070
+            vmovd a_x, value.d
+            vpbroadcastd top, a_x
+        }
+        cmp left, #32
+        jb half
+    whole:
+        sao_step(to,from,step,back,table,first,five,top,s,s_x,a,a_x,index,t,high,by,Edge,Bytes,32)
+        sub left, #32
+        cmp left, #32
+        jae whole
+    half:
+        cmp left, #16
+        jb quarter
+        sao_step(to,from,step,back,table,first,five,top,s,s_x,a,a_x,index,t,high,by,Edge,Bytes,16)
+        sub left, #16
+    quarter:
+        const if Bytes {
+            cmp left, #8
+            jb done
+            sao_step(to,from,step,back,table,first,five,top,s,s_x,a,a_x,index,t,high,by,Edge,Bytes,8)
+        done:
+        }
+        vzeroupper
+    }
+}

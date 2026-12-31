@@ -1,0 +1,5 @@
+import kernel
+func main() -> Int {
+    let states: [u8; 1] = [0]
+    return Int(kernel.first(states[0..<1]))
+}

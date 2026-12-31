@@ -1,0 +1,271 @@
+asm func look_pair(out: xmm, table: r, index: xmm, p: r, q: r, const high: Int) {
+    const if high == 0 { vmovq p, index } else { vpextrq p, index, #1 }
+    mov q.d, p.d
+    shr p, #32
+    vmovq out, [table + q*4]
+    vpinsrq out, out, [table + p*4], #1
+}
+
+@target_features(.avx2) @inline(.never)
+package unsafe func curve(_ row: *mut f32, _ table: *f32, _ begin: Int, _ end: Int, _ count: Int) {
+    asm {
+        var a: ymm("ymm15")
+        var a_x: xmm("xmm15")
+        var b: ymm("ymm14")
+        var b_x: xmm("xmm14")
+        var i: ymm("ymm13")
+        var i_x: xmm("xmm13")
+        var x, first, top, zero, low, unit: ymm
+        var t: xmm
+        var r0: r = row
+        var from: r = table
+        var left: r = count
+        var p: r = begin
+        var q: r = end
+        vmovd t, p.d
+        vpbroadcastd first, t
+        vmovd t, q.d
+        vpbroadcastd top, t
+        vpxor zero, zero, zero
+        vpcmpeqd low, low, low
+        vpsrld low, low, #19
+        mov p.d, #0x39000000
+        vmovd t, p.d
+        vpbroadcastd unit, t
+    again:
+        vmovdqu x, [r0]
+        vpsrad i, x, #13
+        vpand x, x, low
+        vpsubd i, i, first
+        vcvtdq2ps x, x
+        vpmaxsd i, i, zero
+        vpminsd i, i, top
+        vmulps x, x, unit
+        look_pair(a_x,from,i_x,p,q,0)
+        look_pair(b_x,from,i_x,p,q,2)
+        vextracti128 i_x, i, #1
+        look_pair(t,from,i_x,p,q,0)
+        vinserti128 a, a, t, #1
+        look_pair(t,from,i_x,p,q,2)
+        vinserti128 b, b, t, #1
+        vshufps i, a, b, #0x88
+        vshufps a, a, b, #0xdd
+        vsubps a, a, i
+        vmulps x, x, a
+        vaddps x, i, x
+        vmovdqu [r0], x
+        add r0, #32
+        sub left, #8
+        jg again
+        vzeroupper
+    }
+}
+
+asm func real_sums(sum: ymm, s: ymm, s_x: xmm, w: ymm, w_x: xmm, src: r, first: r, u: r, v: r, taps: r, p: r, q: r, left: r, const at: Int) {
+    mov p.d, [first + #(4*at)]
+    mov q.d, [first + #(4*at+4)]
+    lea p, [src + p*4]
+    lea q, [src + q*4]
+    lea v, [u + taps*4]
+    vmovdqu s_x, [p]
+    vinserti128 s, s, [q], #1
+    vmovdqu w_x, [u]
+    vinserti128 w, w, [v], #1
+    vmulps sum, s, w
+    mov left.d, #4
+    jmp test
+again:
+    vmovdqu s_x, [p + left*4]
+    vinserti128 s, s, [q + left*4], #1
+    vmovdqu w_x, [u + left*4]
+    vinserti128 w, w, [v + left*4], #1
+    vmulps s, s, w
+    vaddps sum, sum, s
+    add left, #4
+test:
+    cmp left, taps
+    jl again
+    lea u, [v + taps*4]
+}
+
+asm func real_neighbours(a: ymm, b: ymm, t: ymm) {
+    vshufps t, a, b, #0x88
+    vshufps a, a, b, #0xdd
+    vaddps a, t, a
+}
+
+@target_features(.avx2) @inline(.never)
+package unsafe func across_real(_ dst: *mut f32, _ src: *f32, _ first: *i32, _ weights: *f32, _ taps: Int, _ count: Int) {
+    asm {
+        var a: ymm("ymm15")
+        var a_x: xmm("xmm15")
+        var s: ymm("ymm14")
+        var s_x: xmm("xmm14")
+        var w: ymm("ymm13")
+        var w_x: xmm("xmm13")
+        var b: ymm
+        var to: r = dst
+        var from: r = src
+        var f: r = first
+        var u: r = weights
+        var width: r = taps
+        var n: r = count
+        var v, p, q, left: r
+    again:
+        real_sums(a,s,s_x,w,w_x,from,f,u,v,width,p,q,left,0)
+        real_sums(b,s,s_x,w,w_x,from,f,u,v,width,p,q,left,2)
+        real_neighbours(a,b,s)
+        real_neighbours(a,a,s)
+        vpermq a, a, #0xd8
+        vpshufd a, a, #0xd8
+        vextracti128 a_x, a, #0
+        vmovdqu [to], a_x
+        add to, #16
+        add f, #16
+        sub n, #4
+        jg again
+        vzeroupper
+    }
+}
+
+@target_features(.avx2) @inline(.never)
+package unsafe func from_codes<const Bytes: Bool>(_ dst: *mut f32, _ src: *u8, _ values: *f32, _ count: Int) {
+    asm {
+        var x, scale, offset: ymm
+        var to: r = dst
+        var from: r = src
+        var left: r = count
+        vpbroadcastd scale, [values]
+        vpbroadcastd offset, [values + 4]
+    again:
+        const if Bytes { vpmovzxbd x, [from] } else { vpmovzxwd x, [from] }
+        vcvtdq2ps x, x
+        vmulps x, x, scale
+        vaddps x, x, offset
+        vmovdqu [to], x
+        add from, #(if Bytes { 8 } else { 16 })
+        add to, #32
+        sub left, #8
+        jg again
+        vzeroupper
+    }
+}
+
+@target_features(.avx2) @inline(.never)
+package unsafe func to_codes<const Bytes: Bool>(_ dst: *mut u8, _ src: *f32, _ values: *f32, _ thresholds: *f32, _ count: Int) {
+    asm {
+        var i: ymm("ymm15")
+        var i_x: xmm("xmm15")
+        var x, back, scale, offset, high, bias, zero, big: ymm
+        var t: xmm
+        var to: r = dst
+        var from: r = src
+        var left: r = count
+        var p: r
+        vpbroadcastd scale, [values]
+        vpbroadcastd offset, [values + 4]
+        vpbroadcastd high, [values + 8]
+        vmovdqu bias, [thresholds]
+        vpxor zero, zero, zero
+        mov p.d, #0x4b000000
+        vmovd t, p.d
+        vpbroadcastd big, t
+    again:
+        vmulps x, scale, [from]
+        vaddps x, x, offset
+        vaddps x, x, bias
+        vmaxps x, x, zero
+        vminps x, x, high
+        vaddps i, x, big
+        vpsubd i, i, big
+        vcvtdq2ps back, i
+        vpcmpgtd back, back, x
+        vpaddd i, i, back
+        vpackusdw i, i, i
+        vpermq i, i, #0x08
+        const if Bytes {
+            vpackuswb i, i, i
+            vmovq [to], i_x
+            add to, #8
+        } else {
+            vmovdqu [to], i_x
+            add to, #16
+        }
+        add from, #32
+        sub left, #8
+        jg again
+        vzeroupper
+    }
+}
+
+@target_features(.avx2) @inline(.never)
+package unsafe func down_real(_ dst: *mut f32, _ rows: *(*f32), _ weights: *f32, _ taps: Int, _ count: Int) {
+    asm {
+        var a, b, s, w: ymm
+        var to: r = dst
+        var table: r = rows
+        var factors: r = weights
+        var width: r = taps
+        var left: r = count
+        var at, k, p: r
+        mov at.d, #0
+    block:
+        vpxor a, a, a
+        vpxor b, b, b
+        mov k.d, #0
+    tap:
+        mov p, [table + k*8]
+        vpbroadcastd w, [factors + k*4]
+        add p, at
+        vmulps s, w, [p]
+        vaddps a, a, s
+        vmulps s, w, [p + 32]
+        vaddps b, b, s
+        add k, #1
+        cmp k, width
+        jl tap
+        vmovdqu [to + at], a
+        vmovdqu [to + at + 32], b
+        add at, #64
+        sub left, #16
+        jg block
+        vzeroupper
+    }
+}
+asm func matrix_row(out: ymm, t: ymm, x: ymm, y: ymm, z: ymm, weights: r, const row: Int) {
+    vpbroadcastd out, [weights + #(12*row)]
+    vmulps out, out, x
+    vpbroadcastd t, [weights + #(12*row+4)]
+    vmulps t, t, y
+    vaddps out, out, t
+    vpbroadcastd t, [weights + #(12*row+8)]
+    vmulps t, t, z
+    vaddps out, out, t
+}
+
+@target_features(.avx2) @inline(.never)
+package unsafe func matrix(_ a: *mut f32, _ b: *mut f32, _ c: *mut f32, _ weights: *f32, _ count: Int) {
+    asm {
+        var x, y, z, out, t: ymm
+        var p: r = a
+        var q: r = b
+        var v: r = c
+        var left: r = count
+        var at: r
+        mov at.d, #0
+    again:
+        vmovdqu x, [p + at]
+        vmovdqu y, [q + at]
+        vmovdqu z, [v + at]
+        matrix_row(out,t,x,y,z,weights,0)
+        vmovdqu [p + at], out
+        matrix_row(out,t,x,y,z,weights,1)
+        vmovdqu [q + at], out
+        matrix_row(out,t,x,y,z,weights,2)
+        vmovdqu [v + at], out
+        add at, #32
+        sub left, #8
+        jg again
+        vzeroupper
+    }
+}

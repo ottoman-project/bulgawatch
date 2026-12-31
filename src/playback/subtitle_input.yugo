@@ -1,0 +1,48 @@
+unsafe module
+import core
+import media_cancel
+import media_error
+import subtitle_reader
+import subtitle_data
+
+public typealias Event = subtitle_data.Event
+public typealias Font = subtitle_data.Font
+public typealias Step = subtitle_data.Step
+public typealias Data = subtitle_data.Data
+public let external_file: Int = subtitle_data.external_file
+public let by_language: Int = subtitle_data.by_language
+public func after(_ index: Int) -> Int { return subtitle_data.after(index) }
+
+public func open(
+    _ path: *i8,
+    cancel: media_cancel.Token,
+    stream_index: Int,
+    origin: f64,
+    languages: Optional<ReadSpan<u8>> = .none
+) -> Result<subtitle_reader.Reader, i32> {
+    return subtitle_reader.open(path, cancel: cancel, stream_index: stream_index, origin: origin, languages: languages)
+}
+
+public func load(
+    _ path: *i8,
+    cancel: media_cancel.Token,
+    stream_index: Int = -1,
+    origin: f64 = 0.0
+) -> Result<Data, i32> {
+    var reader = open(path, cancel: cancel, stream_index: stream_index, origin: origin)?
+    var data = Data(
+        header: reader.header()?,
+        events: core.buffer<Event>(capacity: 128),
+        external: reader.external,
+        fonts: reader.fonts()?
+    )
+    var step: Step = .skipped
+    while step != .finished {
+        if cancel.stopped() {
+            return .err(media_error.cancelled)
+        }
+        step = reader.read()?
+        reader.decode(step, &data.events)?
+    }
+    return .ok(consume data)
+}

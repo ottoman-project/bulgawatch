@@ -1,0 +1,105 @@
+unsafe module
+import core
+import osd
+import osd_text
+import platform
+
+func compact(_ m: platform.BWWindowMetrics) -> Bool {
+    return m.width < 320.0 || m.height < 120.0
+}
+
+func padding(_ m: platform.BWWindowMetrics) -> f64 {
+    return if compact(m) { 10.0 } else { 14.0 }
+}
+
+public func panel(_ m: platform.BWWindowMetrics, _ ink_right: f64) -> osd.Rect {
+    if ink_right <= 0.0 {
+        return osd.rect(0.0, 0.0, 0.0, 0.0)
+    }
+    let margin: f64 = if compact(m) { 8.0 } else { 16.0 }
+    let right = core.min(m.width - margin, ink_right + padding(m))
+    return if compact(m) {
+        osd.rect(margin, 4.0, right - margin, 24.0)
+    } else { osd.rect(margin, margin, right - margin, 34.0) }
+}
+
+public struct State {
+    private var content: core.Buffer<u8>
+    private var until: f64
+    public var revision: Int
+    public func text() -> ReadSpan<u8> from self {
+        return self.content.span()
+    }
+    public mutating func show(_ value: ReadSpan<u8>, _ time: f64) {
+        self.content.clear()
+        for i in 0..<core.min(value.count, 256) {
+            self.content.append(value[i])
+        }
+        self.until = time + 2.0
+        self.revision += 1
+    }
+    public func opacity(_ time: f64) -> f32 {
+        if self.content.count() == 0 {
+            return 0.0
+        }
+        return f32(core.max(0.0, core.min(1.0, 1.0 - (time - self.until) / 0.15)))
+    }
+    public func packets(_ m: platform.BWWindowMetrics) -> core.Buffer<u8> {
+        var result = core.buffer<u8>(capacity: 384)
+        if self.content.count() == 0 || m.width < 64.0 || m.height < 48.0 {
+            return consume result
+        }
+        let bounds = panel(m, m.width)
+        let x = bounds.x + padding(m)
+        let available = m.width - 2.0 * x
+        let maximum: f64 = if compact(m) { 15.0 } else { 18.0 }
+        let size = Int(
+            core.max(
+                10.0,
+                core.min(maximum, available / (f64(self.content.count()) * 0.56))
+            )
+        )
+        osd_text.label(
+            &result,
+            1,
+            x,
+            bounds.y + bounds.height *
+                0.5,
+            self.content.span(),
+            size: size,
+            clip_width: available,
+            alignment: 4
+        )
+        return consume result
+    }
+}
+
+public func state() -> State {
+    return State(content: core.buffer<u8>(capacity: 128), until: 0.0, revision: 0)
+}
+
+public func text(_ value: StaticString) -> core.Buffer<u8> {
+    var result = core.buffer<u8>(capacity: 64)
+    osd_text.literal(&result, value)
+    return consume result
+}
+
+public func toggle(_ label: StaticString, _ enabled: Bool) -> core.Buffer<u8> {
+    var result = text(label)
+    osd_text.literal(&result, if enabled { "on" } else { "off" })
+    return consume result
+}
+
+public func number(_ label: StaticString, _ value: f64, _ unit: StaticString) -> core.Buffer<u8> {
+    var result = text(label)
+    osd_text.decimal(&result, value)
+    osd_text.literal(&result, unit)
+    return consume result
+}
+
+public func volume(_ value: f32, muted: Bool) -> core.Buffer<u8> {
+    var result = text("Volume: ")
+    osd_text.integer(&result, Int(value * 100.0 + 0.5))
+    osd_text.literal(&result, if muted { "% (muted)" } else { "%" })
+    return consume result
+}

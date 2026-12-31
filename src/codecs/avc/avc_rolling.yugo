@@ -1,0 +1,129 @@
+import core
+import raw
+import sync
+import avc
+import avc_band
+import codec_ring
+import codec_workers
+
+package struct Cache {
+    package var jobs: core.Buffer<avc.FrameJob>; package var workers: codec_workers.Team
+}
+package func cache() -> Cache { return Cache(jobs: core.buffer<avc.FrameJob>(capacity: 0),workers: codec_workers.team()) }
+
+struct Workers {
+    let first: *mut avc.FrameJob; let control: sync.Shared<codec_ring.Ring>
+    func serve(_ refs: borrowing avc.Frozen, _ band: inout avc_band.Band) {
+        while true {
+            let slot = self.control.pointee.claim()
+            if slot < 0 { return }
+            unsafe { raw.offset(self.first,by: slot).pointee.run_rolling(refs,&band) }
+            self.control.pointee.finish(slot)
+        }
+    }
+}
+// FIFO claiming assigns a producer before any worker can wait on its rows.
+unsafe extension Workers: Sync {}
+typealias Task = (Cache,avc.Frozen,sync.Shared<codec_ring.Ring>,core.Buffer<avc_band.Band>)
+func run(_ task: Task) -> Cache {
+    let (owned,refs,control,work) = consume task
+    var cache = consume owned; var bands = consume work
+    unsafe {
+        let workers = Workers(first: &cache.jobs.mutable_span()[0],control: control)
+        let last = bands.count()-1; let (helpers,caller) = core.split_write(bands.mutable_span(),at: last)
+        let serve = { [w = borrow workers,r = borrow refs] (band: inout avc_band.Band,i: Int) -> () in
+            w.pointee.serve(r.pointee,&band)
+        }
+        cache.workers.run(consume helpers,serve,{ [w = borrow workers,r = borrow refs,b = inout caller[0]] consuming () -> () in
+            w.pointee.serve(r.pointee,&b.pointee)
+        })
+    }
+    for i in 0..<bands.count() { cache.jobs.at_mut(i).pointee.exchange_work(&bands.at_mut(i).pointee) }
+    return consume cache
+}
+
+package struct Active {
+    let jobs: *mut avc.FrameJob; let control: sync.Shared<codec_ring.Ring>; var thread: Optional<Thread<Cache>>
+    package let lanes: Int; package let capacity: Int
+    let first: Int; package var head: Int; package var end: Int; package var bytes: Int
+    package var closed: Bool = false
+    var refs: avc.RollingRefs; package var plan: avc.FramePlan
+    package mutating func completed(_ index: Int) -> MutRef<avc.FrameJob> from self {
+        assert(index >= self.head && index < self.end)
+        let slot = (index-self.first)%self.capacity; self.control.pointee.wait_for(slot)
+        unsafe { return inout raw.anchored_write_span<avc.FrameJob,Active>(raw.offset(self.jobs,by: slot),anchor: &self,count: 1)[0] }
+    }
+    package mutating func vacant() -> MutRef<avc.FrameJob> from self {
+        assert(self.end-self.head < self.capacity)
+        let slot = (self.end-self.first)%self.capacity
+        unsafe { return inout raw.anchored_write_span<avc.FrameJob,Active>(raw.offset(self.jobs,by: slot),anchor: &self,count: 1)[0] }
+    }
+    package mutating func admit() -> Bool {
+        assert(self.end-self.head < self.capacity)
+        let slot = (self.end-self.first)%self.capacity
+        unsafe {
+            let job = raw.offset(self.jobs,by: slot)
+            if !job.pointee.wire_rolling(&self.refs) { return false }
+            self.plan = job.pointee.next_plan(); self.bytes += job.pointee.packet_bytes
+        }
+        self.end += 1; self.control.pointee.submit(slot); return true
+    }
+    package mutating func retire(_ decoder: inout avc.Decoder, _ input_cache: Int) -> Result<(),i32> {
+        let limit = input_cache/self.capacity; let job = self.completed(self.head)
+        decoder.finish_rolling(&job.pointee)?
+        let size = job.pointee.packet_bytes
+        job.pointee.clear_rolling()
+        // A large access unit may temporarily use the whole compressed lookahead.
+        // Retire its packet and RBSP capacities before reusing this slot.
+        if job.pointee.input_capacity() > limit { job.pointee.release_input() }
+        self.bytes -= size; self.head += 1
+        return .ok(())
+    }
+    package mutating func join() -> Cache {
+        self.control.pointee.stop()
+        guard let thread = core.replace(&self.thread,.none) else { core.panic("AVC ring already joined") }
+        var saved = core.join(consume thread)
+        for i in 0..<saved.jobs.count() { saved.jobs.at_mut(i).pointee.clear_rolling() }
+        return consume saved
+    }
+    deinit { if case .some(_) = borrow self.thread { let _ = self.join() } }
+}
+unsafe extension Active: Send {}
+
+package func start(_ saved: inout Cache, _ decoder: inout avc.Decoder, _ index: Int, _ lanes: Int) -> Optional<Active> {
+    let capacity = lanes+avc.rolling_slack
+    if saved.workers.extend(lanes-1) != lanes-1 { return .none }
+    for i in 0..<capacity {
+        if !decoder.fits_rolling(saved.jobs.at(i).pointee,lanes) { return .none }
+    }
+    guard let frozen = decoder.freeze() else { return .none }
+    guard case .some(let shared) = codec_ring.ring(capacity,queued: capacity) else { return .none }
+    var works = core.buffer<avc_band.Band>(capacity: 0)
+    for _ in 0..<lanes { if case .err(_) = works.try_append(avc_band.storage()) { return .none } }
+    saved.jobs.truncate(count: capacity)
+    var refs: avc.RollingRefs = [.none;16]; var bytes = 0
+    for i in 0..<capacity {
+        let job = saved.jobs.at_mut(i)
+        job.pointee.trim_slices(); job.pointee.trim_work()
+        if !job.pointee.wire_rolling(&refs) {
+            for j in 0..<i { saved.jobs.at_mut(j).pointee.clear_rolling() }
+            return .none
+        }
+        bytes += job.pointee.packet_bytes
+    }
+    for i in 0..<lanes { saved.jobs.at_mut(i).pointee.exchange_work(&works.at_mut(i).pointee) }
+    let plan = saved.jobs.at(capacity-1).pointee.next_plan()
+    unsafe {
+        let jobs = &saved.jobs.mutable_span()[0]
+        let task = (core.replace(&saved,cache()),consume frozen,shared,consume works)
+        switch core.try_spawn(run,consume task) {
+        case .ok(let worker): return .some(Active(jobs: jobs,control: shared,thread: .some(consume worker),
+            lanes: lanes,capacity: capacity,first: index,head: index,end: index+capacity,bytes: bytes,refs: refs,plan: plan))
+        case .err(let returned):
+            let (old,_,_,bands) = consume returned; saved = consume old; var work = consume bands
+            for i in 0..<lanes { saved.jobs.at_mut(i).pointee.exchange_work(&work.at_mut(i).pointee) }
+            for i in 0..<capacity { saved.jobs.at_mut(i).pointee.clear_rolling() }
+            return .none
+        }
+    }
+}

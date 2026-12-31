@@ -1,0 +1,63 @@
+asm func repeat_rows(dst: x, step: x, rows: x, source: x, back: x, const width: Int, const size: Int, const kind: Int, done: label) {
+    var a, b, c, d: v
+    var out, from, left: x
+    mov out, dst
+    mov from, source
+    mov left, rows
+    const if kind == 1 {
+        const if width == 4 { ldr a.s, [from] }
+        const if width == 8 { ldr a.d, [from] }
+        const if width == 16 { ldr a.q, [from] }
+        const if width >= 32 { ldp a.q, b.q, [from] }
+        const if width == 64 { ldp c.q, d.q, [from, #32] }
+    } else {
+        const if size == 1 { ld1r {a.16b}, [from] } else { ld1r {a.8h}, [from] }
+    }
+row:
+    const if kind == 2 {
+        const if size == 1 { ld1r {a.16b}, [from] } else { ld1r {a.8h}, [from] }
+        sub from, from, back
+    }
+    const if width == 4 { str a.s, [out] }
+    const if width == 8 { str a.d, [out] }
+    const if width == 16 { str a.q, [out] }
+    const if width == 32 { const if kind == 1 { stp a.q, b.q, [out] } else { stp a.q, a.q, [out] } }
+    const if width == 64 {
+        const if kind == 1 {
+            stp a.q, b.q, [out]
+            stp c.q, d.q, [out, #32]
+        } else {
+            stp a.q, a.q, [out]
+            stp a.q, a.q, [out, #32]
+        }
+    }
+    add out, out, step
+    subs left, left, #1
+    b.ne row
+    b done
+}
+package const repeat_sample = 0
+package const repeat_row = 1
+package const repeat_column = 2
+package unsafe func repeat_block<const Size: Int, const Kind: Int>(_ dst: *mut u8, _ step: Int, _ n: Int, _ source: *u8) {
+    let width = n*Size
+    asm {
+        cmp width, #16
+        b.eq w16
+        b.hi large
+        cmp width, #8
+        b.eq w8
+        repeat_rows(dst, step, n, source, Size, 4, Size, Kind, done)
+    w8:
+        repeat_rows(dst, step, n, source, Size, 8, Size, Kind, done)
+    w16:
+        repeat_rows(dst, step, n, source, Size, 16, Size, Kind, done)
+    large:
+        cmp width, #32
+        b.hi w64
+        repeat_rows(dst, step, n, source, Size, 32, Size, Kind, done)
+    w64:
+        repeat_rows(dst, step, n, source, Size, 64, Size, Kind, done)
+    done:
+    }
+}

@@ -1,0 +1,89 @@
+unsafe module
+import core
+import raw
+import av1_storage
+import av1_header
+import av1_state
+import av1_range
+import av1_cdfs
+import av1_tables
+import media_error
+
+// Tokens live in chunks that never move, so reconstruction can read finished
+// rows while parsing continues. A block's tokens stay within one chunk.
+package const chunk_bits = 18
+package typealias Chunks = [*mut u32;256]
+package struct Tile {
+    package var f: av1_state.Frame
+    package var r: av1_range.Reader
+    package var probabilities: core.Buffer<u16>; package var cdf: *mut u16
+    var tokens: core.Buffer<core.Buffer<u32>>; package var chunks: Chunks; package var chunk: Int = -1
+    package var out: *mut u32; package var used: Int = 0
+    var above: core.Buffer<u8>
+    package var above_levels: [*mut u8;3]; package var left_levels: [[u8;64];3] = [[0;64];3]
+    package var above_seg: *mut u8; package var left_seg: [u8;32] = [0;32]
+    package var palettes: core.Buffer<[u16;8]>; package var left_palettes: [[[u16;8];32];2] = [[[0;8];32];2]
+    package var row0: Int = 0; package var row1: Int = 0; package var col0: Int = 0; package var col1: Int = 0
+    package var reach: [Int;av1_state.overlap] = [0;av1_state.overlap]
+    package var next_block: Int = 0; package var failed: Bool = false
+    package var qindex: Int = 0; package var delta_lf: [i8;4] = [0;4]; package var read_deltas: Bool = false
+    package var lr_wiener: [[i8;6];3] = [[0;6];3]; package var lr_sgr: [[i8;2];3] = [[0;2];3]
+    package var row: Int = 0; package var col: Int = 0; package var size: Int = 0; package var w4: Int = 0; package var h4: Int = 0
+    package var up: Bool = false; package var side: Bool = false
+    package var a: *av1_state.Block; package var l: *av1_state.Block; package var id: Int = 0
+    package var types: [u8;1024] = [0;1024]; package var levels: [u8;1600] = [0;1600]
+    package var marks: [u32;1024] = [0;1024]; package var marked: Int = 0
+    package var quant: [[i32;2];3] = [[0;2];3]
+    package var maps: av1_storage.Zeroed<[u8;4096]>; package var colors: [[u16;8];3] = [[0;8];3]
+    package var stack: [[av1_state.Mv;2];10] = [[av1_state.Mv();2];10]; package var weights: [Int;10] = [0;10]; package var found: Int = 0
+    package var globals: [av1_state.Mv;2] = [av1_state.Mv();2]; package var new_count: Int = 0; package var match: Bool = false
+    package var new_context: Int = 0; package var ref_context: Int = 0; package var zero_context: Int = 0
+    package var samples: [[Int;4];8] = [[0;4];8]; package var sample_count: Int = 0; package var samples_scanned: Int = 0
+
+    @inline(.always) package func inside(_ row: Int, _ col: Int) -> Bool {
+        return col >= self.col0 && col < self.col1 && row >= self.row0 && row < self.row1
+    }
+    @inline(.always) package func current() -> *mut av1_state.Block { return raw.offset(self.f.blocks,by: self.id) }
+    @inline(.always) package func model(_ at: Int) -> *mut u16 { return raw.offset(self.cdf,by: at) }
+    @inline(.always) package mutating func flag(_ at: Int) -> Bool { return self.r.bool(self.model(at)) }
+    package mutating func start(_ f: av1_state.Frame, _ b: ReadSpan<u8>, _ base: ReadSpan<u16>, _ tile_row: Int, _ tile_col: Int) -> Result<(),i32> {
+        let h = f.h
+        self.f = f; self.r = av1_range.reader(b,adapt: (*h).update_cdf)
+        self.row0 = (*h).row_starts[tile_row]; self.row1 = (*h).row_starts[tile_row+1]
+        self.col0 = (*h).col_starts[tile_col]; self.col1 = (*h).col_starts[tile_col+1]
+        if !core.try_resize_buffer(&self.probabilities,count: base.count,fill: u16(0)) { return .err(media_error.out_of_memory) }
+        self.cdf = &self.probabilities.mutable_span()[0]
+        raw.copy_elements(self.cdf,from: &base[0],count: base.count)
+        let cols = self.col1-self.col0+64
+        self.above.clear(); self.palettes.clear()
+        if !core.try_resize_buffer(&self.above,count: 4*cols,fill: u8(0)) || !core.try_resize_buffer(&self.palettes,count: 2*cols,fill: [u16(0);8]) { return .err(media_error.out_of_memory) }
+        let first: *mut u8 = &self.above.mutable_span()[0]
+        self.above_levels = [first,raw.offset(first,by: cols),raw.offset(first,by: 2*cols)]
+        self.above_seg = raw.offset(first,by: 3*cols)
+        // Blocks cover at least one unit each, so tiles never share records.
+        self.next_block = 1+self.row0*f.stride+self.col0*(self.row1-self.row0)
+        self.used = 1<<chunk_bits; self.chunk = -1; self.failed = false; self.reach = [0;av1_state.overlap]; self.qindex = (*h).quant; self.delta_lf = [0;4]
+        self.lr_wiener = [[3,-7,15,3,-7,15];3]; self.lr_sgr = [[-32,31];3]
+        return .ok(())
+    }
+    package mutating func reserve() -> Bool {
+        if self.used+57344 <= (1<<chunk_bits) { return true }
+        let next = self.chunk+1
+        if next == 256 { return false }
+        if next == self.tokens.count() {
+            var room = core.buffer<u32>(capacity: 0)
+            if !core.try_resize_buffer(&room,count: 1<<chunk_bits,fill: u32(0)) { return false }
+            self.chunks[next] = &room.mutable_span()[0]
+            if case .err(_) = self.tokens.try_append(consume room) { return false }
+        }
+        self.chunk = next; self.out = self.chunks[next]; self.used = 0
+        return true
+    }
+    @inline(.always) package mutating func put(_ v: u32) { *raw.offset(self.out,by: self.used) = v; self.used = self.used &+ 1 }
+}
+package func tile() -> Result<Tile,i32> {
+    var maps = av1_storage.zeroed<[u8;4096]>()
+    if !maps.reserve(2) { return .err(media_error.out_of_memory) }
+    return .ok(Tile(f: av1_state.frame(),r: av1_range.empty(),probabilities: core.buffer<u16>(capacity: 0),cdf: nil,tokens: core.buffer<core.Buffer<u32>>(capacity: 0),chunks: [nil;256],out: nil,
+        above: core.buffer<u8>(capacity: 0),above_levels: [nil,nil,nil],above_seg: nil,palettes: core.buffer<[u16;8]>(capacity: 0),a: nil,l: nil,maps: consume maps))
+}

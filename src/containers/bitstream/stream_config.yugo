@@ -1,0 +1,90 @@
+import access_units
+import ac3_frame
+import ac3_config
+import adts
+import alac
+import core
+import flac_frame
+import mp2_frame
+import mp3_frame
+import nal_stream
+import obu_stream
+import packet_stream
+import vorbis_setup
+import vp8_header
+import vp9_header
+import media_error
+
+public func length_size(_ s: borrowing packet_stream.StreamInfo) -> Int {
+    return if packet_stream.has_units(s.codec) { nal_stream.length_size(s.codec,s.config.span()) } else { 4 }
+}
+func video(_ s: inout packet_stream.StreamInfo, _ first: ReadSpan<u8>) -> Result<(),i32> {
+    switch s.codec {
+    case .h264, .hevc, .vvc:
+        let width = length_size(s); var sets = nal_stream.parameter_sets(s.codec)?
+        if s.config.count() > 0 { _ = sets.load(s.config.span())? }
+        if !sets.ready() {
+            // avc3, hev1 and vvi1 tracks can keep the sets in their samples only.
+            var wide = core.buffer<u8>(capacity: 0); nal_stream.widen(first,width,&wide)?; sets.scan(wide.span())?
+            sets.record(&s.config)?
+        } else if width != 4 { nal_stream.set_length_size(s.codec,&s.config) }
+        sets.describe(&s)
+    case .av1:
+        if first.count == 0 { return .ok(()) }
+        var record = core.buffer<u8>(capacity: 0); let found = obu_stream.record(first,&record)?
+        if !found.found { return .ok(()) }
+        if s.config.count() == 0 { s.config = consume record }
+        obu_stream.describe(found.sequence,&s)
+    case .vp9:
+        if first.count == 0 { return .ok(()) }
+        let parts = vp9_header.index(first,first.count)?; var record = core.buffer<u8>(capacity: 0)
+        if obu_stream.vp9_record(first[parts.start(0)..<parts.ends[0]],&record,&s)? && s.config.count() == 0 { s.config = consume record }
+    case .vp8:
+        if first.count == 0 { return .ok(()) }
+        let t = vp8_header.tag(first)?
+        if t.key { s.video.width = t.width; s.video.height = t.height }
+        s.video.reorder = 0
+    case .mpeg2: _ = access_units.describe_mpeg2(first,&s)?
+    default:
+    }
+    return .ok(())
+}
+func audio(_ s: inout packet_stream.StreamInfo, _ first: ReadSpan<u8>) -> Result<(),i32> {
+    switch s.codec {
+    case .aac: let c = adts.read_config(s.config.span())?; s.audio.rate = c.output_rate; if c.channels > 0 { s.audio.channels = c.channels }
+    case .mp3: let h = mp3_frame.parse(first)?; s.audio.rate = h.rate; s.audio.channels = h.channels
+    case .mp1, .mp2:
+        let h = mp2_frame.parse(first)?; s.audio.rate = h.rate; s.audio.channels = h.channels
+        s.codec = if h.layer == 1 { .mp1 } else { .mp2 }
+    case .ac3, .eac3:
+        let p = ac3_frame.scan(first)?; s.audio.rate = p.first.rate; s.audio.channels = p.layout.channels(); s.audio.layout = Int(p.layout.mask)
+        if s.config.count() == 0 { ac3_config.write(first,&s.config)? }
+    case .opus: if s.config.count() >= 19 { s.audio.rate = 48000; s.audio.channels = Int(s.config.at(9).pointee) } else { return .err(media_error.invalid_input) }
+    case .flac: let c = flac_frame.info(s.config.span())?; s.audio.rate = c.rate; s.audio.bits = c.bits; s.audio.channels = c.layout.channels(); s.audio.layout = Int(c.layout.mask)
+    case .alac: let c = alac.config(s.config.span())?; s.audio.rate = c.rate; s.audio.bits = c.bits; s.audio.channels = c.channels; s.audio.layout = Int(c.layout().mask)
+    case .vorbis: let m = vorbis_setup.modes(s.config.span())?; s.audio.rate = m.rate; s.audio.channels = m.channels
+    default:
+    }
+    return .ok(())
+}
+
+public func complete(_ s: inout packet_stream.StreamInfo, _ first: ReadSpan<u8>) {
+    let told = s.video; let duration = s.duration
+    if s.kind == .audio { _ = audio(&s,first); return }
+    if s.kind != .video { return }
+    _ = video(&s,first)
+    if duration > 0 { s.duration = duration }
+    if s.video.width == 0 || s.video.height == 0 { s.video.width = told.width; s.video.height = told.height }
+    if told.sar_num != told.sar_den { s.video.sar_num = told.sar_num; s.video.sar_den = told.sar_den }
+    if told.primaries != 2 { s.video.primaries = told.primaries }
+    if told.transfer != 2 { s.video.transfer = told.transfer }
+    if told.matrix != 2 { s.video.matrix = told.matrix }
+    if told.range != 0 { s.video.range = told.range }
+}
+
+public func canonical(_ codec: packet_stream.Codec, _ width: Int, _ b: ReadSpan<u8>, _ out: inout core.Buffer<u8>) -> Result<(),i32> {
+    out.clear()
+    if packet_stream.has_units(codec) && width != 4 { return nal_stream.widen(b,width,&out) }
+    if codec == .av1 { return obu_stream.pack(b,&out) }
+    return packet_stream.append(&out,b)
+}

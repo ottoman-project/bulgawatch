@@ -1,0 +1,144 @@
+import audio_frames
+import core
+import crc_msb
+import flac_frame
+import media_output
+import packet_stream
+import timestamps
+import vorbis_setup
+import media_error
+
+let page_bytes: Int = 16384
+
+struct Output {
+    let info: packet_stream.StreamInfo; var meter: audio_frames.Meter; let skip: Int
+    var lacing: core.Buffer<u8>; var data: core.Buffer<u8>; var continued: Bool = false; var sequence: Int = 0
+    var ended: Int = -1; var position: Int = 0; var opened: Int = 0; var started: Bool = false; var discard: Int = 0
+}
+struct Writer: packet_stream.Writer {
+    var sink: Unique<any media_output.Sink & Send>; let crc: crc_msb.Table
+    var outputs: core.Buffer<Output>; var begun: Bool = false; var finished: Bool = false; var page: core.Buffer<u8>
+
+    mutating func add_stream(_ s: borrowing packet_stream.StreamInfo) -> Result<Int,i32> {
+        if self.begun || s.num <= 0 || s.den <= 0 { return .err(media_error.invalid_input) }
+        if s.codec != .opus && s.codec != .vorbis && s.codec != .flac { return .err(media_error.unsupported) }
+        let b = s.config.span(); var skip = 0
+        if s.codec == .opus {
+            if b.count < 19 { return .err(media_error.invalid_input) }
+            skip = Int(b[10]) | Int(b[11])<<8
+        } else if s.codec == .flac { _ = flac_frame.info(b)? } else { _ = vorbis_setup.split(b)? }
+        let o = Output(info: packet_stream.copy(s)?,meter: audio_frames.meter(s),skip: skip,lacing: core.buffer<u8>(capacity: 0),data: core.buffer<u8>(capacity: 0))
+        if o.meter.rate <= 0 { return .err(media_error.invalid_input) }
+        if case .err(_) = self.outputs.try_append(consume o) { return .err(media_error.out_of_memory) }
+        return .ok(self.outputs.count()-1)
+    }
+    mutating func begin() -> Result<(),i32> {
+        if self.begun || self.outputs.count() == 0 { return .err(media_error.invalid_input) }
+        self.begun = true
+        for pass in 0..<2 {
+            for i in 0..<self.outputs.count() {
+                var config = core.buffer<u8>(capacity: 0); packet_stream.append(&config,self.outputs.at(i).pointee.info.config.span())?
+                let b = config.span()
+                if self.outputs.at(i).pointee.info.codec == .opus {
+                    if pass == 0 { self.packet(i,b,0)? } else {
+                        var tags = core.buffer<u8>(capacity: 0); opus_tags(self.outputs.at(i).pointee.info,&tags)?
+                        self.packet(i,tags.span(),0)?
+                    }
+                } else if self.outputs.at(i).pointee.info.codec == .flac {
+                    var head = core.buffer<u8>(capacity: 0); flac_header(self.outputs.at(i).pointee.info,pass,&head)?
+                    self.packet(i,head.span(),0)?
+                } else {
+                    let parts = vorbis_setup.split(b)?
+                    if pass == 0 { self.packet(i,b[parts[0].start..<parts[0].end],0)? }
+                    else { for k in 1..<3 { self.packet(i,b[parts[k].start..<parts[k].end],0)? } }
+                }
+                self.flush(i,if pass == 0 { 2 } else { 0 })?
+            }
+        }
+        return .ok(())
+    }
+    mutating func write(_ p: packet_stream.Packet, _ bytes: ReadSpan<u8>) -> Result<(),i32> {
+        if !self.begun || self.finished || p.stream < 0 || p.stream >= self.outputs.count() { return .err(media_error.invalid_input) }
+        if bytes.count == 0 { return .ok(()) }
+        let o = self.outputs.at_mut(p.stream); let rate = o.pointee.meter.rate
+        let time = core.max(0,timestamps.rescale(p.pts*o.pointee.info.num,rate,o.pointee.info.den)?+o.pointee.skip)
+        // Rounded times drift around the sample count. Only a gap moves it.
+        let gap = !o.pointee.started || time-o.pointee.position > rate/200
+        let lacing = bytes.count/255+1; let used = o.pointee.lacing.count()
+        if used > 0 && (gap || o.pointee.data.count() >= page_bytes || o.pointee.position-o.pointee.opened >= rate || (lacing <= 255 && used+lacing > 255)) { self.flush(p.stream,0)? }
+        let q = self.outputs.at_mut(p.stream)
+        if gap { q.pointee.position = time; q.pointee.started = true }
+        if q.pointee.lacing.count() == 0 { q.pointee.opened = q.pointee.position }
+        q.pointee.position += q.pointee.meter.count(bytes)
+        q.pointee.discard = timestamps.rescale(core.max(0,p.discard_ns),rate,1000000000)?
+        let end = q.pointee.position
+        return self.packet(p.stream,bytes,end)
+    }
+    mutating func packet(_ index: Int, _ b: ReadSpan<u8>, _ end: Int) -> Result<(),i32> {
+        var at = 0; var more = true
+        while more {
+            if self.outputs.at(index).pointee.lacing.count() == 255 { self.flush(index,0)?; self.outputs.at_mut(index).pointee.continued = at > 0 }
+            let o = self.outputs.at_mut(index); let n = core.min(255,b.count-at)
+            packet_stream.put(&o.pointee.lacing,n,1)?; packet_stream.append(&o.pointee.data,b[at..<(at+n)])?; at += n
+            more = n == 255
+            if !more { o.pointee.ended = end }
+        }
+        return .ok(())
+    }
+    mutating func flush(_ index: Int, _ flags: Int) -> Result<(),i32> {
+        let o = self.outputs.at_mut(index); self.page.clear()
+        packet_stream.append(&self.page,core.string_bytes("OggS"))?; packet_stream.put(&self.page,0,1)?
+        packet_stream.put(&self.page,flags|(if o.pointee.continued { 1 } else { 0 }),1)?
+        packet_stream.put_little(&self.page,o.pointee.ended,8)?; packet_stream.put_little(&self.page,index+1,4)?
+        packet_stream.put_little(&self.page,o.pointee.sequence,4)?; packet_stream.put(&self.page,0,4)?
+        packet_stream.put(&self.page,o.pointee.lacing.count(),1)?
+        packet_stream.append(&self.page,o.pointee.lacing.span())?; packet_stream.append(&self.page,o.pointee.data.span())?
+        let sum = Int(self.crc.update(0,self.page.span()))
+        for i in 0..<4 { self.page.at_mut(22+i).pointee = u8((sum>>(8*i))&255) }
+        o.pointee.sequence += 1; o.pointee.lacing.clear(); o.pointee.data.clear(); o.pointee.continued = false; o.pointee.ended = -1
+        return self.sink.pointee.append(self.page.span())
+    }
+    mutating func finish() -> Result<(),i32> {
+        if !self.begun || self.finished { return .err(media_error.invalid_input) }
+        self.finished = true
+        for i in 0..<self.outputs.count() {
+            let o = self.outputs.at_mut(i); o.pointee.ended = core.max(0,o.pointee.position-o.pointee.discard)
+            self.flush(i,4)?
+        }
+        return self.sink.pointee.finish()
+    }
+}
+
+func flac_header(_ s: borrowing packet_stream.StreamInfo, _ pass: Int, _ out: inout core.Buffer<u8>) -> Result<(),i32> {
+    if pass == 0 {
+        packet_stream.put(&out,0x7f,1)?; packet_stream.append(&out,core.string_bytes("FLAC"))?; packet_stream.put(&out,0x01000001,4)?
+        packet_stream.append(&out,core.string_bytes("fLaC"))?; packet_stream.put(&out,flac_frame.info_bytes,4)?
+        let b = s.config.span(); let from = if b.count == flac_frame.info_bytes { 0 } else { 4 }
+        return packet_stream.append(&out,b[from..<(from+flac_frame.info_bytes)])
+    }
+    let mask = flac_frame.info(s.config.span())?.layout.mask
+    packet_stream.put(&out,0x84000000,4)?; tags(s,Int(mask),&out)?
+    let size = out.count()-4
+    for i in 0..<3 { out.at_mut(1+i).pointee = u8((size>>(16-8*i))&255) }
+    return .ok(())
+}
+func opus_tags(_ s: borrowing packet_stream.StreamInfo, _ out: inout core.Buffer<u8>) -> Result<(),i32> {
+    packet_stream.append(&out,core.string_bytes("OpusTags"))?; return tags(s,0,&out)
+}
+
+func tags(_ s: borrowing packet_stream.StreamInfo, _ mask: Int, _ out: inout core.Buffer<u8>) -> Result<(),i32> {
+    packet_stream.put_little(&out,5,4)?; packet_stream.append(&out,core.string_bytes("bulga"))?
+    let title = s.title.count(); let language = s.language.count()
+    packet_stream.put_little(&out,(if title > 0 { 1 } else { 0 })+(if language > 0 { 1 } else { 0 })+(if mask > 0 { 1 } else { 0 }),4)?
+    if title > 0 { packet_stream.put_little(&out,6+title,4)?; packet_stream.append(&out,core.string_bytes("TITLE="))?; packet_stream.append(&out,s.title.span())? }
+    if language > 0 { packet_stream.put_little(&out,9+language,4)?; packet_stream.append(&out,core.string_bytes("LANGUAGE="))?; packet_stream.append(&out,s.language.span())? }
+    if mask > 0 {
+        let key = core.string_bytes("WAVEFORMATEXTENSIBLE_CHANNEL_MASK=0x")
+        packet_stream.put_little(&out,key.count+4,4)?; packet_stream.append(&out,key)?
+        for i in 0..<4 { let digit = (mask>>(12-4*i))&15; packet_stream.put(&out,digit+(if digit < 10 { 48 } else { 55 }),1)? }
+    }
+    return .ok(())
+}
+public func create(_ sink: Unique<any media_output.Sink & Send>) -> Unique<any packet_stream.Writer & Send> {
+    return Unique<any packet_stream.Writer & Send>(core.unique(Writer(sink: consume sink,crc: crc_msb.table(),outputs: core.buffer<Output>(capacity: 1),page: core.buffer<u8>(capacity: 0))))
+}

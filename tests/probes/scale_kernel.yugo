@@ -1,0 +1,251 @@
+unsafe module
+import core
+import raw
+import scale_curve
+import scale_filters
+import scale_format
+import scale_forms
+import scale_real
+import scale_rows
+import scale_stage
+
+@extern("C") func aligned_alloc(_ alignment: Int, _ size: Int) -> *mut u8
+@extern("C") func mprotect(_ at: *mut u8, _ size: Int, _ protection: i32) -> i32
+const page: Int = 16384
+const most: Int = 13
+// Memory whose last byte is followed by a page that faults. This stands in for
+// the interpreter, which cannot follow row addresses that assembly reads from
+// memory, and has no vector arithmetic for f32.
+func fenced(_ size: Int) -> *mut u8 {
+    let whole = (size+page-1)/page*page; let start = aligned_alloc(page,whole+page)
+    assert(mprotect(raw.offset(start,by: whole),page,0) == 0)
+    return raw.offset(start,by: whole)
+}
+
+struct Random {
+    var state: u32
+    mutating func next() -> Int { self.state = self.state &* 1664525 &+ 1013904223; return Int(self.state>>8) }
+    mutating func below(_ n: Int) -> Int { return self.next()%n }
+    mutating func short(_ bits: Int) -> Int {
+        let top = (1<<bits)-1
+        return switch self.below(4) { case 0: 0; case 1: top; default: self.below(top+1) }
+    }
+}
+const slack: Int = scale_filters.slack
+func filled<T: BitwiseCopyable>(_ n: Int, _ v: T) -> core.Buffer<T> { var b = core.buffer<T>(capacity: n); for _ in 0..<n { b.append(v) }; return consume b }
+func bytes(_ n: Int, _ fill: u8) -> core.Buffer<u8> { return filled<u8>(n,fill) }
+func shorts(_ n: Int) -> core.Buffer<i16> { return filled<i16>(n,0) }
+
+func weights(_ r: inout Random, _ out: inout core.Buffer<i16>, _ at: Int, _ taps: Int) {
+    var left = 16384
+    for k in 0..<taps { out[at+k] = 0 }
+    if taps >= 4 {
+        let a = -r.below(5600); let b = -r.below(5600)
+        out[at] = i16(a); out[at+taps-1] = i16(b); left -= a+b
+        let c = left/2+r.below(1000)-500; out[at+1] = i16(c); out[at+2] = i16(left-c)
+        if taps == 4 { return }
+        for k in 3..<(taps-1) { let v = r.below(1200)-600; out[at+k] = i16(v); out[at+1] = i16(Int(out[at+1])-v) }
+    } else { for k in 0..<(taps-1) { let v = r.below(left+1); out[at+k] = i16(v); left -= v }; out[at+taps-1] = i16(left) }
+}
+func clip(_ v: Int, _ low: Int, _ high: Int) -> Int { return if v < low { low } else if v > high { high } else { v } }
+
+func across_rows<T: core.UnsignedInteger>(_ r: inout Random, _ bits: Int) {
+    for taps in [1,2,3,4,8,12,16,20,28] { for n in [1,2,7,8,9,16,31,33] {
+        let width = taps+n; var src = filled<T>(width+slack,0); var first = filled<i32>(n+slack,0); var w = shorts((n+slack)*taps)
+        for i in 0..<width { src[i] = T(truncating: r.short(bits)) }
+        for i in 0..<(n+slack) { first[i] = i32(if i < n { r.below(width-taps+1) } else { 0 }); weights(&r,&w,i*taps,taps) }
+        let shift = bits; var out = shorts(n+slack)
+        scale_filters.across<T>(&out.mutable_span()[0],&src.span()[0],&first.span()[0],&w.span()[0],taps,shift,n)
+        for i in 0..<n {
+            var sum = 1<<(shift-1)
+            for k in 0..<taps { sum += Int(src[Int(first[i])+k])*Int(w[i*taps+k]) }
+            assert(Int(out[i]) == clip(sum>>shift,-32768,32767))
+        }
+    } }
+    for n in [16,32,48,80] {
+        var src = filled<T>(n/2+8+slack,0); var first = filled<i32>(n,0); var w = shorts(4*n); var pair = shorts(8)
+        for i in 0..<(n/2+8) { src[i] = T(truncating: r.short(bits)) }
+        weights(&r,&pair,0,4); weights(&r,&pair,4,4)
+        for i in 0..<n { first[i] = i32(i/2+(i&1)); for k in 0..<4 { w[4*i+k] = pair[4*(i&1)+k] } }
+        var out = shorts(n+slack)
+        scale_filters.across_doubled<T>(&out.mutable_span()[0],&src.span()[0],&first.span()[0],&w.span()[0],bits,n)
+        for i in 0..<n {
+            var sum = 1<<(bits-1)
+            for k in 0..<4 { sum += Int(src[Int(first[i])+k])*Int(w[4*i+k]) }
+            assert(Int(out[i]) == clip(sum>>bits,-32768,32767))
+        }
+    }
+    for n in [1,15,16,17,47] {
+        var src = filled<T>(n,0); var out = shorts(n+1); out[n] = 77
+        for i in 0..<n { src[i] = T(truncating: r.short(bits)) }
+        scale_filters.widen<T>(&out.mutable_span()[0],&src.span()[0],14-bits,n)
+        for i in 0..<n { assert(Int(out[i]) == Int(src[i])<<(14-bits)) }
+        assert(out[n] == 77)
+    }
+}
+func down_rows<T: core.Integer>(_ r: inout Random, _ ends: *(*mut u8), _ depth: Int) {
+    let working = depth == 14; let shift = if working { 14 } else { 28-depth }; let low = if working { -32768 } else { 0 }; let high = if working { 32767 } else { (1<<depth)-1 }
+    for taps in [1,2,3,4,5,8,13] { for n in [1,8,31,32,33,70] {
+        var w = shorts(taps); var bias = filled<i32>(8,0); var table = core.buffer<*i16>(capacity: taps)
+        for k in 0..<taps {
+            let row = raw.cast<u8,i16>(raw.offset(*raw.offset_const(ends,by: k),by: -2*(n+slack))); table.append(raw.as_const(row))
+            for i in 0..<(n+slack) { *raw.offset(row,by: i) = i16(r.short(14)-(if r.below(9) == 0 { 3000 } else { 0 })) }
+        }
+        weights(&r,&w,0,taps)
+        for i in 0..<8 { bias[i] = i32(r.below(1<<shift)) }
+        var out = filled<T>(n+1,T(truncating: 77))
+        scale_filters.down<T>(&out.mutable_span()[0],&table.span()[0],&w.span()[0],taps,&bias.span()[0],shift,i32(low),i32(high),n)
+        for i in 0..<n {
+            var sum = Int(bias[i&7])
+            for k in 0..<taps { sum += Int(*raw.offset_const(table[k],by: i))*Int(w[k]) }
+            assert(out[i] == T(truncating: clip(sum>>shift,low,high)))
+        }
+        assert(out[n] == T(truncating: 77))
+    } }
+}
+func mix_rows<S: core.Integer, T: core.Integer>(_ r: inout Random, _ bits: Int, _ shift: Int, _ low: Int, _ high: Int) {
+    for n in [1,8,31,32,33,70] { for turn in 0..<4 {
+        var rows = filled<S>(3*n,S(truncating: 0)); var bias = filled<i32>(8,0); var w = shorts(3); var table = core.buffer<*S>(capacity: 3)
+        for i in 0..<(3*n) { rows[i] = S(truncating: r.short(bits)) }
+        for k in 0..<3 { w[k] = i16(r.below(20000)-10000); table.append(&rows.span()[k*n]) }
+        for i in 0..<8 { bias[i] = i32(r.below(1<<shift)-turn*1000) }
+        var out = filled<T>(n+1,T(truncating: 77))
+        scale_filters.mix<S,T>(&out.mutable_span()[0],&table.span()[0],&w.span()[0],&bias.span()[0],shift,i32(low),i32(high),n)
+        for i in 0..<n {
+            let sum = Int(bias[i&7])+Int(rows[i])*Int(w[0])+Int(rows[n+i])*Int(w[1])+Int(rows[2*n+i])*Int(w[2])
+            assert(out[i] == T(truncating: clip(sum>>shift,low,high)))
+        }
+        assert(out[n] == T(truncating: 77))
+    } }
+}
+
+func real_rows(_ r: inout Random, _ ends: *(*mut u8), _ table: *mut f32) {
+    for taps in [1,2,3,4,5,7,8,12,20] { for n in [1,3,4,5,8,19] {
+        let src = raw.offset(raw.cast<u8,f32>(*ends),by: -(taps+n)); let first = raw.offset(raw.cast<u8,i32>(*raw.offset_const(ends,by: 1)),by: -n); let w = raw.offset(raw.cast<u8,f32>(*raw.offset_const(ends,by: 2)),by: -n*taps); var out = filled<f32>(n+1,0.0); out[n] = 77.0
+        for i in 0..<(taps+n) { *raw.offset(src,by: i) = f32(r.below(100000)-50000)/65536.0 }
+        for i in 0..<n { *raw.offset(first,by: i) = i32(if i == 0 { n } else { r.below(n+1) }); for k in 0..<taps { *raw.offset(w,by: i*taps+k) = f32(r.below(100000)-50000)/65536.0 } }
+        scale_real.across(&out.mutable_span()[0],raw.as_const(src),raw.as_const(first),raw.as_const(w),taps,n)
+        for i in 0..<n {
+            var sums: [f32;4] = [0.0,0.0,0.0,0.0]
+            for k in 0..<taps { sums[k&3] = sums[k&3]+*raw.offset(src,by: Int(*raw.offset(first,by: i))+k)**raw.offset(w,by: i*taps+k) }
+            assert(out[i] == (if taps == 1 { *raw.offset(src,by: Int(*raw.offset(first,by: i))) } else { (sums[0]+sums[1])+(sums[2]+sums[3]) }))
+        }
+        assert(out[n] == 77.0)
+    } }
+    for i in 0..<(scale_curve.entries+4) { *raw.offset(table,by: i) = f32(r.below(1<<20)) }
+    *raw.offset(table,by: 1) = *table; *raw.offset(table,by: scale_curve.entries+3) = *raw.offset(table,by: scale_curve.entries+2)
+    for n in [1,7,8,17,64] {
+        var row = filled<f32>(n+1,0.0); var want = filled<f32>(n,0.0); row[n] = 77.0
+        for i in 0..<n {
+            let octave = r.below(48)-36; var x: f32 = 1.0+f32(r.below(1<<13))/8192.0
+            for _ in 0..<core.max(octave,0) { x = x*2.0 }
+            for _ in 0..<core.max(-octave,0) { x = x*0.5 }
+            if r.below(8) == 0 { x = 0.0-x }
+            if r.below(16) == 0 { x = 0.0 }
+            row[i] = x
+            var low: f32 = 1.0/4294967296.0; var at = 2; var f: f32 = 0.0
+            if x < low*0.99951171875 { at = 0 } else if x < low { at = 1; f = (x-low*0.99951171875)/(low*0.00048828125) }
+            else if x >= 128.0 { at = scale_curve.entries+2 } else {
+                while x >= low*2.0 { low = low*2.0; at += scale_curve.steps }
+                let place = (x/low-1.0)*f32(scale_curve.steps); let whole = Int(place); at += whole; f = place-f32(whole)
+            }
+            let a = *raw.offset(table,by: at); want[i] = a+(*raw.offset(table,by: at+1)-a)*f
+        }
+        scale_real.curve(&row.mutable_span()[0],raw.as_const(table),n)
+        for i in 0..<n { assert(row[i] == want[i]) }
+        assert(row[n] == 77.0)
+    }
+}
+
+func value_rows(_ r: inout Random, _ ends: *(*mut u8)) {
+    for n in [1,7,8,9,16,31,40] {
+        let room = n+scale_real.slack; var bytes = filled<u8>(n,0); var words = filled<u16>(n,0); var a = filled<f32>(n+1,77.0); var b = filled<f32>(n+1,77.0)
+        for i in 0..<n { bytes[i] = u8(r.below(256)); words[i] = u16(r.below(65536)) }
+        let s = scale_stage.Scale(scale: 0.00390625+f32(r.below(100))/65536.0,offset: f32(r.below(100))/512.0-0.1)
+        scale_real.from_codes<u8>(&a.mutable_span()[0],&bytes.span()[0],s,n); scale_real.from_codes<u16>(&b.mutable_span()[0],&words.span()[0],s,n)
+        for i in 0..<n { assert(a[i] == f32(bytes[i])*s.scale+s.offset && b[i] == f32(words[i])*s.scale+s.offset) }
+        assert(a[n] == 77.0 && b[n] == 77.0)
+        var steps: [f32;8] = [0.5,0.5,0.5,0.5,0.5,0.5,0.5,0.5]; for i in 0..<8 { steps[i] = (f32(r.below(64))+0.5)/64.0 }
+        var x = filled<f32>(n,0.0); let zero: f32 = 0.0
+        for i in 0..<n { let v = f32(r.below(70000)-2000)+(f32(r.below(3))-1.0)*0.00390625; x[i] = switch r.below(12) { case 0: v*1000000.0; case 1: zero/zero; case 2: 0.0-v*1000000.0; default: v } }
+        for depth in [8,10,16] {
+            let high = f32((1<<depth)-1); let one = scale_stage.Scale(scale: if depth == 8 { 0.00390625 } else { 1.0 },offset: 0.25); var out = filled<u8>(2*n+2,77)
+            if depth == 8 { scale_real.to_codes<u8>(&out.mutable_span()[0],&x.span()[0],one,raw.as_const(&steps[0]),high,n) } else { scale_real.to_codes<u16>(raw.cast<u8,u16>(&out.mutable_span()[0]),&x.span()[0],one,raw.as_const(&steps[0]),high,n) }
+            for i in 0..<n {
+                let v = x[i]*one.scale+one.offset+steps[i&7]; var want = 0
+                if v >= high { want = Int(high) } else if v > 0.0 { var bit = 32768; while bit > 0 { if f32(want+bit) <= v { want += bit }; bit /= 2 } }
+                assert(want == (if depth == 8 { Int(out[i]) } else { Int(out[2*i])+256*Int(out[2*i+1]) }))
+            }
+            assert(out[if depth == 8 { n } else { 2*n }] == 77)
+        }
+        for taps in [1,2,5,8] {
+            var w = filled<f32>(taps,0.0); var table = core.buffer<*f32>(capacity: taps); var out = filled<f32>(room,0.0)
+            for k in 0..<taps {
+                let row = raw.offset(raw.cast<u8,f32>(*raw.offset_const(ends,by: k)),by: -room); table.append(raw.as_const(row)); w[k] = f32(r.below(100000)-50000)/65536.0
+                for i in 0..<room { *raw.offset(row,by: i) = f32(r.below(100000)-50000)/65536.0 }
+            }
+            scale_real.down(&out.mutable_span()[0],&table.span()[0],&w.span()[0],taps,n)
+            for i in 0..<n { var sum: f32 = 0.0; for k in 0..<taps { sum = sum+*raw.offset_const(table[k],by: i)*w[k] }; assert(out[i] == sum) }
+        }
+        var rows = filled<f32>(3*room,0.0); var step = scale_stage.Step(kind: .matrix); for i in 0..<9 { step.weights[i] = f32(r.below(100000)-50000)/65536.0 }
+        for i in 0..<(3*room) { rows[i] = f32(r.below(100000)-50000)/65536.0 }
+        var old = filled<f32>(3*room,0.0); for i in 0..<(3*room) { old[i] = rows[i] }
+        let p = &rows.mutable_span()[0]; scale_real.apply(step,nil,p,raw.offset(p,by: room),raw.offset(p,by: 2*room),n)
+        for c in 0..<3 { for i in 0..<n { assert(rows[c*room+i] == old[i]*step.weights[3*c]+old[room+i]*step.weights[3*c+1]+old[2*room+i]*step.weights[3*c+2]) } }
+    }
+}
+
+func packed(_ r: inout Random, _ name: StaticString) {
+    guard let f = scale_format.named(core.string_bytes(name)) else { core.panic("unknown format") }
+    for width in [1,2,15,16,17,33,50] { for plane in 0..<f.planes {
+        let size = f.row_bytes(plane,width); var row = bytes(size,0); var parts = bytes(8*(width+slack),0); var table: [*u8;4] = [nil,nil,nil,nil]; let pitch = 2*(width+slack)
+        for i in 0..<size { row[i] = u8(r.short(8)) }
+        var first = 0; while f.parts[first].plane != plane { first += 1 }
+        if f.word == 2 && f.parts[first].shift == 0 && !f.shared {
+            for i in 0..<(size/2) { let high = 2*i+(if f.big { 0 } else { 1 }); row[high] = row[high]&u8((1<<(f.parts[first].depth-8))-1) }
+        }
+        for p in 0..<4 {
+            let c = f.parts[p]
+            if c.depth == 0 || c.plane != plane { continue }
+            let n = f.columns(p,width); let to: *mut u8 = &parts.mutable_span()[p*pitch]; table[p] = raw.as_const(to); let wide = if f.word == 1 { 1 } else { f.word }
+            if scale_rows.narrow(c) { scale_rows.load<u8>(to,&row.span()[0],f,p,n) } else { scale_rows.load<u16>(raw.cast<u8,u16>(to),&row.span()[0],f,p,n) }
+            for i in 0..<n {
+                var word = 0
+                for b in 0..<wide { word |= Int(row[c.offset+i*c.step+(if f.big { wide-1-b } else { b })])<<(8*b) }
+                let want = (word>>c.shift)&((1<<c.depth)-1)
+                let got = if scale_rows.narrow(c) { Int(parts[p*pitch+i]) } else { Int(parts[p*pitch+2*i])|Int(parts[p*pitch+2*i+1])<<8 }
+                assert(got == want)
+            }
+        }
+        var back = bytes(size+1,0); back[size] = 77
+        scale_rows.join(&back.mutable_span()[0],raw.as_const(&table[0]),f,plane,width)
+        var again = bytes(8*(width+slack),0)
+        for p in 0..<4 {
+            let c = f.parts[p]
+            if c.depth == 0 || c.plane != plane { continue }
+            let n = f.columns(p,width); let to: *mut u8 = &again.mutable_span()[p*pitch]
+            if scale_rows.narrow(c) { scale_rows.load<u8>(to,&back.span()[0],f,p,n) } else { scale_rows.load<u16>(raw.cast<u8,u16>(to),&back.span()[0],f,p,n) }
+            for i in 0..<(n*(if scale_rows.narrow(c) { 1 } else { 2 })) { assert(again[p*pitch+i] == parts[p*pitch+i]) }
+        }
+        assert(back[size] == 77)
+    } }
+}
+
+safe func main() -> i32 {
+    unsafe {
+        var r = Random(state: 7)
+        across_rows<u8>(&r,8); across_rows<u16>(&r,10); across_rows<u16>(&r,12)
+        if !scale_forms.interpreted {
+            var fences = core.buffer<*mut u8>(capacity: most); for _ in 0..<most { fences.append(fenced(page)) }
+            let ends = &fences.span()[0]
+            down_rows<u8>(&r,ends,8); down_rows<u16>(&r,ends,10); down_rows<u16>(&r,ends,12); down_rows<u8>(&r,ends,5); down_rows<i16>(&r,ends,14)
+            let table = fenced(4*(scale_curve.entries+4))
+            for _ in 0..<4 { real_rows(&r,ends,raw.offset(raw.cast<u8,f32>(table),by: -(scale_curve.entries+4))) }
+            for _ in 0..<8 { value_rows(&r,ends) }
+        }
+        mix_rows<i16,u8>(&r,14,19,0,255); mix_rows<i16,u16>(&r,14,17,0,1023); mix_rows<i16,u16>(&r,14,15,0,4095)
+        mix_rows<u8,i16>(&r,8,8,-32768,32767); mix_rows<u16,i16>(&r,10,10,-32768,32767)
+        for name in ["yuv420p","yuv420p10le","nv12","nv21","p010le","yuyv422","uyvy422","yvyu422","y210le","rgb24","bgr24","rgba","bgra","argb","abgr","rgb48le","rgba64be","rgb565le","x2rgb10le","ya8","gbrap12be"] { packed(&r,name) }
+    }
+    return 0
+}

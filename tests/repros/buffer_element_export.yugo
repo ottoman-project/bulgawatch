@@ -1,0 +1,9 @@
+import render
+import simd
+struct Vertex { @position var position: simd.Vector<f32, 4> }
+struct Entry { var weight: f32; var index: i32 }
+@fragment
+func buffer_entry(_ info: render.FragmentInfo, _ vertex: Vertex, _ entries: ReadSpan<Entry>) -> f32 {
+    return entries[Int(info.x)].weight
+}
+func main() {}

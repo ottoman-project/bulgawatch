@@ -1,0 +1,63 @@
+unsafe module
+import core
+import platform
+import raw
+import subtitles
+import media_error
+
+public func update(
+    _ track: borrowing subtitles.Track,
+    _ window: *mut platform.BWWindow,
+    _ seconds: f64,
+    width: Int,
+    height: Int,
+    aspect: f64,
+    scale: f64 = 1.0,
+    raise: Int = 0
+) -> i32 {
+    let canvas = platform.bw_window_extent(window, aspect)
+    if !track.enabled() || !track.visible || width <= 0 || height <= 0 || canvas.width <= 0 ||
+        canvas.height <= 0 {
+        return platform.bw_window_overlay(window, nil, 0, 0, 0)
+    }
+    var image = track.render(
+        seconds,
+        width: Int(canvas.width),
+        height: Int(canvas.height),
+        storage_width: width,
+        storage_height: height,
+        scale: scale,
+        raise: raise
+    )
+    var items = core.buffer<platform.BWOverlayImage>(capacity: 16)
+    var count = 0
+    while image != nil {
+        if count >= 4096 {
+            return media_error.limit_exceeded
+        }
+        let p = image.pointee
+        if p.w > 0 && p.h > 0 {
+            items.append(
+                platform.BWOverlayImage(
+                    mask: raw.as_const(p.bitmap),
+                    width: p.w,
+                    height: p.h,
+                    stride: p.stride,
+                    x: p.dst_x,
+                    y: p.dst_y,
+                    color: p.color
+                )
+            )
+        }
+        count += 1
+        image = p.next
+    }
+    let view = items.span()
+    return platform.bw_window_overlay(
+        window,
+        if view.count > 0 { &view[0] } else { nil },
+        i32(view.count),
+        canvas.width,
+        canvas.height
+    )
+}

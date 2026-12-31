@@ -1,0 +1,8 @@
+import simd
+unsafe func scale(_ a: simd.Vector<f32,4>, _ b: simd.Vector<f32,4>) -> simd.Vector<f32,4> {
+    return asm -> (out: simd.Vector<f32,4>) {
+        movdqu out, a
+        mulps out, b
+    }
+}
+func main() -> Int { return 0 }

@@ -1,0 +1,161 @@
+diff --git a/src/codec_kernels/cabac.arm64.yugo b/src/codec_kernels/cabac.arm64.yugo
+index 3036d50..b01f606 100644
+--- a/src/codec_kernels/cabac.arm64.yugo
++++ b/src/codec_kernels/cabac.arm64.yugo
+@@ -3,9 +3,9 @@
+ @inline(.always) package unsafe func linear_scan(_ initial_range: u32, _ initial_gap: u64, _ bit_offset: Int,
+     _ bytes: *u8, _ sig: *mut u8, _ last: *mut u8, _ table: *u64, _ count: Int) -> ScanResult {
+     let (range,gap,used,cursor,mask) = asm("""
+-        // x9 indexes the context vectors. x10 is the current coefficient bit.
++        // Each model row carries the next state and decoded bit for either interval.
+         // With range left-aligned, CLZ gives the renormalization shift directly.
+-        .macro bw_avc_bin model32, model64, states
++        .macro bw_avc_bin model32, model64, states, index
+         lsr w11, {range}, #26
+         and w11, w11, #24
+         lsr w12, \\model32, w11
+@@ -18,25 +18,21 @@
+         ror x11, \\model64, #32
+         ror x12, \\model64, #40
+         csel x15, x11, x12, hs
+-        strb w15, [\\states, x9]
++        strb w15, [\\states, \\index]
+         clz w11, w13
+         lsl {range}, w13, w11
+         lsl {gap}, x14, x11
+         add {used}, {used}, x11
+         .endm
+-        .macro bw_avc_position sw, sx, lw, lx
+-        bw_avc_bin \\sw, \\sx, {sig}
++        .macro bw_avc_position sw, sx, lw, lx, index, bit
++        bw_avc_bin \\sw, \\sx, {sig}, \\index
+         tbz w15, #16, 3f
+-        orr {mask}, {mask}, x10
+-        bw_avc_bin \\lw, \\lx, {last}
++        orr {mask}, {mask}, \\bit
++        bw_avc_bin \\lw, \\lx, {last}, \\index
+         tbnz w15, #16, 8f
+         3:
+-        lsr x10, x10, #1
+-        add x9, x9, #1
+         .endm
+-        .macro bw_avc_reserve limit
+-        cmp {used}, #\\limit
+-        b.ls 2f
++        .macro bw_avc_refill
+         add {cursor}, {cursor}, {used}
+         lsr x11, {cursor}, #3
+         ldr x12, [{bytes}, x11]
+@@ -47,13 +43,55 @@
+         and {gap}, {gap}, #0xff80000000000000
+         orr {gap}, {gap}, x12, lsr #9
+         mov {used}, #0
++        .endm
++        .macro bw_avc_reserve limit
++        cmp {used}, #\\limit
++        b.ls 2f
++        bw_avc_refill
+         2:
+         .endm
++        .macro bw_avc_models index
++        ldrh w11, [{sig}, \\index]
++        ldrh w12, [{last}, \\index]
++        // Model rows are indexed by seven-bit probability states.
++        orr w15, w11, w12
++        orr w15, w15, w15, lsr #8
++        tbnz w15, #7, 9f
++        lsr w13, w11, #8
++        lsr w14, w12, #8
++        and w11, w11, #255
++        and w12, w12, #255
++        ldr x20, [{table}, w13, uxtw #3]
++        ldr x21, [{table}, w14, uxtw #3]
++        ldr x16, [{table}, w11, uxtw #3]
++        ldr x17, [{table}, w12, uxtw #3]
++        .endm
+         lsl {range}, {initial_range}, #23
+         mov {gap}, {initial_gap}
+         mov {cursor}, {bit_offset}
+         mov {used}, #0
+         mov {mask}, #0
++        // Blocks with 15 or 16 coefficients have seven pairs of explicit
++        // positions in common. Use fixed offsets for their context stores and
++        // mask bits. The initial window has all 55 lookahead bits available.
++        cmp {count}, #14
++        b.lo 6f
++        .irp pos,0,2,4,6,8,10,12
++        .if \\pos != 0
++        cmp {used}, #27
++        b.hi 4\\pos\\()f
++        5\\pos:
++        .endif
++        bw_avc_models #\\pos
++        bw_avc_position w16, x16, w17, x17, #\\pos, #(1<<(63-\\pos))
++        bw_avc_position w20, x20, w21, x21, #(\\pos+1), #(1<<(62-\\pos))
++        .endr
++        mov x9, #14
++        mov x10, #(1 << (63-14))
++        sub x11, {count}, #14
++        b 4f
++        6:
++        // Shorter blocks advance one byte in each context array per position.
+         mov x9, #0
+         mov x10, #0x8000000000000000
+         1:
+@@ -62,22 +100,13 @@
+         b.lo 4f
+         // Four flags can consume at most 28 of the 55 lookahead bits.
+         bw_avc_reserve 27
+-        ldrh w11, [{sig}, x9]
+-        ldrh w12, [{last}, x9]
+-        // Model rows are indexed by seven-bit probability states.
+-        orr w15, w11, w12
+-        orr w15, w15, w15, lsr #8
+-        tbnz w15, #7, 9f
+-        lsr w13, w11, #8
+-        lsr w14, w12, #8
+-        and w11, w11, #255
+-        and w12, w12, #255
+-        ldr x20, [{table}, w13, uxtw #3]
+-        ldr x21, [{table}, w14, uxtw #3]
+-        ldr x16, [{table}, w11, uxtw #3]
+-        ldr x17, [{table}, w12, uxtw #3]
+-        bw_avc_position w16, x16, w17, x17
+-        bw_avc_position w20, x20, w21, x21
++        bw_avc_models x9
++        bw_avc_position w16, x16, w17, x17, x9, x10
++        lsr x10, x10, #1
++        add x9, x9, #1
++        bw_avc_position w20, x20, w21, x21, x9, x10
++        lsr x10, x10, #1
++        add x9, x9, #1
+         b 1b
+         4:
+         cbz x11, 5f
+@@ -88,15 +117,25 @@
+         tbnz w15, #7, 9f
+         ldr x16, [{table}, w11, uxtw #3]
+         ldr x17, [{table}, w12, uxtw #3]
+-        bw_avc_position w16, x16, w17, x17
++        bw_avc_position w16, x16, w17, x17, x9, x10
++        lsr x10, x10, #1
+         5:
+         // At the end of an unterminated scan the final coefficient is implicit.
+         orr {mask}, {mask}, x10
+         b 8f
++        // Keep refills out of the seven-pair instruction sequence. Each
++        // forward branch 4N returns to 5N at the same pair after refilling.
++        .irp pos,2,4,6,8,10,12
++        4\\pos:
++        bw_avc_refill
++        b 5\\pos\\()b
++        .endr
+         9:
+         // Zero is outside the normalized range and signals an invalid context.
+         mov {range}, #0
+         8:
++        .purgem bw_avc_models
++        .purgem bw_avc_refill
+         .purgem bw_avc_reserve
+         .purgem bw_avc_position
+         .purgem bw_avc_bin

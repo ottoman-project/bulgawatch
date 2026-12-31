@@ -1,0 +1,165 @@
+let cosine_weights: [i32;8] = [370728,484379,200636,0, 514214,435930,291279,102284]
+
+asm func transpose(a: v, b: v, c: v, d: v) {
+    var x, y, z, w: v
+    trn1 x.4s, a.4s, b.4s
+    trn2 y.4s, a.4s, b.4s
+    trn1 z.4s, c.4s, d.4s
+    trn2 w.4s, c.4s, d.4s
+    trn1 a.2d, x.2d, z.2d
+    trn1 b.2d, y.2d, w.2d
+    trn2 c.2d, x.2d, z.2d
+    trn2 d.2d, y.2d, w.2d
+}
+
+asm func product(dst: v, src: v, factor: v, const lane: Int, const wide: Bool) {
+    const if wide { smull dst.2d, src.2s, factor.s[lane] }
+    else { mul dst.4s, src.4s, factor.s[lane] }
+}
+
+asm func add_product(dst: v, src: v, factor: v, const lane: Int, const wide: Bool) {
+    const if wide { smlal dst.2d, src.2s, factor.s[lane] }
+    else { mla dst.4s, src.4s, factor.s[lane] }
+}
+
+asm func subtract_product(dst: v, src: v, factor: v, const lane: Int, const wide: Bool) {
+    const if wide { smlsl dst.2d, src.2s, factor.s[lane] }
+    else { mls dst.4s, src.4s, factor.s[lane] }
+}
+
+asm func butterfly(sum: v, diff: v, a: v, b: v, const wide: Bool) {
+    const if wide {
+        add sum.2d, a.2d, b.2d
+        sub diff.2d, a.2d, b.2d
+    } else {
+        add sum.4s, a.4s, b.4s
+        sub diff.4s, a.4s, b.4s
+    }
+}
+
+// One inverse transform per lane. Inputs and outputs alias in the first
+// pass, so consume each input before assigning its corresponding output.
+// The first pass needs at most 2048*370728 + 512*(2770178-370728)
+// = 1987769344, including all partial sums. The second pass uses
+// signed 64-bit lanes and rounds only when writing the pixels.
+asm func idct_lines(a: v, b: v, c: v, d: v, e: v, f: v, g: v, h: v,
+    xa: v, xb: v, xc: v, xd: v, xe: v, xf: v, xg: v, xh: v, even: v, odd: v, const wide: Bool) {
+    var u, t, p, q, r, s: v
+    product(u,a,even,0,wide)
+    product(t,e,even,0,wide)
+    product(p,b,odd,0,wide)
+    product(q,b,odd,1,wide)
+    product(r,b,odd,2,wide)
+    product(s,b,odd,3,wide)
+    add_product(p,d,odd,1,wide)
+    subtract_product(q,d,odd,3,wide)
+    subtract_product(r,d,odd,0,wide)
+    subtract_product(s,d,odd,2,wide)
+    butterfly(xa,xe,u,t,wide)
+    add_product(p,f,odd,2,wide)
+    subtract_product(q,f,odd,0,wide)
+    add_product(r,f,odd,3,wide)
+    add_product(s,f,odd,1,wide)
+    product(xd,c,even,1,wide)
+    product(xf,c,even,2,wide)
+    add_product(xd,g,even,2,wide)
+    subtract_product(xf,g,even,1,wide)
+    butterfly(u,t,xa,xd,wide)
+    butterfly(xc,xg,xe,xf,wide)
+    add_product(p,h,odd,3,wide)
+    subtract_product(q,h,odd,2,wide)
+    add_product(r,h,odd,1,wide)
+    subtract_product(s,h,odd,0,wide)
+    butterfly(xa,xh,u,p,wide)
+    butterfly(xb,xd,xc,q,wide)
+    butterfly(xc,xf,xg,r,wide)
+    mov xg.16b, xd.16b
+    butterfly(xd,xe,t,s,wide)
+}
+
+asm func load_group(row: v, base: x, const group: Int, const i: Int) {
+    var lo, hi: v
+    ldp lo.q, hi.q, [base, #(64*i+32*group)]
+    uzp1 row.4s, lo.4s, hi.4s
+}
+
+asm func put_rows(a: v, b: v, c: v, d: v, e: v, f: v, g: v, h: v, row: x, step: x, intra: x) {
+    srshr a.2d, a.2d, #40
+    srshr b.2d, b.2d, #40
+    srshr c.2d, c.2d, #40
+    srshr d.2d, d.2d, #40
+    srshr e.2d, e.2d, #40
+    srshr f.2d, f.2d, #40
+    srshr g.2d, g.2d, #40
+    srshr h.2d, h.2d, #40
+    uzp1 a.4s, a.4s, b.4s
+    uzp1 c.4s, c.4s, d.4s
+    uzp1 e.4s, e.4s, f.4s
+    uzp1 g.4s, g.4s, h.4s
+    uzp1 a.8h, a.8h, c.8h
+    uzp1 e.8h, e.8h, g.8h
+    uzp1 c.8h, a.8h, e.8h
+    uzp2 d.8h, a.8h, e.8h
+    cbnz intra, clip
+    ldr b.d, [row]
+    ldr f.d, [row, step]
+    uaddw c.8h, c.8h, b.8b
+    uaddw d.8h, d.8h, f.8b
+clip:
+    sqxtun c.8b, c.8h
+    sqxtun d.8b, d.8h
+    st1 {c.8b}, [row], step
+    st1 {d.8b}, [row], step
+}
+
+asm func idct_columns(a: v, b: v, c: v, d: v, e: v, f: v, g: v, h: v,
+    base: x, even: v, odd: v, const group: Int) {
+    load_group(a,base,group,0)
+    load_group(b,base,group,1)
+    load_group(c,base,group,2)
+    load_group(d,base,group,3)
+    load_group(e,base,group,4)
+    load_group(f,base,group,5)
+    load_group(g,base,group,6)
+    load_group(h,base,group,7)
+    idct_lines(a,b,c,d,e,f,g,h,a,b,c,d,e,f,g,h,even,odd,false)
+    transpose(a,b,c,d)
+    transpose(e,f,g,h)
+}
+
+asm func idct_rows(a: v, b: v, c: v, d: v, e: v, f: v, g: v, h: v,
+    even: v, odd: v, row: x, step: x, intra: x) {
+    var o0, o1, o2, o3, o4, o5, o6, o7: v
+    idct_lines(a,b,c,d,e,f,g,h,o0,o1,o2,o3,o4,o5,o6,o7,even,odd,true)
+    put_rows(o0,o1,o2,o3,o4,o5,o6,o7,row,step,intra)
+    ext a.16b, a.16b, a.16b, #8
+    ext b.16b, b.16b, b.16b, #8
+    ext c.16b, c.16b, c.16b, #8
+    ext d.16b, d.16b, d.16b, #8
+    ext e.16b, e.16b, e.16b, #8
+    ext f.16b, f.16b, f.16b, #8
+    ext g.16b, g.16b, g.16b, #8
+    ext h.16b, h.16b, h.16b, #8
+    idct_lines(a,b,c,d,e,f,g,h,o0,o1,o2,o3,o4,o5,o6,o7,even,odd,true)
+    put_rows(o0,o1,o2,o3,o4,o5,o6,o7,row,step,intra)
+}
+
+unsafe func idct_pixels(_ buf: ReadSpan<Int>, _ weights: ReadSpan<i32>,
+    _ dst: WriteSpan<u8>, _ stride: Int, _ intra: Bool) {
+    asm {
+        let base: x = buf
+        let constants: x = weights
+        let step: x = stride
+        let unpredicted: x = intra
+        var row: x
+        mov row, dst
+        var even, odd: v
+        ldp even.q, odd.q, [constants]
+        var l0, l1, l2, l3, l4, l5, l6, l7: v
+        var r0, r1, r2, r3, r4, r5, r6, r7: v
+        idct_columns(l0,l1,l2,l3,l4,l5,l6,l7,base,even,odd,0)
+        idct_columns(r0,r1,r2,r3,r4,r5,r6,r7,base,even,odd,1)
+        idct_rows(l0,l1,l2,l3,r0,r1,r2,r3,even,odd,row,step,unpredicted)
+        idct_rows(l4,l5,l6,l7,r4,r5,r6,r7,even,odd,row,step,unpredicted)
+    }
+}

@@ -1,0 +1,5 @@
+import kernel
+func main() -> Int {
+    let words: [u64; 1] = [0]
+    return Int(kernel.first(words[0..<1]))
+}

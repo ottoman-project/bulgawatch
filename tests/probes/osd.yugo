@@ -1,0 +1,362 @@
+import core
+import osd
+import osd_scene
+import osd_text
+import osd_ui
+import osd_notice
+import platform
+import raw
+
+func event(_ kind: i32, _ x: f64 = 0.0, _ y: f64 = 0.0) -> platform.BWEvent {
+    return platform.BWEvent(kind: kind, x: x, y: y)
+}
+func near(_ a: f64, _ b: f64) { assert(core.abs(a - b) < 0.00001) }
+
+func full_view() -> osd.View {
+    var v = osd.view()
+    v.loading = 0; v.duration = 20.0; v.ready = true; v.audio = true; v.tracks = 2
+    v.subtitles = true; v.subtitles_visible = true
+    return v
+}
+func test_layout() {
+    let v = full_view()
+    var previous = 0
+    for width in [160.0, 240.0, 319.0, 320.0, 479.0, 480.0, 799.0, 800.0, 960.0, 1920.0] {
+        let l = osd.layout(width, 540.0, v)
+        var visible = 0
+        for i in 1..<8 {
+            let r = l.controls[i]
+            if r.width == 0.0 { continue }
+            visible += 1
+            assert(l.panel.contains(r.x, r.y))
+            assert(r.x >= 0.0 && r.x + r.width <= width && r.y + r.height <= 540.0)
+            assert(l.hit(r.x + r.width / 2.0, r.y + r.height / 2.0) == i)
+            if i != osd.seek_slot { assert(i == osd.play_slot || r.x >= l.time.x + l.time.width) }
+            for j in 1..<i {
+                let other = l.controls[j]
+                if other.width == 0.0 { continue }
+                assert(r.x >= other.x + other.width || other.x >= r.x + r.width || r.y >= other.y + other.height || other.y >= r.y + r.height)
+            }
+        }
+        assert(l.controls[1].width >= 32.0 && l.controls[2].width >= 60.0)
+        for i in 3..<7 { assert(l.controls[i].width == 0.0 || l.controls[i + 1].width > 0.0) }
+        if width != 320.0 { assert(visible >= previous) }
+        previous = visible
+    }
+    assert(previous == 7)
+    assert(osd.layout(159.0, 540.0, v).panel.width == 0.0)
+    assert(osd.layout(960.0, 79.0, v).panel.width == 0.0)
+    assert(!osd.rect(0.0, 0.0, 32.0, 32.0).contains(32.0, 0.0))
+    let starting = osd.layout(960.0, 540.0, osd.view())
+    for i in 3..<7 { assert(starting.controls[i].width == 0.0) }
+    assert(starting.controls[7].width > 0.0)
+    var plain = full_view(); plain.tracks = 1; plain.subtitles = false
+    let l = osd.layout(960.0, 540.0, plain)
+    assert(l.controls[4].width == 0.0 && l.controls[5].width == 0.0)
+    near(l.controls[3].x + l.controls[3].width, l.controls[6].x)
+    plain.audio = false
+    assert(osd.layout(960.0, 540.0, plain).controls[6].width == 0.0)
+}
+func test_speed() {
+    near(osd.next_speed(1.0), 1.25); near(osd.next_speed(1.25), 1.5); near(osd.next_speed(1.5), 2.0)
+    near(osd.next_speed(2.0), 0.5); near(osd.next_speed(0.5), 1.0)
+    near(osd.next_speed(1.1), 1.25); near(osd.next_speed(10.0), 0.5); near(osd.next_speed(0.1), 1.0)
+}
+func test_right_buttons() {
+    let v = full_view(); let l = osd.layout(960.0, 540.0, v)
+    var s = osd.state(enabled: true, time: 0.0)
+    let events = [i32(platform.BW_EVENT_AUDIO_TRACK), i32(platform.BW_EVENT_SUBTITLES), i32(platform.BW_EVENT_MUTE), i32(platform.BW_EVENT_FULLSCREEN)]
+    for i in 3..<8 {
+        let x = l.controls[i].x + 16.0; let y = l.controls[i].y + 16.0
+        assert(s.input(event(i32(platform.BW_EVENT_POINTER_DOWN), x, y), l, v, 1.0).kind == .none && s.pressed == i)
+        let up = s.input(event(i32(platform.BW_EVENT_POINTER_UP), x, y), l, v, 1.1)
+        if i == osd.speed_slot { assert(up.kind == .speed); near(up.value, 1.25) }
+        else { assert(up.kind == .event && up.event == events[i - 4]) }
+    }
+    let _ = s.input(event(i32(platform.BW_EVENT_POINTER_DOWN), l.controls[6].x + 1.0, 510.0), l, v, 2.0)
+    assert(s.input(event(i32(platform.BW_EVENT_POINTER_UP), l.controls[7].x + 1.0, 510.0), l, v, 2.1).kind == .none)
+}
+func test_pointer() {
+    var p = osd.pointer(10.0)
+    assert(!p.expired(12.0) && p.expired(12.2) && !p.expired(12.3))
+    p.input(i32(platform.BW_EVENT_POINTER_MOVE), 20.0)
+    p.input(i32(platform.BW_EVENT_PAUSE), 22.0)
+    assert(!p.expired(22.1) && p.expired(22.2))
+    p.input(i32(platform.BW_EVENT_POINTER_DOWN), 30.0)
+    assert(!p.expired(40.0))
+    p.input(i32(platform.BW_EVENT_POINTER_UP), 41.0)
+    assert(!p.expired(43.0) && p.expired(43.2))
+    p.input(i32(platform.BW_EVENT_METRICS), 50.0)
+    assert(!p.expired(52.0) && p.expired(52.2))
+}
+func test_visibility() {
+    let l = osd.layout(960.0, 540.0, osd.view())
+    var v = osd.view(); v.loading = 0
+    var s = osd.state(enabled: true, time: 10.0)
+    assert(s.opacity(10.0) == 0.0)
+    s.feedback(i32(platform.BW_EVENT_OSD), 10.0)
+    s.feedback(i32(platform.BW_EVENT_PAUSE), 10.0)
+    assert(s.opacity(10.0) == 0.0)
+    let _ = s.input(event(i32(platform.BW_EVENT_POINTER_MOVE), 32.0, 510.0), l, v, 11.0)
+    assert(s.inside && s.hover == 1 && s.opacity(13.0) == 1.0)
+    near(f64(s.opacity(13.075)), 0.5)
+    assert(s.opacity(13.2) == 0.0)
+    v.paused = true; v.ended = true; v.loading = 4
+    let _ = s.input(event(i32(platform.BW_EVENT_POINTER_MOVE), 32.0, 510.0), l, v, 14.0)
+    assert(s.opacity(14.0) == 1.0 && s.opacity(16.2) == 0.0)
+    s.feedback(i32(platform.BW_EVENT_OSD), 17.0)
+    assert(s.opacity(17.0) == 1.0)
+    let _ = s.input(event(i32(platform.BW_EVENT_POINTER_LEAVE)), l, v, 17.01)
+    assert(!s.inside && s.opacity(17.01) == 0.0)
+    s.feedback(i32(platform.BW_EVENT_PITCH), 18.0)
+    assert(s.opacity(18.0) == 0.0)
+    let _ = s.input(event(i32(platform.BW_EVENT_POINTER_MOVE), 400.0, 200.0), l, v, 19.0)
+    assert(s.opacity(19.0) == 1.0)
+    let _ = s.input(event(i32(platform.BW_EVENT_POINTER_MOVE), -1.0, 200.0), l, v, 19.01)
+    assert(!s.inside && s.opacity(19.01) == 0.0)
+    let _ = s.input(event(i32(platform.BW_EVENT_POINTER_MOVE), 400.0, 200.0), l, v, 20.0)
+    let _ = s.input(event(i32(platform.BW_EVENT_POINTER_CANCEL)), l, v, 20.01)
+    assert(s.opacity(20.01) == 0.0)
+    s.enabled = false
+    let _ = s.input(event(i32(platform.BW_EVENT_POINTER_MOVE), 32.0, 510.0), l, v, 21.0)
+    assert(s.opacity(21.0) == 0.0)
+}
+func test_buttons() {
+    let l = osd.layout(960.0, 540.0, osd.view())
+    var v = osd.view(); v.loading = 0; v.duration = 20.0
+    var s = osd.state(enabled: true, time: 0.0)
+    let r = l.controls[1]
+    let down = s.input(event(i32(platform.BW_EVENT_POINTER_DOWN), r.x + 16.0, r.y + 16.0), l, v, 1.0)
+    assert(down.kind == .none && s.pressed == 1)
+    let up = s.input(event(i32(platform.BW_EVENT_POINTER_UP), r.x + 16.0, r.y + 16.0), l, v, 1.1)
+    assert(up.kind == .event && up.event == i32(platform.BW_EVENT_PAUSE) && s.pressed == 0)
+    let _ = s.input(event(i32(platform.BW_EVENT_POINTER_DOWN), r.x + 1.0, r.y + 1.0), l, v, 2.0)
+    assert(s.input(event(i32(platform.BW_EVENT_POINTER_UP), 0.0, 0.0), l, v, 2.1).kind == .none)
+    v.duration = 0.0; assert(!osd.usable(2, v))
+    v.loading = 2; assert(osd.usable(1, v) && !osd.usable(2, v))
+    s.enabled = false
+    assert(s.input(event(i32(platform.BW_EVENT_POINTER_DOWN), r.x, r.y), l, v, 4.0).kind == .none)
+}
+func test_scrub() {
+    let l = osd.layout(960.0, 540.0, osd.view()); let r = l.controls[2]
+    var v = osd.view(); v.loading = 0; v.duration = 10.0
+    var s = osd.state(enabled: true, time: 0.0)
+    let down = s.input(event(i32(platform.BW_EVENT_POINTER_DOWN), r.x + r.width * 0.2, r.y + 12.0), l, v, 1.0)
+    assert(down.kind == .begin_scrub && s.resume)
+    let first = s.tick(1.0, preview_ready: false); assert(first.kind == .seek); near(first.value, 2.0)
+    let _ = s.input(event(i32(platform.BW_EVENT_POINTER_DRAG), r.x + r.width * 0.3, r.y), l, v, 1.02)
+    assert(s.tick(1.05, preview_ready: true).kind == .none)
+    let _ = s.input(event(i32(platform.BW_EVENT_POINTER_DRAG), r.x + r.width * 0.4, r.y), l, v, 1.07)
+    let next = s.tick(1.11, preview_ready: true); assert(next.kind == .seek); near(next.value, 4.0)
+    let _ = s.input(event(i32(platform.BW_EVENT_POINTER_DRAG), r.x + r.width * 0.5, r.y), l, v, 1.12)
+    assert(s.tick(1.3, preview_ready: false).kind == .none)
+    let _ = s.input(event(i32(platform.BW_EVENT_POINTER_UP), r.x + r.width * 0.6, r.y), l, v, 1.31)
+    let final = s.tick(1.31, preview_ready: false); assert(final.kind == .seek); near(final.value, 6.0)
+    assert(s.tick(1.32, preview_ready: false).kind == .none && s.busy())
+    assert(s.tick(1.33, preview_ready: true).kind == .resume && !s.busy())
+    v.paused = true
+    let _ = s.input(event(i32(platform.BW_EVENT_POINTER_DOWN), r.x + 1.0, r.y), l, v, 2.0)
+    let _ = s.tick(2.0, preview_ready: false)
+    let submitted = s.submitted
+    let _ = s.input(event(i32(platform.BW_EVENT_POINTER_DRAG), r.x + r.width, r.y), l, v, 2.01)
+    let _ = s.input(event(i32(platform.BW_EVENT_POINTER_CANCEL)), l, v, 2.02)
+    near(s.target, submitted)
+    assert(s.tick(2.03, preview_ready: false).kind == .none && s.busy())
+    assert(s.tick(2.04, preview_ready: true).kind == .none && !s.busy())
+    v.paused = false
+    let _ = s.input(event(i32(platform.BW_EVENT_POINTER_DOWN), r.x + 1.0, r.y), l, v, 3.0)
+    s.cancel()
+    assert(s.tick(3.0, preview_ready: false).kind == .resume)
+    let _ = s.input(event(i32(platform.BW_EVENT_POINTER_DOWN), r.x + 1.0, r.y), l, v, 4.0)
+    assert(s.abort() && !s.busy())
+    near(osd.clamp_seek(100.0, 10.0), 9.9); near(osd.clamp_seek(-5.0, 10.0), 0.0)
+}
+unsafe func equals(_ data: ReadSpan<u8>, _ expected: StaticString) {
+    assert(data.count == raw.string_count(expected))
+    let bytes = raw.string_bytes(expected)
+    for i in 0..<data.count { assert(data[i] == bytes[i]) }
+}
+unsafe func test_text() {
+    var bytes = core.buffer<u8>(capacity: 80)
+    osd_text.timestamp(&bytes, 65.9); equals(bytes.span(), "01:05")
+    bytes.clear(); osd_text.timestamp(&bytes, 3661.0); equals(bytes.span(), "1:01:01")
+    bytes.clear(); osd_text.timestamp(&bytes, -1.0); equals(bytes.span(), "--:--")
+    bytes.clear(); osd_text.decimal(&bytes, -0.1); equals(bytes.span(), "-0.10")
+    bytes.clear(); osd_text.fixed(&bytes, 1, 16.0, 16.0, "BulgaWatch 1:01 / 02:00")
+    var renderer = osd_text.create(enabled: true); assert(renderer.available())
+    var m = platform.BWWindowMetrics(width: 960.0, height: 540.0, scale: 1.0, pixel_width: 960, pixel_height: 540)
+    switch renderer.update(bytes.span(), m, nil) { case .ok(let changed): assert(changed); case .err(_): assert(false) }
+    switch renderer.update(bytes.span(), m, nil) { case .ok(let changed): assert(!changed); case .err(_): assert(false) }
+    assert(renderer.renders == 1 && renderer.masks > 0)
+    m.pixel_width = 1920; m.pixel_height = 1080; m.scale = 2.0
+    switch renderer.update(bytes.span(), m, nil) { case .ok(let changed): assert(changed); case .err(_): assert(false) }
+    bytes.clear(); osd_text.fixed(&bytes, 1, 16.0, 16.0, "Volume 25%")
+    switch renderer.update(bytes.span(), m, nil) { case .ok(let changed): assert(changed); case .err(_): assert(false) }
+    assert(renderer.renders == 3 && renderer.masks > 0)
+    bytes.clear()
+    switch renderer.update(bytes.span(), m, nil) { case .ok(let changed): assert(changed); case .err(_): assert(false) }
+    assert(renderer.masks == 0)
+    let disabled = osd_text.create(enabled: false); assert(!disabled.available())
+}
+
+unsafe func check_labels(_ scene: borrowing osd_scene.Scene, _ expected: StaticString) {
+    var text = core.buffer<u8>(capacity: 48)
+    let bytes = scene.labels.span()
+    var start = 0
+    for end in 0..<bytes.count {
+        if bytes[end] != 10 { continue }
+        var tag = true
+        var icon = false
+        for i in start..<end {
+            if bytes[i] == 92 && bytes[i + 1] == 112 && bytes[i + 2] == 51 { icon = true }
+        }
+        if !icon {
+            for i in start..<(end + 1) {
+                if bytes[i] == 123 { tag = true }
+                if !tag { text.append(bytes[i]) }
+                if bytes[i] == 125 { tag = false }
+            }
+        }
+        start = end + 1
+    }
+    equals(text.span(), expected)
+}
+unsafe func test_icons() {
+    let m = platform.BWWindowMetrics(width: 960.0, height: 540.0, scale: 2.0, pixel_width: 1920, pixel_height: 1080)
+    var v = full_view(); v.speed = 1.25
+    let s = osd.state(enabled: true, time: 0.0)
+    let scene = osd_scene.build(s, v, m)
+    check_labels(scene, "00:00 / 00:20\n1.25x\n")
+    var renderer = osd_text.create(enabled: true, controls: true)
+    switch renderer.update(scene.labels.span(), m, nil) { case .ok(_):; case .err(_): assert(false) }
+    let shown = renderer.masks
+    v.tracks = 1; v.subtitles = false
+    let fewer = osd_scene.build(s, v, m)
+    switch renderer.update(fewer.labels.span(), m, nil) { case .ok(let changed): assert(changed); case .err(_): assert(false) }
+    assert(renderer.masks < shown)
+    v.muted = true
+    let muted = osd_scene.build(s, v, m)
+    switch renderer.update(muted.labels.span(), m, nil) { case .ok(let changed): assert(changed); case .err(_): assert(false) }
+}
+unsafe func test_scenes() {
+    let state = osd.state(enabled: true, time: 0.0)
+    var v = osd.view(); v.loading = 0; v.duration = 7200.0; v.position = 3610.0
+    for width in [160.0, 320.0, 480.0, 800.0, 960.0] {
+        let m = platform.BWWindowMetrics(width: width, height: 540.0, scale: 2.0, pixel_width: i32(width * 2.0), pixel_height: 1080)
+        let scene = osd_scene.build(state, v, m)
+        assert(scene.shapes.count() == 5)
+        check_labels(scene, "1:00:10 / 2:00:00\n")
+        assert(scene.upload(nil, notice: false) == 0)
+    }
+}
+unsafe func test_timeline() {
+    let m = platform.BWWindowMetrics(width: 960.0, height: 540.0, scale: 1.0, pixel_width: 960, pixel_height: 540)
+    var s = osd.state(enabled: true, time: 0.0)
+    var v = osd.view(); v.loading = 0; v.duration = 7200.0; v.position = 3599.2
+    let layout = osd.layout(m.width, m.height, v)
+    let seek = layout.controls[2]
+    let x = seek.x + seek.width * 0.75
+    let y = seek.y + seek.height * 0.5
+    let _ = s.input(event(i32(platform.BW_EVENT_POINTER_MOVE), x, y), layout, v, 1.0)
+    let hover = osd_scene.build(s, v, m)
+    check_labels(hover, "59:59 / 2:00:00\n1:30:00\n")
+    assert(hover.shapes.count() == 6 && hover.upload(nil, notice: false) == 0)
+    var renderer = osd_text.create(enabled: true, controls: true)
+    switch renderer.update(hover.labels.span(), m, nil) { case .ok(let changed): assert(changed); case .err(_): assert(false) }
+    assert(renderer.masks >= 2)
+    v.position = 3599.9
+    let same = osd_scene.build(s, v, m)
+    switch renderer.update(same.labels.span(), m, nil) { case .ok(let changed): assert(!changed); case .err(_): assert(false) }
+    v.position = 3600.0
+    let hour = osd_scene.build(s, v, m)
+    check_labels(hour, "1:00:00 / 2:00:00\n1:30:00\n")
+    switch renderer.update(hour.labels.span(), m, nil) { case .ok(let changed): assert(changed); case .err(_): assert(false) }
+    assert(renderer.renders == 2)
+    let _ = s.input(event(i32(platform.BW_EVENT_POINTER_DOWN), x, y), layout, v, 2.0)
+    let _ = s.input(event(i32(platform.BW_EVENT_POINTER_DRAG), seek.x + seek.width * 0.25, y), layout, v, 2.01)
+    let drag = osd_scene.build(s, v, m)
+    check_labels(drag, "30:00 / 2:00:00\n30:00\n")
+    assert(drag.shapes.count() == 6 && drag.upload(nil, notice: false) == 0)
+    let _ = s.abort()
+    s.cancel()
+    v.ended = true
+    let ended = osd_scene.build(s, v, m)
+    check_labels(ended, "2:00:00 / 2:00:00\n")
+    v.ended = false; v.duration = 0.0
+    let unknown = osd_scene.build(s, v, m)
+    check_labels(unknown, "1:00:00 / --:--\n")
+    assert(!osd.usable(2, v) && unknown.shapes.count() == 4)
+    let tiny = platform.BWWindowMetrics(width: 160.0, height: 90.0, scale: 2.0, pixel_width: 320, pixel_height: 180)
+    v.duration = 67520.0; v.position = 57777.0
+    let narrow = osd.layout(tiny.width, tiny.height, v)
+    assert(narrow.compact && narrow.controls[2].width >= 60.0)
+    let compact = osd_scene.build(s, v, tiny)
+    check_labels(compact, "16:02:57 / 18:45:20\n")
+    switch renderer.update(compact.labels.span(), tiny, nil) { case .ok(let changed): assert(changed); case .err(_): assert(false) }
+    assert(renderer.masks >= 2)
+}
+unsafe func test_refresh() {
+    var ui = osd_ui.create(enabled: true, time: 10.0, window: nil)
+    var v = osd.view(); v.loading = 0; v.duration = 20.0
+    let l = ui.layout(v)
+    let _ = ui.update(v, 10.0, nil)
+    let _ = ui.policy.input(event(i32(platform.BW_EVENT_POINTER_MOVE), 32.0, 510.0), l, v, 10.001)
+    switch ui.update(v, 10.001, nil) { case .ok(let changed): assert(changed); case .err(_): assert(false) }
+    switch ui.update(v, 10.002, nil) { case .ok(let changed): assert(!changed); case .err(_): assert(false) }
+    let _ = ui.policy.input(event(i32(platform.BW_EVENT_POINTER_LEAVE)), l, v, 10.003)
+    switch ui.update(v, 10.003, nil) { case .ok(let changed): assert(changed); case .err(_): assert(false) }
+    v.paused = true
+    switch ui.update(v, 11.0, nil) { case .ok(let changed): assert(!changed); case .err(_): assert(false) }
+    let message = osd_notice.number("Speed: ", 1.3, "x")
+    ui.notify(message.span(), 11.001)
+    switch ui.update(v, 11.001, nil) { case .ok(let changed): assert(changed); case .err(_): assert(false) }
+    assert(!ui.policy.inside && ui.policy.opacity(11.001) == 0.0)
+    switch ui.update(v, 11.002, nil) { case .ok(let changed): assert(!changed); case .err(_): assert(false) }
+    switch ui.update(v, 13.3, nil) { case .ok(let changed): assert(changed); case .err(_): assert(false) }
+    switch ui.update(v, 14.0, nil) { case .ok(let changed): assert(!changed); case .err(_): assert(false) }
+    ui.notify(message.span(), 14.001)
+    switch ui.update(v, 14.001, nil) { case .ok(let changed): assert(changed); case .err(_): assert(false) }
+    var disabled = osd_ui.create(enabled: false, time: 10.0, window: nil)
+    disabled.notify(message.span(), 11.0)
+    switch disabled.update(v, 11.0, nil) { case .ok(let changed): assert(!changed); case .err(_): assert(false) }
+}
+unsafe func test_notice() {
+    var n = osd_notice.state()
+    assert(n.opacity(0.0) == 0.0)
+    var message = osd_notice.number("Speed: ", 1.3, "x")
+    equals(message.span(), "Speed: 1.30x")
+    message = osd_notice.number("Speed: ", 0.5, "x"); equals(message.span(), "Speed: 0.50x")
+    message = osd_notice.number("Speed: ", 2.0, "x"); equals(message.span(), "Speed: 2.00x")
+    message = osd_notice.number("Speed: ", 1.0, "x"); equals(message.span(), "Speed: 1.00x")
+    n.show(message.span(), 10.0)
+    assert(n.opacity(12.0) == 1.0); near(f64(n.opacity(12.075)), 0.5)
+    assert(n.opacity(12.2) == 0.0)
+    message = osd_notice.toggle("Pitch correction: ", false); equals(message.span(), "Pitch correction: off")
+    n.show(message.span(), 12.1); equals(n.text(), "Pitch correction: off")
+    assert(n.opacity(14.1) == 1.0 && n.opacity(14.3) == 0.0)
+    n.show(message.span(), 13.0)
+    assert(n.opacity(14.3) == 1.0 && n.opacity(15.2) == 0.0)
+    message = osd_notice.toggle("Pitch correction: ", true); equals(message.span(), "Pitch correction: on")
+    message = osd_notice.toggle("Mute: ", true); equals(message.span(), "Mute: on")
+    message = osd_notice.volume(0.95, muted: true); equals(message.span(), "Volume: 95% (muted)")
+    message = osd_notice.volume(0.0, muted: false); equals(message.span(), "Volume: 0%")
+    message = osd_notice.volume(1.0, muted: false); equals(message.span(), "Volume: 100%")
+    message = osd_notice.number("Subtitle delay: ", -0.1, "s"); equals(message.span(), "Subtitle delay: -0.10s")
+    var renderer = osd_text.create(enabled: true)
+    for width in [160.0, 320.0, 960.0] {
+        let m = platform.BWWindowMetrics(width: width, height: 540.0, scale: 2.0, pixel_width: i32(width * 2.0), pixel_height: 1080)
+        let packets = n.packets(m)
+        switch renderer.update(packets.span(), m, nil) { case .ok(let changed): assert(changed); case .err(_): assert(false) }
+        assert(renderer.masks > 0 && renderer.ink_right > 0.0)
+        let bounds = osd_notice.panel(m, renderer.ink_right)
+        assert(bounds.x + bounds.width > renderer.ink_right && bounds.x + bounds.width < width)
+        let background = osd_scene.backdrop(m, bounds)
+        assert(background.shapes.count() == 1 && background.upload(nil, notice: true) == 0)
+        switch renderer.update(packets.span(), m, nil) { case .ok(let changed): assert(!changed); case .err(_): assert(false) }
+    }
+}
+func main() {
+    test_layout(); test_speed(); test_right_buttons(); test_pointer(); test_visibility(); test_buttons(); test_scrub()
+    unsafe { test_text(); test_icons(); test_scenes(); test_timeline(); test_refresh(); test_notice() }
+    print("OSD clocks, scrubbing, independent setting messages and text caching passed")
+}

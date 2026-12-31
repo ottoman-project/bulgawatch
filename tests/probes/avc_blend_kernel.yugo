@@ -1,0 +1,171 @@
+import core
+import codec_rows
+import codec_picture
+import avc_rows
+import avc_motion
+import avc_reference
+import raw
+import system
+
+func check_weights() {
+    var first = [u8(0);384]; var second = [u8(0);384]
+    for i in 0..<384 {
+        first[i] = u8(truncating: 37*i+19)
+        second[i] = u8(truncating: 255-Int(first[i]))
+        if i%8 == 0 { first[i] = 255; second[i] = 255 }
+    }
+    first[10] = 255; second[12] = 255
+    for width in [8,16,24,32,40,56,64] { for stride in [width,width+7] { for height in [1,if width <= 16 { width } else { 4 }] {
+        let length = (height-1)*stride+width
+        for shift in 1..<9 {
+            let total = 1<<shift
+            for a in core.max(0,total-255)..<(core.min(255,total)+1) {
+                let b = total-a
+                var actual = [u8(209);384]; var expected = actual
+                for y in 0..<height { for x in 0..<width {
+                    let i = y*stride+x
+                    let sum = a*Int(first[3+i])+b*Int(second[5+i])
+                    expected[1+i] = u8((sum+(total>>1))>>shift)
+                } }
+                codec_rows.blend(inout actual[1..<(1+length)],first[3..<(3+length)],second[5..<(5+length)],
+                    stride,width,height,a,b,shift)
+                for i in 0..<384 { assert(actual[i] == expected[i]) }
+            }
+        }
+    } } }
+}
+
+func check_blend_extents() -> Result<(),system.Error> {
+    let page = system.page_size()
+    var mapping = system.map_anonymous(size: 7*page,protection: .read_write)?
+    unsafe {
+        for i in [0,2,4,6] { mapping.protect_range(offset: i*page,size: page,protection: .none)? }
+        for width in [8,16,24,32,40,48,56,64,72,120,128,136] { for height in [1,2,3,4,5,8,9] {
+            let stride = width+3; let length = (height-1)*stride+width
+            for at in [page,2*page-length] {
+                let first = raw.write_span(raw.offset(mapping.data(),by: at),count: length)
+                let second = raw.write_span(raw.offset(mapping.data(),by: at+2*page),count: length)
+                let dst = raw.write_span(raw.offset(mapping.data(),by: at+4*page),count: length)
+                for i in 0..<length {
+                    first[i] = u8(truncating: i*17+5); second[i] = u8(truncating: 251-i*29)
+                }
+                for weights in [[0,64],[64,0],[32,32],[43,21],[1,255],[255,1]] {
+                    let a = weights[0]; let b = weights[1]; let shift = if a+b == 256 { 8 } else { 6 }
+                    for i in 0..<length { dst[i] = 199 }
+                    codec_rows.blend(inout dst[0..<length],core.read_only(inout first[0..<length]),
+                        core.read_only(inout second[0..<length]),stride,width,height,a,b,shift)
+                    for i in 0..<length {
+                        let sum = a*Int(first[i])+b*Int(second[i])
+                        assert(dst[i] == (if i%stride < width { u8((sum+((a+b)>>1))>>shift) } else { u8(199) }))
+                    }
+                }
+            }
+        } }
+    }
+    return .ok(())
+}
+
+func sample(_ slot: Int, _ index: Int) -> Int {
+    return (index*(slot*12+3)+index/17+slot*53)&255
+}
+func check_skip_run(_ bidir: Bool) {
+    var pictures = core.buffer<codec_picture.PlaneBuffer>(capacity: 3)
+    pictures.append(codec_picture.storage())
+    for slot in 1..<3 {
+        var picture = codec_picture.storage()
+        assert(core.try_resize_buffer(&picture.bytes,count: 5*3*384,fill: u8(0)))
+        let data = picture.bytes.mutable_span()
+        for i in 0..<data.count { data[i] = u8(sample(slot,i)) }
+        pictures.append(consume picture)
+    }
+    var l0 = avc_reference.List(count: 1); var l1 = l0
+    l0.slots[0] = 2; l1.slots[0] = 1
+    l0.shift = [0,1,1]; l1.shift = l0.shift
+    l0.weights[0].scale = [1,1,3]; l1.weights[0].scale = [1,3,1]
+    for i in 0..<4 {
+        var list = l0
+        if i == 0 { list.weights[0].offset[1] = 2 }
+        if i == 1 { list.weights[0].scale[2] = -1 }
+        if i == 2 { list.slots[0] = -1 }
+        var check = avc_motion.Context(cols: 5,rows: 3,first: 0,refs: list,backward: l1,
+            bidir: true,spatial: i != 3,direct8: true,bipred: 1,poc: 0)
+        check.prepare_blend(avc_reference.State())
+        assert(check.can_batch_b_skips == (i == 3))
+    }
+    if !bidir {
+        l0.weights[0].scale = [1,-1,3]
+        l0.weights[0].offset = [0,123,-9]
+    }
+    var ctx = avc_motion.Context(cols: 5,rows: 3,first: 0,row_origin: 1,refs: l0,backward: l1,
+        bidir: bidir,spatial: true,direct8: true,bipred: 1,poc: 0)
+    ctx.prepare_blend(avc_reference.State())
+    var pixels = [u8(219);3840]; var expected = pixels
+    let sentinel = avc_motion.Vector(x: 11,y: -7,ref: 3,slot: 4,x_context: 131,abs_dy: 9)
+    var forward = [sentinel;160]; var backward = forward
+    var count = 3
+    var seen = [-1;16]; let links = avc_rows.links()
+    let history = [avc_motion.Colocated();0]
+    let sources = avc_motion.Sources(pictures: borrow pictures,links: borrow links,history: core.read_span(history))
+    guard case .ok(_) = avc_motion.finish_skips<0>(sources,&seen,core.write_span(&forward),core.write_span(&backward),core.write_span(&pixels),ctx,9,&count) else { core.panic("skip run failed") }
+    assert(count == 0)
+    for plane in 0..<3 {
+        let n = if plane == 0 { 16 } else { 8 }; let stride = 5*n
+        let dst_base = [0,2560,3200][plane]; let src_base = [0,3840,4800][plane]
+        let shift = l0.shift[plane]+1
+        for y in 0..<n { for x in n..<(4*n) {
+            let i = src_base+(2*n+y)*stride+x
+            let value = l0.weights[0].scale[plane]*sample(2,i)
+            let out = dst_base+(n+y)*stride+x
+            if bidir {
+                let sum = value+l1.weights[0].scale[plane]*sample(1,i)
+                expected[out] = u8((sum+(1<<(shift-1)))>>shift)
+            } else {
+                let denom = 1<<l0.shift[plane]
+                expected[out] = u8(core.clamp(((value+(denom>>1))>>l0.shift[plane])+l0.weights[0].offset[plane],lower: 0,upper: 255))
+            }
+        } }
+    }
+    assert(core.bytes_equal(core.read_span(pixels),core.read_span(expected)))
+    for i in 0..<160 {
+        let inside = i/20 >= 4 && i%20 >= 4 && i%20 < 16
+        for list in 0..<2 {
+            let v = if list == 0 { forward[i] } else { backward[i] }
+            let e = if inside && (list == 0 || bidir) { avc_motion.Vector(ref: 0,slot: i8(2-list)) } else { sentinel }
+            assert(v.ref == e.ref && v.slot == e.slot && v.x == e.x && v.y == e.y &&
+                v.x_context == e.x_context && v.abs_dy == e.abs_dy)
+        }
+    }
+}
+func check_temporal_history(_ history: ReadSpan<avc_motion.Colocated>, _ expected: Bool) {
+    var l0 = avc_reference.List(count: 1); var l1 = l0
+    l0.slots[0] = 2; l1.slots[0] = 1
+    let ctx = avc_motion.Context(cols: 3,rows: 3,first: 0,row_origin: 1,refs: l0,backward: l1,
+        bidir: true,spatial: false,direct8: true,bipred: 0,poc: 0)
+    let pictures = core.buffer<codec_picture.PlaneBuffer>(capacity: 0); let links = avc_rows.links()
+    let sources = avc_motion.Sources(pictures: borrow pictures,links: borrow links,history: history)
+    var seen = [-1;16]
+    guard case .ok(let eligible) = sources.temporal_zero_skip<0>(ctx,4,19,&seen) else { core.panic("temporal history read failed") }
+    assert(eligible == expected)
+}
+func check_temporal_skips() {
+    var history = [avc_motion.Colocated(x: 1,identity: 19);36]
+    let corners = [26,27,32,33]
+    for i in 0..<4 { history[corners[i]] = avc_motion.Colocated(identity: [i32(-19),19,0,-19][i]) }
+    check_temporal_history(core.read_span(history),true)
+    for at in corners {
+        let saved = history[at]
+        for different in [avc_motion.Colocated(identity: 7),avc_motion.Colocated(identity: -7),
+            avc_motion.Colocated(x: -1,identity: -19),avc_motion.Colocated(y: 1,identity: 19)] {
+            history[at] = different
+            check_temporal_history(core.read_span(history),false)
+        }
+        history[at] = saved
+    }
+    let intra = [avc_motion.Colocated();0]; let full = [avc_motion.Colocated();144]
+    check_temporal_history(core.read_span(intra),true)
+    check_temporal_history(core.read_span(full),false)
+}
+func main() {
+    check_weights(); check_skip_run(true); check_skip_run(false); check_temporal_skips()
+    guard case .ok(_) = check_blend_extents() else { core.panic("could not map blend test pages") }
+}

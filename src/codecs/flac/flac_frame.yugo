@@ -1,0 +1,144 @@
+import channel_layout
+import codec_bits
+import core
+import media_error
+
+public struct Info {
+    public let least: Int; public let most: Int; public let largest: Int
+    public let rate: Int; public let bits: Int; public let samples: Int; public let layout: channel_layout.Layout
+    public let md5: [u8;16]
+}
+public const info_bytes = 34
+const comment_block = 4
+public struct Block { public let kind: Int; public let last: Bool; public let start: Int; public let end: Int }
+public func block(_ b: ReadSpan<u8>, _ at: Int) -> Result<Block,i32> {
+    if at > b.count-4 { return .err(media_error.invalid_input) }
+    let size = Int(b[at+1])<<16 | Int(b[at+2])<<8 | Int(b[at+3])
+    if size > b.count-at-4 { return .err(media_error.invalid_input) }
+    return .ok(Block(kind: Int(b[at]&127),last: b[at]>=128,start: at+4,end: at+4+size))
+}
+public func stream_info(_ b: ReadSpan<u8>, _ mask: Int = 0) -> Result<Info,i32> {
+    if b.count != info_bytes { return .err(media_error.invalid_input) }
+    var p = 0
+    let least = codec_bits.read(b,&p,16)?; let most = codec_bits.read(b,&p,16)?
+    p += 24; let largest = codec_bits.read(b,&p,24)?
+    let rate = codec_bits.read(b,&p,20)?; let channels = codec_bits.read(b,&p,3)?+1; let depth = codec_bits.read(b,&p,5)?+1
+    let samples = codec_bits.read(b,&p,4)?<<32 | codec_bits.read(b,&p,32)?
+    if least < 16 || most < least || depth < 4 || rate == 0 { return .err(media_error.invalid_input) }
+    guard let layout = channel_layout.described(mask,channels) else { return .err(media_error.unsupported) }
+    var md5 = [u8(0);16]; for i in 0..<16 { md5[i] = b[18+i] }
+    return .ok(Info(least: least,most: most,largest: largest,rate: rate,bits: depth,samples: samples,layout: layout,md5: md5))
+}
+func little(_ b: ReadSpan<u8>, _ at: inout Int) -> Result<Int,i32> {
+    if at > b.count-4 { return .err(media_error.invalid_input) }
+    let n = Int(b[at]) | Int(b[at+1])<<8 | Int(b[at+2])<<16 | Int(b[at+3])<<24
+    at += 4; return .ok(n)
+}
+// Unusual speaker arrangements are stored as a hexadecimal comment.
+public func speaker_mask(_ b: ReadSpan<u8>) -> Int {
+    guard case .ok(let mask) = find_mask(b) else { return 0 }
+    return mask
+}
+func find_mask(_ b: ReadSpan<u8>) -> Result<Int,i32> {
+    let key = core.string_bytes("WAVEFORMATEXTENSIBLE_CHANNEL_MASK=0X")
+    var at = 0; let vendor = little(b,&at)?
+    if vendor > b.count-at { return .err(media_error.invalid_input) }
+    at += vendor
+    let count = little(b,&at)?
+    for _ in 0..<count {
+        let size = little(b,&at)?
+        if size > b.count-at { return .err(media_error.invalid_input) }
+        let text = b[at..<(at+size)]; at += size
+        if size <= key.count || size > key.count+8 { continue }
+        var same = true
+        for i in 0..<key.count { let c = if text[i] >= 97 && text[i] <= 122 { text[i]-32 } else { text[i] }; if c != key[i] { same = false } }
+        if !same { continue }
+        var mask = 0
+        for i in key.count..<size {
+            let c = Int(text[i]); let digit = if c >= 48 && c <= 57 { c-48 } else if (c|32) >= 97 && (c|32) <= 102 { (c|32)-87 } else { -1 }
+            if digit < 0 { return .err(media_error.invalid_input) }
+            mask = mask<<4 | digit
+        }
+        return .ok(mask)
+    }
+    return .ok(0)
+}
+
+public func info(_ b: ReadSpan<u8>) -> Result<Info,i32> {
+    if b.count == info_bytes { return stream_info(b) }
+    let first = block(b,0)?
+    if first.kind != 0 { return .err(media_error.invalid_input) }
+    var mask = 0; var at = first.end; var last = first.last
+    while !last && at < b.count {
+        let next = block(b,at)?
+        if next.kind == comment_block { mask = speaker_mask(b[next.start..<next.end]) }
+        at = next.end; last = next.last
+    }
+    return stream_info(b[first.start..<first.end],mask)
+}
+
+public func configuration(_ b: ReadSpan<u8>) -> Result<core.Buffer<u8>,i32> {
+    let first = block(b,0)?
+    if first.kind != 0 { return .err(media_error.invalid_input) }
+    let _ = stream_info(b[first.start..<first.end])?
+    var out = core.buffer<u8>(capacity: 0); var last = first.last; var at = first.end
+    if !core.try_append_bytes(&out,b[0..<first.end]) { return .err(media_error.out_of_memory) }
+    out[0] = 128
+    while !last && at < b.count {
+        let next = block(b,at)?
+        if next.kind == comment_block && speaker_mask(b[next.start..<next.end]) > 0 {
+            if !core.try_append_bytes(&out,b[at..<next.end]) { return .err(media_error.out_of_memory) }
+            out[0] = 0; out[first.end] = 128|4
+            break
+        }
+        at = next.end; last = next.last
+    }
+    return .ok(consume out)
+}
+
+public struct Header {
+    public let samples: Int; public let rate: Int; public let channels: Int; public let bits: Int
+    public let stereo: Int
+    public let variable: Bool; public let number: Int; public let size: Int
+}
+public func crc8(_ b: ReadSpan<u8>) -> Int {
+    var crc = 0
+    for x in b { crc ^= Int(x); for _ in 0..<8 { crc = if crc >= 128 { (crc<<1 ^ 7)&255 } else { crc<<1 } } }
+    return crc
+}
+public const longest_header = 16
+public func parse(_ b: ReadSpan<u8>) -> Result<Header,i32> {
+    if b.count < 6 || b[0] != 0xff || (b[1]&0xfe) != 0xf8 { return .err(media_error.invalid_input) }
+    let block = Int(b[2]>>4); let speed = Int(b[2]&15); let assignment = Int(b[3]>>4); let depth = Int(b[3]>>1)&7
+    if block == 0 || speed == 15 || assignment > 10 || depth == 3 || (b[3]&1) != 0 { return .err(media_error.invalid_input) }
+    var at = 4; let lead = Int(b[4]); at += 1
+    var extra = 0; var number = lead
+    if lead >= 128 {
+        while extra < 7 && (lead & (0x80>>extra)) != 0 { extra += 1 }
+        if extra == 1 || lead == 255 { return .err(media_error.invalid_input) }
+        number = lead & (0x7f>>extra); extra -= 1
+        for _ in 0..<extra {
+            if at >= b.count || (b[at]&0xc0) != 0x80 { return .err(media_error.invalid_input) }
+            number = number<<6 | Int(b[at]&63); at += 1
+        }
+    }
+    var samples = if block == 1 { 192 } else if block < 6 { 144<<block } else { 1<<block }
+    if block == 6 || block == 7 {
+        let n = block-5
+        if at+n > b.count { return .err(media_error.invalid_input) }
+        samples = 0; for _ in 0..<n { samples = samples<<8 | Int(b[at]); at += 1 }
+        samples += 1
+    }
+    let rates: [Int;12] = [0,88200,176400,192000,8000,16000,22050,24000,32000,44100,48000,96000]
+    var rate = 0
+    if speed < 12 { rate = rates[speed] } else {
+        let n = if speed == 12 { 1 } else { 2 }
+        if at+n > b.count { return .err(media_error.invalid_input) }
+        for _ in 0..<n { rate = rate<<8 | Int(b[at]); at += 1 }
+        rate *= if speed == 12 { 1000 } else if speed == 13 { 1 } else { 10 }
+    }
+    if at >= b.count || crc8(b[0..<at]) != Int(b[at]) || samples > 65535 { return .err(media_error.invalid_input) }
+    let depths: [Int;8] = [0,8,12,0,16,20,24,32]
+    return .ok(Header(samples: samples,rate: rate,channels: if assignment < 8 { assignment+1 } else { 2 },bits: depths[depth],
+        stereo: core.max(0,assignment-7),variable: (b[1]&1) != 0,number: number,size: at+1))
+}

@@ -1,0 +1,36 @@
+unsafe module
+import core
+import cube_lut
+import native_io
+import platform
+
+public func file(
+    _ window: *mut platform.BWWindow,
+    _ path: ReadSpan<u8>,
+    _ strength: f32,
+    _ linear: Bool
+) -> Bool {
+    switch cube_lut.load(path) {
+        case .err(let error):
+            print("LUT error at line \(error.line): \(error.message)")
+            return false
+        case .ok(let table):
+            let p = platform.video_Main_LutParameters(
+                red_min: table.minimum[0],
+                green_min: table.minimum[1],
+                blue_min: table.minimum[2],
+                strength: strength,
+                red_scale: 1.0 / (table.maximum[0] - table.minimum[0]),
+                green_scale: 1.0 / (table.maximum[1] - table.minimum[1]),
+                blue_scale: 1.0 / (table.maximum[2] -
+                        table.minimum[2]),
+                linear: if linear { 1 } else { 0 }
+            )
+            let values = table.rgba.span()
+            if platform.bw_window_lut(window, &values[0], i32(table.size), p) < 0 {
+                _ = native_io.puts(platform.bw_window_error())
+                return false
+            }
+    }
+    return true
+}

@@ -1,0 +1,134 @@
+unsafe module
+import core
+import opus_transform_plan
+
+struct RangeReader {
+    var bytes: *u8
+    var size: u32 = 0
+    var front: u32 = 0
+    var tail: u32 = 0
+    var reservoir: u64 = 0
+    var available: u32 = 0
+    var carry: u32 = 0
+    var width: u32 = 2147483648
+    var distance: u32 = 0
+    var unit: u32 = 0
+    var charged: i32 = 33
+    var invalid: Bool = false
+
+    @inline(.always) mutating func next_byte() -> u32 {
+        if self.front >= self.size { return 0 }
+        let byte = self.bytes[Int(self.front)]
+        self.front += 1
+        return u32(byte)
+    }
+
+    @inline(.always) mutating func select(_ lower: u32, _ upper: u32) {
+        self.distance -= lower
+        self.width = upper - lower
+        while self.width <= 8388608 {
+            let byte = self.next_byte()
+            let digit = (self.carry << 7) | (byte >> 1)
+            self.distance = ((self.distance << 8) | (255 ^ digit)) & 2147483647
+            self.width <<= 8
+            self.carry = byte & 1
+            self.charged += 8
+        }
+    }
+}
+
+func open_range(_ bytes: *u8, _ size: u32) -> RangeReader {
+    var r = RangeReader(bytes: bytes, size: size)
+    var prefix: u32 = 0
+    for _ in 0..<4 { prefix = (prefix << 8) | r.next_byte() }
+    r.distance = 2147483647 ^ (prefix >> 1)
+    r.carry = prefix & 1
+    return r
+}
+
+@inline(.always) func binary_interval(_ reader: *mut RangeReader, _ boundary: u32) -> i32 {
+    let one = reader.pointee.distance < boundary
+    let upper = if one { boundary } else { reader.pointee.width }
+    reader.pointee.select(if one { 0 } else { boundary },upper)
+    return if one { 1 } else { 0 }
+}
+
+@inline(.always) func range_flag(_ reader: *mut RangeReader, _ log_probability: u32) -> i32 {
+    let width = reader.pointee.width
+    let boundary = width >> log_probability
+    return binary_interval(reader,boundary)
+}
+
+@inline(.always) func range_symbol(_ reader: *mut RangeReader, _ thresholds: *u8, _ precision: u32) -> i32 {
+    var upper = reader.pointee.width
+    let scale = upper >> precision
+    var symbol = 0
+    while true {
+        let lower = scale * u32(thresholds[symbol])
+        if reader.pointee.distance >= lower {
+            reader.pointee.select(lower, upper)
+            return i32(symbol)
+        }
+        upper = lower
+        symbol += 1
+    }
+}
+
+func raw_bits(_ reader: *mut RangeReader, _ count: u32) -> u32 {
+    if reader.pointee.available < count {
+        let end = Int(reader.pointee.size-reader.pointee.tail)
+        var word: u32 = 0
+        if end >= 4 {
+            let bytes = reader.pointee.bytes
+            word = (u32(bytes[end-4])<<24)|(u32(bytes[end-3])<<16)|(u32(bytes[end-2])<<8)|u32(bytes[end-1])
+            reader.pointee.tail += 4
+        } else {
+            for i in 0..<end { word = (word<<8)|u32(reader.pointee.bytes[i]) }
+            reader.pointee.tail = reader.pointee.size
+        }
+        reader.pointee.reservoir |= u64(word)<<u64(reader.pointee.available)
+        reader.pointee.available += 32
+    }
+    let value = u32(truncating: reader.pointee.reservoir)&((u32(1)<<count)-1)
+    reader.pointee.reservoir >>= u64(count)
+    reader.pointee.available -= count
+    reader.pointee.charged += i32(count)
+    return value
+}
+
+@inline(.always) func range_coordinate(_ reader: *mut RangeReader, _ total: u32) -> u32 {
+    reader.pointee.unit = reader.pointee.width / total
+    let from_top = reader.pointee.distance / reader.pointee.unit
+    return total - 1 - core.min(total - 1, from_top)
+}
+
+@inline(.always) func range_interval(_ reader: *mut RangeReader, _ first: u32, _ end: u32, _ total: u32) {
+    let unit = reader.pointee.unit
+    let upper = if first == 0 { reader.pointee.width } else { (total-first)*unit }
+    reader.pointee.select((total-end)*unit, upper)
+}
+
+func uniform_symbol(_ reader: *mut RangeReader, _ count: u32) -> u32 {
+    let last = count - 1
+    let low_bits = u32(core.max(0, 24 - Int(core.leading_zeros(last))))
+    let alphabet = (last >> low_bits) + 1
+    let symbol = range_coordinate(reader, alphabet)
+    range_interval(reader, symbol, symbol+1, alphabet)
+    if low_bits == 0 { return symbol }
+    let value = (symbol << low_bits) | raw_bits(reader, low_bits)
+    if value <= last { return value }
+    reader.pointee.invalid = true
+    return last
+}
+
+@inline(.always) func bits_used(_ reader: *mut RangeReader) -> i32 {
+    return reader.pointee.charged - 32 + i32(core.leading_zeros(reader.pointee.width))
+}
+
+@inline(.always) func eighth_bits_used(_ reader: *mut RangeReader) -> u32 {
+    let shift = u32(core.leading_zeros(reader.pointee.width))
+    let mantissa = reader.pointee.width >> (16-shift)
+    let bucket = (mantissa>>12)-8
+    let fraction = bucket+(if mantissa > opus_transform_plan.log_cutoff[Int(bucket)] { u32(1) } else { u32(0) })
+    return (u32(reader.pointee.charged-32+i32(shift))<<3)-fraction
+}

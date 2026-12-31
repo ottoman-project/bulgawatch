@@ -1,0 +1,207 @@
+import avc_kernels
+import core
+import bits
+import raw
+import simd
+import media_error
+
+func avg(_ a: Int, _ b: Int) -> Int { return (a+b+1)>>1 }
+func filt(_ a: Int, _ b: Int, _ c: Int) -> Int { return (a+2*b+c+2)>>2 }
+func ref(_ top: borrowing [Int; 17], _ side: borrowing [Int; 17], _ k: Int) -> Int {
+    return if k >= -1 { top[k+1] } else { side[-k-1] }
+}
+func right(_ t: borrowing [Int; 17], _ l: borrowing [Int; 17], _ z: Int) -> Int {
+    if z >= 0 && (z&1) == 0 { return avg(ref(t,l,z/2-1),ref(t,l,z/2)) }
+    let k = if z < 0 { z } else { z/2 }
+    return filt(ref(t,l,k-1),ref(t,l,k),ref(t,l,k+1))
+}
+func left(_ t: borrowing [Int; 17], _ z: Int, _ last: Int) -> Int {
+    let k = z/2+1
+    if (z&1) == 0 { return avg(t[core.min(k,last)],t[core.min(k+1,last)]) }
+    return filt(t[core.min(k,last)],t[core.min(k+1,last)],t[core.min(k+2,last)])
+}
+func filter_edge(_ edge: inout [Int;17], _ n: Int, _ corner: Bool) {
+    var prev = if corner { edge[0] } else { edge[1] }
+    for i in 1..<(n+1) {
+        let current = edge[i]
+        edge[i] = filt(prev,current,edge[core.min(n,i+1)]); prev = current
+    }
+}
+
+const func diagonal_tap(_ k: Int, _ swap: Bool) -> Int {
+    if k == -1 { return 12 }
+    if k >= 0 { return (if swap { 8 } else { 0 })+k }
+    return (if swap { 0 } else { 8 })-k-2
+}
+
+const func prediction_taps4(_ mode: Int, _ x: Int, _ y: Int) -> [Int;3] {
+    if mode == 3 {
+        let k = x+y
+        return [k,k+1,if k+2 > 7 { 7 } else { k+2 }]
+    }
+    if mode <= 6 {
+        let swap = mode == 6
+        let z = if mode == 4 { x-y-1 } else if swap { 2*y-x } else { 2*x-y }
+        let half = mode != 4 && z >= 0
+        let k = if half { z/2 } else { z }
+        let a = diagonal_tap(k-1,swap)
+        return [a,diagonal_tap(k,swap),if half && (z&1) == 0 { a } else { diagonal_tap(k+1,swap) }]
+    }
+    let side = mode == 8
+    let z = if side { 2*y+x } else { 2*x+y }
+    let base = if side { 8 } else { 0 }
+    let last = if side { 3 } else { 7 }
+    let k = z/2
+    let a = base+(if k > last { last } else { k })
+    let b = base+(if k+1 > last { last } else { k+1 })
+    let c = if (z&1) == 0 { a } else { base+(if k+2 > last { last } else { k+2 }) }
+    return [a,b,c]
+}
+
+const func tap_maps4() -> [[u8;48];6] {
+    var maps = [[u8(0);48];6]
+    for mode in 3..<9 { for y in 0..<4 { for x in 0..<4 {
+        let taps = prediction_taps4(mode,x,y)
+        for t in 0..<3 { maps[mode-3][16*t+4*y+x] = u8(taps[t]) }
+    } } }
+    return maps
+}
+let angular_taps: [[u8;48];6] = tap_maps4()
+
+func angular4(_ dst: WriteSpan<u8>, _ at: Int, _ stride: Int, _ mode: Int, _ above_right: Bool) {
+    var upper = u64(0); var side = u64(0)
+    if mode != 8 {
+        let top = at-stride
+        let pixels = core.read_only(inout dst[0..<dst.count])
+        if (mode == 3 || mode == 7) && above_right { upper = bits.from_little(raw.read_value<u64>(pixels,at: top)) }
+        else {
+            let first = bits.from_little(raw.read_value<u32>(pixels,at: top))
+            upper = u64(first) | ((u64(first>>24)*0x01010101)<<32)
+        }
+    }
+    if mode != 3 && mode != 7 {
+        for y in 0..<4 { side |= u64(dst[at+y*stride-1])<<u64(8*y) }
+        if mode != 8 { side |= u64(dst[at-stride-1])<<32 }
+    }
+    unsafe { avc_kernels.angular4(inout dst[at..<(at+3*stride+4)],stride,upper,side,angular_taps[mode-3][0..<48]) }
+}
+
+@inline(.always) public func small(_ dst: WriteSpan<u8>, _ at: Int, _ stride: Int, _ mode: Int, _ above: Bool, _ side: Bool, _ above_right: Bool, _ corner: Bool, _ n: Int = 4) -> Result<(), i32> {
+    if ((!above) && (mode == 0 || mode == 3 || mode == 7)) || (!side && (mode == 1 || mode == 8)) ||
+        ((mode == 4 || mode == 5 || mode == 6) && (!above || !side || !corner)) { return .err(media_error.invalid_input) }
+    if n == 4 && stride >= 4 && mode >= 3 && mode <= 8 {
+        angular4(consume dst,at,stride,mode,above_right); return .ok(())
+    }
+    if n == 4 && stride > 4 && mode >= 0 && mode <= 2 {
+        large_block<4>(consume dst,at,stride,mode,above,side)
+        return .ok(())
+    }
+    if n == 8 { return edge_prediction<8>(consume dst,at,stride,mode,above,side,above_right,corner,n) }
+    return edge_prediction<0>(consume dst,at,stride,mode,above,side,above_right,corner,n)
+}
+
+@inline(.never) func edge_prediction<const N: Int>(_ dst: WriteSpan<u8>, _ at: Int, _ stride: Int, _ mode: Int, _ above: Bool, _ side: Bool,
+    _ above_right: Bool, _ corner: Bool, _ size: Int) -> Result<(),i32> {
+    let n = if N == 0 { size } else { N }
+    var t = [128; 17]; var l = [128; 17]
+    if above {
+        for i in 0..<n { t[i+1] = Int(dst[at-stride+i]) }
+        for i in n..<(2*n) { t[i+1] = if above_right { Int(dst[at-stride+i]) } else { t[n] } }
+    }
+    if side { for i in 0..<n { l[i+1] = Int(dst[at+i*stride-1]) } }
+    if corner { t[0] = Int(dst[at-stride-1]); l[0] = t[0] }
+    if n == 8 {
+        let tl = filt(if above { t[1] } else { t[0] },t[0],if side { l[1] } else { t[0] })
+        if above { filter_edge(&t,16,corner) }; if side { filter_edge(&l,8,corner) }
+        t[0] = tl; l[0] = tl
+    }
+    var dc = 128
+    if mode == 2 && (above || side) {
+        var sum = 0
+        for i in 1..<(n+1) { if above { sum += t[i] }; if side { sum += l[i] } }
+        let count = if above && side { 2*n } else { n }; dc = (sum+count/2)/count
+    }
+    for y in 0..<n { for x in 0..<n {
+        var v = dc
+        switch mode {
+        case 0: v = t[x+1]
+        case 1: v = l[y+1]
+        case 3: v = filt(t[x+y+1],t[x+y+2],t[core.min(x+y+3,2*n)])
+        case 4: let k = x-y-1; v = filt(ref(t,l,k-1),ref(t,l,k),ref(t,l,k+1))
+        case 5: v = right(t,l,2*x-y)
+        case 6: v = right(l,t,2*y-x)
+        case 7: v = left(t,2*x+y,2*n)
+        case 8: v = left(l,2*y+x,n)
+        default:
+        }
+        dst[at+y*stride+x] = u8(v)
+    } }
+    return .ok(())
+}
+func dc_value(_ top: Int, _ left: Int, _ count: Int, _ above: Bool, _ side: Bool) -> u8 {
+    if above && side { return u8((top+left+count)/(2*count)) }
+    if above { return u8((top+count/2)/count) }
+    if side { return u8((left+count/2)/count) }
+    return 128
+}
+
+func large_block<const N: Int>(_ dst: WriteSpan<u8>, _ at: Int, _ stride: Int, _ mode: Int, _ above: Bool, _ side: Bool) {
+    if mode == 0 {
+        let row = simd.load<u8,N>(core.read_only(inout dst[0..<dst.count]),at: at-stride)
+        for y in 0..<N { simd.store<u8,N>(row,into: inout dst[0..<dst.count],at: at+y*stride) }
+    } else if mode == 1 {
+        for y in 0..<N {
+            let start = at+y*stride
+            let row: simd.Vector<u8,N> = [dst[start-1];N]
+            simd.store<u8,N>(row,into: inout dst[0..<dst.count],at: start)
+        }
+    } else if mode == 3 {
+        let corner = at-stride-1
+        let half = N/2
+        var h = 0; var v = 0
+        for i in 1..<(half+1) {
+            h += i*(Int(dst[corner+half+i])-Int(dst[corner+half-i]))
+            v += i*(Int(dst[corner+(half+i)*stride])-Int(dst[corner+(half-i)*stride]))
+        }
+        let a = 16*(Int(dst[corner+N])+Int(dst[corner+N*stride]))
+        let b = if N == 8 { (17*h+16)>>5 } else { (5*h+32)>>6 }
+        let c = if N == 8 { (17*v+16)>>5 } else { (5*v+32)>>6 }
+        for y in 0..<N {
+            let base = a+c*(y-half+1)+16
+            var row: simd.Vector<u8,N> = [u8(0);N]
+            for x in 0..<N { row.lanes[x] = u8(core.clamp((base+b*(x-half+1))>>5,lower: 0,upper: 255)) }
+            simd.store<u8,N>(row,into: inout dst[0..<dst.count],at: at+y*stride)
+        }
+    } else if N == 16 || N == 4 {
+        var top = 0; var left = 0
+        for i in 0..<N {
+            if above { top += Int(dst[at-stride+i]) }
+            if side { left += Int(dst[at-1+i*stride]) }
+        }
+        let row: simd.Vector<u8,N> = [dc_value(top,left,N,above,side);N]
+        for y in 0..<N { simd.store<u8,N>(row,into: inout dst[0..<dst.count],at: at+y*stride) }
+    } else {
+        var top = [0;2]; var left = [0;2]
+        for i in 0..<8 {
+            if above { top[i/4] += Int(dst[at-stride+i]) }
+            if side { left[i/4] += Int(dst[at-1+i*stride]) }
+        }
+        for band in 0..<2 {
+            var row: simd.Vector<u8,N> = [u8(0);N]
+            for part in 0..<2 {
+                let use_top = above && (!side || band == 0 || part == 1)
+                let use_left = side && (!above || band == 1 || part == 0)
+                let dc = dc_value(top[part],left[band],4,use_top,use_left)
+                for i in 0..<4 { row.lanes[4*part+i] = dc }
+            }
+            for y in 0..<4 { simd.store<u8,N>(row,into: inout dst[0..<dst.count],at: at+(4*band+y)*stride) }
+        }
+    }
+}
+
+public func large(_ dst: WriteSpan<u8>, _ at: Int, _ stride: Int, _ n: Int, _ mode: Int, _ above: Bool, _ side: Bool, _ corner: Bool) -> Result<(), i32> {
+    if (!above && mode == 0) || (!side && mode == 1) || (mode == 3 && (!above || !side || !corner)) { return .err(media_error.invalid_input) }
+    if n == 8 { large_block<8>(consume dst,at,stride,mode,above,side) }
+    else { assert(n == 16); large_block<16>(consume dst,at,stride,mode,above,side) }
+    return .ok(())
+}

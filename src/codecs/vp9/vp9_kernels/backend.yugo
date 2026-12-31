@@ -1,0 +1,19 @@
+import codec_kernels
+
+package const has_vp9_tokens = codec_kernels.arm64_enabled
+package const has_vp9_short_filter = codec_kernels.arm64_enabled
+
+@repr("C") package struct VP9Scan {
+    package let pos: u16 = 0
+    package let first: u16 = 0
+    package let second: u16 = 0
+    package let band_offset: u8 = 0
+    package let energy_offset: u8 = 0
+}
+
+package const func vp9_scan_entry(_ n: Int, _ kind: Int, _ step: Int, _ pos: Int, _ band: u8) -> VP9Scan {
+    let left = (pos&(n-1)) != 0; let top = pos >= n
+    let a = if step == 0 { 0 } else { if top && (!left || kind != 1) { pos-n } else { pos-1 } }
+    let b = if step == 0 { 0 } else { if left && (!top || kind != 2) { pos-1 } else { pos-n } }
+    return VP9Scan(pos: u16(pos),first: u16(a),second: u16(b),band_offset: 18*band,energy_offset: 12*band+1)
+}

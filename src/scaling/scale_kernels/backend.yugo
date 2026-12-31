@@ -1,0 +1,8 @@
+import codec_kernels
+import target
+
+package const has_scale = codec_kernels.arm64_enabled || codec_kernels.x64_enabled
+package const has_values = codec_kernels.x64_enabled
+@inline(.always) package func available() -> Bool {
+    const if target.is_x86_64 { return codec_kernels.has_avx2() } else { return true }
+}

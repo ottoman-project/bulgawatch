@@ -1,0 +1,211 @@
+unsafe module
+import core
+import probe_status
+import io
+import isobmff
+import matroska
+import matroska_feed
+import matroska_video
+import media_error
+import media_file
+import media_output
+import mp4
+import mp4_cursor
+import sample_cursor
+import sample_video
+import scale_curve
+import scale_filter
+import scale_format
+import scaler
+import system
+
+typealias Bytes = ReadSpan<u8>
+struct Settings {
+    var width: Int = 0; var height: Int = 0; var format: Optional<scale_format.PixelFormat> = .none
+    var raw: Optional<scale_format.PixelFormat> = .none; var raw_width: Int = 0; var raw_height: Int = 0
+    var from: scale_format.Color = scale_format.Color(); var to: scale_format.Color = scale_format.Color()
+    var options: scaler.Options = scaler.Options()
+    var frames: Int = -1; var rate: Int = 0; var per: Int = 1; var force: Bool = false; var y4m: Bool = false; var runs: Int = 0
+}
+func same(_ a: Bytes, _ b: StaticString) -> Bool { return core.bytes_equal(a,core.string_bytes(b)) }
+
+func numbers(_ a: Bytes, _ separator: u8, _ count: Int) -> Result<[Int;5],i32> {
+    var out = [0;5]; var at = 0; var digits = 0
+    for c in a {
+        if c == separator { if digits == 0 || at+1 >= count { return .err(media_error.invalid_input) }; at += 1; digits = 0; continue }
+        if c < 48 || c > 57 || digits > 8 { return .err(media_error.invalid_input) }
+        out[at] = 10*out[at]+Int(c)-48; digits += 1
+    }
+    return if digits == 0 || at != count-1 { .err(media_error.invalid_input) } else { .ok(out) }
+}
+func format(_ a: Bytes) -> Result<scale_format.PixelFormat,i32> {
+    guard let f = scale_format.named(a) else { return .err(media_error.unsupported) }
+    return .ok(f)
+}
+func color(_ a: Bytes) -> Result<scale_format.Color,i32> {
+    let n = numbers(a,58,5)?
+    return .ok(scale_format.Color(primaries: n[0],transfer: n[1],matrix: n[2],range: if n[3] == 1 { .limited } else if n[3] == 2 { .full } else { .unspecified },chroma: n[4]))
+}
+func after(_ a: Bytes, _ prefix: StaticString) -> Optional<Int> {
+    let n = core.string_bytes(prefix).count
+    return if a.count > n && same(a[0..<n],prefix) { .some(n) } else { .none }
+}
+
+func filter(_ a: Bytes) -> Result<scale_filter.Filter,i32> {
+    if same(a,"nearest") { return .ok(.nearest) }; if same(a,"bilinear") { return .ok(.bilinear) }
+    if same(a,"bicubic") { return .ok(.cubic(0.0,0.5)) }; if same(a,"area") { return .ok(.area) }
+    if same(a,"lanczos") { return .ok(.lanczos(3)) }; if same(a,"spline36") { return .ok(.spline36) }; if same(a,"gaussian") { return .ok(.gaussian) }
+    if let n = after(a,"cubic:") { let v = numbers(a[n..<a.count],58,2)?; return .ok(.cubic(f64(v[0])/100.0,f64(v[1])/100.0)) }
+    if let n = after(a,"lanczos:") { return .ok(.lanczos(numbers(a[n..<a.count],58,1)?[0])) }
+    return .err(media_error.invalid_input)
+}
+func option(_ s: inout Settings, _ name: Bytes, _ value: Bytes) -> Result<(),i32> {
+    if same(name,"--size") { let n = numbers(value,120,2)?; s.width = n[0]; s.height = n[1]; return .ok(()) }
+    if same(name,"--format") { s.format = .some(format(value)?); return .ok(()) }
+    if same(name,"--from") { let c = color(value)?; s.from = scale_format.Color(primaries: c.primaries,transfer: c.transfer,matrix: c.matrix,range: c.range,chroma: c.chroma,max_cll: s.from.max_cll,mastering_max: s.from.mastering_max); return .ok(()) }
+    if same(name,"--to") { s.to = color(value)?; return .ok(()) }
+    if same(name,"--light") { let n = numbers(value,58,2)?; s.from.max_cll = f64(n[0]); s.from.mastering_max = f64(n[1]); return .ok(()) }
+    if same(name,"--filter") { s.options.filter = filter(value)?; return .ok(()) }
+    if same(name,"--peak") { s.options.peak = f64(numbers(value,58,1)?[0]); return .ok(()) }
+    if same(name,"--tone") {
+        s.options.tone = if same(value,"bt2390") { .bt2390 } else if same(value,"reinhard") { .reinhard } else if same(value,"linear") { .linear } else if same(value,"clip") { .clip } else { return .err(media_error.invalid_input) }
+        return .ok(())
+    }
+    if same(name,"--threads") { s.options.threads = numbers(value,58,1)?[0]; return .ok(()) }
+    if same(name,"--frames") { s.frames = numbers(value,58,1)?[0]; return .ok(()) }
+    if same(name,"--benchmark") { s.runs = numbers(value,58,1)?[0]; return .ok(()) }
+    if same(name,"--fps") {
+        var slash = false; for c in value { if c == 47 { slash = true } }
+        if slash { let n = numbers(value,47,2)?; s.rate = n[0]; s.per = n[1] } else { s.rate = numbers(value,47,1)?[0] }
+        return if s.rate < 1 || s.per < 1 { .err(media_error.invalid_input) } else { .ok(()) }
+    }
+    return .err(media_error.invalid_input)
+}
+func nanos() -> Int uses system.Clock {
+    switch system.Clock.monotonic() { case .ok(let t): return t.seconds*1000000000+t.nanoseconds; case .err(_): return 0 }
+}
+
+struct Output {
+    var sink: Unique<any media_output.Sink & Send>; var scaler: scaler.Scaler; var pixels: core.Buffer<u8>; let y4m: Bool
+}
+func common(_ a: Int, _ b: Int) -> Int { var x = a; var y = b; while y != 0 { let n = x%y; x = y; y = n }; return core.max(x,1) }
+func text(_ out: inout Output, _ s: StaticString) -> Result<(),i32> { return out.sink.pointee.append(core.string_bytes(s)) }
+func decimal(_ out: inout Output, _ n: Int) -> Result<(),i32> {
+    var digits = [u8(0);20]; var at = 20; var v = n
+    while at == 20 || v > 0 { at -= 1; digits[at] = u8(48+v%10); v = v/10 }
+    let all = core.read_span(digits)
+    return out.sink.pointee.append(all[at..<20])
+}
+
+func header(_ out: inout Output, _ s: borrowing Settings, _ from: borrowing scale_format.Image, _ to: borrowing scale_format.Image, _ sar_num: Int, _ sar_den: Int) -> Result<(),i32> {
+    let f = to.format; let gray = f.colors() == 1; let d = f.depth()
+    if (switch f.model { case .rgb: true; case .yuv: false; case .gray: false }) || f.planes != f.colors() || f.big || f.float { return .err(media_error.unsupported) }
+    let num = sar_num*from.width*to.height; let den = sar_den*from.height*to.width; let g = common(num,den)
+    text(&out,"YUV4MPEG2 W")?; decimal(&out,to.width)?; text(&out," H")?; decimal(&out,to.height)?
+    text(&out," F")?; decimal(&out,s.rate)?; text(&out,":")?; decimal(&out,s.per)?
+    text(&out," Ip A")?; decimal(&out,num/g)?; text(&out,":")?; decimal(&out,den/g)?; text(&out," C")?
+    if gray { text(&out,"mono")?; if d > 8 { decimal(&out,d)? } } else {
+        let kind = 10*f.shift_x+f.shift_y; let chroma = if to.color.chroma == 0 { from.color.chroma } else { to.color.chroma }
+        text(&out,if kind == 11 { "420" } else if kind == 10 { "422" } else if kind == 1 { "440" } else if kind == 20 { "411" } else if kind == 0 { "444" } else { return .err(media_error.unsupported) })?
+        if d > 8 { text(&out,"p")?; decimal(&out,d)? } else if kind == 11 { text(&out,if chroma == 2 { "jpeg" } else if chroma == 3 { "paldv" } else { "mpeg2" })? }
+    }
+    let range = switch to.color.range { case .unspecified: from.color.range; case .limited: to.color.range; case .full: to.color.range }
+    if case .full = range { text(&out," XCOLORRANGE=FULL")? }
+    return text(&out,"\n")
+}
+func target(_ s: borrowing Settings, _ from: borrowing scale_format.Image) -> scale_format.Image {
+    let f = if let g = s.format { g } else { from.format }
+    let w = if s.width > 0 { s.width } else if s.height > 0 { core.max(1,(from.width*s.height+from.height/2)/from.height) } else { from.width }
+    let h = if s.height > 0 { s.height } else if s.width > 0 { core.max(1,(from.height*s.width+from.width/2)/from.width) } else { from.height }
+    return scale_format.tight(f,w,h,color: s.to)
+}
+func begin(_ s: borrowing Settings, _ path: Bytes, _ from: scale_format.Image, _ sar_num: Int, _ sar_den: Int) -> Result<Output,i32> {
+    let to = target(s,from); let work = scaler.create(from,to,s.options)?
+    var pixels = core.buffer<u8>(capacity: 0)
+    if !core.try_resize_buffer(&pixels,count: to.extent()?,fill: 0) { return .err(media_error.out_of_memory) }
+    let y4m = s.y4m || (path.count > 4 && same(path[(path.count-4)..<path.count],".y4m"))
+    let sink = if same(path,"-") || s.runs > 0 { media_output.stream(1) } else { media_output.create(path,replace: s.force)? }
+    var out = Output(sink: consume sink,scaler: consume work,pixels: consume pixels,y4m: y4m)
+    if y4m && s.runs == 0 { header(&out,s,from,to,sar_num,sar_den)? }
+    return .ok(consume out)
+}
+func picture(_ out: inout Output, _ s: borrowing Settings, _ pixels: Bytes) -> Result<(),i32> uses system.Clock {
+    if s.runs > 0 {
+        for _ in 0..<s.runs { let start = nanos(); out.scaler.scale(pixels,out.pixels.mutable_span())?; print("\(nanos()-start)") }
+        return .ok(())
+    }
+    out.scaler.scale(pixels,out.pixels.mutable_span())?
+    if out.y4m { text(&out,"FRAME\n")? }
+    return out.sink.pointee.append(out.pixels.span())
+}
+func raw_pictures(_ s: borrowing Settings, _ format: scale_format.PixelFormat, _ input: Bytes, _ output: Bytes) -> Result<(),i32> uses system.Clock {
+    let from = scale_format.tight(format,s.raw_width,s.raw_height,color: s.from); let size = from.extent()?
+    var file = media_file.open(input)?; var pixels = core.buffer<u8>(capacity: 0); var at = 0; var left = s.frames
+    if file.size < size { return .err(media_error.invalid_input) }
+    if !core.try_resize_buffer(&pixels,count: size,fill: 0) { return .err(media_error.out_of_memory) }
+    var out = begin(s,output,from,1,1)?
+    while left != 0 && file.size-at >= size {
+        file.read(at,pixels.mutable_span())?; picture(&out,s,pixels.span())?; at += size; left -= 1
+        if s.runs > 0 { return .ok(()) }
+    }
+    return out.sink.pointee.finish()
+}
+func open(_ path: Bytes) -> Result<sample_cursor.Cursor,i32> {
+    if matroska.matches(path)? {
+        var cursor = matroska.open(path)?; _ = matroska_video.select(&cursor)?
+        let index = cursor.selected()
+        return matroska_feed.select(consume cursor,index)
+    }
+    return mp4_cursor.select(mp4.open(path)?,isobmff.tag("vide"))
+}
+func same_layout(_ a: borrowing scale_format.Image, _ b: borrowing scale_format.Image) -> Bool {
+    if a.width != b.width || a.height != b.height || a.format.depth() != b.format.depth() || a.format.shift_x != b.format.shift_x || a.format.shift_y != b.format.shift_y { return false }
+    for i in 0..<3 { if a.planes[i].offset != b.planes[i].offset || a.planes[i].stride != b.planes[i].stride { return false } }
+    return true
+}
+func next(_ codec: inout sample_video.Stream) -> Result<Bool,i32> {
+    while true { switch codec.step()? { case .end: return .ok(false); case .again: continue; case .frame: return .ok(true) } }
+}
+func movie(_ s: inout Settings, _ input: Bytes, _ output: Bytes) -> Result<(),i32> uses system.Clock {
+    var codec = sample_video.open(open(input)?)?
+    if !next(&codec)? { return .err(media_error.invalid_input) }
+    var from = scale_format.from_picture(codec.format)?
+    if s.rate == 0 {
+        let ticks = core.max(1,codec.duration); let g = common(codec.cursor.timescale(),ticks)
+        s.rate = codec.cursor.timescale()/g; s.per = ticks/g
+    }
+    let to = target(s,from); s.width = to.width; s.height = to.height; s.format = .some(to.format)
+    var out = begin(s,output,from,codec.format.sar_num,codec.format.sar_den)?; var left = s.frames
+    while left != 0 {
+        picture(&out,s,codec.pixels())?; left -= 1
+        if s.runs > 0 { return .ok(()) }
+        if left == 0 || !next(&codec)? { break }
+        let now = scale_format.from_picture(codec.format)?
+        if !same_layout(now,from) { out.scaler = scaler.create(now,target(s,now),s.options)?; from = now }
+    }
+    return out.sink.pointee.finish()
+}
+func run() -> Result<Int, i32> uses system.Environment, system.Clock {
+    let args = probe_status.arguments()?
+    var s = Settings(); var i = 1; let n = args.count()
+    while i < n-2 {
+        let name = args[i].span()
+        if same(name,"--force") { s.force = true; i += 1; continue }
+        if same(name,"--y4m") { s.y4m = true; i += 1; continue }
+        if same(name,"--linear") { s.options.linear = true; i += 1; continue }
+        if same(name,"--compress") { s.options.compress = true; i += 1; continue }
+        if same(name,"--dither") { s.options.dither = .ordered; i += 1; continue }
+        if same(name,"--raw") && i+2 < n-2 {
+            s.raw = .some(format(args[i+1].span())?); let size = numbers(args[i+2].span(),120,2)?
+            s.raw_width = size[0]; s.raw_height = size[1]; i += 3; continue
+        }
+        if i+1 >= n-2 { return .ok(probe_status.usage) }
+        option(&s,name,args[i+1].span())?; i += 2
+    }
+    if n < 3 || i != n-2 { return .ok(probe_status.usage) }
+    if s.rate == 0 { if case .some(_) = s.raw { s.rate = 25 } }
+    if let f = s.raw { raw_pictures(s,f,args[n-2].span(),args[n-1].span())? } else { movie(&s,args[n-2].span(),args[n-1].span())? }
+    return .ok(probe_status.success)
+}
+
+func main() -> Int { return probe_status.exit_code(run()) }

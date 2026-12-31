@@ -1,0 +1,186 @@
+import codec_kernels
+import raw
+
+asm func fill(v: xmm, value: r) {
+    vmovd v, value.d
+    vpbroadcastw v, v
+}
+
+@inline(.always) package unsafe func deblock_luma<const Depth: Int, const Dir: Int>(_ edge: *mut u8, _ stride: Int, _ beta: Int, _ tc: Int,
+    _ write_p: Bool, _ write_q: Bool) {
+    const if Depth == 8 { codec_kernels.luma_edge<true,Dir,false>(edge,stride,beta,tc,write_p,write_q,(1<<Depth)-1,3) }
+    else { codec_kernels.luma_edge<false,Dir,false>(edge,stride,beta,tc,write_p,write_q,(1<<Depth)-1,3) }
+}
+asm func chroma_line(s: xmm, at: r, const bytes: Bool) {
+    const if bytes {
+        vmovd s, [at]
+        vpmovzxbw s, s
+    } else { vmovq s, [at] }
+}
+
+@inline(.always) package unsafe func deblock_chroma<const Depth: Int, const Dir: Int>(_ edge: *mut u8, _ stride: Int, _ tc: Int, _ write_p: Bool, _ write_q: Bool) {
+    const if Depth == 8 { chroma_edge<true,Dir>(edge,stride,tc,write_p,write_q,(1<<Depth)-1) }
+    else { chroma_edge<false,Dir>(edge,stride,tc,write_p,write_q,(1<<Depth)-1) }
+}
+@target_features(.avx2) @inline(.never)
+unsafe func chroma_edge<const Bytes: Bool, const Dir: Int>(_ edge: *mut u8, _ stride: Int, _ tc: Int,
+    _ write_p: Bool, _ write_q: Bool, _ limit: Int) {
+    let p = if write_p { -1 } else { 0 }; let q = if write_q { -1 } else { 0 }
+    asm {
+        var p1, p0, q0, q1, t, u, delta: xmm
+        var at, value: r
+        mov at, edge
+        const if Dir == 0 { const if Bytes { sub at, #2 } else { sub at, #4 } } else {
+            sub at, stride
+            sub at, stride
+        }
+        chroma_line(p1,at,Bytes)
+        add at, stride
+        chroma_line(p0,at,Bytes)
+        add at, stride
+        chroma_line(q0,at,Bytes)
+        add at, stride
+        chroma_line(q1,at,Bytes)
+        const if Dir == 0 {
+            vpunpcklwd t, p1, p0
+            vpunpcklwd u, q0, q1
+            vpunpckldq p1, t, u
+            vpunpckhdq q0, t, u
+            vpunpckhqdq p0, p1, p1
+            vpunpckhqdq q1, q0, q0
+        }
+        vpsubw delta, q0, p0
+        vpsllw delta, delta, #2
+        vpaddw delta, delta, p1
+        vpsubw delta, delta, q1
+        mov value.d, #4
+        fill(t,value)
+        vpaddw delta, delta, t
+        vpsraw delta, delta, #3
+        fill(t,tc)
+        vpminsw delta, delta, t
+        vpxor u, u, u
+        vpsubw u, u, t
+        vpmaxsw delta, delta, u
+        fill(t,p)
+        vpand t, t, delta
+        vpaddw p0, p0, t
+        fill(t,q)
+        vpand t, t, delta
+        vpsubw q0, q0, t
+        const if Bytes {
+            vpackuswb p0, p0, p0
+            vpackuswb q0, q0, q0
+        } else {
+            vpxor t, t, t
+            fill(u,limit)
+            vpmaxsw p0, p0, t
+            vpmaxsw q0, q0, t
+            vpminsw p0, p0, u
+            vpminsw q0, q0, u
+        }
+        mov at, edge
+        const if Dir == 0 {
+            const if Bytes {
+                vpunpcklbw p0, p0, q0
+                sub at, #1
+                const for i in 0..<4 {
+                    vpextrw value.d, p0, #i
+                    mov [at], value.w
+                    const if i != 3 { add at, stride }
+                }
+            } else {
+                vpunpcklwd p0, p0, q0
+                sub at, #2
+                const for i in 0..<4 {
+                    vpextrd [at], p0, #i
+                    const if i != 3 { add at, stride }
+                }
+            }
+        } else {
+            sub at, stride
+            const if Bytes {
+                vmovd [at], p0
+                vmovd [edge], q0
+            } else {
+                vmovq [at], p0
+                vmovq [edge], q0
+            }
+        }
+    }
+}
+// Gather the mark bytes of eight consecutive 20-byte grid cells. The cells contain padding,
+// so nothing else is loaded.
+asm func cell_marks(out: xmm, value: r, at: r, const first: Int) {
+    movzx value.d, [at + #(20*first+17)].b
+    vmovd out, value.d
+    const for i in 1..<8 { vpinsrb out, out, [at + #(20*(first+i)+17)], #i }
+}
+
+@target_features(.avx2) @inline(.never)
+package unsafe func edge_marks<const Dir: Int>(_ cells: *u8) -> u64 {
+    return asm -> (marks: u64) {
+        var a, b, t: xmm
+        var value: r
+        cell_marks(a,value,cells,0)
+        cell_marks(b,value,cells,8)
+        vpunpcklqdq a, a, b
+        const if Dir == 0 { mov value.d, #0x05050505 } else { mov value.d, #0x0a0a0a0a }
+        vmovd t, value.d
+        vpbroadcastd t, t
+        vpand a, a, t
+        vpxor b, b, b
+        vpcmpgtb a, a, b
+        vpmovmskb marks.d, a
+    }
+}
+
+asm func average_part(out: r, a: r, b: r, v: xmm, w: xmm, spare: r, const at: Int, const size: Int, const words: Bool) {
+    const if size == 16 {
+        movdqu v, [a + #(at)]
+        movdqu w, [b + #(at)]
+    }
+    const if size == 8 {
+        movq v, [a + #(at)]
+        movq w, [b + #(at)]
+    }
+    const if size == 4 {
+        movd v, [a + #(at)]
+        movd w, [b + #(at)]
+    }
+    const if size == 2 {
+        movzx spare.d, [a + #(at)].w
+        movd v, spare.d
+        movzx spare.d, [b + #(at)].w
+        movd w, spare.d
+    }
+    const if words { pavgw v, w } else { pavgb v, w }
+    const if size == 16 { movdqu [out + #(at)], v }
+    const if size == 8 { movq [out + #(at)], v }
+    const if size == 4 { movd [out + #(at)], v }
+    const if size == 2 {
+        movd spare.d, v
+        mov [out + #(at)], spare.w
+    }
+}
+@inline(.never) package unsafe func average_rows<const Width: Int, const Words: Bool>(_ dst: *mut u8, _ first: *u8, _ second: *u8, _ stride: Int, _ height: Int) {
+    const Bytes = if Words { 2*Width } else { Width }
+    asm {
+        var v, w: xmm
+        var out: r = dst
+        var a: r = first
+        var b: r = second
+        var rows: r = height
+        var spare: r
+    row:
+        const for k in 0..<(Bytes/16) { average_part(out,a,b,v,w,spare,16*k,16,Words) }
+        const if (Bytes&8) != 0 { average_part(out,a,b,v,w,spare,Bytes&(-16),8,Words) }
+        const if (Bytes&4) != 0 { average_part(out,a,b,v,w,spare,Bytes&(-8),4,Words) }
+        const if (Bytes&2) != 0 { average_part(out,a,b,v,w,spare,Bytes&(-4),2,Words) }
+        add out, stride
+        add a, stride
+        add b, stride
+        sub rows, #1
+        jne row
+    }
+}

@@ -1,0 +1,4 @@
+BW*
+bw_*
+
+bw_window_loading

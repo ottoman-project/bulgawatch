@@ -1,0 +1,411 @@
+import raw
+
+let long_tables: [[i16;64];9] = [
+    [0;64],
+    [0,0,0,0,2,2,2,2,2,2,2,2,0,0,0,0,0,0,0,0,0,11,32,53,58,45,32,19,6,0,0,0,0,0,0,0,0,2,4,6,6,5,4,3,2,0,0,0,0,0,0,0,1,1,0,0,0,0,0,0,1,1,0,0],
+    [0,0,0,0,0,2,3,3,2,1,1,1,1,1,1,0,0,0,0,0,0,11,32,53,59,50,41,32,23,14,5,0,0,0,0,0,0,2,4,6,6,5,4,3,2,1,1,0,0,0,0,0,1,1,0,0,0,0,0,0,0,0,1,1],
+    [0,0,0,0,2,2,2,2,2,2,2,2,0,0,0,0,0,0,0,6,19,32,45,58,53,32,11,0,0,0,0,0,0,0,0,2,3,4,5,6,6,4,2,0,0,0,0,0,0,0,1,1,0,0,0,0,0,0,1,1,0,0,0,0],
+    [0,0,0,1,1,2,2,2,2,2,2,1,1,0,0,0,0,0,0,6,19,32,45,58,58,45,32,19,6,0,0,0,0,0,0,2,3,4,5,6,6,5,4,3,2,0,0,0,0,0,1,1,0,0,0,0,0,0,0,0,1,1,0,0],
+    [0,0,1,1,1,1,2,2,2,2,1,1,1,1,0,0,0,0,0,6,19,32,45,58,59,50,41,32,23,14,5,0,0,0,0,2,3,4,5,6,6,5,4,3,2,1,1,0,0,0,1,1,0,0,0,0,0,0,0,0,0,0,1,1],
+    [0,1,1,1,1,1,1,2,3,3,2,0,0,0,0,0,0,5,14,23,32,41,50,59,53,32,11,0,0,0,0,0,0,1,1,2,3,4,5,6,6,4,2,0,0,0,0,0,1,1,0,0,0,0,0,0,0,0,1,1,0,0,0,0],
+    [0,0,1,1,1,1,2,2,2,2,1,1,1,1,0,0,0,5,14,23,32,41,50,59,58,45,32,19,6,0,0,0,0,1,1,2,3,4,5,6,6,5,4,3,2,0,0,0,1,1,0,0,0,0,0,0,0,0,0,0,1,1,0,0],
+    [0,1,1,1,1,1,1,2,2,1,1,1,1,1,1,0,0,5,14,23,32,41,50,59,59,50,41,32,23,14,5,0,0,1,1,2,3,4,5,6,6,5,4,3,2,1,1,0,1,1,0,0,0,0,0,0,0,0,0,0,0,0,1,1]]
+asm func long_load(s: v, at: x, const bytes: Bool, const size: Int) {
+    const if bytes {
+        const if size == 8 { ldr s.d, [at] } else { ldr s.s, [at] }
+        ushll s.8h, s.8b, #0
+    } else { const if size == 8 { ldr s.q, [at] } else { ldr s.d, [at] } }
+}
+asm func long_store(s: v, at: x, const bytes: Bool, const size: Int) {
+    const if bytes {
+        xtn s.8b, s.8h
+        const if size == 8 { str s.d, [at] } else { str s.s, [at] }
+    } else { const if size == 8 { str s.q, [at] } else { str s.d, [at] } }
+}
+asm func long_apply(s: v, mean: v, end: v, f: v, g: v, range: v) {
+    var out, low, high: v
+    mul out.8h, mean.8h, f.8h
+    mla out.8h, end.8h, g.8h
+    urshr out.8h, out.8h, #6
+    uqsub low.8h, s.8h, range.8h
+    add high.8h, s.8h, range.8h
+    umax out.8h, out.8h, low.8h
+    umin s.8h, out.8h, high.8h
+}
+
+asm func long_lines(s: x, stride: x, table: x, tc: x, const bytes: Bool) {
+    var wp, wq, fp, fq, gp, gq, rp, rq, ep, eq, all: v
+    var from, more, left, at: x
+    ldp wp.q, wq.q, [table]
+    ldp fp.q, fq.q, [table, #32]
+    ldp rp.q, rq.q, [table, #64]
+    ldp ep.q, eq.q, [table, #96]
+    dup all.8h, tc.w
+    mul rp.8h, rp.8h, all.8h
+    mul rq.8h, rq.8h, all.8h
+    ushr rp.8h, rp.8h, #1
+    ushr rq.8h, rq.8h, #1
+    movi all.8h, #64
+    sub gp.8h, all.8h, fp.8h
+    sub gq.8h, all.8h, fq.8h
+    const if bytes { sub from, s, #8 } else { sub from, s, #16 }
+    mov left, #4
+line:
+    var p, q, mean, pe, qe: v
+    const if bytes { add more, from, #8 } else { add more, from, #16 }
+    long_load(p,from,bytes,8)
+    long_load(q,more,bytes,8)
+    mul mean.8h, p.8h, wp.8h
+    mla mean.8h, q.8h, wq.8h
+    addv mean.h, mean.8h
+    urshr mean.4h, mean.4h, #4
+    dup mean.8h, mean.h[0]
+    mul pe.8h, p.8h, ep.8h
+    addv pe.h, pe.8h
+    urshr pe.4h, pe.4h, #1
+    dup pe.8h, pe.h[0]
+    mul qe.8h, q.8h, eq.8h
+    addv qe.h, qe.8h
+    urshr qe.4h, qe.4h, #1
+    dup qe.8h, qe.h[0]
+    long_apply(p,mean,pe,fp,gp,rp)
+    long_apply(q,mean,qe,fq,gq,rq)
+    long_store(p,from,bytes,8)
+    long_store(q,more,bytes,8)
+    add from, from, stride
+    subs left, left, #1
+    b.ne line
+}
+asm func long_side(first: x, step: x, table: x, count: x, mean: v, end: v, tc: v, const bytes: Bool) {
+    var at, entry, left: x
+    var full: v
+    mov at, first
+    mov entry, table
+    mov left, count
+    movi full.8h, #64
+line:
+    var s, f, g, r: v
+    var p: x
+    long_load(s,at,bytes,4)
+    ld1r {f.8h}, [entry]
+    add p, entry, #32
+    ld1r {r.8h}, [p]
+    sub g.8h, full.8h, f.8h
+    mul r.8h, r.8h, tc.8h
+    ushr r.8h, r.8h, #1
+    long_apply(s,mean,end,f,g,r)
+    long_store(s,at,bytes,4)
+    add at, at, step
+    add entry, entry, #2
+    subs left, left, #1
+    b.ne line
+}
+
+asm func long_rows(s: x, stride: x, table: x, lp: x, lq: x, tc: x, const bytes: Bool) {
+    var at, entry, left, back: x
+    var mean, pe, qe, limit: v
+    lsl at, stride, #3
+    sub at, s, at
+    mov entry, table
+    mov left, #16
+    movi mean.8h, #0
+    movi pe.8h, #0
+row:
+    var v, w: v
+    long_load(v,at,bytes,4)
+    ld1r {w.8h}, [entry]
+    mla mean.8h, v.8h, w.8h
+    add at, at, stride
+    add entry, entry, #2
+    subs left, left, #1
+    b.ne row
+    urshr mean.8h, mean.8h, #4
+    add left, lp, #1
+    mul left, left, stride
+    sub at, s, left
+    long_load(pe,at,bytes,4)
+    add at, at, stride
+    long_load(v,at,bytes,4)
+    urhadd pe.8h, pe.8h, v.8h
+    mul left, lq, stride
+    add at, s, left
+    long_load(qe,at,bytes,4)
+    sub at, at, stride
+    long_load(v,at,bytes,4)
+    urhadd qe.8h, qe.8h, v.8h
+    dup limit.8h, tc.w
+    mul left, lp, stride
+    sub at, s, left
+    add entry, table, #48
+    sub entry, entry, lp, lsl #1
+    long_side(at,stride,entry,lp,mean,pe,limit,bytes)
+    add entry, table, #48
+    long_side(s,stride,entry,lq,mean,qe,limit,bytes)
+}
+
+package unsafe func long<const Rows: Bool, const Bytes: Bool>(_ s: *mut u8, _ stride: Int, _ lp: Int, _ lq: Int, _ tc: Int) {
+    let table: *i16 = &long_tables[(lp-3)/2*3+(lq-3)/2][0]
+    asm { const if Rows { long_rows(s,stride,table,lp,lq,tc,Bytes) } else { long_lines(s,stride,table,tc,Bytes) } }
+}
+
+asm func short_near(v: v, old: v, range: v) {
+    var low, high: v
+    uqsub low.8h, old.8h, range.8h
+    add high.8h, old.8h, range.8h
+    umax v.8h, v.8h, low.8h
+    umin v.8h, v.8h, high.8h
+}
+
+asm func short_strong(p3: v, p2: v, p1: v, p0: v, q0: v, q1: v, q2: v, q3: v, tc: x) {
+    var mid, near, a, b, c, d, e, f, one, two, three: v
+    dup one.4h, tc.w
+    shl two.4h, one.4h, #1
+    add three.4h, two.4h, one.4h
+    add near.4h, p0.4h, q0.4h
+    add mid.4h, near.4h, p1.4h
+    add mid.4h, mid.4h, q1.4h
+    add b.4h, near.4h, p1.4h
+    add b.4h, b.4h, p2.4h
+    add e.4h, near.4h, q1.4h
+    add e.4h, e.4h, q2.4h
+    add a.4h, b.4h, mid.4h
+    add d.4h, e.4h, mid.4h
+    add c.4h, p3.4h, p2.4h
+    shl c.4h, c.4h, #1
+    add c.4h, c.4h, b.4h
+    add f.4h, q3.4h, q2.4h
+    shl f.4h, f.4h, #1
+    add f.4h, f.4h, e.4h
+    urshr a.4h, a.4h, #3
+    urshr b.4h, b.4h, #2
+    urshr c.4h, c.4h, #3
+    urshr d.4h, d.4h, #3
+    urshr e.4h, e.4h, #2
+    urshr f.4h, f.4h, #3
+    short_near(a,p0,three)
+    short_near(b,p1,two)
+    short_near(c,p2,one)
+    short_near(d,q0,three)
+    short_near(e,q1,two)
+    short_near(f,q2,one)
+    mov p0.16b, a.16b
+    mov p1.16b, b.16b
+    mov p2.16b, c.16b
+    mov q0.16b, d.16b
+    mov q1.16b, e.16b
+    mov q2.16b, f.16b
+}
+
+asm func short_weak(p2: v, p1: v, p0: v, q0: v, q1: v, q2: v, tc: x, more_p: x, more_q: x, top: x) {
+    var d, e, limit, less, part, zero, edge: v
+    dup limit.4h, tc.w
+    dup edge.4h, top.w
+    movi zero.4h, #0
+    sub d.4h, q0.4h, p0.4h
+    sub e.4h, q1.4h, p1.4h
+    shl part.4h, d.4h, #3
+    add d.4h, d.4h, part.4h
+    shl part.4h, e.4h, #1
+    add e.4h, e.4h, part.4h
+    sub d.4h, d.4h, e.4h
+    srshr d.4h, d.4h, #4
+    shl part.4h, limit.4h, #3
+    add part.4h, part.4h, limit.4h
+    add part.4h, part.4h, limit.4h
+    abs e.4h, d.4h
+    cmhi part.4h, part.4h, e.4h
+    neg less.4h, limit.4h
+    smin d.4h, d.4h, limit.4h
+    smax d.4h, d.4h, less.4h
+    and d.8b, d.8b, part.8b
+    ushr limit.4h, limit.4h, #1
+    neg less.4h, limit.4h
+    var side, mask: v
+    urhadd side.4h, p2.4h, p0.4h
+    sub side.4h, side.4h, p1.4h
+    add side.4h, side.4h, d.4h
+    sshr side.4h, side.4h, #1
+    smin side.4h, side.4h, limit.4h
+    smax side.4h, side.4h, less.4h
+    dup mask.4h, more_p.w
+    and mask.8b, mask.8b, part.8b
+    and side.8b, side.8b, mask.8b
+    add p1.4h, p1.4h, side.4h
+    smax p1.4h, p1.4h, zero.4h
+    smin p1.4h, p1.4h, edge.4h
+    urhadd side.4h, q2.4h, q0.4h
+    sub side.4h, side.4h, q1.4h
+    sub side.4h, side.4h, d.4h
+    sshr side.4h, side.4h, #1
+    smin side.4h, side.4h, limit.4h
+    smax side.4h, side.4h, less.4h
+    dup mask.4h, more_q.w
+    and mask.8b, mask.8b, part.8b
+    and side.8b, side.8b, mask.8b
+    add q1.4h, q1.4h, side.4h
+    smax q1.4h, q1.4h, zero.4h
+    smin q1.4h, q1.4h, edge.4h
+    add p0.4h, p0.4h, d.4h
+    sub q0.4h, q0.4h, d.4h
+    smax p0.4h, p0.4h, zero.4h
+    smin p0.4h, p0.4h, edge.4h
+    smax q0.4h, q0.4h, zero.4h
+    smin q0.4h, q0.4h, edge.4h
+}
+
+asm func short_columns(a: v, b: v, c: v, d: v, e: v, f: v, g: v, h: v) {
+    var s, t, u, w: v
+    trn1 s.8h, a.8h, b.8h
+    trn2 t.8h, a.8h, b.8h
+    trn1 u.8h, c.8h, d.8h
+    trn2 w.8h, c.8h, d.8h
+    trn1 a.4s, s.4s, u.4s
+    trn1 b.4s, t.4s, w.4s
+    trn2 c.4s, s.4s, u.4s
+    trn2 d.4s, t.4s, w.4s
+    ext e.16b, a.16b, a.16b, #8
+    ext f.16b, b.16b, b.16b, #8
+    ext g.16b, c.16b, c.16b, #8
+    ext h.16b, d.16b, d.16b, #8
+}
+asm func short_lines(a: v, b: v, c: v, d: v, e: v, f: v, g: v, h: v) {
+    var s, t, u, w: v
+    mov a.d[1], e.d[0]
+    mov b.d[1], f.d[0]
+    mov c.d[1], g.d[0]
+    mov d.d[1], h.d[0]
+    trn1 s.8h, a.8h, b.8h
+    trn2 t.8h, a.8h, b.8h
+    trn1 u.8h, c.8h, d.8h
+    trn2 w.8h, c.8h, d.8h
+    trn1 a.4s, s.4s, u.4s
+    trn1 b.4s, t.4s, w.4s
+    trn2 c.4s, s.4s, u.4s
+    trn2 d.4s, t.4s, w.4s
+}
+asm func short_read(s: x, stride: x, p3: v, p2: v, p1: v, p0: v, q0: v, q1: v, q2: v, q3: v, const rows: Bool, const bytes: Bool) {
+    var at: x
+    const if rows {
+        sub at, s, stride, lsl #2
+        long_load(p3,at,bytes,4)
+        add at, at, stride
+        long_load(p2,at,bytes,4)
+        add at, at, stride
+        long_load(p1,at,bytes,4)
+        add at, at, stride
+        long_load(p0,at,bytes,4)
+        long_load(q0,s,bytes,4)
+        add at, s, stride
+        long_load(q1,at,bytes,4)
+        add at, at, stride
+        long_load(q2,at,bytes,4)
+        add at, at, stride
+        long_load(q3,at,bytes,4)
+    } else {
+        const if bytes { sub at, s, #4 } else { sub at, s, #8 }
+        long_load(p3,at,bytes,8)
+        add at, at, stride
+        long_load(p2,at,bytes,8)
+        add at, at, stride
+        long_load(p1,at,bytes,8)
+        add at, at, stride
+        long_load(p0,at,bytes,8)
+        short_columns(p3,p2,p1,p0,q0,q1,q2,q3)
+    }
+}
+asm func short_write(s: x, stride: x, p3: v, p2: v, p1: v, p0: v, q0: v, q1: v, q2: v, q3: v, const rows: Bool, const bytes: Bool, const strong: Bool) {
+    var at: x
+    const if rows {
+        const if strong {
+            sub at, s, stride
+            sub at, at, stride, lsl #1
+            long_store(p2,at,bytes,4)
+            add at, at, stride
+        } else { sub at, s, stride, lsl #1 }
+        long_store(p1,at,bytes,4)
+        add at, at, stride
+        long_store(p0,at,bytes,4)
+        long_store(q0,s,bytes,4)
+        add at, s, stride
+        long_store(q1,at,bytes,4)
+        const if strong {
+            add at, at, stride
+            long_store(q2,at,bytes,4)
+        }
+    } else {
+        short_lines(p3,p2,p1,p0,q0,q1,q2,q3)
+        const if bytes { sub at, s, #4 } else { sub at, s, #8 }
+        long_store(p3,at,bytes,8)
+        add at, at, stride
+        long_store(p2,at,bytes,8)
+        add at, at, stride
+        long_store(p1,at,bytes,8)
+        add at, at, stride
+        long_store(p0,at,bytes,8)
+    }
+}
+asm func short_block(s: x, stride: x, tc: x, beta: x, sides: x, top: x, const rows: Bool, const bytes: Bool) {
+    var p3, p2, p1, p0, q0, q1, q2, q3, dp, dq, t: v
+    var a, b, c, d, more_p, more_q: x
+    short_read(s,stride,p3,p2,p1,p0,q0,q1,q2,q3,rows,bytes)
+    add dp.4h, p2.4h, p0.4h
+    shl t.4h, p1.4h, #1
+    uabd dp.4h, dp.4h, t.4h
+    add dq.4h, q2.4h, q0.4h
+    shl t.4h, q1.4h, #1
+    uabd dq.4h, dq.4h, t.4h
+    fmov a, dp.d
+    fmov b, dq.d
+    and c, a, #65535
+    add a, c, a, lsr #48
+    and d, b, #65535
+    add b, d, b, lsr #48
+    add c, a, b
+    cmp c, beta
+    b.ge done
+    tbz sides, #0, weak
+    var limit, flat, u: v
+    add t.4h, dp.4h, dq.4h
+    shl t.4h, t.4h, #1
+    lsr c, beta, #2
+    dup limit.4h, c.w
+    cmhi flat.4h, limit.4h, t.4h
+    uabd t.4h, p3.4h, p0.4h
+    uaba t.4h, q3.4h, q0.4h
+    lsr c, beta, #3
+    dup limit.4h, c.w
+    cmhi u.4h, limit.4h, t.4h
+    and flat.8b, flat.8b, u.8b
+    uabd t.4h, p0.4h, q0.4h
+    add c, tc, tc, lsl #2
+    add c, c, #1
+    lsr c, c, #1
+    dup limit.4h, c.w
+    cmhi u.4h, limit.4h, t.4h
+    and flat.8b, flat.8b, u.8b
+    fmov c, flat.d
+    tbz c, #0, weak
+    tbz c, #63, weak
+    short_strong(p3,p2,p1,p0,q0,q1,q2,q3,tc)
+    short_write(s,stride,p3,p2,p1,p0,q0,q1,q2,q3,rows,bytes,true)
+    b done
+weak:
+    mov more_p, #0
+    mov more_q, #0
+    tbz sides, #1, apply
+    add c, beta, beta, lsr #1
+    lsr c, c, #3
+    sub more_p, a, c
+    asr more_p, more_p, #63
+    sub more_q, b, c
+    asr more_q, more_q, #63
+apply:
+    short_weak(p2,p1,p0,q0,q1,q2,tc,more_p,more_q,top)
+    short_write(s,stride,p3,p2,p1,p0,q0,q1,q2,q3,rows,bytes,false)
+done:
+}
+
+package unsafe func short<const Rows: Bool, const Bytes: Bool>(_ s: *mut u8, _ stride: Int, _ tc: Int, _ beta: Int, _ sides: Int) {
+    let top = if Bytes { 255 } else { 1023 }
+    asm { short_block(s,stride,tc,beta,sides,top,Rows,Bytes) }
+}

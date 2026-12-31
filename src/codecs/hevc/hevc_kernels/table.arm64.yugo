@@ -1,0 +1,6 @@
+import arm64
+import simd
+
+@inline(.always) package func lookup8(_ table: simd.Vector<u8,16>, _ indices: simd.Vector<u8,8>) -> simd.Vector<u8,8> {
+    return arm64.tbl<8>(table,indices)
+}

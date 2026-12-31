@@ -1,0 +1,17 @@
+// yugoc --interpret --system=host tests/repros/interpreter_asm_models.yugo
+// error[R0001]: the interpreter has no model for this form of 'umlsl'
+// The same program compiled with -O0 or -O2 exits with status 0. Replacing the
+// marked line with usqadd or a by-lane smull reports the same error for them.
+unsafe module
+func main() -> Int {
+    var bytes = [u8(3);16]; let p = &bytes[0]
+    asm {
+        var a, sum: v
+        ldr a.d, [p]
+        movi sum.8h, #100
+        umlsl sum.8h, a.8b, a.8b // This line has no model.
+        xtn sum.8b, sum.8h
+        str sum.d, [p]
+    }
+    return if bytes[0] == 91 { 0 } else { 1 }
+}

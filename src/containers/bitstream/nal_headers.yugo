@@ -1,0 +1,219 @@
+import core
+import codec_bits
+import hevc_params
+import vvc_params
+import avc_reference
+import media_error
+
+public struct Sequence {
+    public var valid: Bool = false
+    public var profile: Int = 0; public var compat: Int = 0; public var level: Int = 0
+    public var width: Int = 0; public var height: Int = 0
+    public var sar_num: Int = 1; public var sar_den: Int = 1
+    public var primaries: Int = 2; public var transfer: Int = 2; public var matrix: Int = 2
+    public var range: Int = 0
+    public var chroma: Int = 1; public var depth: Int = 8; public var chroma_depth: Int = 8
+    public var fps_num: Int = 0; public var fps_den: Int = 0
+    public var reorder: Int = -1
+    public var separate: Bool = false; public var frame_bits: Int = 4
+    public var poc_type: Int = 0; public var poc_bits: Int = 4
+    public var delta_zero: Bool = false; public var frames_only: Bool = true
+    public var cycle: avc_reference.Cycle = avc_reference.Cycle()
+    public var tier: [u8;12] = [u8(0);12]; public var layers: Int = 1; public var nested: Bool = false
+    public var coded_width: Int = 0; public var coded_height: Int = 0; public var msb_bits: Int = 0; public var extra: Int = 0
+}
+public struct Picture {
+    public var valid: Bool = false; public var sequence: Int = 0
+    public var bottom_delta: Bool = false
+    public var output: Bool = false; public var extra: Int = 0; public var dependent: Bool = false
+}
+
+func aspect(_ b: inout hevc_params.Bits, _ s: inout Sequence) -> Result<(),i32> {
+    if !b.flag()? { return .ok(()) }
+    let id = b.u(8)?
+    let nums = [1,1,12,10,16,40,24,20,32,80,18,15,64,160,4,3,2]
+    let dens = [1,1,11,11,11,33,11,11,11,33,11,11,33,99,3,2,1]
+    if id == 255 { s.sar_num = b.u(16)?; s.sar_den = b.u(16)? }
+    else if id < 17 { s.sar_num = nums[id]; s.sar_den = dens[id] }
+    if s.sar_num == 0 || s.sar_den == 0 { s.sar_num = 1; s.sar_den = 1 }
+    return .ok(())
+}
+func signal(_ b: inout hevc_params.Bits, _ s: inout Sequence) -> Result<(),i32> {
+    if b.flag()? { _ = b.u(1)? }
+    if b.flag()? {
+        _ = b.u(3)?; s.range = if b.flag()? { 2 } else { 1 }
+        if b.flag()? { s.primaries = b.u(8)?; s.transfer = b.u(8)?; s.matrix = b.u(8)? }
+    }
+    if b.flag()? { _ = b.ue()?; _ = b.ue()? }
+    return .ok(())
+}
+func skip_list(_ b: inout hevc_params.Bits, _ count: Int) -> Result<(),i32> {
+    var last = 8; var next = 8
+    for _ in 0..<count {
+        if next != 0 { next = (last+b.se()?+256)&255 }
+        if next != 0 { last = next }
+    }
+    return .ok(())
+}
+func avc_hrd(_ b: inout hevc_params.Bits) -> Result<(),i32> {
+    let count = 1+b.ue()?; _ = b.u(8)?
+    if count > 32 { return .err(media_error.invalid_input) }
+    for _ in 0..<count { _ = b.ue()?; _ = b.ue()?; _ = b.u(1)? }
+    _ = b.u(20)?
+    return .ok(())
+}
+func avc_vui(_ b: inout hevc_params.Bits, _ s: inout Sequence) -> Result<(),i32> {
+    aspect(&b,&s)?; signal(&b,&s)?
+    if b.flag()? {
+        let units = b.u(32)?; let scale = b.u(32)?; _ = b.u(1)?
+        if units > 0 && scale > 0 { s.fps_num = scale; s.fps_den = 2*units }
+    }
+    let nal = b.flag()?; if nal { avc_hrd(&b)? }
+    let vcl = b.flag()?; if vcl { avc_hrd(&b)? }
+    if nal || vcl { _ = b.u(1)? }
+    _ = b.u(1)?
+    if b.flag()? {
+        _ = b.u(1)?; for _ in 0..<4 { _ = b.ue()? }
+        s.reorder = core.min(16,b.ue()?)
+    }
+    return .ok(())
+}
+
+public func avc_sequence(_ rbsp: ReadSpan<u8>, _ id: inout Int) -> Result<Sequence,i32> {
+    var b = hevc_params.Bits(bytes: rbsp); var s = Sequence()
+    s.profile = b.u(8)?; s.compat = b.u(8)?; s.level = b.u(8)?
+    id = b.ue()?
+    if id >= 32 { return .err(media_error.invalid_input) }
+    let p = s.profile
+    if p == 100 || p == 110 || p == 122 || p == 244 || p == 44 || p == 83 || p == 86 || p == 118 || p == 128 ||
+        p == 138 || p == 139 || p == 134 || p == 135 {
+        s.chroma = b.ue()?
+        if s.chroma > 3 { return .err(media_error.invalid_input) }
+        if s.chroma == 3 { s.separate = b.flag()? }
+        s.depth = 8+b.ue()?; s.chroma_depth = 8+b.ue()?; _ = b.u(1)?
+        if s.depth > 14 || s.chroma_depth > 14 { return .err(media_error.invalid_input) }
+        if b.flag()? {
+            for i in 0..<(if s.chroma == 3 { 12 } else { 8 }) { if b.flag()? { skip_list(&b,if i < 6 { 16 } else { 64 })? } }
+        }
+    }
+    s.frame_bits = 4+b.ue()?; s.poc_type = b.ue()?
+    if s.frame_bits > 16 || s.poc_type > 2 { return .err(media_error.invalid_input) }
+    if s.poc_type == 0 { s.poc_bits = 4+b.ue()?; if s.poc_bits > 16 { return .err(media_error.invalid_input) } }
+    if s.poc_type == 1 {
+        s.delta_zero = b.flag()?; s.cycle.zero = s.delta_zero
+        s.cycle.non_ref = b.se()?; s.cycle.bottom = b.se()?; s.cycle.count = b.ue()?
+        if s.cycle.count > 255 { return .err(media_error.invalid_input) }
+        for i in 0..<s.cycle.count { s.cycle.prefix[i+1] = s.cycle.prefix[i]+b.se()? }
+    }
+    _ = b.ue()?; _ = b.u(1)?
+    let cols = 1+b.ue()?; let rows = 1+b.ue()?
+    if cols > 4096 || rows > 4096 { return .err(media_error.too_large) }
+    s.frames_only = b.flag()?; let field = if s.frames_only { 1 } else { 2 }
+    if !s.frames_only { _ = b.u(1)? }
+    _ = b.u(1)?
+    s.width = 16*cols; s.height = 16*rows*field
+    if b.flag()? {
+        let x = if s.chroma == 0 || s.chroma == 3 { 1 } else { 2 }
+        let y = field*(if s.chroma == 1 { 2 } else { 1 })
+        s.width -= x*(b.ue()?+b.ue()?); s.height -= y*(b.ue()?+b.ue()?)
+    }
+    if s.width <= 0 || s.height <= 0 { return .err(media_error.invalid_input) }
+    if b.flag()? {
+        var with_vui = s
+        if case .ok(_) = avc_vui(&b,&with_vui) { s = with_vui }
+    }
+    s.valid = true
+    return .ok(s)
+}
+public func avc_picture(_ rbsp: ReadSpan<u8>, _ id: inout Int) -> Result<Picture,i32> {
+    var b = hevc_params.Bits(bytes: rbsp); var p = Picture()
+    id = b.ue()?; p.sequence = b.ue()?
+    if id >= 256 || p.sequence >= 32 { return .err(media_error.invalid_input) }
+    _ = b.u(1)?; p.bottom_delta = b.flag()?; p.valid = true
+    return .ok(p)
+}
+
+func hevc_tools(_ b: inout hevc_params.Bits, _ s: inout Sequence) -> Result<(),i32> {
+    for _ in 0..<6 { _ = b.ue()? }
+    if b.flag()? && b.flag()? { _ = b.lists()? }
+    _ = b.u(2)?
+    if b.flag()? { _ = b.u(8)?; _ = b.ue()?; _ = b.ue()?; _ = b.u(1)? }
+    let count = b.ue()?
+    if count > 64 { return .err(media_error.invalid_input) }
+    var sets = [hevc_params.RefSet();64]
+    for i in 0..<count { let prior = core.read_span(sets); let set = hevc_params.ref_set(&b,prior[0..<i],false)?; sets[i] = set }
+    if b.flag()? {
+        let n = b.ue()?
+        if n > 32 { return .err(media_error.invalid_input) }
+        for _ in 0..<n { _ = b.u(s.poc_bits+1)? }
+    }
+    _ = b.u(2)?
+    if !b.flag()? { return .ok(()) }
+    aspect(&b,&s)?; signal(&b,&s)?; _ = b.u(3)?
+    if b.flag()? { for _ in 0..<4 { _ = b.ue()? } }
+    if b.flag()? {
+        let units = b.u(32)?; let scale = b.u(32)?
+        if units > 0 && scale > 0 { s.fps_num = scale; s.fps_den = units }
+    }
+    return .ok(())
+}
+public func hevc_sequence(_ rbsp: ReadSpan<u8>, _ id: inout Int) -> Result<Sequence,i32> {
+    var b = hevc_params.Bits(bytes: rbsp); var s = Sequence()
+    _ = b.u(4)?; let sub = b.u(3)?; s.layers = sub+1; s.nested = b.flag()?
+    if sub > 6 { return .err(media_error.invalid_input) }
+    for i in 0..<12 { s.tier[i] = u8(b.u(8)?) }
+    s.profile = Int(s.tier[0])&31; s.level = Int(s.tier[11])
+    var profiles = [false;8]; var levels = [false;8]
+    for i in 0..<sub { profiles[i] = b.flag()?; levels[i] = b.flag()? }
+    if sub > 0 { for _ in sub..<8 { _ = b.u(2)? } }
+    for i in 0..<sub {
+        if profiles[i] { for _ in 0..<11 { _ = b.u(8)? } }
+        if levels[i] { _ = b.u(8)? }
+    }
+    id = b.ue()?
+    if id >= 16 { return .err(media_error.invalid_input) }
+    s.chroma = b.ue()?
+    if s.chroma > 3 { return .err(media_error.invalid_input) }
+    if s.chroma == 3 { s.separate = b.flag()? }
+    s.width = b.ue()?; s.height = b.ue()?
+    if s.width > 65535 || s.height > 65535 { return .err(media_error.too_large) }
+    if b.flag()? {
+        let x = if s.chroma == 1 || s.chroma == 2 { 2 } else { 1 }; let y = if s.chroma == 1 { 2 } else { 1 }
+        s.width -= x*(b.ue()?+b.ue()?); s.height -= y*(b.ue()?+b.ue()?)
+    }
+    if s.width <= 0 || s.height <= 0 { return .err(media_error.invalid_input) }
+    s.depth = 8+b.ue()?; s.chroma_depth = 8+b.ue()?; s.poc_bits = 4+b.ue()?
+    if s.depth > 16 || s.chroma_depth > 16 || s.poc_bits > 16 { return .err(media_error.invalid_input) }
+    let first = if b.flag()? { 0 } else { sub }
+    for _ in first..<(sub+1) { _ = b.ue()?; s.reorder = core.min(16,b.ue()?); _ = b.ue()? }
+    var rest = s
+    if case .ok(_) = hevc_tools(&b,&rest) { s = rest }
+    s.valid = true
+    return .ok(s)
+}
+public func hevc_picture(_ rbsp: ReadSpan<u8>, _ id: inout Int) -> Result<Picture,i32> {
+    var b = hevc_params.Bits(bytes: rbsp); var p = Picture()
+    id = b.ue()?; p.sequence = b.ue()?
+    if id >= 64 || p.sequence >= 16 { return .err(media_error.invalid_input) }
+    p.dependent = b.flag()?; p.output = b.flag()?; p.extra = b.u(3)?; p.valid = true
+    return .ok(p)
+}
+
+public func vvc_sequence(_ rbsp: ReadSpan<u8>, _ id: inout Int) -> Result<Sequence,i32> {
+    var s = Sequence(); var q = vvc_params.Sequence()
+    if core.is_err(vvc_params.sequence(rbsp,&id,&q)) { var b = vvc_params.Bits(bytes: rbsp); id = vvc_params.opening(&b,&q)? }
+    let f = q.format
+    s.width = f.width; s.height = f.height; s.coded_width = f.coded_width; s.coded_height = f.coded_height
+    s.sar_num = f.sar_num; s.sar_den = f.sar_den; s.primaries = f.primaries; s.transfer = f.transfer; s.matrix = f.matrix
+    if f.primaries != 2 || f.transfer != 2 || f.matrix != 2 || f.full { s.range = if f.full { 2 } else { 1 } }
+    s.chroma = q.chroma_format; s.depth = q.depth; s.chroma_depth = q.depth; s.layers = q.sublayers; s.nested = q.described
+    if q.described { s.reorder = q.reorder }
+    if q.tick_num > 0 && q.tick_den > 0 { s.fps_num = q.tick_den; s.fps_den = q.tick_num }
+    s.poc_bits = q.poc_bits; s.msb_bits = q.msb_bits; s.extra = q.extra_ph; s.valid = true
+    return .ok(s)
+}
+public func vvc_picture(_ rbsp: ReadSpan<u8>, _ id: inout Int) -> Result<Picture,i32> {
+    var b = vvc_params.Bits(bytes: rbsp); var p = Picture()
+    id = b.u(6)?; p.sequence = b.u(4)?; p.valid = true
+    return .ok(p)
+}

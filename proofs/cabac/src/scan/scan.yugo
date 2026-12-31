@@ -1,0 +1,47 @@
+import avc_kernels
+import core
+import step
+
+public func scan_ref(_ state: WriteSpan<u64>, _ contexts: WriteSpan<u8>, _ input: ReadSpan<u8>, _ table: ReadSpan<u64>) {
+    let last = Int(state[2]); let count = contexts.count-last
+    var range = state[0]; var gap = state[1]; var used = u64(0); var cursor = state[3]
+    var mask = u64(0); var bit = u64(1)<<63
+    for i in 0..<count {
+        if (i&1) == 0 { step.reserve_ref(&gap,&used,&cursor,input,if i+1 < count { 27 } else { 41 }) }
+        if (step.decode_bin_ref(&range,&gap,&used,i,table[Int(contexts[i])],inout contexts[0..<contexts.count])>>16)&1 != 0 {
+            mask |= bit
+            if (step.decode_bin_ref(&range,&gap,&used,last+i,table[Int(contexts[last+i])],inout contexts[0..<contexts.count])>>16)&1 != 0 {
+                bit = 0; break
+            }
+        }
+        bit >>= 1
+    }
+    state[0] = range; state[1] = gap; state[2] = used; state[3] = cursor; state[4] = mask|bit
+}
+@verify @reference(scan_ref)
+public func scan(_ state: WriteSpan<u64>, _ contexts: WriteSpan<u8>, _ input: ReadSpan<u8>, _ table: ReadSpan<u64>)
+    requires state.count == 5
+    requires forall (i: Int) { !(0 <= i && i < state.count) || i != 2 ||
+        (MathInt(state[i]) <= MathInt(contexts.count) && MathInt(contexts.count) <= 2*MathInt(state[i])) }
+    modifies state
+    modifies contexts
+{
+    unsafe {
+        asm {
+            let words: x = state
+            let sigs: x = contexts
+            let input_bytes: x = input
+            let models: x = table
+            let total: x = contexts.count
+            var range, gap, used, cursor, mask, count, lasts: x
+            ldp range, gap, [words]
+            ldp used, cursor, [words, #16]
+            sub count, total, used
+            add lasts, sigs, used
+            avc_kernels.scan_positions(range, gap, used, cursor, mask, count, input_bytes, sigs, lasts, models)
+            stp range, gap, [words]
+            stp used, cursor, [words, #16]
+            str mask, [words, #32]
+        }
+    }
+}

@@ -1,0 +1,104 @@
+import core
+import raw
+import avc_filter
+import avc_macro
+import avc_motion
+
+public struct Band {
+    public var pixels: core.Buffer<u8>
+    public var info: core.Buffer<avc_macro.Info>
+    public var blocks: core.Columns<avc_filter.Block>
+    public var motion: core.Buffer<avc_motion.Vector>
+    public var backward: core.Buffer<avc_motion.Vector>
+    package mutating func swap_work(_ other: inout Band) {
+        core.swap(&self.info,&other.info); core.swap(&self.blocks,&other.blocks)
+        core.swap(&self.motion,&other.motion); core.swap(&self.backward,&other.backward)
+    }
+    public mutating func prepare(_ count: Int, _ cols: Int) -> Bool {
+        let needed = core.min(count,cols+2)
+        var slots = 1
+        while slots < needed { slots *= 2 }
+        return core.try_resize_columns(&self.blocks,count: count,fill: avc_filter.Block()) &&
+            core.try_resize_buffer(&self.pixels,count: count*384,fill: u8(0)) &&
+            core.try_resize_buffer(&self.info,count: slots,fill: avc_macro.Info())
+    }
+}
+public func storage() -> Band {
+    return Band(pixels: core.buffer<u8>(capacity: 0),info: core.buffer<avc_macro.Info>(capacity: 0),
+        blocks: core.columns<avc_filter.Block>(capacity: 0),motion: core.buffer<avc_motion.Vector>(capacity: 0),
+        backward: core.buffer<avc_motion.Vector>(capacity: 0))
+}
+
+package let window_rows: Int = 16
+func move_rows<T: BitwiseCopyable>(_ span: WriteSpan<T>, _ from: Int, _ count: Int) {
+    assert(from >= count && count > 0 && from+count <= span.count)
+    unsafe { raw.copy_bytes(raw.cast<T,u8>(&span[0]),from: raw.as_const(raw.cast<T,u8>(&span[from])),count: count*raw.stride_of<T>()) }
+}
+// Move the last two of ROWS decoded macroblock rows to the start of the band. The upper one
+// is not published yet. The lower one still predicts the next row.
+package func slide(_ pixels: WriteSpan<u8>, _ info: WriteSpan<avc_macro.Info>, _ qp: WriteSpan<u8>, _ flags: WriteSpan<u8>, _ coded: WriteSpan<u16>,
+    _ motion: WriteSpan<avc_motion.Vector>, _ backward: WriteSpan<avc_motion.Vector>, _ cols: Int, _ rows: Int) {
+    let from = (rows-2)*cols; let count = 2*cols; let c = pixels.count/6
+    for k in 0..<3 {
+        let start = if k == 0 { 0 } else { (3+k)*c }; let end = if k == 0 { 4*c } else { start+c }
+        let unit = if k == 0 { 256 } else { 64 }
+        move_rows(inout pixels[start..<end],from*unit,count*unit)
+    }
+    move_rows(consume qp,from,count); move_rows(consume flags,from,count); move_rows(consume coded,from,count)
+    if motion.count > 0 { move_rows(inout motion[0..<motion.count],16*from,16*count); avc_motion.clear_grid(inout motion[(16*count)..<motion.count]) }
+    if backward.count > 0 { move_rows(inout backward[0..<backward.count],16*from,16*count); avc_motion.clear_grid(inout backward[(16*count)..<backward.count]) }
+    let mask = info.count-1; let turn = from & mask
+    if turn != 0 {
+        reverse(inout info[0..<turn]); reverse(inout info[turn..<info.count]); reverse(consume info)
+    }
+}
+func reverse(_ s: WriteSpan<avc_macro.Info>) {
+    for i in 0..<(s.count/2) { let a = s[i]; s[i] = s[s.count-1-i]; s[s.count-1-i] = a }
+}
+func copy_run<T: BitwiseCopyable>(_ dst: WriteSpan<T>, _ src: ReadSpan<T>, _ out: Int, _ at: Int, _ count: Int) {
+    assert(count > 0 && out >= 0 && out <= dst.count-count && at >= 0 && at <= src.count-count)
+    unsafe {
+        raw.copy_bytes(raw.cast<T,u8>(&dst[out]),from: raw.cast_const<T,u8>(&src[at]),count: count*raw.stride_of<T>())
+    }
+}
+
+func merge_plane<T: BitwiseCopyable>(_ dst: WriteSpan<T>, _ src: ReadSpan<T>, _ cols: Int, _ unit: Int,
+    _ first: Int, _ end: Int) {
+    let origin = first/cols*cols
+    let stride = cols*unit
+    var mb = first
+    while mb < end {
+        if mb%cols == 0 && end-mb >= cols {
+            let count = (end-mb)/cols*cols
+            copy_run(inout dst[0..<dst.count],src,mb*unit*unit,(mb-origin)*unit*unit,count*unit*unit)
+            mb += count
+        } else {
+            let width = core.min(cols-mb%cols,end-mb)
+            let out = (mb/cols)*stride*unit+(mb%cols)*unit
+            for y in 0..<unit {
+                let at = out+y*stride
+                copy_run(inout dst[0..<dst.count],src,at,at-origin*unit*unit,width*unit)
+            }
+            mb += width
+        }
+    }
+}
+public func merge(_ dst: inout Band, _ src: borrowing Band, _ cols: Int, _ first: Int, _ end: Int,
+    _ inter: Bool, _ bidir: Bool) {
+    let source = src.pixels.span(); let output = dst.pixels.mutable_span()
+    let src_chroma = source.count/6; let dst_chroma = output.count/6
+    for plane in 0..<3 {
+        let unit = if plane == 0 { 16 } else { 8 }
+        let start = if plane == 0 { 0 } else { 3+plane }
+        let limit = 4+plane
+        merge_plane(inout output[(start*dst_chroma)..<(limit*dst_chroma)],
+            source[(start*src_chroma)..<(limit*src_chroma)],cols,unit,first,end)
+    }
+    if inter { merge_plane(dst.motion.mutable_span(),src.motion.span(),cols,4,first,end) }
+    if bidir { merge_plane(dst.backward.mutable_span(),src.backward.span(),cols,4,first,end) }
+    let b = src.blocks.columns(); let out = dst.blocks.mutable_columns()
+    let at = first%cols; let count = end-first
+    copy_run(inout out.qp[0..<out.qp.count],b.qp,first,at,count)
+    copy_run(inout out.flags[0..<out.flags.count],b.flags,first,at,count)
+    copy_run(inout out.coded[0..<out.coded.count],b.coded,first,at,count)
+}

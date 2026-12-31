@@ -1,0 +1,163 @@
+unsafe module
+import vpx_output
+import container_file
+import container_probe
+import core
+import probe_status
+import digest
+import io
+import packet_audio
+import packet_stream
+import media_stdout
+import sample_cursor
+import sample_video
+import stream_feed
+import system
+import isobmff
+import matroska
+import matroska_audio
+import matroska_feed
+import matroska_video
+import mp3_file
+import mp4
+import mp4_cursor
+import mpeg_video
+import media_error
+
+func list(_ path: ReadSpan<u8>, _ seconds: f64) -> Result<(),i32> {
+    var r = container_file.open(path,container_probe.detect(path)?)?
+    for i in 0..<r.pointee.streams().count {
+        let s = r.pointee.streams(); let v = s[i].video; let a = s[i].audio
+        print("stream \(i) \(packet_stream.name(s[i].codec)) \(s[i].num)/\(s[i].den) \(v.width)x\(v.height) \(a.rate) \(a.channels) \(a.delay) config=\(digest.crc32(s[i].config.span())) playable=\(stream_feed.playable(s[i]))")
+    }
+    print("duration \(Int(r.pointee.duration()*1000000))")
+    if seconds >= 0 { r.pointee.seek(seconds)? }
+    while let p = r.pointee.next()? {
+        let b = r.pointee.bytes()
+        print("\(p.stream) \(p.pts) \(p.dts ?? p.pts) \(p.duration) \(if p.key { 1 } else { 0 }) \(b.count) \(digest.crc32(b)) \(p.discard_ns)")
+    }
+    return .ok(())
+}
+func decode(_ path: ReadSpan<u8>, _ audio: Bool, _ at: f64, _ warm: Bool) -> Result<(),i32> {
+    let r = container_file.open(path,container_probe.detect(path)?)?
+    let index = stream_feed.find(r.pointee.streams(),if audio { .audio } else { .video })?
+    let cursor = stream_feed.select(consume r,index)?
+    if audio {
+        var s = packet_audio.open(consume cursor)?
+        if warm { while true { if case .end = s.step()? { break } } }
+        if at >= 0 { s.seek(at)? }
+        while true {
+            switch s.step()? {
+            case .again: continue
+            case .end: return .ok(())
+            case .frame: media_stdout.pcm(s.pcm())?
+            }
+        }
+    }
+    if cursor.coding(1) == isobmff.tag("mp2v") {
+        var samples = consume cursor; var s = mpeg_video.create(resilient: true)
+        if warm { while true { if case .end = s.step_samples(&samples)? { break } } }
+        if at >= 0 { s.seek_samples(&samples,at)? }
+        while true {
+            switch s.step_samples(&samples)? { case .end: return .ok(()); case .again: continue; case .frame: }
+            vpx_output.emit(s.pixels(), s.format)?
+        }
+    }
+    var s = sample_video.open(consume cursor,resilient: true)?
+    if warm { while true { if case .end = s.step()? { break } } }
+    if at >= 0 { s.seek(Int(at*f64(s.cursor.timescale()))) }
+    while true {
+        switch s.step()? { case .end: return .ok(()); case .again: continue; case .frame: }
+        vpx_output.emit(s.pixels(), s.format)?
+    }
+}
+
+func film(_ path: ReadSpan<u8>, _ at: f64) -> Result<(),i32> {
+    if container_probe.detect(path)? != .matroska {
+        var s = sample_video.open(mp4_cursor.select(mp4.open(path)?,isobmff.tag("vide"))?,resilient: true)?
+        if at >= 0 { s.seek(Int(at*f64(s.cursor.timescale()))) }
+        while true {
+            switch s.step()? { case .end: return .ok(()); case .again: continue; case .frame: }
+            vpx_output.emit(s.pixels(), s.format)?
+        }
+    }
+    var m = matroska.open(path,resilient: true)?; let codec = matroska_video.select(&m)?
+    if codec == .h264 || codec == .hevc || codec == .vvc || codec == .mjpeg {
+        let i = m.selected(); var s = sample_video.open(matroska_feed.select(consume m,i)?,resilient: true)?
+        if at >= 0 { s.seek(Int(at*f64(s.cursor.timescale()))) }
+        while true {
+            switch s.step()? { case .end: return .ok(()); case .again: continue; case .frame: }
+            vpx_output.emit(s.pixels(), s.format)?
+        }
+    }
+    var s = matroska_video.open(consume m,resilient: true)?
+    if at >= 0 { s.seek(at)? }
+    while true {
+        switch s.step()? { case .end: return .ok(()); case .again: continue; case .frame: }
+        vpx_output.emit(s.pixels(), s.format)?
+    }
+}
+
+struct Timeline {
+    var at: Int = 0; var channels: Int
+    mutating func put(_ pts: Int, _ pcm: ReadSpan<f32>) -> Result<(),i32> {
+        if pts-self.at > 100000000 { return .err(media_error.failed) }
+        if pts < self.at {
+            let cut = core.min(pcm.count,(self.at-pts)*self.channels)
+            if cut == pcm.count { return .ok(()) }
+            return self.put(self.at,pcm[cut..<pcm.count])
+        }
+        let zero = [f32(0); 64]
+        let silence = core.read_span(zero)
+        var gap = (pts - self.at) * self.channels
+        while gap > 0 {
+            let n = core.min(gap, silence.count)
+            media_stdout.pcm(silence[0..<n])?
+            gap -= n
+        }
+        self.at = pts+pcm.count/self.channels
+        return media_stdout.pcm(pcm)
+    }
+}
+func sound(_ path: ReadSpan<u8>, _ at: f64) -> Result<(),i32> {
+    let kind = container_probe.detect(path)?; let from = core.max(at,0.0)
+    if kind == .mp3 && !container_file.supports(kind) {
+        var s = mp3_file.open(path,resilient: true)?; let first = Int(from*f64(s.format.rate)+0.5)
+        if at >= 0 { s.seek(first) }
+        var out = Timeline(at: first,channels: s.format.channels)
+        while true { switch s.step()? { case .end: return .ok(()); case .again: continue; case .frame: out.put(s.pts,s.pcm())? } }
+    }
+    let cursor: sample_cursor.Cursor
+    if kind == .matroska {
+        var m = matroska.open(path,resilient: true)?; let i = matroska_audio.select(&m,-1)?
+        if i < 0 { return .err(media_error.stream_not_found) }
+        if matroska_feed.coding(m.tracks.at(i).pointee) == 0 {
+            var s = matroska_audio.open(consume m,i,resilient: true)?
+            if at >= 0 { s.seek(at)? }
+            var out = Timeline(at: Int(from*f64(s.rate)+0.5),channels: s.channels())
+            while true { switch s.step()? { case .end: return .ok(()); case .again: continue; case .frame: out.put(s.pts,s.pcm())? } }
+        }
+        cursor = matroska_feed.select(consume m,i)?
+    } else if container_file.supports(kind) || kind == .mpeg {
+        let r = container_file.open(path,kind)?; let i = stream_feed.find(r.pointee.streams(),.audio)?
+        cursor = stream_feed.select(consume r,i)?
+    } else { cursor = mp4_cursor.select(mp4.open(path)?,isobmff.tag("soun"))? }
+    var s = packet_audio.open(consume cursor,resilient: true)?
+    if at >= 0 { s.seek(at)? }
+    var out = Timeline(at: Int(from*f64(s.rate)+0.5),channels: s.channels())
+    while true { switch s.step()? { case .end: return .ok(()); case .again: continue; case .frame: out.channels = s.channels(); out.put(s.pts,s.pcm())? } }
+}
+
+func run() -> Result<Int, i32> uses system.Environment {
+    let args = probe_status.arguments()?
+    if args.count() != 3 && args.count() != 4 { return .ok(probe_status.usage) }
+    var at = -1.0
+    if args.count() == 4 { var n = 0; for c in args[3].span() { if c < 48 || c > 57 { return .ok(probe_status.usage) }; n = n*10+Int(c)-48 }; at = f64(n)/1000 }
+    let mode = args[1].span(); let path = args[2].span()
+    let result = if core.bytes_equal(mode,core.string_bytes("--packets")) { list(path,at) } else if core.bytes_equal(mode,core.string_bytes("--film")) { film(path,at) } else if core.bytes_equal(mode,core.string_bytes("--sound")) { sound(path,at) }
+        else { decode(path,mode[2] == 97,at,mode.count > 7) }
+    result?
+    return .ok(probe_status.success)
+}
+
+func main() -> Int { return probe_status.exit_code(run()) }

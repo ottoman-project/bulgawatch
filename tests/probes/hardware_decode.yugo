@@ -1,0 +1,38 @@
+import core
+import probe_status
+import decoder
+import io
+import media_cancel
+import media_engine
+import pixel_format
+import media_stdout
+import raw
+import system
+
+unsafe func decode(_ path: ReadSpan<u8>, _ use: media_engine.Hardware, _ start: f64) -> Result<(),i32> {
+    var bytes = core.buffer<u8>(capacity: path.count+1); _ = core.try_append_bytes(&bytes,path); bytes.append(0); let name = bytes.span()
+    var d = decoder.open_cancellable(raw.cast_const<u8,i8>(&name[0]),cancel: media_cancel.token(),generation: 0,hardware: use)?
+    if start > 0.0 { d.seek(start)? }
+    var count = 0
+    while d.next()? {
+        if d.timestamp() < start { continue }
+        let f = d.frame().pointee; let layout = pixel_format.describe(f.format)?; count += 1
+        let width = Int(f.width); let height = Int(f.height); let b = Int(layout.sample_bytes)
+        media_stdout.plane(raw.as_const(f.data[0]), Int(f.linesize[0]), width*b, height)?
+        for i in 1..<3 {
+            media_stdout.plane(raw.as_const(f.data[i]), Int(f.linesize[i]),
+                (width+layout.sub_x-1)/layout.sub_x*b, (height+layout.sub_y-1)/layout.sub_y)?
+        }
+    }
+    io.eprint_line("\(count) \(d.device())")
+    return .ok(())
+}
+func main() -> Int {
+    guard case .ok(let args) = system.Environment.arguments(allocator: core.system_allocator()) else { return probe_status.usage }
+    if args.count() < 3 { return probe_status.usage }
+    let word = args[2].span()
+    let use: media_engine.Hardware = if core.bytes_equal(word,core.string_bytes("on")) { .on } else if core.bytes_equal(word,core.string_bytes("off")) { .off } else { .auto }
+    var start = 0.0
+    if args.count() > 3 { if let s = core.parse_float64(args[3].span()) { start = s } }
+    unsafe { switch decode(args[1].span(),use,start) { case .ok(_): return probe_status.success; case .err(let e): io.eprint_line("error \(e)"); return probe_status.failure } }
+}

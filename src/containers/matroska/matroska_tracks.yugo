@@ -1,0 +1,223 @@
+import codec_picture
+import core
+import matroska_ebml
+import media_file
+import media_error
+
+public struct Track {
+    public var number: Int = 0
+    public var kind: Int = 0
+    public var codec: StaticString = "unknown"
+    public var uid: u64 = 0
+    public var codec_id: Optional<matroska_ebml.Element> = .none
+    public var private_data: Optional<matroska_ebml.Element> = .none
+    public var name_element: Optional<matroska_ebml.Element> = .none
+    public var language_element: Optional<matroska_ebml.Element> = .none
+    public var entry: matroska_ebml.Element
+    public var duration: Int = 0
+    public var timestamp_scale: f64 = 1.0
+    public var channels: Int = 1
+    public var sample_rate: f64 = 8000.0
+    public var output_rate: f64 = 0.0
+    public var bit_depth: Int = 0
+    public var width: Int = 0
+    public var height: Int = 0
+    public var display_w: Int = 0
+    public var display_h: Int = 0
+    public var matrix: Int = 2
+    public var range: Int = 0
+    public var primaries: Int = 2
+    public var transfer: Int = 2
+    public var enabled: Bool = true
+    public var forced: Bool = false
+    public var alpha: Bool = false
+    public var codec_delay: Int = -1
+    public var seek_preroll: Int = 0
+    public var language: [u8; 33] = [0; 33]
+    public var title: [u8; 129] = [0; 129]
+    public var default_track: Bool = true
+    public var content_encodings: Optional<matroska_ebml.Element> = .none
+    public func encoded() -> Bool {
+        if let _ = self.content_encodings {
+            return true
+        }
+        return false
+    }
+    public func is_codec(_ name: StaticString) -> Bool {
+        return core.bytes_equal(core.string_bytes(self.codec), core.string_bytes(name))
+    }
+}
+
+struct CodecName {
+    let id: StaticString
+    let label: StaticString
+}
+
+let codecs: [CodecName; 25] = [
+    CodecName(id: "V_MPEG2", label: "mpeg2video"),
+    CodecName(id: "V_MJPEG", label: "mjpeg"),
+    CodecName(id: "V_VP8", label: "vp8"),
+    CodecName(id: "V_VP9", label: "vp9"),
+    CodecName(id: "A_OPUS", label: "opus"),
+    CodecName(id: "V_AV1", label: "av1"),
+    CodecName(id: "V_MPEG4/ISO/AVC", label: "h264"),
+    CodecName(id: "V_MPEGH/ISO/HEVC", label: "hevc"),
+    CodecName(id: "V_MPEGI/ISO/VVC", label: "vvc"),
+    CodecName(id: "A_AAC", label: "aac"),
+    CodecName(id: "A_MPEG/L3", label: "mp3"),
+    CodecName(id: "A_MPEG/L2", label: "mp2"),
+    CodecName(id: "A_MPEG/L1", label: "mp1"),
+    CodecName(id: "A_VORBIS", label: "vorbis"),
+    CodecName(id: "A_FLAC", label: "flac"),
+    CodecName(id: "A_ALAC", label: "alac"),
+    CodecName(id: "A_AC3", label: "ac3"),
+    CodecName(id: "A_EAC3", label: "eac3"),
+    CodecName(id: "A_DTS", label: "dts"),
+    CodecName(id: "A_PCM/INT/LIT", label: "pcm"),
+    CodecName(id: "A_PCM/FLOAT/IEEE", label: "pcm_float"),
+    CodecName(id: "S_TEXT/UTF8", label: "subrip"),
+    CodecName(id: "S_TEXT/ASS", label: "ass"),
+    CodecName(id: "S_TEXT/SSA", label: "ssa"),
+    CodecName(id: "S_HDMV/PGS", label: "hdmv_pgs_subtitle")
+]
+func video(_ f: inout media_file.File, _ group: matroska_ebml.Element, _ t: inout Track)
+    -> Result<(), i32> {
+    var pos = group.body
+    while pos < group.end {
+        let e = matroska_ebml.next(&f, pos, group.end)?
+        pos = e.end
+        if e.id == 0xb0 {
+            t.width = matroska_ebml.uint(&f, e)?
+        } else if e.id == 0xba {
+            t.height = matroska_ebml.uint(&f, e)?
+        } else if e.id == 0x54b0 {
+            t.display_w = matroska_ebml.uint(&f, e)?
+        } else if e.id == 0x54ba {
+            t.display_h = matroska_ebml.uint(&f, e)?
+        } else if e.id == 0x53c0 && matroska_ebml.uint(&f, e)? != 0 {
+            t.alpha = true
+        } else if e.id == 0x55b0 {
+            var at = e.body
+            while at < e.end {
+                let k = matroska_ebml.next(&f, at, e.end)?
+                at = k.end
+                if k.id == 0x55b1 {
+                    t.matrix = matroska_ebml.uint(&f, k)?
+                } else if k.id == 0x55b9 {
+                    t.range = matroska_ebml.uint(&f, k)?
+                } else if k.id == 0x55ba {
+                    t.transfer = matroska_ebml.uint(&f, k)?
+                } else if k.id == 0x55bb {
+                    t.primaries = matroska_ebml.uint(&f, k)?
+                }
+            }
+        }
+    }
+    return .ok(())
+}
+
+public func parse(_ f: inout media_file.File, _ g: matroska_ebml.Element) -> Result<Track, i32> {
+    var t = Track(entry: g)
+    var pos = g.body
+    var ietf_language = false
+    t.language[0] = 101
+    t.language[1] = 110
+    t.language[2] = 103
+    while pos < g.end {
+        let e = matroska_ebml.next(&f, pos, g.end)?
+        pos = e.end
+        if e.id == 0xd7 {
+            t.number = matroska_ebml.uint(&f, e)?
+        } else if e.id == 0x83 {
+            t.kind = matroska_ebml.uint(&f, e)?
+        } else if e.id == 0x23e383 {
+            t.duration = matroska_ebml.uint(&f, e)?
+        } else if e.id == 0x63a2 {
+            t.private_data = .some(e)
+        } else if e.id == 0x73c5 {
+            t.uid = matroska_ebml.unsigned(&f, e)?
+        } else if e.id == 0xb9 {
+            t.enabled = matroska_ebml.uint(&f, e)? != 0
+        } else if e.id == 0x55aa {
+            t.forced = matroska_ebml.uint(&f, e)? != 0
+        } else if e.id == 0x23314f {
+            t.timestamp_scale = matroska_ebml.floating(&f, e)?
+        } else if e.id == 0x56aa {
+            t.codec_delay = matroska_ebml.uint(&f, e)?
+        } else if e.id == 0x56bb {
+            t.seek_preroll = matroska_ebml.uint(&f, e)?
+        } else if (e.id == 0x22b59c && !ietf_language) || e.id == 0x22b59d {
+            t.language_element = .some(e)
+            ietf_language = e.id == 0x22b59d
+            let n = core.min(32, e.end - e.body)
+            f.read(e.body, inout t.language[0..<n])?
+            t.language[n] = 0
+        } else if e.id == 0x536e {
+            t.name_element = .some(e)
+            let n = core.min(128, e.end - e.body)
+            f.read(e.body, inout t.title[0..<n])?
+            t.title[n] = 0
+        } else if e.id == 0x88 {
+            t.default_track = matroska_ebml.uint(&f, e)? != 0
+        } else if e.id == 0xe1 {
+            var at = e.body
+            while at < e.end {
+                let field = matroska_ebml.next(&f, at, e.end)?
+                at = field.end
+                if field.id == 0x9f {
+                    t.channels = matroska_ebml.uint(&f, field)?
+                } else if field.id == 0xb5 {
+                    t.sample_rate = matroska_ebml.floating(&f, field)?
+                } else if field.id == 0x78b5 {
+                    t.output_rate = matroska_ebml.floating(&f, field)?
+                } else if field.id == 0x6264 {
+                    t.bit_depth = matroska_ebml.uint(&f, field)?
+                }
+            }
+        } else if e.id == 0xe0 {
+            video(&f, e, &t)?
+        } else if e.id == 0x6d80 {
+            t.content_encodings = .some(e)
+        } else if e.id == 0x86 {
+            t.codec_id = .some(e)
+            for item in codecs {
+                if matroska_ebml.equals(&f, e, item.id)? {
+                    t.codec = item.label
+                    break
+                }
+            }
+        }
+    }
+    if t.number == 0 || t.kind == 0 || t.timestamp_scale <= 0 {
+        return .err(media_error.invalid_input)
+    }
+    guard let _ = t.codec_id else {
+        return .err(media_error.invalid_input)
+    }
+    if t.output_rate == 0.0 {
+        t.output_rate = t.sample_rate
+    }
+    return .ok(t)
+}
+
+package func metadata(_ t: borrowing Track, _ format: inout codec_picture.Format) {
+    if t.matrix != 2 {
+        format.matrix = t.matrix
+    }
+    if t.range == 1 || t.range == 2 {
+        format.full = t.range == 2
+    }
+    if t.primaries != 2 {
+        format.primaries = t.primaries
+    }
+    if t.transfer != 2 {
+        format.transfer = t.transfer
+    }
+    if t.display_w > 0 || t.display_h > 0 {
+        let w = if t.display_w > 0 { t.display_w } else { t.width }
+        let h = if t.display_h > 0 { t.display_h } else { t.height }
+        if w > 0 && h > 0 {
+            format.aspect(w * format.height, h * format.width)
+        }
+    }
+}

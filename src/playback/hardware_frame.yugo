@@ -1,0 +1,82 @@
+unsafe module
+import core
+import media
+import media_error
+import raw
+
+public struct Planes {
+    public let cb: Int
+    public let cr: Int
+    public let luma: Int
+    public let chroma: Int
+    public let deep: Bool
+}
+
+public func unpack(
+    _ from: *media.BWDecodedFrame,
+    _ width: Int,
+    _ height: Int,
+    _ left: Int,
+    _ top: Int,
+    _ out: inout core.Buffer<u8>
+) -> Result<Planes, i32> {
+    let deep = from.pointee.deep != 0
+    let bytes = if deep { 2 } else { 1 }
+    let pitch = Int(from.pointee.linesize[0])
+    let pair_pitch = Int(from.pointee.linesize[1])
+    let across = (width + 1) / 2
+    let down = (height + 1) / 2
+    if width < 1 || height < 1 || width > 16384 || height > 16384 || left < 0 || top < 0 || left % 2 != 0 || top % 2 != 0 ||
+        left + width > Int(from.pointee.width) || top + height > Int(from.pointee.height) ||
+        pitch < (left + width) * bytes || pair_pitch < (left + 2 * across) * bytes ||
+        from.pointee.data[0] == nil || from.pointee.data[1] == nil {
+        return .err(media_error.invalid_input)
+    }
+    let p = Planes(
+        cb: width * height * bytes,
+        cr: (width * height + across * down) * bytes,
+        luma: width * bytes,
+        chroma: across * bytes,
+        deep: deep
+    )
+    let size = p.cr + across * down * bytes
+    if out.count() != size && !core.try_resize_buffer(&out, count: size, fill: u8(0)) {
+        return .err(media_error.out_of_memory)
+    }
+    let to = &out.mutable_span()[0]
+    let y = raw.offset_const(raw.as_const(from.pointee.data[0]), by: top * pitch + left * bytes)
+    let pairs = raw.offset_const(raw.as_const(from.pointee.data[1]), by: top / 2 * pair_pitch + left * bytes)
+    for row in 0..<height {
+        let source = raw.offset_const(y, by: row * pitch)
+        let target = raw.offset(to, by: row * p.luma)
+        if deep { lower(target, source, width) } else { raw.copy_bytes(target, from: source, count: width) }
+    }
+    for row in 0..<down {
+        let source = raw.offset_const(pairs, by: row * pair_pitch)
+        let cb = raw.offset(to, by: p.cb + row * p.chroma)
+        let cr = raw.offset(to, by: p.cr + row * p.chroma)
+        if deep { split_words(cb, cr, source, across) } else { split_bytes(cb, cr, source, across) }
+    }
+    return .ok(p)
+}
+
+unsafe func lower(_ to: *mut u8, _ from: *u8, _ count: Int) {
+    let a = raw.cast_const<u8, u16>(from)
+    let b = raw.cast<u8, u16>(to)
+    for i in 0..<count { b[i] = a[i] >> 6 }
+}
+unsafe func split_words(_ cb: *mut u8, _ cr: *mut u8, _ from: *u8, _ count: Int) {
+    let a = raw.cast_const<u8, u16>(from)
+    let u = raw.cast<u8, u16>(cb)
+    let v = raw.cast<u8, u16>(cr)
+    for i in 0..<count {
+        u[i] = a[2 &* i] >> 6
+        v[i] = a[2 &* i &+ 1] >> 6
+    }
+}
+unsafe func split_bytes(_ cb: *mut u8, _ cr: *mut u8, _ from: *u8, _ count: Int) {
+    for i in 0..<count {
+        cb[i] = from[2 &* i]
+        cr[i] = from[2 &* i &+ 1]
+    }
+}

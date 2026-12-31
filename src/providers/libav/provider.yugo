@@ -1,0 +1,110 @@
+unsafe module
+import audio_filter
+import audio_source
+import audio_tracks
+import core
+import decoder
+import media
+import media_cancel
+import media_engine
+import media_tracks
+import platform
+import raw
+import video
+import video_source
+
+public const enabled = true
+public const interrupted = media.AVERROR_EXIT
+
+public func list(_ path: *i8) -> Result<(), i32> {
+    return media_tracks.list(path)
+}
+
+struct AudioProvider: audio_source.Source {
+    var input: decoder.StreamDecoder
+    mutating func next() -> Result<Bool, i32> {
+        return self.input.next()
+    }
+    mutating func seek(_ seconds: f64, generation: Int) -> Result<(), i32> {
+        return self.input.seek(seconds, generation: generation)
+    }
+    func frame() -> *audio_filter.Frame {
+        return self.input.frame()
+    }
+    mutating func catalogue() -> Result<core.Buffer<audio_tracks.Track>, i32> {
+        return self.input.audio_catalogue()
+    }
+}
+
+public func open_audio(
+    _ path: ReadSpan<u8>, _ cancel: media_cancel.Token, _ generation: Int, _ selected: Int
+) -> Result<audio_source.Input, i32> {
+    let p = decoder.open_audio_cancellable(
+        raw.cast_const<u8,
+            i8>(&path[0]),
+        cancel: cancel,
+        generation: generation,
+        stream: selected
+    )?
+    let base = p.stream_time_base()
+    let index = p.stream_index()
+    let origin = p.origin
+    return .ok(
+        audio_source.Input(
+            source: Unique<any audio_source.Source>(core.unique(AudioProvider(input: consume p))),
+            origin: origin,
+            stream: index,
+            base: base,
+            engine: .provider
+        )
+    )
+}
+
+struct VideoProvider: video_source.Source {
+    var input: decoder.StreamDecoder
+    mutating func next() -> Result<Bool, i32> {
+        return self.input.next()
+    }
+    mutating func seek(_ seconds: f64, generation: Int) -> Result<(), i32> {
+        return self.input.seek(seconds, generation: generation)
+    }
+    func view(_ hdr: Bool) -> Result<platform.BWVideoFrame, i32> {
+        let surface = self.input.surface()
+        if surface != nil {
+            return video.describe_surface(self.input.frame(), surface, deep: self.input.deep(), hdr: hdr)
+        }
+        return video.describe(self.input.frame(), hdr: hdr)
+    }
+    func device() -> StaticString {
+        return self.input.device()
+    }
+    func timestamp() -> f64 {
+        return self.input.timestamp()
+    }
+    func frame_duration() -> f64 {
+        return self.input.frame_duration()
+    }
+}
+
+public func open_video(
+    _ path: ReadSpan<u8>, _ cancel: media_cancel.Token, _ generation: Int,
+    _ hardware: media_engine.Hardware, _ direct: Bool
+) -> Result<video_source.Input, i32> {
+    let p = decoder.open_cancellable(
+        raw.cast_const<u8, i8>(&path[0]),
+        cancel: cancel,
+        generation: generation,
+        hardware: hardware,
+        direct: direct
+    )?
+    let origin = p.origin
+    let duration = p.duration
+    return .ok(
+        video_source.Input(
+            source: Unique<any video_source.Source>(core.unique(VideoProvider(input: consume p))),
+            duration: duration,
+            origin: origin,
+            engine: .provider
+        )
+    )
+}

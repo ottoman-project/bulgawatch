@@ -1,0 +1,344 @@
+unsafe module
+import core
+import math
+import platform
+import render_config
+import media_error
+
+public struct Plan {
+    public var passes: core.Buffer<platform.BWRenderPass>
+    public var weights: core.Buffer<f32>
+}
+
+func kernel(_ value: f64) -> f64 {
+    let x = core.abs(value)
+    if x >= 3.0 {
+        return 0.0
+    }
+    if x < 0.000000000001 {
+        return 1.0
+    }
+    let pi = 3.141592653589793 * x
+    return (math.sin(pi) / pi) * (math.sin(pi / 3.0) / (pi / 3.0))
+}
+
+func axis(
+    _ plan: inout Plan,
+    _ source: Int,
+    _ target: Int,
+    _ horizontal: Bool,
+    _ width: Int,
+    _ height: Int,
+    _ area: Bool,
+    _ antiring: f32
+) {
+    if source == target {
+        return
+    }
+    let compact = !area && (target == source * 2 || source == target * 2)
+    let offset = plan.weights.count()
+    let phases = if compact { if target > source { 2 } else { 1 } } else { target }
+    let ratio = f64(source) / f64(target)
+    let widening = core.max(1.0, ratio)
+    let reach = if area { ratio + 1.0 } else { 6.0 * widening }
+    let taps = core.max(3, Int(core.ceil(reach)))
+    assert(offset % 4 == 0)
+    for pixel in 0..<phases {
+        let center = (f64(pixel) + 0.5) * ratio - 0.5
+        let left = f64(pixel) * ratio
+        let right = f64(pixel + 1) * ratio
+        let first = if area {
+            Int(core.floor(left))
+        } else if widening == 1.0 {
+            Int(core.floor(center)) - 2
+        } else { Int(core.floor(center - 3.0 * widening)) + 1 }
+        // Rounding can add a pixel at the very end, where the weight is zero.
+        let last = core.min(first + taps - 1, if area {
+                Int(core.ceil(right)) - 1
+            } else { Int(core.floor(center + 3.0 * widening)) })
+        if !compact {
+            plan.weights.append(f32(first))
+        }
+        let start = plan.weights.count()
+        var sum: f64 = 0.0
+        for tap in first..<(last + 1) {
+            let weight = if area {
+                core.max(0.0, core.min(right, f64(tap + 1)) -
+                        core.max(left, f64(tap)))
+            } else { kernel((f64(tap) - center) / widening) }
+            plan.weights.append(f32(weight))
+            sum += weight
+        }
+        assert(sum > 0.0)
+        for tap in start..<plan.weights.count() {
+            plan.weights[tap] /= f32(sum)
+        }
+        if compact {
+            continue
+        }
+        while plan.weights.count() - start < taps || plan.weights.count() % 4 != 0 {
+            plan.weights.append(0.0)
+        }
+    }
+    if compact { assert(plan.weights.count() == offset + 12) }
+    plan.passes.append(
+        platform.BWRenderPass(
+            kind: if compact { 6 } else { 1 },
+            axis: if horizontal { 0 } else { 1 },
+            width: i32(width),
+            height: i32(height),
+            row_offset: i32(offset),
+            antiring: if !area && target > source { antiring } else { 0.0 },
+            taps: i32(if compact { 0 } else { taps })
+        )
+    )
+}
+
+// 2 J1(pi*x)/(pi*x), evaluated once per tap in binary64. The
+// argument never exceeds the third zero, so the convergent series suffices.
+func jinc(_ x: f64) -> f64 {
+    let z = 1.5707963267948966 * x
+    var term: f64 = 1.0
+    var sum: f64 = 1.0
+    for n in 1..<28 {
+        term *= -z * z / f64(n * (n + 1))
+        sum += term
+    }
+    return sum
+}
+
+func ewa(_ plan: inout Plan, _ width: Int, _ height: Int, _ antiring: f32, _ double_size: Bool) {
+    let offset = plan.weights.count()
+    let zero3 = 3.238315484166236
+    let radius = zero3 * 0.9812505837223707
+    if double_size {
+        var sum: f64 = 0.0
+        for j in 0..<6 {
+            for i in 0..<6 {
+                let dx = f64(i) - 2.25
+                let dy = f64(j) - 2.25
+                let r = core.sqrt(dx * dx + dy * dy) / radius
+                if r < 1.0 {
+                    let weight = jinc(r * zero3) * jinc(r * 1.2196698912665045)
+                    plan.weights.append(f32(i - 2))
+                    plan.weights.append(f32(j - 2))
+                    plan.weights.append(f32(weight))
+                    plan.weights.append(0.0)
+                    sum += weight
+                }
+            }
+        }
+        assert(offset == 0 && plan.weights.count() == 120 && sum > 0.0)
+        for i in 0..<30 { plan.weights[4 * i + 2] /= f32(sum) }
+        plan.passes.append(platform.BWRenderPass(kind: 5, axis: 0, width: i32(width), height: i32(height),
+            row_offset: i32(offset), antiring: antiring, taps: 0))
+        return
+    }
+    plan.passes.append(platform.BWRenderPass(kind: 3, axis: 0, width: i32(width), height: i32(height),
+        row_offset: i32(offset), antiring: antiring, taps: 0))
+}
+
+func sigmoid(_ plan: inout Plan, _ w: Int, _ h: Int, _ forward: i32) {
+    plan.passes.append(platform.BWRenderPass(kind: 4, axis: forward, width: i32(w), height: i32(h),
+        row_offset: 0, antiring: 0.0, taps: 0))
+}
+
+public func build(
+    _ settings: render_config.Settings,
+    _ width: Int,
+    _ height: Int,
+    _ output_width: Int,
+    _ output_height: Int
+) -> Plan {
+    assert(width > 0 && height > 0 && output_width > 0 && output_height > 0)
+    var plan = Plan(
+        passes: core.buffer<platform.BWRenderPass>(capacity: 32),
+        weights: core.buffer<f32>(capacity: 12 * (output_width + output_height))
+    )
+    let enlarge = output_width > width || output_height > height
+    let use_sigmoid = settings.sigmoid && enlarge
+    if settings.scaler == .bilinear {
+        if use_sigmoid {
+            let w = core.min(width, output_width)
+            let h = core.min(height, output_height)
+            if w != width || h != height {
+                plan.passes.append(platform.BWRenderPass(kind: 0, axis: 0, width: i32(w),
+                    height: i32(h), row_offset: 0, antiring: 0.0, taps: 0))
+            }
+            sigmoid(&plan, w, h, 0)
+        }
+        if width != output_width || height != output_height {
+            plan.passes.append(platform.BWRenderPass(kind: 0, axis: 0, width: i32(output_width),
+                height: i32(output_height), row_offset: 0, antiring: 0.0, taps: 0))
+        }
+    } else {
+        var w = width
+        var h = height
+        if settings.downscale == .staged {
+            while w > output_width * 2 {
+                let next = (w + 1) / 2
+                axis(&plan, w, next, true, next, h, true, 0.0)
+                w = next
+            }
+            while h > output_height * 2 {
+                let next = (h + 1) / 2
+                axis(&plan, h, next, false, w, next, true, 0.0)
+                h = next
+            }
+        }
+        if enlarge && (use_sigmoid || settings.scaler == .ewa_lanczossharp) {
+            if w > output_width {
+                axis(&plan, w, output_width, true, output_width, h, false, 0.0)
+                w = output_width
+            }
+            if h > output_height {
+                axis(&plan, h, output_height, false, w, output_height, false, 0.0)
+                h = output_height
+            }
+            if use_sigmoid { sigmoid(&plan, w, h, 0) }
+        }
+        if settings.scaler == .ewa_lanczossharp && enlarge {
+            ewa(&plan, output_width, output_height, settings.antiring,
+                output_width == 2 * w && output_height == 2 * h)
+        } else {
+            axis(&plan, w, output_width, true, output_width, h, false, settings.antiring)
+            axis(&plan, h, output_height, false, output_width, output_height, false, settings.antiring)
+        }
+    }
+    if use_sigmoid {
+        sigmoid(&plan, output_width, output_height, 1)
+    }
+    if !settings.native_hdr && (settings.hdr || settings.gamut == .compress) {
+        plan.passes.append(
+            platform.BWRenderPass(
+                kind: 2,
+                axis: 0,
+                width: i32(output_width),
+                height: i32(output_height),
+                row_offset: 0,
+                antiring: 0.0,
+                taps: 0
+            )
+        )
+    }
+    assert(plan.passes.count() <= 32)
+    return consume plan
+}
+
+func is_hdr(_ frame: platform.BWVideoFrame) -> Bool {
+    return frame.color.transfer == 16 || frame.color.transfer == 18
+}
+
+public struct Cache {
+    public var settings: render_config.Settings
+    private var width: Int
+    private var height: Int
+    private var output_width: Int
+    private var output_height: Int
+    public var dirty: Bool
+    public var rebuilds: Int
+    public mutating func follow(_ frame: platform.BWVideoFrame) {
+        let hdr = is_hdr(frame)
+        if self.settings.hdr_auto && self.settings.hdr != hdr {
+            self.settings.hdr = hdr
+            self.dirty = true
+        }
+    }
+    public func frame(_ frame: platform.BWVideoFrame, _ window: *mut platform.BWWindow) -> i32 {
+        let hdr = is_hdr(frame)
+        if hdr && !self.settings.hdr {
+            return media_error.unsupported
+        }
+        if platform.bw_window_hdr_adaptive(
+            window,
+            if hdr && self.settings.hdr_adaptive { 1 } else { 0 }
+        ) < 0 {
+            return media_error.invalid_input
+        }
+        let peak = source_peak(self.settings.hdr_peak, frame.hdr)
+        let p = platform.video_Main_ToneParameters(
+            peak: f32(peak.nits),
+            hdr: if hdr { 1 } else { 0 },
+            compress: if self.settings.gamut == .compress { 1 } else { 0 },
+            curve: self.settings.tone_curve
+        )
+        return platform.bw_window_tone(window, &p, if hdr { peak.source } else { 0 })
+    }
+    public mutating func update(
+        _ width: Int,
+        _ height: Int,
+        _ aspect: f64,
+        _ window: *mut platform.BWWindow
+    ) -> Result<(), i32> {
+        if width <= 0 || height <= 0 {
+            return .ok(())
+        }
+        let extent = platform.bw_window_extent(window, aspect)
+        let w = Int(extent.width)
+        let h = Int(extent.height)
+        if w <= 0 || h <= 0 {
+            return .ok(())
+        }
+        if width > 16384 || height > 16384 || w > 16384 || h > 16384 {
+            return .err(media_error.invalid_input)
+        }
+        if !self.dirty && width == self.width && height == self.height && w == self.output_width &&
+            h == self.output_height {
+            return .ok(())
+        }
+        if platform.bw_window_deband(window, if self.settings.deband { 1 } else { 0 }) < 0 {
+            return .err(media_error.invalid_input)
+        }
+        let plan = build(self.settings, width, height, w, h)
+        let passes = plan.passes.span()
+        let weights = plan.weights.span()
+        let result = platform.bw_window_render_plan(
+            window,
+            if passes.count > 0 { &passes[0] } else { nil },
+            i32(passes.count),
+            if weights.count > 0 { &weights[0] } else { nil },
+            i32(weights.count)
+        )
+        if result < 0 {
+            return .err(result)
+        }
+        self.width = width
+        self.height = height
+        self.output_width = w
+        self.output_height = h
+        self.dirty = false
+        self.rebuilds += 1
+        return .ok(())
+    }
+}
+
+public func create(_ settings: render_config.Settings) -> Cache {
+    return Cache(
+        settings: settings,
+        width: 0,
+        height: 0,
+        output_width: 0,
+        output_height: 0,
+        dirty: true,
+        rebuilds: 0
+    )
+}
+
+public struct Peak {
+    public let nits: f64
+    public let source: i32
+}
+
+public func source_peak(_ override: f64, _ metadata: platform.BWHdrMetadata) -> Peak {
+    if core.is_finite(override) && override >= 100.0 && override <= 10000.0 {
+        return Peak(nits: override, source: 1)
+    }
+    if core.is_finite(metadata.max_cll) && metadata.max_cll > 0.0 && metadata.max_cll <= 10000.0 {
+        return Peak(nits: core.max(100.0, metadata.max_cll), source: 2)
+    }
+    if core.is_finite(metadata.mastering_max) && metadata.mastering_max > 0.0 &&
+        metadata.mastering_max <= 10000.0 {
+        return Peak(nits: core.max(100.0, metadata.mastering_max), source: 3)
+    }
+    return Peak(nits: 1000.0, source: 4)
+}

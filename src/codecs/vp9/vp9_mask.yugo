@@ -1,0 +1,99 @@
+import core
+import vp9_motion
+import vp9_header
+
+public struct Edges {
+    public var outer: u64 = 0; public var eight: u64 = 0; public var sixteen: u64 = 0; public var inner: u64 = 0
+}
+public struct Superblock {
+    package var inherited_slot: i8 = -1
+    package var boundary_level: u8 = 0; package var wide_boundary: Bool = false
+    public var y: [Edges;2] = [Edges();2]; public var uv: [Edges;2] = [Edges();2]
+    public var levels: [u8;64] = [u8(0);64]
+}
+public struct Limit { public var interior: Int = 0; public var boundary: Int = 0; public var hev: Int = 0 }
+public struct Settings {
+    public var levels: [u8;64] = [u8(0);64]; public var limits: [Limit;64] = [Limit();64]
+}
+public func settings(_ h: borrowing vp9_header.Header, _ f: borrowing vp9_header.Features) -> Settings {
+    var result = Settings()
+    if h.level == 0 { return result }
+    for seg in 0..<8 { for r in 0..<4 { for mode in 0..<2 {
+        let k = seg*4+1; var level = h.level
+        if h.segmented && f.enabled[k] { level = core.clamp(f.value[k]+(if f.absolute { 0 } else { level }),lower: 0,upper: 63) }
+        if h.adjust { level += (f.ref_delta[r]+(if r > 0 { f.mode_delta[mode] } else { 0 }))<<(h.level>>5) }
+        result.levels[(seg*4+r)*2+mode] = u8(core.clamp(level,lower: 0,upper: 63))
+    } } }
+    let shift = h.format.depth-8
+    for level in 1..<64 {
+        let limit = if h.sharp == 0 { level } else { core.clamp(level>>(if h.sharp>4 { 2 } else { 1 }),lower: 1,upper: 9-h.sharp) }
+        result.limits[level] = Limit(interior: limit<<shift,boundary: (2*(level+2)+limit)<<shift,hev: (level>>4)<<shift)
+    }
+    return result
+}
+
+let column: u64 = 0x0101010101010101
+@inline(.always) func rectangle(_ w: Int, _ h: Int) -> u64 {
+    return ((u64(1)<<u64(w))-1)*column & (~u64(0)>>u64(8*(8-h)))
+}
+@inline(.always) package func interval(_ axis: Int, _ period: Int) -> u64 {
+    if axis == 0 {
+        switch period { case 2: return 0x5555555555555555; case 4: return 0x1111111111111111; case 8: return column; default: return ~u64(0) }
+    }
+    switch period { case 2: return 0x00ff00ff00ff00ff; case 4: return 0x000000ff000000ff; case 8: return 255; default: return ~u64(0) }
+}
+func mark<const SX: Int, const SY: Int>(_ axes: inout [Edges;2], _ area: u64, _ id: Int, _ tx: Int,
+    _ skip: Bool, _ first: [u64;2], _ last: [u64;2]) {
+    let cells = area & interval(0,SX) & interval(1,SY)
+    let n = core.min(4<<tx,core.min(core.max(8,vp9_motion.widths[id])/SX,core.max(8,vp9_motion.heights[id])/SY))
+    for axis in 0..<2 {
+        let sub = if axis == 0 { SX } else { SY }
+        let size = if sub == 2 { core.max(6,id) } else { id }
+        let pred = core.max(8,if axis == 0 { vp9_motion.widths[size] } else { vp9_motion.heights[size] })
+        let pattern = interval(axis,pred/8) | (if skip { u64(0) } else { interval(axis,core.max(1,n*sub/8)) })
+        let outer = cells & pattern & ~first[axis]
+        axes[axis].outer |= outer
+        let short_end = if sub == 2 { last[axis] } else { u64(0) }
+        if n >= 16 {
+            axes[axis].sixteen |= outer & ~short_end
+            axes[axis].eight |= outer & short_end
+        } else if n == 8 { axes[axis].eight |= outer }
+        else {
+            axes[axis].eight |= outer & interval(axis,4*sub)
+            if !skip {
+                let cropped = if axis == 1 && SX == 2 { last[0] } else { u64(0) }
+                axes[axis].inner |= cells & ~short_end & ~cropped
+            }
+        }
+    }
+}
+public func build(_ block: borrowing vp9_motion.ModeBlock, _ x: Int, _ y: Int,
+    _ cols: Int, _ rows: Int, _ sx: Int, _ sy: Int, _ levels: ReadSpan<u8>) -> Superblock {
+    var sb = Superblock()
+    let w = core.min(8,cols-x); let h = core.min(8,rows-y)
+    let valid = rectangle(w,h)
+    let first = [if x == 0 { column } else { u64(0) },if y == 0 { u64(255) } else { u64(0) }]
+    let last = [if cols-x <= 8 { column<<u64(w-1) } else { u64(0) },if rows-y <= 8 { u64(255)<<u64(8*(h-1)) } else { u64(0) }]
+    var pending = valid
+    while pending != 0 {
+        let pos = Int(core.trailing_zeros(pending)); let py = pos>>3; let px = pos&7
+        let m = block.records[pos]; let id = Int(m.size)
+        let bw = core.max(1,vp9_motion.widths[id]/8); let bh = core.max(1,vp9_motion.heights[id]/8)
+        let shape = rectangle(bw,bh)<<u64(pos)
+        let area = shape & valid; pending &= ~area
+        let r = Int(m.refs[0]); let level = levels[(4*Int(m.segment)+r)*2+(if r != 0 && m.sub[3] != 12 { 1 } else { 0 })]
+        if level == 0 { continue }
+        let skip = r != 0 && m.skip; let tx = Int(m.tx)
+        if id == 12 && skip && w == 8 && h == 8 {
+            sb.boundary_level = level; sb.wide_boundary = tx >= 2
+            return sb
+        }
+        if id == 12 { sb.levels = [level;64] }
+        else { for j in py..<(py+bh) { for i in px..<(px+bw) { sb.levels[8*j+i] = level } } }
+        mark<1,1>(&sb.y,area,id,tx,skip,first,last)
+        if sx == 2 && sy == 2 { mark<2,2>(&sb.uv,area,id,tx,skip,first,last) }
+        else if sx == 2 { mark<2,1>(&sb.uv,area,id,tx,skip,first,last) }
+        else if sy == 2 { mark<1,2>(&sb.uv,area,id,tx,skip,first,last) }
+    }
+    return sb
+}

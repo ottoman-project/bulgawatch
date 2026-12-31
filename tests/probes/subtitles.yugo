@@ -1,0 +1,138 @@
+import ass_native
+import core
+import cli
+import raw
+import subtitles
+
+const open_failed = 1
+const wrong_event_count = 2
+const early_caption = 3
+const missing_first_caption = 4
+const first_caption_lingered = 5
+const missing_second_caption = 6
+const second_caption_lingered = 7
+const seek_mismatch = 8
+const hidden_caption_visible = 9
+const resize_failed = 10
+const restore_mismatch = 11
+const missing_file_accepted = 12
+
+unsafe func checksum(_ first: *mut ass_native.ass_image, _ width: Int, _ height: Int) -> UInt {
+    var image = first
+    var count = 0
+    var hash: UInt = 1
+    while image != nil {
+        let p = image.pointee
+        assert(p.w >= 0 && p.h >= 0 && p.stride >= p.w)
+        assert(p.dst_x >= 0 && p.dst_y >= 0 && Int(p.dst_x + p.w) <= width && Int(p.dst_y + p.h) <= height)
+        for y in 0..<Int(p.h) {
+            for x in 0..<Int(p.w) { hash = (hash * 31 + UInt(p.bitmap[y * Int(p.stride) + x])) % 1000000007 }
+        }
+        hash = (hash + UInt(p.color)) % 1000000007
+        count += 1; assert(count < 4096)
+        image = p.next
+    }
+    return if count > 0 { hash } else { 0 }
+}
+unsafe func mask(_ track: borrowing subtitles.Track, _ seconds: f64) -> UInt {
+    return checksum(track.render(seconds, width: 640, height: 360, storage_width: 640, storage_height: 360), 640, 360)
+}
+unsafe func check_delay(_ track: inout subtitles.Track, _ first: UInt) {
+    assert(track.delay_ms() == 0)
+    track.set_delay(500)
+    assert(mask(track, 1.499) == 0)
+    assert(mask(track, 1.5) == first)
+    assert(mask(track, 2.499) == first)
+    assert(mask(track, 2.5) == 0)
+    assert(mask(track, 1.75) == first)
+    track.visible = false
+    track.set_delay(-500)
+    assert(mask(track, 0.5) == 0)
+    track.visible = true
+    assert(mask(track, 0.499) == 0)
+    assert(mask(track, 0.5) == first)
+    assert(mask(track, 1.499) == first)
+    assert(mask(track, 1.5) == 0)
+    assert(mask(track, 2.5) != 0)
+    track.set_delay(4000000)
+    assert(track.delay_ms() == 3600000)
+    track.set_delay(-4000000)
+    assert(track.delay_ms() == -3600000)
+    track.set_delay(0)
+    assert(mask(track, 0.5) == 0)
+    assert(mask(track, 1.5) == first)
+}
+unsafe func delay_option(_ value: StaticString, _ expected: Int) {
+    let literals: [StaticString; 6] = ["bulgawatch", "--sub-delay", value, "--sub-file", "x.srt", "x.mp4"]
+    var arguments = core.buffer<core.Array<u8>>(capacity: 6)
+    for literal in literals {
+        var bytes = core.buffer<u8>(capacity: raw.string_count(literal))
+        let source = raw.string_bytes(literal)
+        for i in 0..<raw.string_count(literal) { bytes.append(source[i]) }
+        arguments.append(core.freeze(consume bytes))
+    }
+    let array = core.freeze(consume arguments)
+    switch cli.parse(array) {
+    case .err(_): core.panic("valid subtitle delay rejected")
+    case .ok(let options): assert(options.subtitle_delay_ms == expected)
+    }
+}
+unsafe func check_zero_start() {
+    switch subtitles.open(raw.cast_const<u8, i8>(raw.c_string("tests/fixtures/subtitles-zero.srt"))) {
+    case .err(_): core.panic("zero-start subtitle fixture failed to load")
+    case .ok(var track):
+        assert(mask(track, 0.0) != 0)
+        track.set_delay(500)
+        assert(mask(track, 0.0) == 0)
+        assert(mask(track, 0.499) == 0)
+        assert(mask(track, 0.5) != 0)
+        assert(mask(track, 1.0) == 0)
+    }
+}
+unsafe func check(_ path: StaticString) -> Int {
+    switch subtitles.open(raw.cast_const<u8, i8>(raw.c_string(path))) {
+    case .err(let error): print(error); return open_failed
+    case .ok(var track):
+        if track.event_count() != 2 { print(track.event_count()); return wrong_event_count }
+        if track.render(0.5, width: 640, height: 360, storage_width: 640, storage_height: 360) != nil { return early_caption }
+        let first = checksum(track.render(1.5, width: 640, height: 360, storage_width: 640, storage_height: 360), 640, 360)
+        if first == 0 { return missing_first_caption }
+        if track.render(2.0, width: 640, height: 360, storage_width: 640, storage_height: 360) != nil { return first_caption_lingered }
+        if checksum(track.render(3.5, width: 640, height: 360, storage_width: 640, storage_height: 360), 640, 360) == 0 { return missing_second_caption }
+        if track.render(5.0, width: 640, height: 360, storage_width: 640, storage_height: 360) != nil { return second_caption_lingered }
+        let back = checksum(track.render(1.5, width: 640, height: 360, storage_width: 640, storage_height: 360), 640, 360)
+        if first != back { return seek_mismatch }
+        track.visible = false
+        if track.render(1.5, width: 640, height: 360, storage_width: 640, storage_height: 360) != nil { return hidden_caption_visible }
+        track.visible = true
+        if checksum(track.render(1.5, width: 320, height: 180, storage_width: 640, storage_height: 360), 320, 180) == 0 { return resize_failed }
+        if checksum(track.render(1.5, width: 640, height: 360, storage_width: 640, storage_height: 360), 640, 360) != first { return restore_mismatch }
+        check_delay(&track, first)
+    }
+    return 0
+}
+func main() -> Int {
+    unsafe {
+        delay_option("+0.5", 500)
+        delay_option("-.5", -500)
+        delay_option("0.0005", 1)
+        delay_option("-0.0005", -1)
+        delay_option("0.00049", 0)
+        delay_option("-0.00049", 0)
+        delay_option("3.6e3", 3600000)
+        delay_option("-3600", -3600000)
+        delay_option("-0", 0)
+        delay_option("1.2346", 1235)
+        check_zero_start()
+        let ass = check("tests/fixtures/subtitles.ass")
+        if ass != 0 { print("ASS check failed"); return ass }
+        let srt = check("tests/fixtures/subtitles.srt")
+        if srt != 0 { print("SRT check failed"); return srt }
+        switch subtitles.open(raw.cast_const<u8, i8>(raw.c_string("tests/fixtures/absent.ass"))) {
+        case .ok(_): return missing_file_accepted
+        case .err(_):
+        }
+        print("ASS/SRT timing, delay, CLI rounding, expiration, seek, visibility and resize passed")
+        return 0
+    }
+}

@@ -1,0 +1,99 @@
+// Prefix codes of lossless WebP (RFC 9649). A picture can have thousands of
+// them, so their tables share one buffer.
+import core
+import low_bits
+import media_error
+
+const root: Int = 8
+const beyond: Int = 65535
+public struct Code {
+    var fast: Int = 0; var symbols: Int = 0
+    var counts: [u16;16] = [0;16]
+}
+public struct Codes { var data: core.Buffer<u16> }
+public func empty() -> Codes { return Codes(data: core.buffer<u16>(capacity: 0)) }
+
+@inline(.always) public func symbol(_ r: inout low_bits.Reader, _ all: ReadSpan<u16>, _ c: borrowing Code) -> Int {
+    let e = Int(all[c.fast+Int(r.word&255)])
+    if e != beyond { r.word >>= u64(e&15); r.count -= e&15; return e>>4 }
+    return long(&r,all,c)
+}
+func long(_ r: inout low_bits.Reader, _ all: ReadSpan<u16>, _ c: borrowing Code) -> Int {
+    var code = 0; var first = 0; var index = 0
+    for n in 1..<16 {
+        code |= Int((r.word>>u64(n-1))&1)
+        let count = Int(c.counts[n])
+        if code-count < first { r.word >>= u64(n); r.count -= n; return Int(all[c.symbols+index+code-first]) }
+        index += count; first = (first+count)<<1; code <<= 1
+    }
+    return -1
+}
+let order: [u8;19] = [17,18,0,1,2,3,4,5,16,6,7,8,9,10,11,12,13,14,15]
+extension Codes {
+    public func span() -> ReadSpan<u16> from self { return self.data.span() }
+    mutating func build(_ lengths: ReadSpan<u8>) -> Result<Code,i32> {
+        var c = Code(fast: self.data.count()); c.symbols = c.fast+256
+        var used = 0; var only = 0
+        for s in 0..<lengths.count { if lengths[s] != 0 { c.counts[Int(lengths[s])] += 1; used += 1; only = s } }
+        if used == 0 { return .err(media_error.invalid_input) }
+        if !core.try_resize_buffer(&self.data,count: c.symbols+used,fill: u16(beyond)) { return .err(media_error.out_of_memory) }
+        let out = self.data.mutable_span()
+        if used == 1 { for i in 0..<256 { out[c.fast+i] = u16(only<<4) }; return .ok(c) }
+        var left = 1; var code = 0; var next = [0;16]; var places = [0;16]
+        for n in 1..<16 {
+            left = 2*left-Int(c.counts[n]); if left < 0 { return .err(media_error.invalid_input) }
+            code = (code+Int(c.counts[n-1]))<<1; next[n] = code; places[n] = places[n-1]+Int(c.counts[n-1])
+        }
+        if left != 0 { return .err(media_error.invalid_input) }
+        for s in 0..<lengths.count {
+            let n = Int(lengths[s])
+            if n == 0 { continue }
+            out[c.symbols+places[n]] = u16(s); places[n] += 1
+            if n <= root {
+                var at = 0
+                for i in 0..<n { at |= ((next[n]>>i)&1)<<(n-1-i) }
+                while at < 256 { out[c.fast+at] = u16(s<<4|n); at += 1<<n }
+            }
+            next[n] += 1
+        }
+        return .ok(c)
+    }
+    public mutating func read(_ r: inout low_bits.Reader, _ b: ReadSpan<u8>, _ size: Int, _ lengths: inout core.Buffer<u8>) -> Result<Code,i32> {
+        lengths.clear()
+        if !core.try_resize_buffer(&lengths,count: size,fill: u8(0)) { return .err(media_error.out_of_memory) }
+        if r.bits(b,1)? == 1 {
+            let two = r.bits(b,1)? == 1
+            let first = if r.bits(b,1)? == 1 { r.bits(b,8)? } else { r.bits(b,1)? }
+            let second = if two { r.bits(b,8)? } else { first }
+            if first >= size || second >= size { return .err(media_error.invalid_input) }
+            lengths.at_mut(first).pointee = 1; lengths.at_mut(second).pointee = 1
+            return self.build(lengths.span())
+        }
+        let sizes = 4+r.bits(b,4)?; var short = [u8(0);19]
+        for i in 0..<sizes { short[Int(order[i])] = u8(r.bits(b,3)?) }
+        let mark = self.data.count()
+        let code = self.build(core.read_span(short))?
+        var left = size
+        if r.bits(b,1)? == 1 {
+            let n = 2+2*r.bits(b,3)?
+            left = 2+r.bits(b,n)?
+            if left > size { return .err(media_error.invalid_input) }
+        }
+        var at = 0; var last = u8(8)
+        while at < size && left > 0 {
+            left -= 1
+            r.fill(b)
+            let s = symbol(&r,self.data.span(),code)
+            if s < 0 { return .err(media_error.invalid_input) }
+            if s < 16 { lengths.at_mut(at).pointee = u8(s); at += 1; if s != 0 { last = u8(s) } } else {
+                let run = if s == 16 { 3+r.take(2) } else if s == 17 { 3+r.take(3) } else { 11+r.take(7) }
+                if run > size-at { return .err(media_error.invalid_input) }
+                if s == 16 { for i in at..<(at+run) { lengths.at_mut(i).pointee = last } }
+                at += run
+            }
+            if r.count < 0 { return .err(media_error.invalid_input) }
+        }
+        _ = core.try_resize_buffer(&self.data,count: mark,fill: u16(0))
+        return self.build(lengths.span())
+    }
+}

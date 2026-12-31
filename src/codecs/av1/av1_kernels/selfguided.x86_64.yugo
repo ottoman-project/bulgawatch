@@ -1,0 +1,365 @@
+import raw
+
+asm func guided_change(sq: ymm, sums: xmm, s: xmm, t: ymm, line: r, at: r, const plus: Bool) {
+    vmovdqu s, [line + at]
+    vpmovzxwd t, s
+    vpmaddwd t, t, t
+    const if plus {
+        vpaddd sq, sq, t
+        vpaddw sums, sums, s
+    } else {
+        vpsubd sq, sq, t
+        vpsubw sums, sums, s
+    }
+}
+
+@target_features(.avx2) @inline(.never)
+package unsafe func slide<const Radius: Int>(_ squares: *mut i32, _ sums: *mut i16, _ enter: *u16, _ enter2: *u16, _ leave: *u16, _ leave2: *u16, _ width: Int) {
+    asm {
+        var sq, t: ymm
+        var su, s: xmm
+        var left: r = width
+        var at: r
+        mov at.d, #0
+    next:
+        vmovdqu sq, [squares + at*2]
+        vmovdqu su, [sums + at]
+        guided_change(sq,su,s,t,enter,at,true)
+        guided_change(sq,su,s,t,leave,at,false)
+        const if Radius == 2 {
+            guided_change(sq,su,s,t,enter2,at,true)
+            guided_change(sq,su,s,t,leave2,at,false)
+        }
+        vmovdqu [squares + at*2], sq
+        vmovdqu [sums + at], su
+        add at, #16
+        sub left, #8
+        jg next
+        vzeroupper
+    }
+}
+
+safe const func guided_ratios() -> [i32;256] {
+    var t = [i32(0);256]
+    for z in 0..<256 { t[z] = if z == 0 { 1 } else { if z == 255 { 256 } else { i32(((z<<8)+z/2)/(z+1)) } } }
+    return t
+}
+let guided_table: [i32;256] = guided_ratios()
+@repr("C") struct Boxes { var width: Int; var count: Int; var scale: Int; var reciprocal: Int }
+@target_features(.avx2) @inline(.never)
+unsafe func guided_boxes<const Radius: Int, const Depth: Int>(_ squares: *i32, _ sums: *i16, _ a: *mut i16, _ b: *mut i32, _ table: *i32, _ work: *Boxes) {
+    asm {
+        var q: ymm("ymm15")
+        var q_x: xmm("xmm15")
+        var d: ymm("ymm14")
+        var d_x: xmm("xmm14")
+        var k: ymm("ymm13")
+        var k_x: xmm("xmm13")
+        var t: ymm("ymm12")
+        var t_x: xmm("xmm12")
+        var s, n, scale, reciprocal, top, whole, ones: ymm
+        var at, left: r
+        mov left, [work]
+        vpbroadcastd n, [work + 8]
+        vpbroadcastd scale, [work + 16]
+        vpbroadcastd reciprocal, [work + 24]
+        vpcmpeqd ones, ones, ones
+        vpsrld top, ones, #24
+        vpsrld ones, ones, #31
+        vpslld whole, ones, #8
+        mov at.d, #0
+    next:
+        const if Radius == 2 {
+            vmovdqu q, [squares + at*2]
+            vpaddd q, q, [squares + at*2 + 4]
+            vpaddd q, q, [squares + at*2 + 8]
+            vpaddd q, q, [squares + at*2 + 12]
+            vpaddd q, q, [squares + at*2 + 16]
+            vmovdqu d_x, [sums + at]
+            vpaddw d_x, d_x, [sums + at + 2]
+            vpaddw d_x, d_x, [sums + at + 4]
+            vpaddw d_x, d_x, [sums + at + 6]
+            vpaddw d_x, d_x, [sums + at + 8]
+        } else {
+            vmovdqu q, [squares + at*2 + 4]
+            vpaddd q, q, [squares + at*2 + 8]
+            vpaddd q, q, [squares + at*2 + 12]
+            vmovdqu d_x, [sums + at + 2]
+            vpaddw d_x, d_x, [sums + at + 4]
+            vpaddw d_x, d_x, [sums + at + 6]
+        }
+        vpmovzxwd s, d_x
+        vmovdqa d, s
+        const if Depth > 8 {
+            vpslld t, ones, #3
+            vpaddd q, q, t
+            vpsrld q, q, #4
+            vpslld t, ones, #1
+            vpaddd d, d, t
+            vpsrld d, d, #2
+        }
+        vpmulld q, q, n
+        vpmaddwd d, d, d
+        vpmaxud q, q, d
+        vpsubd q, q, d
+        vpmulld q, q, scale
+        vpslld t, ones, #19
+        vpaddd q, q, t
+        vpsrld q, q, #20
+        vpminud q, q, top
+        guided_look(k,k_x,q,q_x,d_x,t_x,table,a,at)
+        vpsubd k, whole, k
+        vpmulld k, k, s
+        vpmulld k, k, reciprocal
+        vpslld t, ones, #11
+        vpaddd k, k, t
+        vpsrld k, k, #12
+        vmovdqu [b + at*2], k
+        add at, #16
+        sub left, #8
+        jg next
+        vzeroupper
+    }
+}
+
+@inline(.always) package unsafe func boxes<const Radius: Int, const Depth: Int>(_ squares: *i32, _ sums: *i16, _ a: *mut i16, _ b: *mut i32, _ width: Int, _ count: Int, _ scale: Int, _ reciprocal: Int) {
+    let work = Boxes(width: width,count: count,scale: scale,reciprocal: reciprocal)
+    guided_boxes<Radius,Depth>(squares,sums,a,b,&guided_table[0],&work)
+}
+
+asm func guided_look(k: ymm, k_x: xmm, q: ymm, q_x: xmm, d: xmm, t: xmm, table: r, a: r, at: r) {
+    var x, y: r
+    vextracti128 t, q, #1
+    vmovq x, q_x
+    mov y.d, x.d
+    shr x, #32
+    vmovd k_x, [table + y*4]
+    vpinsrd k_x, k_x, [table + x*4], #1
+    vpextrq x, q_x, #1
+    mov y.d, x.d
+    shr x, #32
+    vpinsrd k_x, k_x, [table + y*4], #2
+    vpinsrd k_x, k_x, [table + x*4], #3
+    vmovq x, t
+    mov y.d, x.d
+    shr x, #32
+    vmovd d, [table + y*4]
+    vpinsrd d, d, [table + x*4], #1
+    vpextrq x, t, #1
+    mov y.d, x.d
+    shr x, #32
+    vpinsrd d, d, [table + y*4], #2
+    vpinsrd d, d, [table + x*4], #3
+    vpackssdw t, k_x, d
+    vmovdqu [a + at], t
+    vinserti128 k, k, d, #1
+}
+
+asm func guided_emit(f: ymm, f_x: xmm, o: ymm, t: ymm, t_x: xmm, ones: ymm, to: r, from: r, at: r, const shift: Int) {
+    vpmovzxwd f, f_x
+    vpmovzxwd t, [from + at]
+    vpmaddwd f, f, t
+    vpaddd f, f, o
+    vpslld t, ones, #(shift-1)
+    vpaddd f, f, t
+    vpsrad f, f, #shift
+    vextracti128 t_x, f, #1
+    vpackssdw f_x, f_x, t_x
+    vmovdqu [to + at], f_x
+}
+
+@target_features(.avx2) @inline(.never)
+package unsafe func cross(_ dst: *mut i16, _ a: *i16, _ b: *i32, _ src: *u16, _ pitch: Int, _ width: Int, _ height: Int) {
+    asm {
+        var f: ymm("ymm15")
+        var f_x: xmm("xmm15")
+        var t: ymm("ymm14")
+        var t_x: xmm("xmm14")
+        var o, e, ones: ymm
+        var c: xmm
+        var to: r = dst
+        var from: r = src
+        var pa: r = a
+        var pb: r = b
+        var rows: r = height
+        var at: r
+        var end: r = width
+        add end, end
+        vpcmpeqd ones, ones, ones
+        vpsrld ones, ones, #31
+    line:
+        mov at.d, #0
+    next:
+        vmovdqu f_x, [pa + at + 160]
+        vpaddw f_x, f_x, [pa + at + 158]
+        vpaddw f_x, f_x, [pa + at + 162]
+        vpaddw f_x, f_x, [pa + at]
+        vpaddw f_x, f_x, [pa + at + 320]
+        vmovdqu c, [pa + at - 2]
+        vpaddw c, c, [pa + at + 2]
+        vpaddw c, c, [pa + at + 318]
+        vpaddw c, c, [pa + at + 322]
+        vpaddw f_x, f_x, c
+        vpsllw f_x, f_x, #2
+        vpsubw f_x, f_x, c
+        vmovdqu o, [pb + at*2 + 320]
+        vpaddd o, o, [pb + at*2 + 316]
+        vpaddd o, o, [pb + at*2 + 324]
+        vpaddd o, o, [pb + at*2]
+        vpaddd o, o, [pb + at*2 + 640]
+        vmovdqu e, [pb + at*2 - 4]
+        vpaddd e, e, [pb + at*2 + 4]
+        vpaddd e, e, [pb + at*2 + 636]
+        vpaddd e, e, [pb + at*2 + 644]
+        vpaddd o, o, e
+        vpslld o, o, #2
+        vpsubd o, o, e
+        guided_emit(f,f_x,o,t,t_x,ones,to,from,at,9)
+        add at, #16
+        cmp at, end
+        jl next
+        add pa, #160
+        add pb, #320
+        add to, #128
+        add from, pitch
+        sub rows, #1
+        jne line
+        vzeroupper
+    }
+}
+
+asm func guided_five(f: xmm, o: ymm, c: xmm, e: ymm, pa: r, pb: r, at: r, const line: Int) {
+    vmovdqu c, [pa + at + #(160*line)]
+    vmovdqu f, [pa + at + #(160*line-2)]
+    vpaddw f, f, [pa + at + #(160*line+2)]
+    vpaddw f, f, c
+    vpaddw c, c, f
+    vpsllw f, f, #2
+    vpaddw f, f, c
+    vmovdqu e, [pb + at*2 + #(320*line)]
+    vmovdqu o, [pb + at*2 + #(320*line-4)]
+    vpaddd o, o, [pb + at*2 + #(320*line+4)]
+    vpaddd o, o, e
+    vpaddd e, e, o
+    vpslld o, o, #2
+    vpaddd o, o, e
+}
+
+@target_features(.avx2) @inline(.never)
+package unsafe func pairs(_ dst: *mut i16, _ a: *i16, _ b: *i32, _ src: *u16, _ pitch: Int, _ width: Int, _ height: Int) {
+    asm {
+        var f: ymm("ymm15")
+        var f_x: xmm("xmm15")
+        var t: ymm("ymm14")
+        var t_x: xmm("xmm14")
+        var o, o2, e, ones: ymm
+        var c, f2: xmm
+        var to: r = dst
+        var from: r = src
+        var pa: r = a
+        var pb: r = b
+        var rows: r = height
+        var at: r
+        var end: r = width
+        add end, end
+        vpcmpeqd ones, ones, ones
+        vpsrld ones, ones, #31
+    line:
+        mov at.d, #0
+    even:
+        guided_five(f_x,o,c,e,pa,pb,at,0)
+        guided_five(f2,o2,c,e,pa,pb,at,2)
+        vpaddw f_x, f_x, f2
+        vpaddd o, o, o2
+        guided_emit(f,f_x,o,t,t_x,ones,to,from,at,9)
+        add at, #16
+        cmp at, end
+        jl even
+        add pa, #320
+        add pb, #640
+        add to, #128
+        add from, pitch
+        sub rows, #1
+        je done
+        mov at.d, #0
+    odd:
+        guided_five(f_x,o,c,e,pa,pb,at,0)
+        guided_emit(f,f_x,o,t,t_x,ones,to,from,at,8)
+        add at, #16
+        cmp at, end
+        jl odd
+        add to, #128
+        add from, pitch
+        sub rows, #1
+        jne line
+    done:
+        vzeroupper
+    }
+}
+@repr("C") struct Mix { var stride: Int; var pitch: Int; var width: Int; var rows: Int; var most: Int }
+@target_features(.avx2) @inline(.never)
+unsafe func guided_mix<const Bytes: Bool>(_ dst: *mut u8, _ src: *u16, _ zero: *i16, _ one: *i16, _ weights: *i16, _ work: *Mix) {
+    asm {
+        var s, f, g, lo, hi, k, l, round, none, most: xmm
+        var line: r = dst
+        var from: r = src
+        var p: r = zero
+        var q: r = one
+        var to: r = weights
+        var at, rows: r
+        vpbroadcastd k, [to]
+        vpbroadcastw l, [to + 4]
+        vpsrld l, l, #16
+        vpbroadcastw most, [work + 32]
+        vpxor none, none, none
+        vpcmpeqd round, round, round
+        vpsrld round, round, #31
+        vpslld round, round, #10
+        mov rows, [work + 24]
+    row:
+        mov to, line
+        mov at.d, #0
+    next:
+        vmovdqu s, [from + at*2]
+        vmovdqu f, [p + at*2]
+        vmovdqu g, [q + at*2]
+        vpunpcklwd lo, s, f
+        vpunpckhwd hi, s, f
+        vpmaddwd lo, lo, k
+        vpmaddwd hi, hi, k
+        vpunpcklwd s, g, none
+        vpunpckhwd f, g, none
+        vpmaddwd s, s, l
+        vpmaddwd f, f, l
+        vpaddd lo, lo, s
+        vpaddd hi, hi, f
+        vpaddd lo, lo, round
+        vpaddd hi, hi, round
+        vpsrad lo, lo, #11
+        vpsrad hi, hi, #11
+        vpackssdw lo, lo, hi
+        const if Bytes {
+            vpackuswb lo, lo, lo
+            vmovq [to], lo
+            add to, #8
+        } else {
+            vpmaxsw lo, lo, none
+            vpminsw lo, lo, most
+            vmovdqu [to], lo
+            add to, #16
+        }
+        add at, #8
+        cmp at, [work + 16]
+        jl next
+        add line, [work]
+        add from, [work + 8]
+        add p, #128
+        add q, #128
+        sub rows, #1
+        jne row
+    }
+}
+
+@inline(.always) package unsafe func mix<const Bytes: Bool>(_ dst: *mut u8, _ stride: Int, _ src: *u16, _ pitch: Int, _ zero: *i16, _ one: *i16, _ w: Int, _ h: Int, _ weights: *i16, _ top: Int) {
+    let work = Mix(stride: stride,pitch: pitch,width: w,rows: h,most: top); guided_mix<Bytes>(dst,src,zero,one,weights,&work)
+}

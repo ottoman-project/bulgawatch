@@ -1,0 +1,94 @@
+import core
+
+let groups: StaticString = "ar ara|bg bul|bs bos|ca cat|cs cze ces|da dan|de ger deu|el gre ell|en eng|es spa|et est|eu baq eus|fa per fas|fi fin|fr fre fra|gl glg|he heb iw|hi hin|hr hrv scr|hu hun|id ind in|is ice isl|it ita|ja jpn|ka geo kat|ko kor|lt lit|lv lav|mk mac mkd|ms may msa|nb nob no nor nn nno|nl dut nld|pl pol|pt por|ro rum ron|ru rus|sk slo slk|sl slv|sq alb sqi|sr srp scc|sv swe|ta tam|te tel|th tha|tr tur|uk ukr|ur urd|vi vie|zh chi zho cmn"
+
+func lower(_ byte: u8) -> u8 {
+    return if byte >= 65 && byte <= 90 { byte + 32 } else { byte }
+}
+
+func primary(_ tag: ReadSpan<u8>) -> Int {
+    var count = 0
+    while count < tag.count && lower(tag[count]) >= 97 && lower(tag[count]) <= 122 {
+        count += 1
+    }
+    return count
+}
+
+func equal(_ a: ReadSpan<u8>, _ b: ReadSpan<u8>) -> Bool {
+    if a.count != b.count {
+        return false
+    }
+    for i in 0..<a.count {
+        if lower(a[i]) != lower(b[i]) {
+            return false
+        }
+    }
+    return true
+}
+
+func group(_ code: ReadSpan<u8>) -> Int {
+    let all = core.string_bytes(groups)
+    var start = 0
+    var index = 0
+    for i in 0...all.count {
+        if i < all.count && all[i] != 32 && all[i] != 124 {
+            continue
+        }
+        if equal(all[start..<i], code) {
+            return index
+        }
+        start = i + 1
+        if i < all.count && all[i] == 124 {
+            index += 1
+        }
+    }
+    return -1
+}
+
+public func known(_ code: ReadSpan<u8>) -> Bool {
+    return code.count > 0 && group(code[0..<primary(code)]) >= 0
+}
+
+public func same(_ a: ReadSpan<u8>, _ b: ReadSpan<u8>) -> Bool {
+    let left = a[0..<primary(a)]
+    let right = b[0..<primary(b)]
+    if left.count == 0 || right.count == 0 {
+        return false
+    }
+    return equal(left, right) || (group(left) >= 0 && group(left) == group(right))
+}
+
+public func rank(_ list: ReadSpan<u8>, _ tag: ReadSpan<u8>) -> Int {
+    var start = 0
+    var index = 0
+    for i in 0...list.count {
+        if i < list.count && list[i] != 44 {
+            continue
+        }
+        if same(list[start..<i], tag) {
+            return index
+        }
+        start = i + 1
+        index += 1
+    }
+    return -1
+}
+
+public func valid(_ list: ReadSpan<u8>) -> Bool {
+    var start = 0
+    for i in 0...list.count {
+        if i < list.count && list[i] != 44 {
+            let c = lower(list[i])
+            if (c < 97 || c > 122) && (c < 48 || c > 57) && c != 45 {
+                return false
+            }
+            continue
+        }
+        let count = primary(list[start..<i])
+        if count < 2 || count > 8 {
+            return false
+        }
+        start = i + 1
+    }
+    return true
+}

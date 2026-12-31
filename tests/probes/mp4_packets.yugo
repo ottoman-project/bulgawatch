@@ -1,0 +1,68 @@
+unsafe module
+import io
+import core
+import probe_status
+import mp4
+import mp4_cursor
+import sample_cursor
+import system
+import media_error
+
+func dump(_ path: ReadSpan<u8>) -> Result<(), i32> {
+    var movie = mp4.open(path)?
+    var payload = core.buffer<u8>(capacity: 0)
+    for i in 0..<movie.tracks.count() {
+        let count = movie.tracks.at(i).pointee.samples.count()
+        for n in 0..<count {
+            let s = movie.tracks.at(i).pointee.samples[n]
+            if s.size > 67108864 || !core.try_resize_buffer(&payload, count: s.size, fill: u8(0)) { return .err(media_error.too_large) }
+            movie.read(s, into: payload.mutable_span())?
+            var hash: u32 = 2166136261
+            for byte in payload.span() { hash = (hash ^ u32(byte)) &* 16777619 }
+            print("\(i) \(s.offset) \(s.size) \(s.dts) \(s.pts) \(s.duration) \(s.sync) \(hash)")
+        }
+    }
+    return .ok(())
+}
+
+func check_seeks(_ path: ReadSpan<u8>, _ n: Int, _ has_sync: Bool) -> Result<(),i32> {
+    var movie = mp4.open(path)?
+    let samples = movie.tracks.at_mut(0)
+    let kind = samples.pointee.kind
+    samples.pointee.samples.clear()
+    for i in 0..<n {
+        let block = i/128
+        let pts = [40,-80,40,-20,60][block] + (i%11)-5
+        let sync = has_sync && block != 1 && (i%7 == 0 || i%128 <= 1 || i%128 == 127)
+        samples.pointee.samples.append(sample_cursor.Sample(offset: 0,size: 0,dts: i,pts: pts,
+            duration: 1,description: 1,sync: sync))
+    }
+    var cursor = mp4_cursor.select(consume movie,kind,0)?
+    for tick in -100..<80 {
+        var expected = 0
+        {
+            let s = cursor.samples.columns()
+            for i in 0..<n { if s.sync[i] && s.pts[i] <= tick { expected = i } }
+        }
+        for preroll in [0,3] {
+            cursor.seek(tick,preroll: preroll)
+            if cursor.position != core.max(0,expected-preroll) { return .err(media_error.invalid_input) }
+        }
+    }
+    return .ok(())
+}
+func run() -> Result<Int, i32> uses system.Environment {
+    let args = probe_status.arguments()?
+    if args.count() == 3 && core.bytes_equal(args[1].span(),core.string_bytes("--check-seeks")) {
+        for count in [0,1,127,128,129,515] {
+            for has_sync in [false,true] {
+                switch check_seeks(args[2].span(),count,has_sync) { case .ok(_): case .err(_): return .ok(probe_status.failure) }
+            }
+        }
+        return .ok(probe_status.success)
+    }
+    if args.count() != 2 { return .ok(probe_status.usage) }
+    switch dump(args[1].span()) { case .ok(_): return .ok(probe_status.success); case .err(let e): print(e); return .ok(probe_status.failure) }
+}
+
+func main() -> Int { return probe_status.exit_code(run()) }

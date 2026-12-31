@@ -1,0 +1,70 @@
+import core
+import media_file
+import packet_stream
+import media_error
+
+func little(_ f: inout media_file.File, _ at: Int, _ width: Int) -> Result<Int,i32> {
+    var v = 0
+    for i in 0..<width { v |= f.byte(at+i)?<<(8*i) }
+    return .ok(v)
+}
+func named(_ f: inout media_file.File, _ at: Int, _ name: StaticString) -> Result<Bool,i32> {
+    let text = core.string_bytes(name)
+    if at > f.size-text.count { return .ok(false) }
+    for i in 0..<text.count { if f.byte(at+i)? != Int(text[i]) { return .ok(false) } }
+    return .ok(true)
+}
+public func matches(_ f: inout media_file.File) -> Result<Bool,i32> {
+    return .ok((named(&f,0,"RIFF")? || named(&f,0,"RF64")?) && named(&f,8,"WAVE")?)
+}
+let packet_frames: Int = 4096
+struct Reader: packet_stream.Reader {
+    var file: media_file.File; let start: Int; let frames: Int; let align: Int; let rate: Int
+    var frame: Int = 0
+    let info: core.Buffer<packet_stream.StreamInfo>; var data: core.Buffer<u8>
+    func streams() -> ReadSpan<packet_stream.StreamInfo> from self { return self.info.span() }
+    func bytes() -> ReadSpan<u8> from self { return self.data.span() }
+    func duration() -> f64 { return f64(self.frames)/f64(self.rate) }
+    mutating func next() -> Result<Optional<packet_stream.Packet>,i32> {
+        let count = core.min(packet_frames,self.frames-self.frame)
+        if count <= 0 { return .ok(.none) }
+        self.file.packet(self.start+self.frame*self.align,count*self.align,&self.data)?
+        let pts = self.frame; self.frame += count
+        return .ok(.some(packet_stream.Packet(pts: pts,duration: count,key: true)))
+    }
+    mutating func seek(_ seconds: f64) -> Result<(),i32> {
+        if !core.is_finite(seconds) || seconds < 0 || seconds >= 9e9 { return .err(media_error.invalid_input) }
+        self.frame = core.min(self.frames,Int(seconds*f64(self.rate))/packet_frames*packet_frames)
+        return .ok(())
+    }
+}
+struct Format { var kind: Int = 0; var channels: Int = 0; var rate: Int = 0; var align: Int = 0; var mask: Int = 0 }
+public func open(_ input: media_file.File) -> Result<Unique<any packet_stream.Reader & Send>,i32> {
+    var f = consume input
+    let large = named(&f,0,"RF64")?
+    var at = 12; var format = Format(); var long = -1
+    while at <= f.size-8 {
+        let size = little(&f,at+4,4)?; let body = at+8
+        if named(&f,at,"ds64")? && size >= 16 { long = little(&f,body+8,8)? }
+        else if named(&f,at,"fmt ")? {
+            if size < 16 || body > f.size-size { return .err(media_error.invalid_input) }
+            format = Format(kind: little(&f,body,2)?,channels: little(&f,body+2,2)?,rate: little(&f,body+4,4)?,align: little(&f,body+12,2)?)
+            if format.kind == 0xfffe && size >= 40 { format.mask = little(&f,body+20,4)?; format.kind = little(&f,body+24,2)? }
+        } else if named(&f,at,"data")? {
+            if format.channels == 0 || format.rate == 0 || format.align == 0 || format.align%format.channels != 0 { return .err(media_error.invalid_input) }
+            let width = format.align/format.channels; let float = format.kind == 3
+            if format.kind != 1 && !float { return .err(media_error.unsupported) }
+            if if float { width != 4 && width != 8 } else { width < 1 || width > 4 } { return .err(media_error.unsupported) }
+            var length = if large && size == 0xffffffff && long >= 0 { long } else { size }
+            if length == 0 || length > f.size-body { length = f.size-body }
+            var info = packet_stream.info(if float { .pcm_float } else { .pcm },1,format.rate)
+            info.audio.rate = format.rate; info.audio.channels = format.channels; info.audio.bits = 8*width; info.audio.layout = format.mask
+            var streams = core.buffer<packet_stream.StreamInfo>(capacity: 1); streams.append(consume info)
+            return .ok(Unique<any packet_stream.Reader & Send>(core.unique(Reader(file: consume f,start: body,frames: length/format.align,
+                align: format.align,rate: format.rate,info: consume streams,data: core.buffer<u8>(capacity: 0)))))
+        }
+        if size > f.size-body { break }
+        at = body+size+(size&1)
+    }
+    return .err(media_error.invalid_input)
+}

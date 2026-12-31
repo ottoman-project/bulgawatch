@@ -1,0 +1,167 @@
+package asm func splat(v: xmm, spare: r, const pattern: Int) {
+    mov spare.d, #pattern
+    vmovd v, spare.d
+    vpbroadcastd v, v
+}
+package asm func splat_byte(v: xmm, value: r) {
+    vmovd v, value.d
+    vpbroadcastb v, v
+}
+package asm func difference(out: xmm, a: xmm, b: xmm, spare: xmm) {
+    vpsubusb out, a, b
+    vpsubusb spare, b, a
+    vpor out, out, spare
+}
+
+asm func load_pairs(a: xmm, b: xmm, c: xmm, d: xmm, spare: xmm, at: r, stride: r, stride3: r) {
+    var lower: r
+    lea lower, [at + stride*4]
+    vmovq a, [at]
+    vmovq spare, [at + stride]
+    vpunpcklbw a, a, spare
+    vmovq b, [at + stride*2]
+    vmovq spare, [at + stride3]
+    vpunpcklbw b, b, spare
+    vmovq c, [lower]
+    vmovq spare, [lower + stride]
+    vpunpcklbw c, c, spare
+    vmovq d, [lower + stride*2]
+    vmovq spare, [lower + stride3]
+    vpunpcklbw d, d, spare
+}
+asm func store_pairs(a: xmm, b: xmm, c: xmm, d: xmm, at: r, stride: r, stride3: r) {
+    var lower: r
+    lea lower, [at + stride*4]
+    vmovq [at], a
+    vpextrq [at + stride], a, #1
+    vmovq [at + stride*2], b
+    vpextrq [at + stride3], b, #1
+    vmovq [lower], c
+    vpextrq [lower + stride], c, #1
+    vmovq [lower + stride*2], d
+    vpextrq [lower + stride3], d, #1
+}
+
+asm func weave(a: xmm, b: xmm, c: xmm, d: xmm, spare: xmm) {
+    vpunpckhwd spare, a, b
+    vpunpcklwd a, a, b
+    vpunpckhwd b, c, d
+    vpunpcklwd c, c, d
+    vpunpckhdq d, spare, b
+    vpunpckldq spare, spare, b
+    vpunpckhdq b, a, c
+    vpunpckldq a, a, c
+    vmovdqu c, spare
+}
+
+asm func weave_both(a: ymm, b: ymm, c: ymm, d: ymm, spare: ymm) {
+    vpunpckhwd spare, a, b
+    vpunpcklwd a, a, b
+    vpunpckhwd b, c, d
+    vpunpcklwd c, c, d
+    vpunpckhdq d, spare, b
+    vpunpckldq spare, spare, b
+    vpunpckhdq b, a, c
+    vpunpckldq a, a, c
+    vmovdqu c, spare
+}
+
+package asm func load_columns8(s0: xmm, s1: xmm, s2: xmm, s3: xmm, s4: xmm, s5: xmm, s6: xmm, s7: xmm, at: r, stride: r, stride3: r) {
+    load_pairs(s0,s2,s4,s6,s1,at,stride,stride3)
+    weave(s0,s2,s4,s6,s1)
+    vpunpckhqdq s1, s0, s0
+    vpunpckhqdq s3, s2, s2
+    vpunpckhqdq s5, s4, s4
+    vpunpckhqdq s7, s6, s6
+}
+package asm func store_columns8(s0: xmm, s1: xmm, s2: xmm, s3: xmm, s4: xmm, s5: xmm, s6: xmm, s7: xmm, at: r, stride: r, stride3: r) {
+    vpunpcklbw s0, s0, s1
+    vpunpcklbw s2, s2, s3
+    vpunpcklbw s4, s4, s5
+    vpunpcklbw s6, s6, s7
+    weave(s0,s2,s4,s6,s1)
+    store_pairs(s0,s2,s4,s6,at,stride,stride3)
+}
+
+package asm func load_columns16(s0: xmm, s1: xmm, s2: xmm, s3: xmm, s4: xmm, s5: xmm, s6: xmm, s7: xmm,
+    w0: ymm, w2: ymm, w4: ymm, w6: ymm, spare: xmm, wide: ymm, at: r, stride: r, stride3: r) {
+    var below: r
+    lea below, [at + stride*8]
+    load_pairs(s0,s2,s4,s6,spare,at,stride,stride3)
+    load_pairs(s1,s3,s5,s7,spare,below,stride,stride3)
+    vinserti128 w0, w0, s1, #1
+    vinserti128 w2, w2, s3, #1
+    vinserti128 w4, w4, s5, #1
+    vinserti128 w6, w6, s7, #1
+    weave_both(w0,w2,w4,w6,wide)
+    vpermq w0, w0, #0xd8
+    vpermq w2, w2, #0xd8
+    vpermq w4, w4, #0xd8
+    vpermq w6, w6, #0xd8
+    vextracti128 s1, w0, #1
+    vextracti128 s3, w2, #1
+    vextracti128 s5, w4, #1
+    vextracti128 s7, w6, #1
+}
+package asm func store_columns16(s0: xmm, s1: xmm, s2: xmm, s3: xmm, s4: xmm, s5: xmm, s6: xmm, s7: xmm,
+    w0: ymm, w2: ymm, w4: ymm, w6: ymm, spare: xmm, wide: ymm, at: r, stride: r, stride3: r) {
+    var below: r
+    vpunpckhbw spare, s0, s1
+    vpunpcklbw s0, s0, s1
+    vinserti128 w0, w0, spare, #1
+    vpunpckhbw spare, s2, s3
+    vpunpcklbw s2, s2, s3
+    vinserti128 w2, w2, spare, #1
+    vpunpckhbw spare, s4, s5
+    vpunpcklbw s4, s4, s5
+    vinserti128 w4, w4, spare, #1
+    vpunpckhbw spare, s6, s7
+    vpunpcklbw s6, s6, s7
+    vinserti128 w6, w6, spare, #1
+    weave_both(w0,w2,w4,w6,wide)
+    lea below, [at + stride*8]
+    store_pairs(s0,s2,s4,s6,at,stride,stride3)
+    vextracti128 s1, w0, #1
+    vextracti128 s3, w2, #1
+    vextracti128 s5, w4, #1
+    vextracti128 s7, w6, #1
+    store_pairs(s1,s3,s5,s7,below,stride,stride3)
+}
+asm func load_row(s: xmm, at: r, const wide: Bool) { const if wide { vmovdqu s, [at] } else { vmovq s, [at] } }
+asm func store_row(s: xmm, at: r, const wide: Bool) { const if wide { vmovdqu [at], s } else { vmovq [at], s } }
+
+package asm func load_rows(s0: xmm, s1: xmm, s2: xmm, s3: xmm, s4: xmm, s5: xmm, s6: xmm, s7: xmm, at: r, stride: r, const wide: Bool) {
+    var row: r
+    mov row, at
+    load_row(s0,row,wide)
+    add row, stride
+    load_row(s1,row,wide)
+    add row, stride
+    load_row(s2,row,wide)
+    add row, stride
+    load_row(s3,row,wide)
+    add row, stride
+    load_row(s4,row,wide)
+    add row, stride
+    load_row(s5,row,wide)
+    add row, stride
+    load_row(s6,row,wide)
+    add row, stride
+    load_row(s7,row,wide)
+}
+
+package asm func store_rows(s1: xmm, s2: xmm, s3: xmm, s4: xmm, s5: xmm, s6: xmm, at: r, stride: r, const wide: Bool) {
+    var row: r
+    lea row, [at + stride]
+    store_row(s1,row,wide)
+    add row, stride
+    store_row(s2,row,wide)
+    add row, stride
+    store_row(s3,row,wide)
+    add row, stride
+    store_row(s4,row,wide)
+    add row, stride
+    store_row(s5,row,wide)
+    add row, stride
+    store_row(s6,row,wide)
+}

@@ -1,0 +1,501 @@
+import raw
+
+asm func deblock_gap(worst: ymm, t: ymm, a: ymm, frame: r, const b: Int) {
+    vpsubw t, a, [frame + #(32*b)]
+    vpabsw t, t
+    vpmaxsw worst, worst, t
+}
+
+asm func deblock_limits(v: ymm, v_x: xmm, n: ymm, one: ymm, t: ymm, count: xmm, levels: r, set: r, frame: r) {
+    vmovd v_x, levels.d
+    vpbroadcastd v, v_x
+    vpshufb v, v, [set + 32]
+    vmovq count, [set + 8]
+    vpsrlw n, v, count
+    vpbroadcastw t, [set]
+    vpminsw n, n, t
+    vpcmpeqw one, one, one
+    vpsrlw one, one, #15
+    vpmaxsw n, n, one
+    vmovq count, [set + 16]
+    vpaddw t, v, one
+    vpaddw t, t, one
+    vpaddw t, t, t
+    vpaddw t, t, n
+    vpsllw t, t, count
+    vmovdqu [frame + 1056], t
+    vpsrlw t, v, #4
+    vpsllw t, t, count
+    vmovdqu [frame + 1088], t
+    vpsllw n, n, count
+    vpxor t, t, t
+    vpcmpeqw t, t, v
+    vpor n, n, t
+    vmovdqu [frame + 1024], n
+}
+
+asm func deblock_turn(a: ymm, b: ymm, c: ymm, d: ymm, e: ymm, f: ymm, g: ymm, h: ymm, t0: ymm, t1: ymm, t2: ymm, t3: ymm, t4: ymm, t5: ymm, t6: ymm, t7: ymm) {
+    vpunpcklwd t0, a, b
+    vpunpckhwd t1, a, b
+    vpunpcklwd t2, c, d
+    vpunpckhwd t3, c, d
+    vpunpcklwd t4, e, f
+    vpunpckhwd t5, e, f
+    vpunpcklwd t6, g, h
+    vpunpckhwd t7, g, h
+    vpunpckldq a, t0, t2
+    vpunpckhdq b, t0, t2
+    vpunpckldq c, t1, t3
+    vpunpckhdq d, t1, t3
+    vpunpckldq e, t4, t6
+    vpunpckhdq f, t4, t6
+    vpunpckldq g, t5, t7
+    vpunpckhdq h, t5, t7
+    vpunpcklqdq t0, a, e
+    vpunpckhqdq t1, a, e
+    vpunpcklqdq t2, b, f
+    vpunpckhqdq t3, b, f
+    vpunpcklqdq t4, c, g
+    vpunpckhqdq t5, c, g
+    vpunpcklqdq t6, d, h
+    vpunpckhqdq t7, d, h
+}
+asm func deblock_get(row: ymm, row_x: xmm, at: r, far: r, stride: r, const bytes: Bool) {
+    const if bytes {
+        vmovq row_x, [at]
+        vpinsrq row_x, row_x, [far], #1
+        vpmovzxbw row, row_x
+    } else {
+        vmovdqu row_x, [at]
+        vinserti128 row, row, [far], #1
+    }
+    add at, stride
+    add far, stride
+}
+
+asm func deblock_put(row: ymm, row_x: xmm, next: ymm, x: xmm, at: r, far: r, stride: r, const bytes: Bool) {
+    const if bytes {
+        vpackuswb row, row, next
+        vextracti128 x, row, #1
+        vmovq [at], row_x
+        vpextrq [at + stride], row_x, #1
+        vmovq [far], x
+        vpextrq [far + stride], x, #1
+    } else {
+        vextracti128 [at], row, #0
+        vextracti128 [at + stride], next, #0
+        vextracti128 [far], row, #1
+        vextracti128 [far + stride], next, #1
+    }
+    lea at, [at + stride*2]
+    lea far, [far + stride*2]
+}
+asm func deblock_keep(t: ymm, frame: r, const row: Int) {
+    vmovdqu t, [frame + #(32*row)]
+    vmovdqu [frame + #(512+32*row)], t
+}
+
+asm func deblock_take(sum: ymm, t: ymm, flat: ymm, frame: r, const row: Int, const from: Int, const shift: Int) {
+    vpsrlw sum, sum, #shift
+    vmovdqu t, [frame + #(32*from)]
+    vpblendvb sum, t, sum, flat
+    vmovdqu [frame + #(512+32*row)], sum
+}
+
+asm func deblock_six(near: ymm, across: ymm, sum: ymm, t: ymm, four: ymm, flat: ymm, frame: r, const p2: Int, const p1: Int, const p0: Int, const q0: Int) {
+    vpaddw sum, near, near
+    vpaddw sum, sum, four
+    vpaddw sum, sum, [frame + #(32*p2)]
+    vpaddw sum, sum, [frame + #(32*q0)]
+    vpaddw t, sum, across
+    vpaddw sum, sum, [frame + #(32*p2)]
+    vpaddw sum, sum, [frame + #(32*p2)]
+    vmovdqa four, t
+    deblock_take(sum,t,flat,frame,p1,16+p1,3)
+    deblock_take(four,t,flat,frame,p0,16+p0,3)
+}
+
+asm func deblock_eight(middle: ymm, base: ymm, sum: ymm, t: ymm, flat: ymm, frame: r, const a3: Int, const step: Int) {
+    vpaddw base, middle, [frame + #(32*a3)]
+    vpaddw base, base, [frame + #(32*(a3+step))]
+    vpaddw base, base, [frame + #(32*(a3+2*step))]
+    vpaddw sum, base, [frame + #(32*(a3+3*step))]
+    vpaddw sum, sum, [frame + #(32*(a3+5*step))]
+    vpaddw sum, sum, [frame + #(32*(a3+6*step))]
+    deblock_take(sum,t,flat,frame,a3+3*step,16+a3+3*step,3)
+    vpaddw base, base, [frame + #(32*a3)]
+    vpaddw sum, base, [frame + #(32*(a3+2*step))]
+    vpaddw sum, sum, [frame + #(32*(a3+5*step))]
+    deblock_take(sum,t,flat,frame,a3+2*step,16+a3+2*step,3)
+    vpaddw sum, base, [frame + #(32*a3)]
+    vpaddw sum, sum, [frame + #(32*(a3+step))]
+    deblock_take(sum,t,flat,frame,a3+step,16+a3+step,3)
+}
+asm func deblock_limit(v: ymm, zero: ymm, top: ymm) {
+    vpmaxsw v, v, zero
+    vpminsw v, v, top
+}
+@target_features(.avx2) @inline(.never)
+unsafe func deblock_open<const Bytes: Bool>(_ first: *mut u8, _ stride: Int, _ frame: *mut i16) {
+    asm {
+        var a: ymm("ymm0")
+        var a_x: xmm("xmm0")
+        var b: ymm("ymm1")
+        var b_x: xmm("xmm1")
+        var c: ymm("ymm2")
+        var c_x: xmm("xmm2")
+        var d: ymm("ymm3")
+        var d_x: xmm("xmm3")
+        var e: ymm("ymm4")
+        var e_x: xmm("xmm4")
+        var f: ymm("ymm5")
+        var f_x: xmm("xmm5")
+        var g: ymm("ymm6")
+        var g_x: xmm("xmm6")
+        var h: ymm("ymm7")
+        var h_x: xmm("xmm7")
+        var t0: ymm("ymm8")
+        var t1: ymm("ymm9")
+        var t2: ymm("ymm10")
+        var t3: ymm("ymm11")
+        var t4: ymm("ymm12")
+        var t5: ymm("ymm13")
+        var t6: ymm("ymm14")
+        var t7: ymm("ymm15")
+        var at: r = first
+        var far: r
+        lea far, [at + stride*8]
+        deblock_get(a,a_x,at,far,stride,Bytes)
+        deblock_get(b,b_x,at,far,stride,Bytes)
+        deblock_get(c,c_x,at,far,stride,Bytes)
+        deblock_get(d,d_x,at,far,stride,Bytes)
+        deblock_get(e,e_x,at,far,stride,Bytes)
+        deblock_get(f,f_x,at,far,stride,Bytes)
+        deblock_get(g,g_x,at,far,stride,Bytes)
+        deblock_get(h,h_x,at,far,stride,Bytes)
+        deblock_turn(a,b,c,d,e,f,g,h,t0,t1,t2,t3,t4,t5,t6,t7)
+        vmovdqu [frame], t0
+        vmovdqu [frame + 32], t1
+        vmovdqu [frame + 64], t2
+        vmovdqu [frame + 96], t3
+        vmovdqu [frame + 128], t4
+        vmovdqu [frame + 160], t5
+        vmovdqu [frame + 192], t6
+        vmovdqu [frame + 224], t7
+        vzeroupper
+    }
+}
+@target_features(.avx2) @inline(.never)
+unsafe func deblock_close<const Bytes: Bool>(_ first: *mut u8, _ stride: Int, _ frame: *mut i16) {
+    asm {
+        var a: ymm("ymm0")
+        var b: ymm("ymm1")
+        var c: ymm("ymm2")
+        var d: ymm("ymm3")
+        var e: ymm("ymm4")
+        var f: ymm("ymm5")
+        var g: ymm("ymm6")
+        var h: ymm("ymm7")
+        var t0: ymm("ymm8")
+        var t0_x: xmm("xmm8")
+        var t1: ymm("ymm9")
+        var t2: ymm("ymm10")
+        var t2_x: xmm("xmm10")
+        var t3: ymm("ymm11")
+        var t4: ymm("ymm12")
+        var t4_x: xmm("xmm12")
+        var t5: ymm("ymm13")
+        var t6: ymm("ymm14")
+        var t6_x: xmm("xmm14")
+        var t7: ymm("ymm15")
+        var x: xmm("xmm0")
+        var at: r = first
+        var far: r
+        lea far, [at + stride*8]
+        vmovdqu a, [frame]
+        vmovdqu b, [frame + 32]
+        vmovdqu c, [frame + 64]
+        vmovdqu d, [frame + 96]
+        vmovdqu e, [frame + 128]
+        vmovdqu f, [frame + 160]
+        vmovdqu g, [frame + 192]
+        vmovdqu h, [frame + 224]
+        deblock_turn(a,b,c,d,e,f,g,h,t0,t1,t2,t3,t4,t5,t6,t7)
+        deblock_put(t0,t0_x,t1,x,at,far,stride,Bytes)
+        deblock_put(t2,t2_x,t3,x,at,far,stride,Bytes)
+        deblock_put(t4,t4_x,t5,x,at,far,stride,Bytes)
+        deblock_put(t6,t6_x,t7,x,at,far,stride,Bytes)
+        vzeroupper
+    }
+}
+
+@target_features(.avx2) @inline(.never)
+unsafe func deblock_filter<const Reach: Int>(_ levels: Int, _ set: *i16, _ frame: *mut i16) -> Int {
+    return asm -> (changed: Int) {
+        var p1: ymm("ymm0")
+        var p0: ymm("ymm1")
+        var q0: ymm("ymm2")
+        var q1: ymm("ymm3")
+        var near: ymm("ymm4")
+        var worst: ymm("ymm5")
+        var bad: ymm("ymm6")
+        var flat: ymm("ymm7")
+        var t: ymm("ymm8")
+        var t_x: xmm("xmm8")
+        var u: ymm("ymm9")
+        var v: ymm("ymm10")
+        var w: ymm("ymm11")
+        var half: ymm("ymm12")
+        var low: ymm("ymm13")
+        var broad: ymm("ymm14")
+        var one: xmm("xmm4")
+        var found: r
+        deblock_limits(t,t_x,u,v,w,one,levels,set,frame)
+        mov changed, #0
+        vmovdqu p1, [frame + 192]
+        vmovdqu p0, [frame + 224]
+        vmovdqu q0, [frame + 256]
+        vmovdqu q1, [frame + 288]
+        vpxor near, near, near
+        deblock_gap(near,t,p1,frame,7)
+        deblock_gap(near,t,q1,frame,8)
+        vmovdqa worst, near
+        const if Reach >= 3 {
+            deblock_gap(worst,t,p1,frame,5)
+            deblock_gap(worst,t,q1,frame,10)
+        }
+        const if Reach >= 4 {
+            vmovdqu u, [frame + 160]
+            deblock_gap(worst,t,u,frame,4)
+            vmovdqu u, [frame + 320]
+            deblock_gap(worst,t,u,frame,11)
+        }
+        vpsubw t, p0, q0
+        vpabsw t, t
+        vpaddw t, t, t
+        vpsubw u, p1, q1
+        vpabsw u, u
+        vpsrlw u, u, #1
+        vpaddw t, t, u
+        vpcmpgtw bad, worst, [frame + 1024]
+        vpcmpgtw t, t, [frame + 1056]
+        vpor bad, bad, t
+        vpmovmskb found.d, bad
+        cmp found.d, #-1
+        je done
+        vmovdqu [frame + 704], p1
+        vmovdqu [frame + 736], p0
+        vmovdqu [frame + 768], q0
+        vmovdqu [frame + 800], q1
+        const if Reach >= 3 {
+            deblock_gap(near,t,p0,frame,5)
+            deblock_gap(near,t,q0,frame,10)
+            const if Reach >= 4 {
+                deblock_gap(near,t,p0,frame,4)
+                deblock_gap(near,t,q0,frame,11)
+                deblock_keep(t,frame,5)
+                deblock_keep(t,frame,10)
+            }
+            vpbroadcastw t, [set + 2]
+            vpcmpgtw flat, near, t
+            vpor flat, flat, bad
+            vpxor bad, bad, flat
+            vpcmpeqw t, t, t
+            vpxor flat, flat, t
+            vpmovmskb found.d, bad
+            test found.d, found.d
+            je smooth
+            vpxor near, near, near
+            deblock_gap(near,t,p1,frame,7)
+            deblock_gap(near,t,q1,frame,8)
+        } else {
+            vpcmpeqw t, t, t
+            vpxor bad, bad, t
+        }
+        vpbroadcastw half, [set + 4]
+        vpcmpeqw t, t, t
+        vpxor low, half, t
+        vpcmpgtw near, near, [frame + 1088]
+        vpsubw v, p1, q1
+        vpminsw v, v, half
+        vpmaxsw v, v, low
+        vpand v, v, near
+        vpsubw w, q0, p0
+        vpaddw v, v, w
+        vpaddw w, w, w
+        vpaddw v, v, w
+        vpminsw v, v, half
+        vpmaxsw v, v, low
+        vpand v, v, bad
+        vpsrlw u, t, #15
+        vpaddw w, u, u
+        vpaddw w, w, u
+        vpaddw w, v, w
+        vpaddw v, v, u
+        vpaddw v, v, u
+        vpaddw v, v, u
+        vpaddw v, v, u
+        vpminsw v, v, half
+        vpsraw v, v, #3
+        vpminsw w, w, half
+        vpsraw w, w, #3
+        vpaddw t, v, u
+        vpsraw t, t, #1
+        vpandn t, near, t
+        vpbroadcastw half, [set + 6]
+        vpxor low, low, low
+        vpsubw v, q0, v
+        deblock_limit(v,low,half)
+        vmovdqu [frame + 768], v
+        vpaddw w, p0, w
+        deblock_limit(w,low,half)
+        vmovdqu [frame + 736], w
+        vpsubw v, q1, t
+        deblock_limit(v,low,half)
+        vmovdqu [frame + 800], v
+        vpaddw w, p1, t
+        deblock_limit(w,low,half)
+        vmovdqu [frame + 704], w
+    smooth:
+        const if Reach == 3 {
+            vpmovmskb found.d, flat
+            test found.d, found.d
+            je store
+            vpaddw p1, p1, p0
+            vpaddw q1, q1, q0
+            vpcmpeqw w, w, w
+            vpsrlw w, w, #15
+            vpsllw w, w, #2
+            vmovdqa v, w
+            deblock_six(p1,q1,u,t,v,flat,frame,5,6,7,8)
+            deblock_six(q1,p1,u,t,w,flat,frame,10,9,8,7)
+        store:
+        }
+        const if Reach >= 4 {
+            vpmovmskb found.d, flat
+            test found.d, found.d
+            je inner
+            vpcmpeqw w, w, w
+            vpsrlw w, w, #15
+            vpsllw w, w, #2
+            const if Reach == 7 {
+                vpxor broad, broad, broad
+                deblock_gap(broad,t,p0,frame,1)
+                deblock_gap(broad,t,p0,frame,2)
+                deblock_gap(broad,t,p0,frame,3)
+                deblock_gap(broad,t,q0,frame,12)
+                deblock_gap(broad,t,q0,frame,13)
+                deblock_gap(broad,t,q0,frame,14)
+                vpbroadcastw t, [set + 2]
+                vpcmpgtw broad, broad, t
+                vpandn broad, broad, flat
+                vpcmpeqw t, flat, broad
+                vpmovmskb found.d, t
+                cmp found.d, #-1
+                je wide
+                vpaddw p0, p0, q0
+                vpaddw p0, p0, w
+                deblock_eight(p0,p1,q1,t,flat,frame,4,1)
+                deblock_eight(p0,p1,q1,t,flat,frame,11,-1)
+                vpmovmskb found.d, broad
+                test found.d, found.d
+                je inner
+            wide:
+                vpaddw w, w, w
+                vmovdqu t, [frame + 32]
+                vpaddw t, t, t
+                vpaddw u, t, t
+                vpaddw t, t, u
+                vpaddw u, w, t
+                const for k in 2..<9 { vpaddw u, u, [frame + #(32*k)] }
+                deblock_keep(t,frame,0)
+                deblock_keep(t,frame,1)
+                deblock_keep(t,frame,14)
+                deblock_keep(t,frame,15)
+                const for k in 2..<14 {
+                    const if k > 2 {
+                        vpaddw u, u, [frame + #(32*(if k > 8 { 14 } else { k+6 }))]
+                        vpsubw u, u, [frame + #(32*(if k < 8 { 1 } else { k-7 }))]
+                    }
+                    vpaddw v, u, [frame + #(32*k-32)]
+                    vpaddw v, v, [frame + #(32*k)]
+                    vpaddw v, v, [frame + #(32*k+32)]
+                    deblock_take(v,t,broad,frame,k,if k < 5 || k > 10 { k } else { 16+k },4)
+                }
+                mov changed, #2
+                jmp done
+            } else {
+                vpaddw p0, p0, q0
+                vpaddw p0, p0, w
+                deblock_eight(p0,p1,q1,t,flat,frame,4,1)
+                deblock_eight(p0,p1,q1,t,flat,frame,11,-1)
+            }
+        inner:
+        }
+        const if Reach < 4 {
+            deblock_keep(t,frame,5)
+            deblock_keep(t,frame,10)
+        }
+        deblock_keep(t,frame,4)
+        deblock_keep(t,frame,11)
+        mov changed, #1
+    done:
+        vzeroupper
+    }
+}
+@target_features(.avx2) @inline(.never)
+unsafe func deblock_load<const Bytes: Bool>(_ first: *u8, _ stride: Int, _ frame: *mut i16, _ rows: Int) {
+    asm {
+        var from: r = first
+        var to: r = frame
+        var left: r = rows
+        var row: ymm
+    line:
+        const if Bytes { vpmovzxbw row, [from] } else { vmovdqu row, [from] }
+        vmovdqu [to], row
+        add from, stride
+        add to, #32
+        sub left, #1
+        jne line
+        vzeroupper
+    }
+}
+@target_features(.avx2) @inline(.never)
+unsafe func deblock_store<const Bytes: Bool>(_ first: *mut u8, _ stride: Int, _ frame: *i16, _ rows: Int) {
+    asm {
+        var to: r = first
+        var from: r = frame
+        var left: r = rows
+        var row: ymm("ymm0")
+        var row_x: xmm("xmm0")
+    line:
+        vmovdqu row, [from]
+        const if Bytes {
+            vpackuswb row, row, row
+            vpermq row, row, #0x08
+            vmovdqu [to], row_x
+        } else { vmovdqu [to], row }
+        add to, stride
+        add from, #32
+        sub left, #1
+        jne line
+        vzeroupper
+    }
+}
+
+@inline(.always) package unsafe func deblock_segments<const Reach: Int, const Bytes: Bool, const Columns: Bool>(_ first: *mut u8, _ stride: Int, _ levels: Int, _ set: *i16, _ frame: *mut i16) {
+    const if Columns {
+        let half = if Bytes { 8 } else { 16 }
+        deblock_open<Bytes>(first,stride,raw.offset(frame,by: if Reach == 7 { 0 } else { 64 }))
+        if Reach == 7 { deblock_open<Bytes>(raw.offset(first,by: half),stride,raw.offset(frame,by: 128)) }
+        let changed = deblock_filter<Reach>(levels,set,frame)
+        if changed == 1 { deblock_close<Bytes>(raw.offset(first,by: if Reach == 7 { half/2 } else { 0 }),stride,raw.offset(frame,by: 320)) }
+        if Reach == 7 && changed == 2 {
+            deblock_close<Bytes>(first,stride,raw.offset(frame,by: 256)); deblock_close<Bytes>(raw.offset(first,by: half),stride,raw.offset(frame,by: 384))
+        }
+    } else {
+        deblock_load<Bytes>(raw.as_const(first),stride,raw.offset(frame,by: 16*(8-Reach)),2*Reach)
+        let changed = deblock_filter<Reach>(levels,set,frame); let reach = if changed == 2 { 6 } else { if Reach >= 4 { 3 } else { 2 } }
+        if changed != 0 { deblock_store<Bytes>(raw.offset(first,by: (Reach-reach)*stride),stride,raw.as_const(raw.offset(frame,by: 16*(24-reach))),2*reach) }
+    }
+}

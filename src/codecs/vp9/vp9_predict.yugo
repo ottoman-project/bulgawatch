@@ -1,0 +1,259 @@
+import vp9_rows
+import raw
+import vp9_kernels
+import core
+import codec_picture
+import vp9_pixels
+import vp9_motion
+import vp9_tables
+import vp9_header
+import media_error
+
+public struct Pictures {
+    public var formats: [codec_picture.Format;8]; public var slots: [Int;8] = [-1;8]
+    public var frames: core.Buffer<codec_picture.PlaneBuffer>
+}
+
+package const scratch_bytes = 64*2*(64+7)
+func average_mv(_ m: borrowing vp9_motion.Mode, _ k: Int, _ block: Int, _ sx: Int, _ sy: Int) -> vp9_motion.MV {
+    if m.size >= 3 || sx*sy == 1 { return m.mv[k][block] }
+    var r = 0; var c = 0
+    for j in 0..<sy { for i in 0..<sx {
+        let v = m.mv[k][block+2*j+i]; r += Int(v.row); c += Int(v.col)
+    } }
+    let n = sx*sy
+    return vp9_motion.MV(row: i16((r+(if r<0 { -n/2 } else { n/2 }))/n),col: i16((c+(if c<0 { -n/2 } else { n/2 }))/n))
+}
+
+const UNIT_SCALE = 1<<14
+// All blocks in this picture share three reference geometries. Keep invalid
+// scale ratios deferred until a block actually selects that reference.
+package struct Reference {
+    package var slot: Int = -1
+    package var same_size: Bool = false
+    var xscale: Int = 0; var yscale: Int = 0
+    var planes: [codec_picture.Plane;3] = [codec_picture.Plane(offset: 0,stride: 0,row_bytes: 0,rows: 0);3]
+}
+package func references(_ bank: borrowing Pictures, _ h: borrowing vp9_header.Header) -> [Reference;3] {
+    var refs = [Reference();3]
+    if h.intra { return refs }
+    for i in 0..<3 {
+        let id = h.refs[i]; let f = bank.formats[id]
+        if f.width > 2*h.format.width || f.height > 2*h.format.height || h.format.width > 16*f.width || h.format.height > 16*f.height { continue }
+        refs[i] = Reference(slot: bank.slots[id],same_size: f.width == h.format.width && f.height == h.format.height,
+            xscale: (f.width<<14)/h.format.width,yscale: (f.height<<14)/h.format.height,planes: [f.plane(0),f.plane(1),f.plane(2)])
+    }
+    return refs
+}
+func start(_ pixel: Int, _ sub: Int, _ mv: Int, _ size: Int, _ scale: Int, _ mi: Int, _ block_mi: Int) -> Int {
+    if scale == UNIT_SCALE && mv == 0 { return pixel<<4 }
+    let extent = (block_mi*8/sub+4)*16; let mi_count = (size+7)/8
+    let clamped = core.clamp(mv*2/sub,lower: -mi*128/sub-extent,upper: (mi_count-mi-block_mi)*128/sub+extent-16)
+    if scale == UNIT_SCALE { return (pixel<<4)+clamped }
+    return (((pixel*scale)>>14)<<4)+(((16*pixel*sub*scale)>>14)&15)+((clamped*scale)>>14)
+}
+
+struct Column {
+    var at: [Int;8] = [0;8]
+    var weights: Int = 0
+}
+package func scaled(_ ref: ReadSpan<u8>, _ plane: codec_picture.Plane, _ dst: inout vp9_rows.Rows<u8>,
+    _ px: Int, _ y: Int, _ w: Int, _ height: Int, _ mode: Int, _ depth: Int, _ average: Bool,
+    _ x0: Int, _ y0: Int, _ xs: Int, _ ys: Int) {
+    let bytes = (depth+7)>>3; let width = plane.row_bytes/bytes
+    var columns = [Column();64]
+    for j in 0..<w {
+        let p = x0+j*xs; columns[j].weights = 128*mode+8*(p&15)
+        for tap in 0..<8 { columns[j].at[tap] = core.clamp((p>>4)+tap-3,lower: 0,upper: width-1)*bytes }
+    }
+    // Mirror each of the eight cached rows so a vertical filter can read
+    // through the end of the ring with the same SIMD kernel as unscaled motion.
+    var ring = [u8(0);2048]; var cached = [-1;8]; let pitch = w*bytes
+    for i in 0..<height {
+        let py = y0+i*ys; let phase = py&15
+        let from = if phase == 0 { 3 } else { 0 }; let end = if phase == 0 { 4 } else { 8 }
+        for tap in from..<end {
+            let logical = (py>>4)+tap-3; let row = logical&7; let ry = core.clamp(logical,lower: 0,upper: plane.rows-1)
+            if cached[row] == ry { continue }; cached[row] = ry
+            let source = plane.offset+ry*plane.stride
+            let line = ref[source..<(source+plane.row_bytes)]
+            for j in 0..<w {
+                let c = borrow columns[j]; let weights = c.pointee.weights
+                var value: Int
+                if (weights&127) == 0 { value = vp9_pixels.get(line,c.pointee.at[3],depth) }
+                else {
+                    var sum = 64
+                    const for k in 0..<8 { sum += Int(vp9_tables.subpel_filters[weights+k])*vp9_pixels.get(line,c.pointee.at[k],depth) }
+                    value = core.clamp(sum>>7,lower: 0,upper: (1<<depth)-1)
+                }
+                vp9_pixels.put(core.write_span(&ring),row*pitch+j*bytes,depth,value)
+            }
+            for b in 0..<pitch { ring[(row+8)*pitch+b] = ring[row*pitch+b] }
+        }
+        let first = (((py>>4)+from-3)&7)*pitch
+        single_axis(ring[first..<(first+(end-from)*pitch)],pitch,&dst,px,y+i,w,1,mode,phase,pitch,depth,average)
+    }
+}
+
+func extend_row(_ dst: WriteSpan<u8>, _ row: ReadSpan<u8>, _ x: Int, _ width: Int, _ depth: Int) {
+    let bytes = (depth+7)>>3; let count = dst.count/bytes
+    let left = core.clamp(-x,lower: 0,upper: count)
+    let end = core.clamp(width-x,lower: left,upper: count)
+    if end > left {
+        let start = (x+left)*bytes
+        _ = core.copy_bytes(inout dst[(left*bytes)..<(end*bytes)],from: row[start..<(start+(end-left)*bytes)])
+    }
+    if left > 0 {
+        let value = vp9_pixels.get(row,0,depth)
+        for j in 0..<left { vp9_pixels.put(inout dst[0..<dst.count],j*bytes,depth,value) }
+    }
+    if end < count {
+        let value = vp9_pixels.get(row,(width-1)*bytes,depth)
+        for j in end..<count { vp9_pixels.put(inout dst[0..<dst.count],j*bytes,depth,value) }
+    }
+}
+
+package unsafe func copy_rows<const N: Int>(_ src: ReadSpan<u8>, _ pitch: Int, _ target: inout vp9_rows.Rows<u8>,
+    _ x: Int, _ y: Int, _ height: Int) {
+    assert(height > 0 && pitch >= N && src.count >= (height-1)*pitch+N)
+    let out = target.rectangle(x,y,N,height)
+    let input: *u8 = &src[0]
+    let out_pitch = target.pitch
+    for i in 0..<height {
+        let row = raw.cast_const<u8,[u8;N]>(raw.offset_const(input,by: i &* pitch))
+        let dest = raw.cast<u8,[u8;N]>(raw.offset(out,by: i &* out_pitch))
+        raw.write_unaligned(dest,value: raw.read_unaligned(row))
+    }
+}
+@inline(.always) func copy_block(_ src: ReadSpan<u8>, _ pitch: Int, _ target: inout vp9_rows.Rows<u8>, _ px: Int, _ py: Int,
+    _ width: Int, _ height: Int) {
+    unsafe {
+        switch width {
+        case 4: copy_rows<4>(src,pitch,&target,px,py,height)
+        case 8: copy_rows<8>(src,pitch,&target,px,py,height)
+        case 16: copy_rows<16>(src,pitch,&target,px,py,height)
+        case 32: copy_rows<32>(src,pitch,&target,px,py,height)
+        case 64: copy_rows<64>(src,pitch,&target,px,py,height)
+        default: assert(width == 128); copy_rows<128>(src,pitch,&target,px,py,height)
+        }
+    }
+}
+func single_axis(_ src: ReadSpan<u8>, _ pitch: Int, _ target: inout vp9_rows.Rows<u8>, _ px: Int, _ py: Int,
+    _ w: Int, _ height: Int, _ mode: Int, _ phase: Int, _ step: Int, _ depth: Int, _ average: Bool) {
+    let bytes = (depth+7)>>3
+    if phase == 0 {
+        if !average {
+            copy_block(src,pitch,&target,px,py,w*bytes,height)
+            return
+        }
+        let out_pitch = target.pitch
+        unsafe { vp9_kernels.vp9_average(src,pitch,target.rectangle(px,py,w*bytes,height),out_pitch,w,height,depth) }
+        return
+    }
+    let out_pitch = target.pitch
+    let weights = mode*128+phase*8
+    unsafe { vp9_kernels.vp9_axis(src,pitch,step,target.rectangle(px,py,w*bytes,height),out_pitch,w,height,
+        vp9_tables.subpel_filters[weights..<(weights+8)],depth,average) }
+}
+package func unscaled(_ scratch: inout [u8;scratch_bytes], _ src: ReadSpan<u8>, _ pitch: Int, _ target: inout vp9_rows.Rows<u8>, _ px: Int, _ py: Int,
+    _ w: Int, _ height: Int, _ mode: Int, _ fx: Int, _ fy: Int, _ depth: Int, _ average: Bool) {
+    let bytes = (depth+7)>>3
+    if fx == 0 || fy == 0 {
+        single_axis(src,pitch,&target,px,py,w,height,mode,fx|fy,if fx == 0 { pitch } else { bytes },depth,average)
+        return
+    }
+    let out_pitch = target.pitch; let stride = w*bytes
+    let weights_x = mode*128+fx*8; let weights_y = mode*128+fy*8
+    let intermediate = inout scratch[0..<((height+7)*stride)]
+    unsafe {
+        vp9_kernels.vp9_axis(src,pitch,bytes,&intermediate[0],stride,w,height+7,
+            vp9_tables.subpel_filters[weights_x..<(weights_x+8)],depth,false)
+        vp9_kernels.vp9_axis(core.read_only(inout intermediate[0..<intermediate.count]),stride,stride,target.rectangle(px,py,w*bytes,height),out_pitch,w,height,
+            vp9_tables.subpel_filters[weights_y..<(weights_y+8)],depth,average)
+    }
+}
+
+struct Footprint {
+    let x: Int; let y: Int; let cols: Int; let rows: Int
+    let fx: Int; let fy: Int
+    @inline(.always) func fits(_ width: Int, _ height: Int) -> Bool {
+        return self.x >= 0 && self.y >= 0 && self.x+self.cols <= width && self.y+self.rows <= height
+    }
+    @inline(.always) func source(_ ref: ReadSpan<u8>, _ plane: codec_picture.Plane, _ bytes: Int) -> ReadSpan<u8> from ref {
+        let at = plane.offset+self.y*plane.stride+self.x*bytes
+        return ref[at..<(at+(self.rows-1)*plane.stride+self.cols*bytes)]
+    }
+}
+@inline(.always) func footprint(_ x: Int, _ y: Int, _ w: Int, _ h: Int) -> Footprint {
+    let fx = x&15; let fy = y&15
+    return Footprint(x: (x>>4)-(if fx != 0 { 3 } else { 0 }),y: (y>>4)-(if fy != 0 { 3 } else { 0 }),
+        cols: w+(if fx != 0 { 7 } else { 0 }),rows: h+(if fy != 0 { 7 } else { 0 }),fx: fx,fy: fy)
+}
+
+@inline(.always) func predict_interior(_ scratch: inout [u8;scratch_bytes], _ ref: ReadSpan<u8>, _ rp: codec_picture.Plane,
+    _ area: borrowing Footprint, _ dst: inout vp9_rows.Rows<u8>, _ x: Int, _ y: Int, _ w: Int, _ h: Int, _ mode: Int) {
+    let src = area.source(ref,rp,1)
+    if (area.fx|area.fy) == 0 { copy_block(src,rp.stride,&dst,x,y,w,h) }
+    else { unscaled(&scratch,src,rp.stride,&dst,x,y,w,h,mode,area.fx,area.fy,8,false) }
+}
+
+package func single_interior(_ dst: inout [vp9_rows.Rows<u8>;3], _ scratch: inout [u8;scratch_bytes],
+    _ bank: borrowing Pictures, _ geometry: borrowing Reference, _ format: borrowing codec_picture.Format,
+    _ m: borrowing vp9_motion.Mode, _ origin_x: Int, _ x: Int, _ y: Int, _ w: Int, _ h: Int, _ retained: borrowing [Bool;3]) -> Bool {
+    if !geometry.same_size || geometry.slot < 0 { return false }
+    let mv = m.mv[0][0]
+    let xq = x*16+2*Int(mv.col); let yq = y*16+2*Int(mv.row)
+    let luma = footprint(xq,yq,w,h)
+    let yp = geometry.planes[0]
+    if !luma.fits(yp.row_bytes,yp.rows) { return false }
+    let sx = format.sub_x-1; let sy = format.sub_y-1
+    let cw = w>>sx; let ch = h>>sy
+    let chroma = footprint(xq>>sx,yq>>sy,cw,ch)
+    let up = geometry.planes[1]
+    if !chroma.fits(up.row_bytes,up.rows) { return false }
+    let ref = bank.frames.at(geometry.slot).pointee.span()
+    let px = x-origin_x; let mode = Int(m.filter)
+    if !retained[0] {
+        predict_interior(&scratch,ref,yp,luma,&dst[0],px,y,w,h,mode)
+    }
+    for plane in 1..<3 {
+        if !retained[plane] {
+            let rp = geometry.planes[plane]
+            predict_interior(&scratch,ref,rp,chroma,&dst[plane],px>>sx,y>>sy,cw,ch,mode)
+        }
+    }
+    return true
+}
+public func inter(_ dst: inout vp9_rows.Rows<u8>, _ scratch: inout [u8;scratch_bytes], _ bank: borrowing Pictures, _ refs: ReadSpan<Reference>, _ h: borrowing vp9_header.Header, _ m: borrowing vp9_motion.Mode,
+    _ mx: Int, _ my: Int, _ plane: Int, _ origin_x: Int, _ x: Int, _ y: Int, _ w: Int, _ height: Int, _ block: Int) -> Result<(),i32> {
+    let sx = if plane == 0 { 1 } else { h.format.sub_x }; let sy = if plane == 0 { 1 } else { h.format.sub_y }
+    let bytes = h.format.sample_bytes(); let depth = h.format.depth
+    for k in 0..<(if m.refs[1]==0 { 1 } else { 2 }) {
+        let geometry = borrow refs[Int(m.refs[k])-1]
+        let slot = geometry.pointee.slot; if slot < 0 { return .err(media_error.invalid_input) }
+        let rp = geometry.pointee.planes[plane]; let ref = bank.frames.at(slot).pointee.span()
+        let v = average_mv(m,k,block,sx,sy)
+        let xscale = geometry.pointee.xscale; let yscale = geometry.pointee.yscale
+        let x0 = start(x,sx,Int(v.col),h.format.width,xscale,mx,core.max(1,vp9_motion.widths[Int(m.size)]/8))
+        let y0 = start(y,sy,Int(v.row),h.format.height,yscale,my,core.max(1,vp9_motion.heights[Int(m.size)]/8))
+        let xs = xscale>>10; let ys = yscale>>10
+        let rw = rp.row_bytes/bytes; let rh = rp.rows; let mode = Int(m.filter)
+        let px = (x-origin_x)*bytes
+        if xs == 16 && ys == 16 {
+            let area = footprint(x0,y0,w,height)
+            if area.fits(rw,rh) {
+                unscaled(&scratch,area.source(ref,rp,bytes),rp.stride,&dst,px,y,w,height,mode,area.fx,area.fy,depth,k==1)
+            } else {
+                var border = [u8(0);10082]; let pitch = area.cols*bytes
+                for i in 0..<area.rows {
+                    let at = rp.offset+core.clamp(area.y+i,lower: 0,upper: rh-1)*rp.stride
+                    extend_row(inout border[(i*pitch)..<((i+1)*pitch)],ref[at..<(at+rw*bytes)],area.x,rw,depth)
+                }
+                unscaled(&scratch,border[0..<(area.rows*pitch)],pitch,&dst,px,y,w,height,mode,area.fx,area.fy,depth,k==1)
+            }
+            continue
+        }
+        scaled(ref,rp,&dst,px,y,w,height,mode,depth,k==1,x0,y0,xs,ys)
+    }
+    return .ok(())
+}

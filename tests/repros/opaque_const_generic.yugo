@@ -1,0 +1,9 @@
+import builtin
+import media
+unsafe func opaque_const<T: ?Sized>(_ pointer: *mut T) -> *T {
+    return builtin.raw_as_const<T>(pointer)
+}
+unsafe func check(_ pointer: *mut media.AVDictionary) -> *media.AVDictionary {
+    return opaque_const(pointer)
+}
+func main() {}

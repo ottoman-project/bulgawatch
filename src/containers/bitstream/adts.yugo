@@ -1,0 +1,60 @@
+import core
+import codec_bits
+import packet_stream
+import media_error
+
+public let rates: [Int;13] = [96000,88200,64000,48000,44100,32000,24000,22050,16000,12000,11025,8000,7350]
+public struct Header {
+    public let object: Int; public let index: Int; public let channels: Int
+    public let bytes: Int; public let header: Int
+    public func rate() -> Int { return rates[self.index] }
+}
+public func parse(_ b: ReadSpan<u8>) -> Result<Header,i32> {
+    if b.count < 7 || b[0] != 255 || (b[1]&246) != 240 { return .err(media_error.invalid_input) }
+    let index = Int(b[2]>>2)&15
+    let size = (Int(b[3])&3)<<11 | Int(b[4])<<3 | Int(b[5])>>5
+    let header = if (b[1]&1) == 0 { 9 } else { 7 }
+    if index >= 13 || size <= header { return .err(media_error.invalid_input) }
+    if (b[6]&3) != 0 { return .err(media_error.unsupported) }
+    return .ok(Header(object: 1+(Int(b[2])>>6),index: index,channels: (Int(b[2])&1)<<2 | Int(b[3])>>6,bytes: size,header: header))
+}
+
+public func word(_ h: Header) -> Int { return h.object<<11 | h.index<<7 | h.channels<<3 }
+public func config(_ h: Header, _ out: inout core.Buffer<u8>) -> Result<(),i32> {
+    out.clear()
+    return packet_stream.put(&out,word(h),2)
+}
+public struct Config {
+    public let object: Int; public let index: Int; public let rate: Int; public let channels: Int
+    public let arrangement: Int
+    public let output_rate: Int; public let samples: Int
+}
+func object_type(_ b: ReadSpan<u8>, _ p: inout Int) -> Result<Int,i32> {
+    let kind = codec_bits.read(b,&p,5)?
+    return if kind == 31 { .ok(32+codec_bits.read(b,&p,6)?) } else { .ok(kind) }
+}
+struct Rate { let index: Int; let value: Int }
+func rate(_ b: ReadSpan<u8>, _ p: inout Int) -> Result<Rate,i32> {
+    let index = codec_bits.read(b,&p,4)?
+    if index == 15 { return .ok(Rate(index: 15,value: codec_bits.read(b,&p,24)?)) }
+    return if index >= 13 { .err(media_error.invalid_input) } else { .ok(Rate(index: index,value: rates[index])) }
+}
+public func read_config(_ b: ReadSpan<u8>) -> Result<Config,i32> {
+    var p = 0; var object = object_type(b,&p)?; let base = rate(b,&p)?
+    let arrangement = codec_bits.read(b,&p,4)?; var output = base.value
+    if object == 5 || object == 29 { output = rate(b,&p)?.value; object = object_type(b,&p)? }
+    var samples = 1024
+    if object <= 4 && codec_bits.read(b,&p,1)? != 0 { samples = 960 }
+    if base.value == 0 { return .err(media_error.invalid_input) }
+    return .ok(Config(object: object,index: base.index,rate: base.value,channels: switch arrangement { case 7, 12: 8; case 11: 7; default: arrangement },arrangement: arrangement,
+        output_rate: output,samples: samples))
+}
+
+public func write_header(_ c: Config, _ size: Int, _ out: inout core.Buffer<u8>) -> Result<(),i32> {
+    if c.object < 1 || c.object > 4 || c.index >= 13 || c.arrangement > 7 || size+7 > 8191 { return .err(media_error.unsupported) }
+    let channels = c.arrangement; let n = size+7
+    for v in [255,241,(c.object-1)<<6 | c.index<<2 | channels>>2,(channels&3)<<6 | n>>11,(n>>3)&255,(n&7)<<5 | 31,252] {
+        packet_stream.put(&out,v,1)?
+    }
+    return .ok(())
+}

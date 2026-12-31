@@ -1,0 +1,96 @@
+import core
+import vp8_kernels
+import codec_workers
+import vp8_modes
+import vp8_header
+
+public struct Strength {
+    public var limit: u8 = 0; public var interior: u8 = 0; public var hev: u8 = 0; public var inner: Bool = false
+}
+
+let mode_group: [u8;10] = [0,0,0,0,1,0,1,1,1,2]
+public struct Levels {
+    var entries: [Strength;48] = [Strength();48]
+    public func strength(_ segment: Int, _ m: borrowing vp8_modes.Mode, _ residual: Bool) -> Strength {
+        let group = Int(mode_group[m.y])
+        var result = self.entries[3*(4*segment+m.reference)+group]
+        result.inner = residual || m.y == 4 || m.y == 9
+        return result
+    }
+}
+
+public func levels(_ h: borrowing vp8_header.Header, _ f: borrowing vp8_header.Features, _ key: Bool) -> Levels {
+    var table = Levels()
+    if h.level == 0 { return table }
+    let segments = if h.segmented { 4 } else { 1 }
+    for segment in 0..<segments {
+        let base = if h.segmented { f.level[segment]+(if f.absolute { 0 } else { h.level }) } else { h.level }
+        let clamped = core.clamp(base,lower: 0,upper: 63)
+        for ref_id in 0..<4 { for group in 0..<3 {
+            var level = clamped
+            if h.adjust {
+                level += f.ref_delta[ref_id]
+                if ref_id != 0 { level += f.mode_delta[group+1] }
+                else if group == 1 { level += f.mode_delta[0] }
+                level = core.clamp(level,lower: 0,upper: 63)
+            }
+            if level == 0 { continue }
+            var interior = level
+            if h.sharp > 0 { interior = core.max(1,core.min(9-h.sharp,level>>(if h.sharp > 4 { 2 } else { 1 }))) }
+            let hev = (if level >= 15 { 1 } else { 0 })+(if level >= 40 { 1 } else { 0 })+(if !key && level >= 20 { 1 } else { 0 })
+            table.entries[3*(4*segment+ref_id)+group] = Strength(limit: u8(2*level+interior),interior: u8(interior),hev: u8(hev))
+        } }
+    }
+    return table
+}
+func edge(_ dst: WriteSpan<u8>, _ start: Int, _ stride: Int, _ vertical: Bool, _ n: Int,
+    _ limit: Int, _ interior: Int, _ hev: Int, _ macro: Bool, _ simple: Bool) {
+    let first = start-4*(if vertical { 1 } else { stride })
+    assert(stride >= 8)
+    if n == 16 {
+        let extent = if vertical { 15*stride+8 } else { 7*stride+16 }
+        unsafe { vp8_kernels.vp8_edge16(inout dst[first..<(first+extent)],stride,vertical,limit,interior,hev,macro,simple) }
+    } else {
+        unsafe { vp8_kernels.vp8_edge8(inout dst[first..<(first+7*stride+8)],stride,vertical,limit,interior,hev,macro,simple) }
+    }
+}
+func plane_row(_ dst: WriteSpan<u8>, _ cols: Int, _ y: Int, _ n: Int, _ params: ReadSpan<Strength>,
+    _ simple: Bool) {
+    for x in 0..<cols {
+        let strength = params[x]
+        let limit = Int(strength.limit)
+        if limit == 0 { continue }
+        let inner = Int(strength.interior); let hev = Int(strength.hev)
+        let stride = cols*n; let at = y*n*stride+x*n
+        for axis in 0..<2 {
+            let step = if axis == 0 { 1 } else { stride }
+            if (axis == 0 && x > 0) || (axis == 1 && y > 0) { edge(inout dst[0..<dst.count],at,stride,axis == 0,n,limit+4,inner,hev,true,simple) }
+            if strength.inner { for k in 1..<(n/4) { edge(inout dst[0..<dst.count],at+4*k*step,stride,axis == 0,n,limit,inner,hev,false,simple) } }
+        }
+    }
+}
+public func row(_ dst: WriteSpan<u8>, _ cols: Int, _ rows: Int, _ y: Int, _ params: ReadSpan<Strength>,
+    _ simple: Bool) {
+    let size = cols*rows*256
+    plane_row(inout dst[0..<size],cols,y,16,params,simple)
+    if !simple {
+        plane_row(inout dst[size..<(size+size/4)],cols,y,8,params,simple)
+        plane_row(inout dst[(size+size/4)..<dst.count],cols,y,8,params,simple)
+    }
+}
+
+public func planes(_ team: inout codec_workers.Team, _ dst: WriteSpan<u8>, _ cols: Int, _ rows: Int,
+    _ strengths: ReadSpan<Strength>, _ simple: Bool) {
+    let size = cols*rows*256
+    let filter = { [cols,rows,strengths,simple,size] (plane: WriteSpan<u8>, start: Int) -> () in
+        for y in 0..<rows {
+            let params = strengths[(y*cols)..<((y+1)*cols)]
+            if start == 0 { plane_row(inout plane[0..<size],cols,y,16,params,simple) }
+            else {
+                plane_row(inout plane[0..<(size/4)],cols,y,8,params,simple)
+                plane_row(inout plane[(size/4)..<plane.count],cols,y,8,params,simple)
+            }
+        }
+    }
+    team.for_chunks(consume dst,size: size,filter)
+}

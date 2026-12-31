@@ -1,0 +1,105 @@
+import channel_layout
+import codec_bits
+import core
+import media_error
+
+public let single: Int = 0
+public let pair: Int = 1
+public let low: Int = 3
+public struct Element {
+    public var kind: Int = 0; public var tag: Int = 0
+    public var first: u32 = 0; public var second: u32 = 0
+}
+public struct Plan {
+    public var elements: [Element;8] = [Element();8]; public var count: Int = 0
+    public var tagged: Bool = false
+    public var layout: channel_layout.Layout = channel_layout.Layout(mask: 3)
+    mutating func add(_ kind: Int, _ tag: Int, _ first: u32, _ second: u32 = 0) {
+        self.elements[self.count] = Element(kind: kind,tag: tag,first: first,second: second); self.count += 1
+    }
+    mutating func finish() -> Result<(),i32> {
+        var mask = u32(0); var channels = 0
+        for i in 0..<self.count {
+            let e = self.elements[i]; mask |= e.first | e.second; channels += if e.kind == pair { 2 } else { 1 }
+        }
+        if channels == 0 || channels > channel_layout.max_channels || core.count_ones(mask) != channels { return .err(media_error.unsupported) }
+        self.layout = channel_layout.Layout(mask: mask)
+        return .ok(())
+    }
+    public func find(_ kind: Int, _ tag: Int, _ seen: Int) -> Int {
+        var n = 0
+        for i in 0..<self.count {
+            let e = self.elements[i]
+            if e.kind != kind { continue }
+            if if self.tagged { e.tag == tag } else { n == seen } { return i }
+            n += 1
+        }
+        return -1
+    }
+}
+
+public func numbered(_ configuration: Int) -> Result<Plan,i32> {
+    var p = Plan(); let l = channel_layout.front_left; let r = channel_layout.front_right
+    if configuration == 2 { p.add(pair,0,l,r) } else { p.add(single,0,channel_layout.front_center) }
+    switch configuration {
+    case 1, 2:
+    case 3: p.add(pair,0,l,r)
+    case 4: p.add(pair,0,l,r); p.add(single,1,channel_layout.back_center)
+    case 5: p.add(pair,0,l,r); p.add(pair,1,channel_layout.back_left,channel_layout.back_right)
+    case 6: p.add(pair,0,l,r); p.add(pair,1,channel_layout.back_left,channel_layout.back_right); p.add(low,0,channel_layout.low_frequency)
+    case 11:
+        p.add(pair,0,l,r); p.add(pair,1,channel_layout.back_left,channel_layout.back_right)
+        p.add(single,1,channel_layout.back_center); p.add(low,0,channel_layout.low_frequency)
+    // The standard places the second pair of 7 beside the front center. Files with
+    // that number come from encoders that meant ordinary side and back speakers,
+    // which have the number 12 in later editions.
+    case 7, 12:
+        p.add(pair,0,l,r); p.add(pair,1,channel_layout.side_left,channel_layout.side_right)
+        p.add(pair,2,channel_layout.back_left,channel_layout.back_right); p.add(low,0,channel_layout.low_frequency)
+    default: return .err(media_error.unsupported)
+    }
+    p.finish()?
+    return .ok(p)
+}
+
+public func program(_ b: ReadSpan<u8>, _ p: inout Int, _ start: Int) -> Result<Plan,i32> {
+    _ = codec_bits.read(b,&p,4+2+4)?
+    let front = codec_bits.read(b,&p,4)?; let side = codec_bits.read(b,&p,4)?; let back = codec_bits.read(b,&p,4)?
+    let lows = codec_bits.read(b,&p,2)?; let data = codec_bits.read(b,&p,3)?; let coupling = codec_bits.read(b,&p,4)?
+    for width in [4,4,3] { if codec_bits.read(b,&p,1)? != 0 { _ = codec_bits.read(b,&p,width)? } }
+    var kinds = [0;48]; var tags = [0;48]; let total = front+side+back
+    var pairs = 0
+    for i in 0..<total { kinds[i] = codec_bits.read(b,&p,1)?; tags[i] = codec_bits.read(b,&p,4)?; if i < front { pairs += kinds[i] } }
+    var low_tags = [0;4]
+    for i in 0..<lows { low_tags[i] = codec_bits.read(b,&p,4)? }
+    for _ in 0..<data { _ = codec_bits.read(b,&p,4)? }
+    for _ in 0..<coupling { _ = codec_bits.read(b,&p,5)? }
+    // Byte alignment counts from the start of the enclosing record.
+    p = start+(p-start+7)/8*8
+    let comment = codec_bits.read(b,&p,8)?
+    if p > b.count*8-8*comment { return .err(media_error.invalid_input) }
+    p += 8*comment
+    if coupling > 0 || lows > 1 || total > 7 { return .err(media_error.unsupported) }
+    var out = Plan(tagged: true); var inner = pairs == 2; var backs = 0; var odd = false
+    for i in 0..<total {
+        if kinds[i] == 0 {
+            if i >= front && i < front+side {
+                if side != 1 || back != 1 || kinds[total-1] != 1 || lows != 0 { return .err(media_error.unsupported) }
+                out.add(single,tags[i],channel_layout.low_frequency); odd = true; continue
+            }
+            out.add(single,tags[i],if i < front { channel_layout.front_center } else { channel_layout.back_center })
+        } else if i < front {
+            if inner { out.add(pair,tags[i],channel_layout.front_left_center,channel_layout.front_right_center); inner = false }
+            else { out.add(pair,tags[i],channel_layout.front_left,channel_layout.front_right) }
+        } else if i < front+side { out.add(pair,tags[i],channel_layout.side_left,channel_layout.side_right) }
+        else {
+            // Two back pairs without a side pair are side and back speakers.
+            if odd || (backs == 0 && side == 0 && total-front == 2 && kinds[total-1] == 1 && kinds[total-2] == 1) { out.add(pair,tags[i],channel_layout.side_left,channel_layout.side_right) }
+            else { out.add(pair,tags[i],channel_layout.back_left,channel_layout.back_right) }
+            backs += 1
+        }
+    }
+    if lows == 1 { out.add(low,low_tags[0],channel_layout.low_frequency) }
+    out.finish()?
+    return .ok(out)
+}

@@ -1,0 +1,165 @@
+unsafe module
+import core
+import raw
+import av1_lanes
+import vvc_kernels
+import vvc_residual
+import vvc_tables
+
+typealias V = av1_lanes.V
+typealias W = av1_lanes.W
+
+safe const func matrices() -> [i16;5108] {
+    var out = [i16(0);5108]; var at = 0
+    for l in 1..<7 {
+        let n = 1<<l
+        for k in 0..<(if n < 32 { n } else { 32 }) { for x in 0..<n {
+            let row = k*(64/n); let v = Int(vvc_tables.cosine64[row*32+(if x < n/2 { x } else { n-1-x })])
+            out[at] = i16(if x >= n/2 && (k&1) != 0 { -v } else { v }); at += 1
+        } }
+    }
+    for i in 0..<16 { out[at] = i16(vvc_tables.sine4[i]); at += 1 }
+    for i in 0..<64 { out[at] = i16(vvc_tables.sine8[i]); at += 1 }
+    for i in 0..<256 { out[at] = i16(vvc_tables.sine16[i]); at += 1 }
+    for i in 0..<512 { out[at] = i16(vvc_tables.sine32[i]); at += 1 }
+    for i in 0..<16 { out[at] = i16(vvc_tables.cosine_eight4[i]); at += 1 }
+    for i in 0..<64 { out[at] = i16(vvc_tables.cosine_eight8[i]); at += 1 }
+    for i in 0..<256 { out[at] = i16(vvc_tables.cosine_eight16[i]); at += 1 }
+    for i in 0..<512 { out[at] = i16(vvc_tables.cosine_eight32[i]); at += 1 }
+    return out
+}
+let basis: [i16;5108] = matrices()
+let starts: [i16;7] = [0,0,4,20,84,340,1364]
+let short_starts: [i16;6] = [0,0,0,16,80,336]
+func rows(_ kind: Int, _ log2: Int) -> *i16 {
+    let at = if kind == 0 { Int(starts[log2]) } else { 3412+848*(kind-1)+Int(short_starts[log2]) }
+    return &basis[at]
+}
+let level_scale: [i16;12] = [40,45,51,57,64,72,57,64,72,80,90,102]
+let diagonal: [u8;16] = [0,16,1,32,17,2,48,33,18,3,49,34,19,50,35,51]
+
+package struct Job {
+    package var lw: Int = 0; package var lh: Int = 0; package var depth: Int = 10; package var qp: Int = 0
+    package var skip: Bool = false; package var dependent: Bool = false
+    package var bdpcm: Int = 0
+    package var across: Int = 0; package var down: Int = 0
+    package var lfnst: Int = 0; package var set: Int = 0; package var turned: Bool = false
+    package var matrix: *u8; package var size: Int = 3; package var dc: Int = 0
+    package var columns: Int = 0; package var rows: Int = 0
+}
+package struct Scratch {
+    var coefficients: [i16;4096]; var middle: [i16;4096]
+    package var out: [i16;4096]
+}
+package func stride(_ lw: Int) -> Int { return core.max(4,1<<lw) }
+
+@inline(.always) func clip16(_ v: Int) -> i16 { return i16(truncating: core.max(-32768,core.min(32767,v))) }
+func factor(_ j: borrowing Job, _ x: Int, _ y: Int) -> Int {
+    if x == 0 && y == 0 && j.dc > 0 { return j.dc }
+    return Int(raw.read_unaligned(raw.offset_const(j.matrix,by: (((y<<j.size)>>j.lh)<<j.size)+((x<<j.size)>>j.lw))))
+}
+
+func scale(_ s: *mut Scratch, _ j: borrowing Job, _ levels: *i32, _ count: Int, _ pitch: Int, _ height: Int) {
+    let c: *mut i16 = &(*s).coefficients[0]; let zero = av1_lanes.splat(0); var i = 0
+    while i < pitch*height { av1_lanes.store<i16>(raw.offset(c,by: i),zero); i = i &+ 8 }
+    let odd = if j.skip { 0 } else { (j.lw+j.lh)&1 }; let qp = if j.dependent && !j.skip { j.qp+1 } else { j.qp }
+    let shift = if j.skip { 10 } else { j.depth+odd+(j.lw+j.lh)/2-5+(if j.dependent { 1 } else { 0 }) }
+    let unit = Int(level_scale[odd*6+qp%6])<<(qp/6); let half = (1<<shift)>>1
+    if j.bdpcm > 0 {
+        for k in 0..<count { let v = raw.read_unaligned(raw.offset_const(levels,by: k)); *raw.offset(c,by: Int((v>>5)&31)*pitch+Int(v&31)) = clip16(vvc_residual.level(v)) }
+        let w = 1<<j.lw; let h = 1<<j.lh; let back = if j.bdpcm == 1 { 1 } else { pitch }
+        for y in (if j.bdpcm == 1 { 0 } else { 1 })..<h { for x in (if j.bdpcm == 1 { 1 } else { 0 })..<w {
+            let p = raw.offset(c,by: y*pitch+x); *p = clip16(Int(*p)+Int(*raw.offset(p,by: -back)))
+        } }
+        for y in 0..<h { for x in 0..<w { let p = raw.offset(c,by: y*pitch+x); *p = clip16((Int(*p)*unit*16+half)>>shift) } }
+        return
+    }
+    for k in 0..<count {
+        let v = raw.read_unaligned(raw.offset_const(levels,by: k)); let x = Int(v&31); let y = Int((v>>5)&31)
+        let m = if j.matrix == nil || j.skip { 16 } else { factor(j,x,y) }
+        raw.write_unaligned(raw.offset(c,by: y &* pitch &+ x),value: clip16((vvc_residual.level(v) &* unit &* m &+ half)>>shift))
+    }
+}
+func secondary(_ c: *mut i16, _ pitch: Int, _ j: borrowing Job) {
+    let large = j.lw >= 3 && j.lh >= 3; let outputs = if large { 48 } else { 16 }
+    let inputs = if j.lw == j.lh && j.lw <= 3 { 8 } else { 16 }
+    let m: *i8 = if large { &vvc_tables.lfnst48[(j.set*2+j.lfnst-1)*768] } else { &vvc_tables.lfnst16[(j.set*2+j.lfnst-1)*256] }
+    var sum = [i32(64);48]
+    for k in 0..<inputs {
+        let p = Int(diagonal[k]); let v = i32(*raw.offset(c,by: (p>>4)*pitch+(p&15))); if v == 0 { continue }
+        let row = raw.offset_const(m,by: k*outputs); let to: *mut i32 = &sum[0]
+        for i in 0..<outputs { let q = raw.offset(to,by: i); raw.write_unaligned(q,value: raw.read_unaligned(raw.as_const(q)) &+ v &* i32(raw.read_unaligned(raw.offset_const(row,by: i)))) }
+    }
+    let line = if large { 8 } else { 4 }
+    for i in 0..<outputs {
+        let a = if i < 4*line { i/line } else { 4+(i-32)/4 }; let b = if i < 4*line { i%line } else { (i-32)%4 }
+        *raw.offset(c,by: if j.turned { b*pitch+a } else { a*pitch+b }) = clip16(Int(sum[i]>>7))
+    }
+}
+
+func down(_ src: *i16, _ dst: *mut i16, _ pitch: Int, _ columns: Int, _ count: Int, _ m: *i16, _ n: Int, _ shift: Int) {
+    const if vvc_kernels.has_transform { if vvc_kernels.available() { vvc_kernels.down(dst,src,pitch,columns,count,m,n,shift); return } }
+    let half = (i32(1)<<i32(shift))>>1
+    for y in 0..<n {
+        var x = 0
+        while x < columns {
+            var lo = av1_lanes.wide(half); var hi = lo
+            for k in 0..<count { av1_lanes.accumulate<true>(&lo,&hi,av1_lanes.load<i16>(raw.offset_const(src,by: k &* pitch &+ x)),raw.read_unaligned(raw.offset_const(m,by: k &* n &+ y))) }
+            put(raw.offset(dst,by: y &* pitch &+ x),lo,hi,shift,columns-x); x = x &+ 8
+        }
+    }
+}
+
+func across(_ src: *i16, _ dst: *mut i16, _ pitch: Int, _ height: Int, _ count: Int, _ m: *i16, _ n: Int, _ shift: Int) {
+    const if vvc_kernels.has_transform { if vvc_kernels.available() { vvc_kernels.across(dst,src,pitch,height,count,m,n,shift); return } }
+    let half = (i32(1)<<i32(shift))>>1
+    for y in 0..<height {
+        let from = raw.offset_const(src,by: y &* pitch); var x = 0
+        while x < n {
+            var lo = av1_lanes.wide(half); var hi = lo
+            for k in 0..<count { av1_lanes.accumulate<true>(&lo,&hi,av1_lanes.load<i16>(raw.offset_const(m,by: k &* n &+ x)),raw.read_unaligned(raw.offset_const(from,by: k))) }
+            put(raw.offset(dst,by: y &* pitch &+ x),lo,hi,shift,n-x); x = x &+ 8
+        }
+    }
+}
+@inline(.always) func put(_ p: *mut i16, _ lo: W, _ hi: W, _ shift: Int, _ left: Int) {
+    let k = i32(shift&31); var v = av1_lanes.splat(0)
+    for i in 0..<4 {
+        v.lanes[i] = i16(truncating: core.clamp(lo.lanes[i]>>k,lower: -32768,upper: 32767)); v.lanes[i+4] = i16(truncating: core.clamp(hi.lanes[i]>>k,lower: -32768,upper: 32767))
+    }
+    if left >= 8 { av1_lanes.store<i16>(p,v) } else { av1_lanes.store_part<i16>(p,v,4) }
+}
+
+package func residual(_ s: *mut Scratch, _ j: borrowing Job, _ levels: *i32, _ count: Int) {
+    let w = 1<<j.lw; let h = 1<<j.lh; let pitch = stride(j.lw); let out: *mut i16 = &(*s).out[0]; let c: *mut i16 = &(*s).coefficients[0]; let from = raw.as_const(c)
+    if j.skip {
+        scale(s,j,levels,count,pitch,h); var i = 0
+        while i < pitch*h { av1_lanes.store<i16>(raw.offset(out,by: i),av1_lanes.load<i16>(raw.offset_const(from,by: i))); i = i &+ 8 }
+        return
+    }
+    var columns = j.columns; var used = j.rows
+    if j.lfnst > 0 { let n = if j.lw == 2 || j.lh == 2 { 4 } else { 8 }; scale(s,j,levels,count,pitch,core.max(4,n)); secondary(c,pitch,j); columns = n; used = n }
+    else {
+        scale(s,j,levels,count,pitch,used)
+        if columns == 1 && used == 1 && j.across == 0 && j.down == 0 && w > 1 && h > 1 {
+            let v = av1_lanes.splat(Int(clip16((64*((64*Int(*c)+64)>>7)+(1<<(19-j.depth)))>>(20-j.depth)))); var i = 0
+            while i < pitch*h { av1_lanes.store<i16>(raw.offset(out,by: i),v); i = i &+ 8 }
+            return
+        }
+    }
+    if h == 1 { across(from,out,pitch,1,columns,rows(j.across,j.lw),w,21-j.depth); return }
+    let m = rows(j.down,j.lh)
+    if w == 1 { down(from,out,pitch,4,used,m,h,21-j.depth); return }
+    let middle: *mut i16 = &(*s).middle[0]
+    down(from,middle,pitch,core.max(4,(columns+3)& ~3),used,m,h,7)
+    if w == 2 { narrow(raw.as_const(middle),out,h,20-j.depth); return }
+    across(raw.as_const(middle),out,pitch,h,columns,rows(j.across,j.lw),w,20-j.depth)
+}
+
+func narrow(_ src: *i16, _ dst: *mut i16, _ h: Int, _ shift: Int) {
+    let half = (1<<shift)>>1
+    for y in 0..<h {
+        let a = Int(*raw.offset_const(src,by: 4*y)); let b = Int(*raw.offset_const(src,by: 4*y+1))
+        *raw.offset(dst,by: 4*y) = clip16((64*(a+b)+half)>>shift); *raw.offset(dst,by: 4*y+1) = clip16((64*(a-b)+half)>>shift)
+    }
+}

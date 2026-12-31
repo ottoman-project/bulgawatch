@@ -1,0 +1,154 @@
+asm func direction_row(row: v, src: x, pitch: x, down: v, bias: v) {
+    ldr row.q, [src]
+    ushl row.8h, row.8h, down.8h
+    sub row.8h, row.8h, bias.8h
+    add src, src, pitch
+}
+
+asm func direction_move(lo: v, hi: v, row: v, zero: v, const near: Int) {
+    var part: v
+    ext part.16b, zero.16b, row.16b, #near
+    add lo.8h, lo.8h, part.8h
+    ext part.16b, row.16b, zero.16b, #near
+    add hi.8h, hi.8h, part.8h
+}
+asm func direction_energy(lo: v, hi: v, zero: v, first: v, second: v, out: x, const place: Int, const full: Bool) {
+    var a, b: v
+    rev64 hi.8h, hi.8h
+    const if full { ext hi.16b, hi.16b, hi.16b, #8 }
+    ext hi.16b, hi.16b, zero.16b, #2
+    smull a.4s, lo.4h, lo.4h
+    smull2 b.4s, lo.8h, lo.8h
+    smlal a.4s, hi.4h, hi.4h
+    const if full { smlal2 b.4s, hi.8h, hi.8h }
+    mul a.4s, a.4s, first.4s
+    mla a.4s, b.4s, second.4s
+    addv a.s, a.4s
+    str a.s, [out, #place]
+}
+
+asm func direction_straight(sums: v, even: v, out: x, const place: Int) {
+    var a: v
+    smull a.4s, sums.4h, sums.4h
+    smlal2 a.4s, sums.8h, sums.8h
+    mul a.4s, a.4s, even.4s
+    addv a.s, a.4s
+    str a.s, [out, #place]
+}
+asm func direction_diagonal(a: v, b: v, c: v, d: v, e: v, f: v, g: v, h: v, zero: v, first: v, second: v, out: x, const place: Int) {
+    var lo, hi: v
+    mov lo.16b, a.16b
+    movi hi.8h, #0
+    direction_move(lo,hi,b,zero,14)
+    direction_move(lo,hi,c,zero,12)
+    direction_move(lo,hi,d,zero,10)
+    direction_move(lo,hi,e,zero,8)
+    direction_move(lo,hi,f,zero,6)
+    direction_move(lo,hi,g,zero,4)
+    direction_move(lo,hi,h,zero,2)
+    direction_energy(lo,hi,zero,first,second,out,place,true)
+}
+
+asm func direction_flat(ab: v, cd: v, ef: v, gh: v, zero: v, first: v, even: v, out: x, const place: Int, const mirrored: Bool) {
+    var lo, hi, one: v
+    movi lo.8h, #0
+    movi hi.8h, #0
+    const if mirrored {
+        ext one.16b, gh.16b, zero.16b, #8
+        add lo.8h, lo.8h, one.8h
+        mov one.16b, gh.16b
+        mov one.d[1], zero.d[0]
+        direction_move(lo,hi,one,zero,14)
+        ext one.16b, ef.16b, zero.16b, #8
+        direction_move(lo,hi,one,zero,12)
+        mov one.16b, ef.16b
+        mov one.d[1], zero.d[0]
+        direction_move(lo,hi,one,zero,10)
+        ext one.16b, cd.16b, zero.16b, #8
+        direction_move(lo,hi,one,zero,8)
+        mov one.16b, cd.16b
+        mov one.d[1], zero.d[0]
+        direction_move(lo,hi,one,zero,6)
+        ext one.16b, ab.16b, zero.16b, #8
+        direction_move(lo,hi,one,zero,4)
+        mov one.16b, ab.16b
+        mov one.d[1], zero.d[0]
+        direction_move(lo,hi,one,zero,2)
+    } else {
+        mov lo.16b, ab.16b
+        mov lo.d[1], zero.d[0]
+        ext one.16b, ab.16b, zero.16b, #8
+        direction_move(lo,hi,one,zero,14)
+        mov one.16b, cd.16b
+        mov one.d[1], zero.d[0]
+        direction_move(lo,hi,one,zero,12)
+        ext one.16b, cd.16b, zero.16b, #8
+        direction_move(lo,hi,one,zero,10)
+        mov one.16b, ef.16b
+        mov one.d[1], zero.d[0]
+        direction_move(lo,hi,one,zero,8)
+        ext one.16b, ef.16b, zero.16b, #8
+        direction_move(lo,hi,one,zero,6)
+        mov one.16b, gh.16b
+        mov one.d[1], zero.d[0]
+        direction_move(lo,hi,one,zero,4)
+        ext one.16b, gh.16b, zero.16b, #8
+        direction_move(lo,hi,one,zero,2)
+    }
+    direction_energy(lo,hi,zero,first,even,out,place,false)
+}
+
+asm func direction_steep(ab: v, cd: v, ef: v, gh: v, zero: v, first: v, even: v, out: x, const place: Int) {
+    var lo, hi: v
+    mov lo.16b, ab.16b
+    movi hi.8h, #0
+    direction_move(lo,hi,cd,zero,14)
+    direction_move(lo,hi,ef,zero,12)
+    direction_move(lo,hi,gh,zero,10)
+    direction_energy(lo,hi,zero,first,even,out,place,false)
+}
+asm func direction_block(from: x, pitch: x, shift: x, weights: x, out: x) {
+    var src: x
+    var a, b, c, d, e, f, g, h, zero, down, bias, first, second, third, even, ab, cd, ef, gh, all: v
+    mov src, from
+    dup down.8h, shift.w
+    movi bias.8h, #128
+    movi zero.8h, #0
+    direction_row(a,src,pitch,down,bias)
+    direction_row(b,src,pitch,down,bias)
+    direction_row(c,src,pitch,down,bias)
+    direction_row(d,src,pitch,down,bias)
+    direction_row(e,src,pitch,down,bias)
+    direction_row(f,src,pitch,down,bias)
+    direction_row(g,src,pitch,down,bias)
+    direction_row(h,src,pitch,down,bias)
+    ldp first.q, second.q, [weights]
+    ldp third.q, even.q, [weights, #32]
+    direction_diagonal(a,b,c,d,e,f,g,h,zero,first,second,out,0)
+    direction_diagonal(h,g,f,e,d,c,b,a,zero,first,second,out,16)
+    addp ab.8h, a.8h, b.8h
+    addp cd.8h, c.8h, d.8h
+    addp ef.8h, e.8h, f.8h
+    addp gh.8h, g.8h, h.8h
+    direction_flat(ab,cd,ef,gh,zero,third,even,out,4,false)
+    direction_flat(ab,cd,ef,gh,zero,third,even,out,12,true)
+    addp ab.8h, ab.8h, cd.8h
+    addp ef.8h, ef.8h, gh.8h
+    addp all.8h, ab.8h, ef.8h
+    direction_straight(all,even,out,8)
+    add ab.8h, a.8h, b.8h
+    add cd.8h, c.8h, d.8h
+    add ef.8h, e.8h, f.8h
+    add gh.8h, g.8h, h.8h
+    direction_steep(gh,ef,cd,ab,zero,third,even,out,20)
+    direction_steep(ab,cd,ef,gh,zero,third,even,out,28)
+    add ab.8h, ab.8h, cd.8h
+    add ef.8h, ef.8h, gh.8h
+    add all.8h, ab.8h, ef.8h
+    direction_straight(all,even,out,24)
+}
+let direction_weights: [i32;16] = [840,420,280,210,168,140,120,105,420,210,140,105,105,105,105,105]
+package unsafe func direction(_ src: *u8, _ pitch: Int, _ shift: Int, _ costs: *mut i32) {
+    let weights: *i32 = &direction_weights[0]
+    asm { direction_block(src,pitch,shift,weights,costs) }
+}

@@ -1,0 +1,8 @@
+// At -O0 on arm64 macOS, the second field of a small struct passed on the
+// stack is read from the wrong address. Prints 7 and then 9 when compiled correctly.
+struct Pair { let a: i16; let b: i16 }
+@inline(.never) func last(_ a: Int, _ b: Int, _ c: Int, _ d: Int, _ e: Int, _ f: Int, _ g: Int, _ h: Int, _ p: Pair) -> Int {
+    print(Int(p.a)); print(Int(p.b))
+    return a+b+c+d+e+f+g+h
+}
+func main() -> Int { _ = last(1,2,3,4,5,6,7,8,Pair(a: 7,b: 9)); return 0 }

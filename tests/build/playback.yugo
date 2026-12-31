@@ -1,0 +1,118 @@
+import build
+import core
+import text
+
+struct Playback {
+    let python: text.String
+    let ffmpeg: text.String
+
+    func check<N: ?Owned & core.Format>(_ name: borrowing N, _ script: StaticString) -> build.Test {
+        return build.test(name, self.python).arg("{root}/scripts/test_\(script).py").arg_pair("--ffmpeg", self.ffmpeg)
+    }
+
+    func player(_ name: StaticString, _ script: StaticString) -> build.Test {
+        return self.check(name, script).arg_pair("--player", "{artifact:bulgawatch_headless}").label("playback")
+    }
+}
+
+func playback(_ b: inout build.Builder, _ mac: borrowing Mac, _ python: borrowing text.String,
+              _ compiler: borrowing text.String) {
+    let run = Playback(python: python, ffmpeg: cli(b, "ffmpeg"))
+    let ffprobe = cli(b, "ffprobe")
+    for level in [0, 2] {
+        b.add_test(run.check("hardware_decode_O\(level)", "hardware_decode")
+            .arg_pair("--ffprobe", ffprobe).arg_pair("--decoder", "{artifact:hardware_decode_O\(level)}"))
+        b.add_test(run.check("stream_seek_O\(level)", "stream_seek").arg_pair("--seeker", "{artifact:stream_seek_O\(level)}"))
+        b.add_test(run.check("stream_damage_O\(level)", "stream_damage").arg_pair("--ffprobe", ffprobe)
+            .arg_pair("--seeker", "{artifact:stream_seek_O\(level)}"))
+    }
+    let modules = b.add(build.copy("modules").manual().file(mac.platform, to: "platform.yugo")
+        .file(mac.media, to: "media.yugo").file(mac.audio, to: "audio_native.yugo")
+        .file(mac.subtitles, to: "ass_native.yugo"))
+    b.publish(modules.directory(), at: "modules")
+    if let legacy = b.optional_option("legacy-render-compiler") {
+        b.add_test(build.test("shader_scaling_oracle", python).arg("{root}/scripts/test_scaling.py")
+            .arg_pair("--compiler", legacy))
+        b.add_test(build.test("shader_color_oracle", python).arg("{root}/scripts/test_color.py")
+            .arg_pair("--compiler", legacy))
+        b.add_test(build.test("shader_output_oracle", python).arg("{root}/scripts/test_output.py")
+            .arg_pair("--compiler", legacy))
+        b.add_test(build.test("shader_osd_oracle", python).arg("{root}/scripts/test_osd_gpu.py")
+            .arg_pair("--compiler", legacy))
+        b.add_test(build.test("shader_filter_oracle", python).arg("{root}/scripts/test_filters.py")
+            .arg_pair("--compiler", legacy).arg_pair("--modules", modules.directory()))
+        b.add_test(build.test("shader_quality_oracle", python).arg("{root}/scripts/test_quality.py")
+            .arg_pair("--compiler", legacy))
+    }
+    b.add_test(run.check("media_decode_oracle", "decode").arg_pair("--binary", "{artifact:media_decode_O0}")
+        .arg_pair("--binary", "{artifact:media_decode_O2}")
+        .arg_pair("--seek-binary", "{artifact:decoder_seek_O0}")
+        .arg_pair("--seek-binary", "{artifact:decoder_seek_O2}"))
+    b.add_test(build.test("playback_benchmark_reports", python).arg("{root}/scripts/test_playback_benchmark.py"))
+    b.add_test(run.check("audio_decode_oracle", "audio").arg_pair("--binary", "{artifact:audio_decode_O0}")
+        .arg_pair("--binary", "{artifact:audio_decode_O2}").arg_pair("--session", "{artifact:audio_session_O0}")
+        .arg_pair("--session", "{artifact:audio_session_O2}"))
+    b.add_test(run.check("playback_rebuffer", "rebuffer").arg_pair("--binary", "{artifact:bulgawatch_recovery}"))
+    b.add_test(run.check("playback_controls", "playback").arg_pair("--binary", "{artifact:bulgawatch_headless}"))
+    b.add_test(run.player("native_mpeg2_playback", "mpeg2"))
+    b.add_test(run.player("native_container_playback", "containers"))
+    b.add_test(run.player("native_matroska_playback", "matroska"))
+    b.add_test(run.player("native_mp3_playback", "mp3"))
+    if b.bool_option("vorbis-reference", default_value: true) {
+        b.add_test(run.player("native_vorbis_playback", "vorbis")
+            .arg_pair("--reference", "{artifact:vorbis_reference}"))
+    }
+    b.add_test(run.player("native_opus_playback", "webm_opus"))
+    b.add_test(run.check("audio_session_pcm", "audio_pcm").arg_pair("--binary", "{artifact:bulgawatch_headless}")
+        .arg_pair("--processor", "{artifact:audio_rate_O2}"))
+    b.add_test(run.check("native_hardware_O2", "hardware_decode").arg("--native").arg_pair("--ffprobe", ffprobe)
+        .arg_pair("--decoder", "{artifact:native_hardware_O2}"))
+    b.add_test(run.check("high_depth_decode_oracle", "high_depth")
+        .arg_pair("--binary", "{artifact:high_depth_decode_O0}")
+        .arg_pair("--binary", "{artifact:high_depth_decode_O2}"))
+    b.add_test(run.player("embedded_subtitles", "embedded_subtitles")
+        .arg_pair("--probe", "{artifact:embedded_subtitles_O0}")
+        .arg_pair("--probe", "{artifact:embedded_subtitles_O2}"))
+    b.add_test(run.check("playback_diagnostics", "diagnostics")
+        .arg_pair("--binary", "{artifact:bulgawatch_headless}")
+        .arg_pair("--session", "{artifact:audio_session_O0}").arg_pair("--session", "{artifact:audio_session_O2}"))
+    b.add_test(run.check("video_worker_oracle", "video_session")
+        .arg_pair("--binary", "{artifact:video_session_O0}").arg_pair("--binary", "{artifact:video_session_O2}"))
+    b.add_test(run.player("playback_responsiveness", "responsiveness")
+        .arg_pair("--probe", "{artifact:responsiveness_O0}").arg_pair("--probe", "{artifact:responsiveness_O2}"))
+    b.add_test(run.player("playback_speed", "speed").arg_pair("--decode", "{artifact:audio_decode_O0}")
+        .arg_pair("--decode", "{artifact:audio_decode_O2}").arg_pair("--session", "{artifact:playback_speed_O0}")
+        .arg_pair("--session", "{artifact:playback_speed_O2}"))
+    b.add_test(run.player("playback_osd", "osd"))
+    b.add_test(run.player("playback_resume", "resume").arg_pair("--probe", "{artifact:resume_O0}")
+        .arg_pair("--probe", "{artifact:resume_O2}"))
+    b.add_test(run.player("playback_config", "config"))
+    b.add_test(run.player("subtitle_stream", "subtitle_stream")
+        .arg_pair("--probe", "{artifact:subtitle_stream_O0}").arg_pair("--probe", "{artifact:subtitle_stream_O2}"))
+    b.add_test(run.player("playback_playlist", "playlist").arg_pair("--probe", "{artifact:playlist_O0}")
+        .arg_pair("--probe", "{artifact:playlist_O2}"))
+    b.add_test(run.player("subtitle_fonts", "subtitle_fonts"))
+    b.add_test(run.player("playback_media_keys", "media_keys"))
+    b.add_test(run.player("playback_tools", "tools"))
+    b.add_test(run.player("playback_menu", "menu"))
+    b.add_test(build.test("render_benchmark_driver", python).arg("{root}/scripts/test_render_benchmark.py")
+        .arg_pair("--binary", "{artifact:render_benchmark_headless}"))
+    b.add_test(build.test("blue_noise_reproducible", python).arg("{root}/scripts/generate_blue_noise.py")
+        .arg("--check"))
+    b.add_test(run.player("render_playback", "render_playback"))
+    b.add_test(run.player("playback_async_gpu", "async_playback"))
+    b.add_test(build.test("audio_rate_pcm", python).arg("{root}/scripts/test_audio_rate.py")
+        .arg_pair("--binary", "{artifact:audio_rate_O0}").arg_pair("--binary", "{artifact:audio_rate_O2}"))
+    b.add_test(build.test("shader_hooks", python).arg("{root}/scripts/test_shader_hooks.py")
+        .arg_pair("--compiler", compiler).arg_pair("--native", "{artifact:shader_hooks_test}")
+        .arg_pair("--player", "{artifact:bulgawatch_headless}"))
+    b.add_test(run.player("playback_shader_controls", "shader_controls"))
+    b.add_test(build.test("cube_lut", python).arg("{root}/scripts/test_cube_lut.py")
+        .arg_pair("--binary", "{artifact:cube_lut_O0}").arg_pair("--binary", "{artifact:cube_lut_O2}")
+        .arg_pair("--player", "{artifact:bulgawatch_headless}"))
+    b.add_test(run.player("playback_lut_controls", "lut_controls"))
+    b.add_test(run.player("audio_tracks", "audio_tracks").arg_pair("--probe", "{artifact:audio_tracks_O0}")
+        .arg_pair("--probe", "{artifact:audio_tracks_O2}"))
+    b.add_test(run.player("playback_audio_tracks", "audio_track_controls"))
+    b.add_test(run.check("playback_surround", "surround").arg_pair("--binary", "{artifact:bulgawatch_headless}"))
+}

@@ -1,0 +1,284 @@
+unsafe module
+import core
+import simd
+import raw
+import math
+import opus_transform_plan
+import media_error
+
+typealias Envelope = [[f32;21];2]
+typealias Spectrum = [[f32;960];2]
+struct SpectralWorkspace {
+    var bins: Spectrum = [[f32(0);960];2]
+    var folding: Spectrum = [[f32(0);960];2]
+}
+struct Comb {
+    var period: Int = 15
+    var gain: f32 = 0
+    var family: Int = 0
+}
+
+func laplace_value(_ r: *mut RangeReader, _ zero: Int, _ decay: Int) -> Int {
+    let position = Int(range_coordinate(r,32768))
+    if position < zero { range_interval(r,0,u32(zero),32768); return 0 }
+    var begin = zero
+    var mass = (((32736-zero)*(16384-decay))>>15)+1
+    var magnitude = 1
+    while mass > 1 && position >= begin+2*mass {
+        begin += 2*mass
+        mass = (((mass-1)*decay)>>14)+1
+        magnitude += 1
+    }
+    if mass == 1 {
+        let tail = (position-begin)/2
+        begin += 2*tail
+        magnitude += tail
+    }
+    let negative = position < begin+mass
+    if !negative { begin += mass }
+    range_interval(r,u32(begin),u32(core.min(begin+mass,32768)),32768)
+    return if negative { -magnitude } else { magnitude }
+}
+
+func coarse_energy(_ r: *mut RangeReader, _ alloc: borrowing Allocation, _ energy: inout Envelope, _ intra: Bool) {
+    let alpha: [f32;4] = [0.8984375,0.796875,0.6484375,0.5]
+    let beta: [f32;4] = [30147.0/32768,22282.0/32768,12124.0/32768,6554.0/32768]
+    let a: f32 = if intra { 0 } else { alpha[alloc.log_size] }
+    let leak: f32 = 1-(if intra { f32(4915.0/32768) } else { beta[alloc.log_size] })
+    let model = &envelope_model[2*alloc.log_size+(if intra { 1 } else { 0 })][0]
+    let short_model: [u8;3] = [2,1,0]
+    var feedback = [f32(0);2]
+    for i in alloc.start..<alloc.end {
+        for c in 0..<alloc.channels {
+            let free = Int(r.pointee.size)*8-Int(bits_used(r))
+            var q = -1
+            if free >= 15 { q = laplace_value(r,Int(model[2*i])*128,Int(model[2*i+1])*64) }
+            else { if free >= 2 {
+                let code = range_symbol(r,&short_model[0],2)
+                q = if code == 1 { -1 } else { Int(code/2) }
+            } else { if free == 1 { q = -Int(range_flag(r,1)) } } }
+            energy[c][i] = a*core.max(f32(-9),energy[c][i])+feedback[c]+f32(q)
+            feedback[c] += leak*f32(q)
+        }
+    }
+}
+
+func time_resolution(_ r: *mut RangeReader, _ alloc: inout Allocation, _ transient: Bool) {
+    let map: [[Int;8];4] = [
+        [0,-1,0,-1,0,-1,0,-1], [0,-1,0,-2,1,0,1,-1],
+        [0,-2,0,-3,2,0,1,-1], [0,-2,0,-3,3,0,1,-1]
+    ]
+    let base = if transient { 4 } else { 0 }
+    let bits = Int(r.pointee.size)*8
+    let initial = if transient { 2 } else { 4 }
+    let reserve = alloc.log_size != 0 && Int(bits_used(r))+initial+1 <= bits
+    let limit = bits-(if reserve { 1 } else { 0 })
+    var flag = 0
+    var changed = 0
+    for i in alloc.start..<alloc.end {
+        let cost = if i == alloc.start { initial } else { if transient { 4 } else { 5 } }
+        if Int(bits_used(r))+cost <= limit { flag ^= Int(range_flag(r,u32(cost))) }
+        alloc.bands[i].tf = flag
+        changed |= flag
+    }
+    let row = map[alloc.log_size]
+    let select = reserve && row[base+changed] != row[base+2+changed] && range_flag(r,1) != 0
+    let column = base+(if select { 2 } else { 0 })
+    for i in alloc.start..<alloc.end { alloc.bands[i].tf = row[column+alloc.bands[i].tf] }
+}
+
+struct TransformDecoder {
+    var levels: Envelope = [[f32(0);21];2]
+    var energy1: Envelope = [[f32(-28);21];2]
+    var energy2: Envelope = [[f32(-28);21];2]
+    var overlap: [[f32;60];2] = [[f32(0);60];2]
+    var time: [[f32;3068];2] = [[f32(0);3068];2]
+    var position: Int = 1024
+    var deemphasis: [f32;2] = [f32(0);2]
+    var old_comb: Comb = Comb()
+    var comb: Comb = Comb()
+    var seed_value: u32 = 0
+
+    mutating func decode(_ work: inout SpectralWorkspace, _ r: *mut RangeReader, _ n: Int, _ begin: Int, _ end: Int, _ coded: Int,
+        _ outputs: Int, _ pcm: *mut f32, _ mix: Bool) -> Result<u32,i32> {
+        let log_size = Int(31-core.leading_zeros(u32(n/120)))
+        var plan = Allocation(start: begin,end: end,log_size: log_size,channels: coded)
+        let bits = 8*Int(r.pointee.size)
+        let initial = Int(bits_used(r))
+        let quiet = initial >= bits || (initial == 1 && range_flag(r,15) != 0)
+        if quiet { r.pointee.charged += i32(bits)-bits_used(r) }
+        var pitch = Comb()
+        if begin == 0 && !quiet && initial+16 <= bits && range_flag(r,1) != 0 {
+            let octave = Int(uniform_symbol(r,6))
+            pitch.period = (16<<octave)-1+Int(raw_bits(r,u32(4+octave)))
+            pitch.gain = f32(1+raw_bits(r,3))*0.09375
+            let pdf: [u8;3] = [2,1,0]
+            if Int(bits_used(r))+2 <= bits { pitch.family = Int(range_symbol(r,&pdf[0],2)) }
+        }
+        let transient = log_size > 0 && Int(bits_used(r))+3 <= bits && range_flag(r,3) != 0
+        let intra = Int(bits_used(r))+3 <= bits && range_flag(r,3) != 0
+        if coded == 1 {
+            for i in 0..<21 { self.levels[0][i] = core.max(self.levels[0][i],self.levels[1][i]) }
+        }
+        coarse_energy(r,plan,&self.levels,intra)
+        time_resolution(r,&plan,transient)
+        let spread_pdf: [u8;4] = [25,23,2,0]
+        let spread = if Int(bits_used(r))+4 <= bits { Int(range_symbol(r,&spread_pdf[0],5)) } else { 2 }
+        plan.distribute(r,transient)
+        for k in begin..<end {
+            let depth = plan.bands[k].fine
+            if depth > 0 {
+                for c in 0..<coded {
+                    let value = raw_bits(r,u32(depth))
+                    self.levels[c][k] += (f32(value)+0.5)/f32(1<<depth)-0.5
+                }
+            }
+        }
+        for c in 0..<coded {
+            for i in 0..<(edges[begin]<<log_size) { work.bins[c][i] = 0 }
+            for i in (edges[end]<<log_size)..<n { work.bins[c][i] = 0 }
+        }
+        var shapes = ShapeDecoder(reader: r,spread: spread,random: self.seed_value)
+        shapes.bands(plan,&work.bins,&work.folding,transient,outputs == 1)
+        let anti = plan.anticollapse != 0 && raw_bits(r,1) != 0
+        var fine_budget = (bits-Int(bits_used(r)))/coded
+        for pass in 0..<2 {
+            if fine_budget <= 0 { break }
+            for k in begin..<end {
+                let band = plan.bands[k]
+                if band.late != (pass == 1) || band.fine >= 8 { continue }
+                for c in 0..<coded {
+                    self.levels[c][k] += (f32(raw_bits(r,1))-0.5)/f32(2<<band.fine)
+                }
+                fine_budget -= 1
+                if fine_budget == 0 { break }
+            }
+        }
+        if quiet { for c in 0..<coded { for i in 0..<21 { self.levels[c][i] = -28 } } }
+        if anti { shapes.fill_collapsed(plan,&work.bins,self.levels,self.energy1,self.energy2) }
+        for c in 0..<coded {
+            for k in begin..<end {
+                let amplitude = if quiet { f32(0) } else { math.exp2(core.min(f32(32),self.levels[c][k]+f32(mean_energy[k])/16))/32768 }
+                for i in (edges[k]<<log_size)..<(edges[k+1]<<log_size) { work.bins[c][i] *= amplitude }
+            }
+        }
+        if coded == 2 && outputs == 1 { for i in 0..<n { work.bins[0][i] = 0.5*(work.bins[0][i]+work.bins[1][i]) } }
+        self.synthesize(&work.bins,n,transient,coded,outputs,pitch,pcm,mix)
+        if coded == 1 { self.levels[1] = self.levels[0] }
+        for c in 0..<2 {
+            for i in 0..<21 {
+                if i < begin || i >= end { self.levels[c][i] = 0; self.energy1[c][i] = -28; self.energy2[c][i] = -28 }
+                else { if transient { self.energy1[c][i] = core.min(self.energy1[c][i],self.levels[c][i]) }
+                    else { self.energy2[c][i] = self.energy1[c][i]; self.energy1[c][i] = self.levels[c][i] } }
+            }
+        }
+        self.seed_value = r.pointee.width
+        if Int(bits_used(r)) > bits || r.pointee.invalid { return .err(media_error.invalid_input) }
+        return .ok(r.pointee.width)
+    }
+
+    mutating func synthesize(_ bins: inout Spectrum, _ n: Int, _ transient: Bool, _ coded: Int, _ outputs: Int,
+        _ pitch: Comb, _ out: *mut f32, _ mix: Bool) {
+        let blocks = if transient { n/120 } else { 1 }
+        if self.position > 2048 {
+            for c in 0..<outputs {
+                copy_samples(&self.time[c][0],from: raw.as_const(&self.time[c][self.position-1024]),count: 1024)
+            }
+            self.position = 1024
+        }
+        let window = &opus_transform_plan.window[0]
+        let mono_pair = coded == 1 && outputs == 2
+        let block_size = n/blocks
+        for c in 0..<(if mono_pair { 1 } else { outputs }) {
+            let samples = &self.time[c][self.position]
+            copy_samples(samples,from: raw.as_const(&self.overlap[c][0]),count: 60)
+            for b in 0..<blocks {
+                inverse_lapped(&bins[c][b],raw.offset(samples,by: b*block_size),window,i32(block_size),i32(blocks))
+            }
+        }
+        if mono_pair {
+            // A shared spectrum has one inverse transform. Its first window
+            // still carries a distinct overlap from each previous channel.
+            let left = &self.time[0][self.position]
+            let right = &self.time[1][self.position]
+            copy_samples(right,from: raw.as_const(left),count: n+60)
+            for i in 0..<60 {
+                let delta = self.overlap[1][i]-self.overlap[0][i]
+                right[i] += delta*window[119-i]
+                right[119-i] += delta*window[i]
+            }
+        }
+        for c in 0..<outputs {
+            let samples = &self.time[c][self.position]
+            copy_samples(&self.overlap[c][0],from: raw.as_const(raw.offset(samples,by: n)),count: 60)
+            comb_segment(samples,120,self.old_comb,self.comb)
+            if n > 120 { comb_segment(raw.offset(samples,by: 120),n-120,self.comb,pitch) }
+        }
+        let left = &self.time[0][self.position]
+        var l = self.deemphasis[0]
+        let decay: f32 = 0.850006103515625
+        if outputs == 2 {
+            let right = &self.time[1][self.position]
+            var r = self.deemphasis[1]
+            for i in 0..<n {
+                let a = left[i]+l
+                let b = right[i]+r
+                l = a*decay
+                r = b*decay
+                if mix { out[2*i] += a; out[2*i+1] += b }
+                else { out[2*i] = a; out[2*i+1] = b }
+            }
+            self.deemphasis[1] = r
+        } else {
+            for i in 0..<n {
+                let a = left[i]+l
+                l = a*decay
+                if mix { out[i] += a } else { out[i] = a }
+            }
+        }
+        self.deemphasis[0] = l
+        self.position += n
+        self.old_comb = self.comb
+        self.comb = pitch
+        if n > 120 { self.old_comb = pitch }
+    }
+}
+struct CombTaps { let center: Float4; let adjacent: Float4; let outer: Float4 }
+func taps(_ pitch: Comb) -> CombTaps {
+    let kernels: [[f32;3];3] = [[0.306640625,0.217041015625,0.129638671875],
+        [0.4638671875,0.26806640625,0], [0.7998046875,0.10009765625,0]]
+    let row = kernels[pitch.family]
+    return CombTaps(center: Float4(lanes: [pitch.gain*row[0];4]),
+        adjacent: Float4(lanes: [pitch.gain*row[1];4]),outer: Float4(lanes: [pitch.gain*row[2];4]))
+}
+@inline(.always) func filtered(_ src: ReadSpan<f32>, _ i: Int, _ taps: CombTaps) -> Float4 {
+    let outer = simd.load<f32,4>(src,at: i)+simd.load<f32,4>(src,at: i+4)
+    let inner = simd.load<f32,4>(src,at: i+1)+simd.load<f32,4>(src,at: i+3)
+    return taps.center*simd.load<f32,4>(src,at: i+2)+taps.adjacent*inner+taps.outer*outer
+}
+func comb_segment(_ dst: *mut f32, _ count: Int, _ prev: Comb, _ next: Comb) {
+    if prev.gain == 0 && next.gain == 0 { return }
+    let a = taps(prev)
+    let b = taps(next)
+    let p = raw.read_span(raw.as_const(raw.offset(dst,by: -core.max(15,prev.period)-2)),count: count+4)
+    let q = raw.read_span(raw.as_const(raw.offset(dst,by: -core.max(15,next.period)-2)),count: count+4)
+    let different = prev.gain != next.gain || prev.period != next.period || prev.family != next.family
+    let ramp = if different { 120 } else { 0 }
+    let out = raw.write_span(dst,count: count)
+    var i = 0
+    while i < ramp {
+        let w = simd.load<f32,4>(opus_transform_plan.window[0..<120],at: i)
+        let first = filtered(p,i,a)
+        let second = filtered(q,i,b)
+        let dry = simd.load<f32,4>(raw.read_span(raw.as_const(dst),count: count),at: i)
+        simd.store<f32,4>(dry+first+(w*w)*(second-first),into: inout out[0..<count],at: i)
+        i += 4
+    }
+    if next.gain != 0 {
+        while i < count {
+            let dry = simd.load<f32,4>(raw.read_span(raw.as_const(dst),count: count),at: i)
+            simd.store<f32,4>(dry+filtered(q,i,b),into: inout out[0..<count],at: i)
+            i += 4
+        }
+    }
+}

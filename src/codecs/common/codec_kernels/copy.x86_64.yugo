@@ -1,0 +1,29 @@
+@inline(.never) package unsafe func copy_rectangle(_ dst: *mut u8, _ dst_step: Int, _ src: *u8, _ src_step: Int, _ bytes: Int, _ rows: Int) {
+    asm {
+        var a, b: xmm
+        var to: r = dst
+        var from: r = src
+        var left: r = rows
+        var at, last: r
+        mov last, bytes
+        sub last, #16
+    row:
+        // The last vector of a row overlaps the one before it.
+        movdqu b, [from + last]
+        mov at.d, #0
+        cmp at, last
+        jae tail
+    again:
+        movdqu a, [from + at]
+        movdqu [to + at], a
+        add at, #16
+        cmp at, last
+        jb again
+    tail:
+        movdqu [to + last], b
+        add from, src_step
+        add to, dst_step
+        sub left, #1
+        jne row
+    }
+}

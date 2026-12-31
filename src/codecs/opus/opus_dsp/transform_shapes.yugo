@@ -1,0 +1,311 @@
+unsafe module
+import core
+import raw
+import math
+import opus_pulse_plan
+import opus_transform_plan
+
+struct ShapeDecoder {
+    let reader: *mut RangeReader
+    let spread: Int
+    var random: u32
+    var remaining: Int = 0
+    var band: Int = 0
+    var suppress_inversion: Bool = false
+    var masks: [[Int;21];2] = [[0;21];2]
+
+    mutating func noise() -> i32 {
+        self.random = self.random &* 1664525 &+ 1013904223
+        return i32(truncating: self.random)
+    }
+
+    mutating func split(_ n: Int, _ bits: Int, _ lm: Int, _ blocks: Int, _ joint: Bool, _ intensity: Bool) -> Split {
+        let before = Int(eighth_bits_used(self.reader))
+        let pulse_cap = Int(width_log[self.band])+lm*8
+        let degrees = 2*n-1-(if joint && n == 2 { 1 } else { 0 })
+        let offset = (pulse_cap>>1)-(if joint && n == 2 { 16 } else { 4 })
+        let precision = core.min(64,core.min(bits-pulse_cap-32,(bits+degrees*offset)/degrees))
+        var out = Split()
+        if precision >= 4 && !intensity {
+            let q = Int(opus_pulse_plan.split_grid.steps[precision])
+            let index = angle_symbol(self.reader,q,joint,n,blocks)
+            let angle = opus_pulse_plan.split_grid.points[Int(opus_pulse_plan.split_grid.offset[precision])+index]
+            out.angle = Int(angle.phase)
+            out.mid = f32(angle.mid)/32768
+            out.side = f32(angle.side)/32768
+            if index == q { out.delta = 16384 }
+            else { if index > 0 { out.delta = ((n-1)*128*Int(angle.log_ratio)+16384)>>15 } }
+        } else { if joint && bits > 16 && self.remaining > 16 {
+            let invert = range_flag(self.reader,2) != 0
+            out.invert = invert && !self.suppress_inversion
+        } }
+        out.cost = Int(eighth_bits_used(self.reader))-before
+        self.remaining -= out.cost
+        return out
+    }
+
+    mutating func partition(_ x: *mut f32, _ n: Int, _ bits: Int, _ lm: Int, _ blocks: Int,
+        _ base: *f32, _ fill: Int, _ gain: f32) -> Int {
+        let book = &opus_pulse_plan.plan.books[Int(opus_pulse_plan.plan.index[n])]
+        if lm >= 0 && n > 2 && bits > Int(book.pointee.costs[book.pointee.last])+11 {
+            let size = n/2
+            let sub_blocks = (blocks+1)/2
+            let t = self.split(size,bits,lm-1,blocks,false,false)
+            var delta = t.delta
+            if blocks > 1 && t.angle > 0 && t.angle < 16384 {
+                if t.angle > 8192 { delta -= delta>>(5-lm) }
+                else { delta = core.min(0,delta+(size*8>>(6-lm))) }
+            }
+            let available = bits-t.cost
+            let a = core.clamp((available-delta)/2,lower: 0,upper: core.max(0,available))
+            var budgets = [a,available-a]
+            let mask = if blocks == 1 { fill|(fill<<1) } else { fill }
+            var result = 0
+            let first = if budgets[0] >= budgets[1] { 0 } else { 1 }
+            for turn in 0..<2 {
+                let k = first^turn
+                let prior = self.remaining
+                let reference: *f32 = if base == nil { nil } else { raw.offset_const(base,by: k*size) }
+                let factor = if k == 0 { t.mid } else { t.side }
+                let allowed = if factor == 0 { 0 } else { mask>>(k*sub_blocks) }
+                let child = self.partition(raw.offset(x,by: k*size),size,budgets[k],lm-1,sub_blocks,reference,allowed,gain*factor)
+                result |= child<<(k*(blocks/2))
+                if turn == 0 && (if k == 0 { t.side } else { t.mid }) != 0 {
+                    budgets[k^1] += core.max(0,budgets[k]-(prior-self.remaining)-24)
+                }
+            }
+            return result
+        }
+        var q = Int(book.pointee.nearest[core.clamp(bits,lower: 0,upper: 257)])
+        while q > 0 && Int(book.pointee.costs[q]) > self.remaining { q -= 1 }
+        if q != 0 {
+            self.remaining -= Int(book.pointee.costs[q])
+            let pulses = if q < 8 { q } else { (8+(q&7))<<((q>>3)-1) }
+            let rank = uniform_symbol(self.reader,book.pointee.sizes[q])
+            let occupied = unrank(rank,x,n,pulses,blocks,gain)
+            spread_pulses(x,n,pulses,blocks,self.spread)
+            return occupied
+        }
+        let occupied = fill&((1<<blocks)-1)
+        if occupied == 0 {
+            for j in 0..<n { x[j] = 0 }
+            return 0
+        }
+        for i in 0..<n {
+            let v = self.noise()
+            x[i] = if base == nil { f32(v>>20) } else { base[i]+(if (v&32768) != 0 { f32(1.0/256) } else { f32(-1.0/256) }) }
+        }
+        normalize_band(x,n,gain)
+        return if base == nil { (1<<blocks)-1 } else { occupied }
+    }
+
+    mutating func mono(_ x: *mut f32, _ n: Int, _ bits: Int, _ lm: Int, _ original: Int,
+        _ tf: Int, _ fold: *f32, _ fill: Int, _ gain: f32) -> Int {
+        if original == 1 && tf == 0 {
+            return self.partition(x,n,bits,lm,1,fold,fill,gain)&1
+        }
+        let merges = core.max(0,tf)
+        var blocks = original>>merges
+        var divisions = 0
+        var occupancy = fill
+        var low = [f32(0);176]
+        if fold != nil && tf != 0 { copy_samples(&low[0],from: fold,count: n) }
+        for k in 0..<merges {
+            if fold != nil { haar(&low[0],n,1<<k) }
+            var mask = 0
+            for j in 0..<4 { if occupancy&(3<<(2*j)) != 0 { mask |= 1<<j } }
+            occupancy = mask
+        }
+        while divisions < -tf && (n/blocks)%2 == 0 {
+            if fold != nil { haar(&low[0],n,blocks) }
+            occupancy |= occupancy<<blocks
+            divisions += 1
+            blocks *= 2
+        }
+        let stride = blocks<<merges
+        let source: *f32 = if fold != nil && tf != 0 { raw.as_const(&low[0]) } else { fold }
+        var mask = 0
+        if blocks > 1 {
+            var packed = [f32(0);176]
+            if source != nil { transpose_band<false>(source,&packed[0],n,stride,original == 1) }
+            let base: *f32 = if source != nil { raw.as_const(&packed[0]) } else { nil }
+            mask = self.partition(&low[0],n,bits,lm,blocks,base,occupancy,gain)
+            transpose_band<true>(raw.as_const(&low[0]),x,n,stride,original == 1)
+        } else {
+            mask = self.partition(x,n,bits,lm,blocks,source,occupancy,gain)
+        }
+        for _ in 0..<divisions {
+            blocks /= 2
+            mask |= mask>>blocks
+            haar(x,n,blocks)
+        }
+        for k in 0..<merges {
+            let merged = mask
+            mask = 0
+            for j in 0..<4 { if merged&(1<<j) != 0 { mask |= 3<<(2*j) } }
+            haar(x,n,1<<(merges-1-k))
+        }
+        return mask&((1<<original)-1)
+    }
+
+    mutating func stereo(_ x: *mut f32, _ y: *mut f32, _ n: Int, _ bits: Int, _ lm: Int, _ blocks: Int,
+        _ tf: Int, _ fold: *f32, _ fill: Int, _ intensity: Bool, _ folding: *mut f32) -> Int {
+        let t = self.split(n,bits,lm,blocks,true,intensity)
+        let available = bits-t.cost
+        var mask = 0
+        if n == 2 {
+            let sign_bit = if t.angle != 0 && t.angle != 16384 { 8 } else { 0 }
+            var sign: f32 = 1
+            if sign_bit != 0 && raw_bits(self.reader,1) != 0 { sign = -1 }
+            self.remaining -= sign_bit
+            let a = if t.angle > 8192 { y } else { x }
+            let b = if t.angle > 8192 { x } else { y }
+            mask = self.mono(a,n,available-sign_bit,lm,blocks,tf,fold,fill,1)
+            for j in 0..<2 { folding[j] = a[j]*f32(1.41421356237) }
+            b[0] = -sign*a[1]
+            b[1] = sign*a[0]
+        } else {
+            let a = core.clamp((available-t.delta)/2,lower: 0,upper: core.max(0,available))
+            var budgets = [a,available-a]
+            let first = if a >= budgets[1] { 0 } else { 1 }
+            for turn in 0..<2 {
+                let k = first^turn
+                let prior = self.remaining
+                if k == 0 { mask |= self.mono(x,n,budgets[0],lm,blocks,tf,fold,if t.mid > 0 { fill } else { 0 },1) }
+                else { mask |= self.mono(y,n,budgets[1],lm,blocks,tf,nil,0,t.side) }
+                if turn == 0 && (if k == 0 { t.side } else { t.mid }) != 0 {
+                    budgets[k^1] += core.max(0,budgets[k]-(prior-self.remaining)-24)
+                }
+            }
+            let root = core.sqrt(f32(n))
+            for j in 0..<n { folding[j] = root*x[j] }
+        }
+        var el: f32 = 0
+        var er: f32 = 0
+        for j in 0..<n {
+            let m = x[j]*t.mid
+            let s = if n == 2 { y[j]*t.side } else { y[j] }
+            x[j] = m-s
+            y[j] = m+s
+            el += x[j]*x[j]
+            er += y[j]*y[j]
+        }
+        if n > 2 && core.min(el,er) < 0.0006 {
+            let scale = 1/core.sqrt(f32(n))
+            for j in 0..<n { x[j] = folding[j]*scale; y[j] = x[j] }
+        } else { if n > 2 {
+            let left_gain = 1/core.sqrt(el)
+            let right_gain = 1/core.sqrt(er)
+            for j in 0..<n { x[j] *= left_gain; y[j] *= right_gain }
+        } }
+        if t.invert { for j in 0..<n { y[j] = -y[j] } }
+        return mask
+    }
+
+    mutating func bands(_ plan: borrowing Allocation, _ bins: inout Spectrum, _ norm: inout Spectrum, _ transient: Bool, _ mono_output: Bool) {
+        let m = 1<<plan.log_size
+        let blocks = if transient { m } else { 1 }
+        let total = 64*Int(self.reader.pointee.size)-plan.anticollapse
+        let initial = Int(eighth_bits_used(self.reader))
+        var allocated = plan.surplus+initial
+        let sign_count = if m == 1 && plan.start == 0 {
+            core.clamp((total-initial-1)/8,lower: 0,upper: 8*plan.channels)
+        } else { 0 }
+        var signs = if sign_count > 0 { raw_bits(self.reader,u32(sign_count)) } else { u32(0) }
+        var source = -1
+        var update = true
+        var dual = plan.dual
+        self.suppress_inversion = mono_output
+        for k in plan.start..<plan.end {
+            self.band = k
+            let start = edges[k]*m
+            let n = (edges[k+1]-edges[k])*m
+            let consumed = if n == 1 { initial+8*core.min(sign_count,k*plan.channels) }
+                else { Int(eighth_bits_used(self.reader)) }
+            self.remaining = total-consumed-1
+            let balance = allocated-consumed
+            allocated += plan.bands[k].shape
+            let b = if k >= plan.coded { 0 } else {
+                core.max(0,core.min(16383,core.min(self.remaining+1,plan.bands[k].shape+balance/core.min(3,plan.coded-k))))
+            }
+            let tf = plan.bands[k].tf
+            if start-n >= edges[plan.start]*m && (update || source < 0) { source = start }
+            // Hybrid's second band is wider than its first. Mirror the end of
+            // the first band into that gap before looking up a folding source.
+            if plan.start == 17 && k == 18 {
+                let gap = n-(edges[18]-edges[17])*m
+                for c in 0..<plan.channels { for j in 0..<gap { norm[c][start+j] = norm[c][start-gap+j] } }
+                source = start
+            }
+            if dual && k == plan.intensity {
+                dual = false
+                for j in (edges[plan.start]*m)..<start { norm[0][j] = 0.5*(norm[0][j]+norm[1][j]) }
+            }
+            if n == 1 {
+                for c in 0..<plan.channels {
+                    let sign: f32 = if signs&1 != 0 { -1 } else { 1 }
+                    signs >>= 1
+                    bins[c][start] = sign
+                    norm[c][start] = sign
+                    self.masks[c][k] = 1
+                }
+                update = b > 8
+                continue
+            }
+            let low = if source >= 0 && (self.spread != 3 || blocks > 1 || tf < 0) {
+                core.max(edges[plan.start]*m,source-n)
+            } else { -1 }
+            var occupancy = [(1<<blocks)-1;2]
+            if low >= 0 {
+                occupancy = [0;2]
+                let first = Int(opus_transform_plan.bin_band[low>>plan.log_size])
+                let last = core.min(k-1,Int(opus_transform_plan.bin_band[(low+n-1)>>plan.log_size]))
+                for earlier in first...last {
+                    for c in 0..<plan.channels { occupancy[c] |= self.masks[c][earlier] }
+                }
+            }
+            if plan.channels == 2 && !dual {
+                let base: *f32 = if low < 0 { nil } else { raw.as_const(&norm[0][low]) }
+                let mask = self.stereo(&bins[0][start],&bins[1][start],n,b,plan.log_size,blocks,tf,base,
+                    occupancy[0]|occupancy[1],k >= plan.intensity,&norm[0][start])
+                self.masks[0][k] = mask
+                self.masks[1][k] = mask
+            } else {
+                for c in 0..<plan.channels {
+                    let base: *f32 = if low < 0 { nil } else { raw.as_const(&norm[c][low]) }
+                    self.masks[c][k] = self.mono(&bins[c][start],n,b/plan.channels,plan.log_size,blocks,tf,base,occupancy[c],1)
+                    let gain = core.sqrt(f32(n))
+                    for j in 0..<n { norm[c][start+j] = gain*bins[c][start+j] }
+                }
+            }
+            update = b > 8*n
+        }
+    }
+
+    mutating func fill_collapsed(_ plan: borrowing Allocation, _ bins: inout Spectrum, _ e: borrowing Envelope,
+        _ previous: borrowing Envelope, _ older: borrowing Envelope) {
+        let blocks = 1<<plan.log_size
+        for k in plan.start..<plan.end {
+            let width = edges[k+1]-edges[k]
+            let n = width*blocks
+            let depth = (1+plan.bands[k].shape)/n
+            let ceiling = f32(0.5)*math.exp2(-f32(depth)/8)
+            for c in 0..<plan.channels {
+                let mask = self.masks[c][k]
+                if mask == (1<<blocks)-1 { continue }
+                var a = previous[c][k]
+                var b = older[c][k]
+                if plan.channels == 1 { a = core.max(a,previous[1][k]); b = core.max(b,older[1][k]) }
+                let change = core.max(f32(0),e[c][k]-core.min(a,b))
+                let strength = core.min(ceiling,2*math.exp2(-change)*(if blocks == 8 { f32(1.41421356237) } else { f32(1) }))/core.sqrt(f32(n))
+                let start = blocks*edges[k]
+                for block in 0..<blocks {
+                    if mask&(1<<block) == 0 {
+                        for j in 0..<width { bins[c][start+j*blocks+block] = if self.noise()&32768 != 0 { strength } else { -strength } }
+                    }
+                }
+                normalize_band(&bins[c][start],n,1)
+            }
+        }
+    }
+}

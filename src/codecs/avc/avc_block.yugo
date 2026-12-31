@@ -1,0 +1,316 @@
+import core
+import avc_tables
+import codec_bits
+import simd
+import raw
+import bits
+import media_error
+
+func symbol(_ b: ReadSpan<u8>, _ p: inout Int, _ book: i16) -> Result<Int, i32> {
+    return codec_bits.vlc(b,&p,Int(book),core.read_span(avc_tables.prefix),core.read_span(avc_tables.nodes))
+}
+func level_width(_ prefix: Int, _ suffix: Int) -> Int {
+    if prefix >= 15 { return prefix-3 }
+    return if prefix == 14 && suffix == 0 { 4 } else { suffix }
+}
+
+@inline package func level_code(_ b: ReadSpan<u8>, _ p: inout Int, _ suffix: Int) -> Result<Int,i32> {
+    var prefix = 0; var tail = 0
+    let at = p >> 3
+    if p >= 0 && b.count-at >= 8 {
+        let word = bits.from_big(raw.read_value<u64>(b,at: at)) << u64(p & 7)
+        prefix = core.leading_zeros(word)
+        if prefix > 24 { p += 25; return .err(media_error.invalid_input) }
+        let width = level_width(prefix,suffix)
+        let size = prefix+1+width
+        tail = Int((word >> u64(64-size)) & ((u64(1)<<u64(width))-1))
+        p += size
+    } else {
+        while codec_bits.read(b,&p,1)? == 0 { prefix += 1; if prefix > 24 { return .err(media_error.invalid_input) } }
+        let width = level_width(prefix,suffix)
+        tail = codec_bits.read(b,&p,width)?
+    }
+    var code = (core.min(prefix,15)<<suffix)+tail
+    if prefix >= 15 && suffix == 0 { code += 15 }
+    if prefix >= 16 { code += (1<<(prefix-3))-4096 }
+    return .ok(code)
+}
+public func residual(_ b: ReadSpan<u8>, _ p: inout Int, _ nc: Int, _ max: Int, _ coeff: inout [Int; 16]) -> Result<Int, i32> {
+    let group = if nc < 2 { 0 } else { if nc < 4 { 1 } else { if nc < 8 { 2 } else { 3 } } }
+    let token = symbol(b, &p, if max == 4 { avc_tables.chroma_dc_coeff_token[0] } else { avc_tables.coeff_token[group] })?
+    let total = token >> 2; let ones = token & 3
+    if total > max || ones > total { return .err(media_error.invalid_input) }; if total == 0 { return .ok(0) }
+    var levels = [0; 16]
+    for i in 0..<ones { levels[i] = if codec_bits.read(b, &p, 1)? == 1 { -1 } else { 1 } }
+    var suffix = if total > 10 && ones < 3 { 1 } else { 0 }
+    for i in ones..<total {
+        var code = level_code(b,&p,suffix)?
+        if i == ones && ones < 3 { code += 2 }
+        let magnitude = (code+2)/2; levels[i] = if (code & 1) == 0 { magnitude } else { -magnitude }
+        if suffix == 0 { suffix = 1 }; if suffix < 6 && magnitude > 3 << (suffix-1) { suffix += 1 }
+    }
+    var zeros = 0
+    if total < max {
+        zeros = symbol(b, &p, if max == 4 { avc_tables.chroma_dc_total_zeros[total-1] } else { avc_tables.total_zeros[total-1] })?
+    }
+    if total+zeros > max { return .err(media_error.invalid_input) }
+    var i = total + zeros - 1
+    for k in 0..<total {
+        let at = if max == 4 { i } else { Int(avc_tables.scan4[i+(if max == 15 { 1 } else { 0 })]) }
+        coeff[at] = levels[k]
+        if k+1 < total && zeros > 0 {
+            let run = symbol(b, &p, avc_tables.run[core.min(zeros,7)-1])?
+            if run > zeros { return .err(media_error.invalid_input) }; zeros -= run; i -= run
+        }
+        i -= 1
+    }
+    return .ok(total)
+}
+
+let scales: [[Int; 3]; 6] = [[10,13,16],[11,14,18],[13,16,20],[14,18,23],[16,20,25],[18,23,29]]
+typealias Line = simd.Vector<Int,4>
+typealias Tile = [Line;4]
+@inline(.always) func transpose(_ rows: borrowing Tile) -> Tile {
+    var columns: Tile = [[0;4];4]
+    for y in 0..<4 { for x in 0..<4 { columns[x].lanes[y] = rows[y].lanes[x] } }
+    return columns
+}
+@inline(.always) func inverse(_ rows: borrowing Tile) -> Tile {
+    var result: Tile = [[0;4];4]
+    for i in 0..<4 {
+        let a = rows[0].lanes[i]; let b = rows[1].lanes[i]; let c = rows[2].lanes[i]; let d = rows[3].lanes[i]
+        let s0 = a &+ c; let s1 = a &- c; let s2 = (b>>1) &- d; let s3 = b &+ (d>>1)
+        result[0].lanes[i] = s0 &+ s3; result[1].lanes[i] = s1 &+ s2
+        result[2].lanes[i] = s1 &- s2; result[3].lanes[i] = s0 &- s3
+    }
+    return result
+}
+
+func add_dc<const N: Int>(_ dst: WriteSpan<u8>, _ offset: Int, _ stride: Int, _ dc: Int) {
+    let delta = i16(core.clamp((dc+32)>>6,lower: -255,upper: 255))
+    if delta == 0 { return }
+    for y in 0..<N {
+        let at = offset+y*stride
+        var row = simd.load<u8,N>(core.read_only(inout dst[0..<dst.count]),at: at)
+        for x in 0..<N {
+            row.lanes[x] = u8(core.clamp(i16(row.lanes[x]) &+ delta,lower: i16(0),upper: i16(255)))
+        }
+        simd.store<u8,N>(row,into: inout dst[0..<dst.count],at: at)
+    }
+}
+
+package struct Factors4 {
+    var values: [u16;576] = [u16(0);576]
+    package func list(_ offset: Int, _ qp: Int) -> ReadSpan<u16> from self {
+        let start = (qp%6)*96+offset
+        return self.values[start..<(start+16)]
+    }
+}
+package func factors4(_ weights: ReadSpan<u8>) -> Factors4 {
+    var factors = Factors4()
+    for mod in 0..<6 {
+        let row = scales[mod]
+        for i in 0..<96 {
+            factors.values[mod*96+i] = u16(row[(i&1)+((i>>2)&1)])*u16(weights[i])
+        }
+    }
+    return factors
+}
+
+@inline(.always) func dc_value4<T: core.UnsignedInteger, const Prepared: Int>(_ dc: Int, _ qp: Int,
+    _ raw_dc: Bool, _ count: Int, _ entries: ReadSpan<T>) -> Optional<Int> {
+    if raw_dc { return if count == 0 { .some(dc) } else { .none } }
+    if count != 1 || dc == 0 { return .none }
+    let factor = if Prepared != 0 { Int(entries[0]) } else { scales[qp%6][0]*Int(entries[0]) }
+    return .some((((dc*factor) << (qp/6))+8)>>4)
+}
+public func add(_ dst: WriteSpan<u8>, _ offset: Int, _ stride: Int, _ coeff: inout [Int; 16], _ qp: Int,
+    _ raw_dc: Bool, _ count: Int, _ weights: ReadSpan<u8>) {
+    add4<u8,0>(consume dst,offset,stride,&coeff,qp,raw_dc,count,weights)
+}
+package func add4<T: core.UnsignedInteger, const Prepared: Int>(_ dst: WriteSpan<u8>, _ offset: Int, _ stride: Int,
+    _ coeff: inout [Int;16], _ qp: Int, _ raw_dc: Bool, _ count: Int, _ entries: ReadSpan<T>) {
+    if case .some(let dc) = dc_value4<T,Prepared>(coeff[0],qp,raw_dc,count,entries) {
+        coeff[0] = dc
+        add_dc<4>(consume dst,offset,stride,dc); return
+    }
+    let scale = scales[qp%6]; let shift = qp/6
+    // Quantized AC levels fit in 25 bits. Even the largest 8-bit scaling
+    // weight and QP, and both four-point butterflies, fit in signed Int.
+    var block: Tile = [[0;4];4]
+    for y in 0..<4 {
+        for x in 0..<4 {
+            let i = 4*y+x
+            let factor = if Prepared != 0 { Int(entries[i]) } else { scale[(y&1)+(x&1)] &* Int(entries[i]) }
+            block[y].lanes[x] = (((coeff[i] &* factor) << shift) &+ 8)>>4
+        }
+    }
+    if raw_dc { block[0].lanes[0] = coeff[0] }
+    // Each lane carries an independent line. H.264 8.5.12 applies the
+    // horizontal pass first. Its signed half-shifts make the order matter.
+    let horizontal = transpose(inverse(transpose(block)))
+    for y in 0..<4 { simd.store<Int,4>(horizontal[y],into: inout coeff[0..<16],at: 4*y) }
+    let result = inverse(horizontal)
+    for y in 0..<4 {
+        let at = offset+y*stride
+        var pixels = simd.load<u8,4>(core.read_only(inout dst[0..<dst.count]),at: at)
+        for x in 0..<4 {
+            let delta = (result[y].lanes[x] &+ 32)>>6
+            pixels.lanes[x] = u8(truncating: core.clamp(Int(pixels.lanes[x]) &+ delta,lower: 0,upper: 255))
+        }
+        simd.store<u8,4>(pixels,into: inout dst[0..<dst.count],at: at)
+    }
+}
+
+unsafe func transform4_portable(_ dst: WriteSpan<u8>, _ stride: Int, _ coeff: ReadSpan<Int>,
+    _ factors: ReadSpan<u16>, _ qp: Int, _ raw_dc: Bool) {
+    var scratch = [0;16]
+    for i in 0..<16 { scratch[i] = coeff[i] }
+    add4<u16,1>(consume dst,0,stride,&scratch,qp,raw_dc,16,factors)
+}
+
+asm func scale_row(coeff: x, factors: x, low: v, high: v, shift: v, const row: Int) {
+    var scales, levels: v
+    ldp low.q, high.q, [coeff, #(32*row)]
+    ldr scales.d, [factors, #(8*row)]
+    ushll scales.4s, scales.4h, #0
+    uzp1 levels.4s, low.4s, high.4s
+    smull low.2d, levels.2s, scales.2s
+    smull2 high.2d, levels.4s, scales.4s
+    srshl low.2d, low.2d, shift.2d
+    srshl high.2d, high.2d, shift.2d
+}
+asm func inverse_lines(a: v, b: v, c: v, d: v) {
+    var sum, difference, odd: v
+    add sum.2d, a.2d, c.2d
+    sub difference.2d, a.2d, c.2d
+    sshr odd.2d, b.2d, #1
+    sub odd.2d, odd.2d, d.2d
+    ssra b.2d, d.2d, #1
+    add a.2d, sum.2d, b.2d
+    sub d.2d, sum.2d, b.2d
+    add b.2d, difference.2d, odd.2d
+    sub c.2d, difference.2d, odd.2d
+}
+
+asm func horizontal_lines(a: v, b: v, c: v, d: v) {
+    var p, q, r, s: v
+    trn1 p.2d, a.2d, c.2d
+    trn2 q.2d, a.2d, c.2d
+    trn1 r.2d, b.2d, d.2d
+    trn2 s.2d, b.2d, d.2d
+    inverse_lines(p, q, r, s)
+    trn1 a.2d, p.2d, q.2d
+    trn2 c.2d, p.2d, q.2d
+    trn1 b.2d, r.2d, s.2d
+    trn2 d.2d, r.2d, s.2d
+}
+// After rounding, a residual outside i16 saturates the final byte for any
+// prediction. Preserve its sign through the pixel addition.
+asm func store_line(a: v, b: v, row: x, stride: x) {
+    var residual, pixels: v
+    sqrshrn residual.2s, a.2d, #6
+    sqrshrn2 residual.4s, b.2d, #6
+    sqxtn residual.4h, residual.4s
+    ldr pixels.s, [row]
+    ushll pixels.8h, pixels.8b, #0
+    sqadd residual.4h, residual.4h, pixels.4h
+    sqxtun residual.8b, residual.8h
+    st1 {residual.s}[0], [row], stride
+}
+@verify @inline(.always) @reference(transform4_portable)
+unsafe func transform4(_ dst: WriteSpan<u8>, _ stride: Int, _ coeff: ReadSpan<Int>,
+    _ factors: ReadSpan<u16>, _ qp: Int, _ raw_dc: Bool)
+    requires stride >= 4 && stride <= 65536 && dst.count >= 3*stride+4
+    requires coeff.count == 16 && factors.count >= 16 && qp >= 0 && qp <= 51
+    modifies dst
+{
+    asm {
+        let levels: x = coeff
+        let scales: x = factors
+        let step: x = stride
+        let amount: x = qp/6-4
+        var r0, r1, r2, r3, r4, r5, r6, r7, shift: v
+        var row: x
+        dup shift.2d, amount
+        scale_row(levels, scales, r0, r1, shift, 0)
+        scale_row(levels, scales, r2, r3, shift, 1)
+        scale_row(levels, scales, r4, r5, shift, 2)
+        scale_row(levels, scales, r6, r7, shift, 3)
+        cbz raw_dc, scaled
+        // Intra16 luma and chroma DC are already dequantized and can exceed i32.
+        ld1 {r0.d}[0], [levels]
+    scaled:
+        horizontal_lines(r0, r1, r2, r3)
+        horizontal_lines(r4, r5, r6, r7)
+        inverse_lines(r0, r2, r4, r6)
+        inverse_lines(r1, r3, r5, r7)
+        mov row, dst
+        store_line(r0, r1, row, step)
+        store_line(r2, r3, row, step)
+        store_line(r4, r5, row, step)
+        store_line(r6, r7, row, step)
+    }
+}
+
+package func reconstruct4(_ dst: WriteSpan<u8>, _ offset: Int, _ stride: Int, _ coeff: borrowing [Int;16],
+    _ qp: Int, _ raw_dc: Bool, _ count: Int, _ factors: ReadSpan<u16>) {
+    if case .some(let dc) = dc_value4<u16,1>(coeff[0],qp,raw_dc,count,factors) {
+        add_dc<4>(consume dst,offset,stride,dc); return
+    }
+    assert(offset >= 0 && stride >= 4 && factors.count >= 16)
+    unsafe { transform4(inout dst[offset..<(offset+3*stride+4)],stride,coeff[0..<16],factors,qp,raw_dc) }
+}
+func hadamard(_ a: Int, _ b: Int, _ c: Int, _ d: Int) -> [Int; 4] {
+    return [a+b+c+d,a+b-c-d,a-b-c+d,a-b+c-d]
+}
+public func luma_dc(_ v: inout [Int; 16], _ qp: Int, _ weight: u8) {
+    for y in 0..<4 {
+        let i = 4*y; let r = hadamard(v[i],v[i+1],v[i+2],v[i+3]); for x in 0..<4 { v[i+x] = r[x] }
+    }
+    for x in 0..<4 {
+        let r = hadamard(v[x],v[4+x],v[8+x],v[12+x])
+        for y in 0..<4 { v[4*y+x] = (((r[y]*scales[qp%6][0]*Int(weight)) << (qp/6))+32)>>6 }
+    }
+}
+public func chroma_dc(_ v: inout [Int; 16], _ qp: Int, _ weight: u8) {
+    let a = v[0]+v[1]; let b = v[0]-v[1]; let c = v[2]+v[3]; let d = v[2]-v[3]
+    let r = [a+c,b+d,a-c,b-d]
+    for i in 0..<4 { v[i] = ((r[i]*scales[qp%6][0]*Int(weight)) << (qp/6))>>5 }
+}
+public func chroma_qp(_ qp: Int, _ offset: Int) -> Int {
+    let q = core.clamp(qp+offset, lower: 0, upper: 51)
+    return Int(avc_tables.chroma_qp[q])
+}
+
+let scales8: [[Int; 6]; 6] = [[20,18,32,19,25,24],[22,19,35,21,28,26],[26,23,42,24,33,31],
+    [28,25,45,26,35,33],[32,28,51,30,40,38],[36,32,58,34,46,43]]
+let scale_class8: [Int; 16] = [0,3,4,3, 3,1,5,1, 4,5,2,5, 3,1,5,1]
+func inverse8(_ d: borrowing [Int;64], _ at: Int, _ step: Int) -> [Int;8] {
+    let a = d[at]; let b = d[at+step]; let c = d[at+2*step]; let e = d[at+3*step]
+    let f = d[at+4*step]; let g = d[at+5*step]; let h = d[at+6*step]; let j = d[at+7*step]
+    let e0 = a+f; let e2 = a-f; let e4 = (c>>1)-h; let e6 = c+(h>>1)
+    let e1 = -e+g-j-(j>>1); let e3 = b+j-e-(e>>1)
+    let e5 = -b+j+g+(g>>1); let e7 = e+g+b+(b>>1)
+    let f0 = e0+e6; let f2 = e2+e4; let f4 = e2-e4; let f6 = e0-e6
+    let f1 = e1+(e7>>2); let f3 = e3+(e5>>2); let f5 = (e3>>2)-e5; let f7 = e7-(e1>>2)
+    return [f0+f7,f2+f5,f4+f3,f6+f1,f6-f1,f4-f3,f2-f5,f0-f7]
+}
+public func add8(_ dst: WriteSpan<u8>, _ at: Int, _ stride: Int, _ c: inout [Int;64], _ qp: Int, _ count: Int, _ weights: ReadSpan<u8>) {
+    let row = scales8[qp%6]
+    let dc_only = count == 1 && c[0] != 0
+    c[0] = (((c[0]*row[0]*Int(weights[0])) << (qp/6))+32)>>6
+    if dc_only { add_dc<8>(consume dst,at,stride,c[0]); return }
+    for k in 1..<64 { c[k] = (((c[k]*row[scale_class8[((k/8)&3)*4+(k&3)]]*Int(weights[k])) << (qp/6))+32)>>6 }
+    for y in 0..<8 {
+        let v = inverse8(c,y*8,1)
+        for x in 0..<8 { c[y*8+x] = v[x] }
+    }
+    for x in 0..<8 {
+        let v = inverse8(c,x,8)
+        for y in 0..<8 {
+            let i = at+y*stride+x
+            dst[i] = u8(core.clamp(Int(dst[i])+((v[y]+32)>>6),lower: 0,upper: 255))
+        }
+    }
+}

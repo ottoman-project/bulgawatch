@@ -1,0 +1,11 @@
+// A histogram needs image reads and counters, but each shader kind supports only one.
+import core
+import gpu
+
+@kernel
+func count(_ t: gpu.ThreadInfo, _ image: gpu.TextureRead<gpu.Rgba16Float>, _ bins: gpu.AtomicSpan<u32>) {
+    let light = image.read(Int(t.position.x), Int(t.position.y))[1]
+    let _ = bins.fetch_add(Int(core.min<f32>(255.0, light * 256.0)), 1)
+}
+
+func main() -> Int { return 0 }

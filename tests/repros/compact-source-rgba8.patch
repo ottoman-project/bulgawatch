@@ -1,0 +1,473 @@
+diff --git a/native/video_plane.h b/native/video_plane.h
+index 0569984..706787d 100644
+--- a/native/video_plane.h
++++ b/native/video_plane.h
+@@ -14,18 +14,36 @@ static inline size_t bw_video_plane_size(const BWVideoFrame *frame, int plane) {
+         (p->sample_bytes != 1 && p->sample_bytes != 2)) return 0;
+     return (size_t)width * height * p->sample_bytes;
+ }
+-static inline int bw_video_copy_plane(void *destination, size_t capacity,
+-                                      const BWVideoFrame *frame, int plane) {
++static inline int bw_video_copy_plane_rows(void *destination, size_t capacity,
++                                           const BWVideoFrame *frame, int plane, size_t pitch) {
+     size_t bytes = bw_video_plane_size(frame, plane);
+-    if (!bytes || !destination || capacity < bytes || !frame->planes[plane]) return -1;
++    if (!bytes || !destination || !frame->planes[plane]) return -1;
+     const video_Main_ColorParameters *p = &frame->color;
+     size_t height = plane ? p->chroma_height : p->height;
+     size_t row_bytes = bytes / height;
++    if (pitch < row_bytes || pitch > SIZE_MAX / height || capacity < pitch * height) return -1;
+     int64_t stride = frame->strides[plane];
+     if ((uint64_t)(stride < 0 ? -stride : stride) < row_bytes) return -1;
+-    for (size_t row = 0; row < height; ++row)
+-        memcpy((uint8_t *)destination + row * row_bytes,
+-               frame->planes[plane] + (ptrdiff_t)row * stride, row_bytes);
++    for (size_t row = 0; row < height; ++row) {
++        uint8_t *out = (uint8_t *)destination + row * pitch;
++        memcpy(out, frame->planes[plane] + (ptrdiff_t)row * stride, row_bytes);
++        memset(out + row_bytes, 0, pitch - row_bytes);
++    }
+     return 0;
+ }
++// RGBA8 byte packing uses ceil(row_bytes / 4) texels. Staging rows are padded
++// to 256 bytes for the Metal buffer-to-texture copy; padding never holds pixels.
++static inline size_t bw_video_texture_pitch(const BWVideoFrame *frame, int plane) {
++    size_t bytes = bw_video_plane_size(frame, plane);
++    if (!bytes) return 0;
++    size_t height = plane ? frame->color.chroma_height : frame->color.height;
++    return (bytes / height + 255) & ~(size_t)255;
++}
++static inline int bw_video_copy_plane(void *destination, size_t capacity,
++                                      const BWVideoFrame *frame, int plane) {
++    size_t bytes = bw_video_plane_size(frame, plane);
++    if (!bytes) return -1;
++    size_t height = plane ? frame->color.chroma_height : frame->color.height;
++    return bw_video_copy_plane_rows(destination, capacity, frame, plane, bytes / height);
++}
+ #endif
+diff --git a/native/window.h b/native/window.h
+index 08d1791..77efa46 100644
+--- a/native/window.h
++++ b/native/window.h
+@@ -53,7 +53,7 @@ int32_t bw_window_pending(BWWindow *window);
+ void bw_window_invalidate(BWWindow *window, int32_t clear_video);
+ // Optional counter profiling. Slots 0..2: source planes; 3: color;
+ // 4..35: Yugo plan passes; 36: composition (including overlays); 37: output;
+-// 38..40: byte-to-R32F source unpacking, before deband/color.
++// 38..40: reserved legacy unpack slots (compact source uses blit copies).
+ enum { BW_RENDER_PROFILE_SLOTS = 41 };
+ enum { BW_PASS_DEBAND_Y = 1, BW_PASS_DEBAND_CB, BW_PASS_DEBAND_CR,
+        BW_PASS_COLOR, BW_PASS_BILINEAR, BW_PASS_FILTER, BW_PASS_TONE,
+diff --git a/native/window.m b/native/window.m
+index 492447d..a3fd35d 100644
+--- a/native/window.m
++++ b/native/window.m
+@@ -66,11 +66,11 @@ @interface BWWindowState : NSObject <NSWindowDelegate> {
+     id<MTLDevice> device;
+     id<MTLCommandQueue> queue;
+     id<MTLRenderPipelineState> color_pipeline, scale_pipeline, copy_pipeline, subtitle_pipeline, output_pipeline;
+-    id<MTLRenderPipelineState> filter_pipeline, deband_pipeline, deband_color_pipeline, tone_pipeline, plane_pipeline;
++    id<MTLRenderPipelineState> filter_pipeline, deband_pipeline, deband_color_pipeline, tone_pipeline;
+     video_Main_ToneParameters tone;
+     int32_t peak_source;
+     id<MTLTexture> debanded[3];
+-    id<MTLTexture> unpacked[3];
++    id<MTLTexture> packed[3];
+     BOOL source_dirty;
+     video_Main_video_color_arguments source;
+     BOOL deband, color_dirty;
+@@ -180,7 +180,6 @@ static void playback_title(BWWindowState *s) {
+         id<MTLLibrary> library = [s->device newLibraryWithSource:@(bulga_video_source) options:options error:&error];
+         if (!library) { fail(error.localizedDescription); return NULL; }
+         s->color_pipeline = pipeline(s, library, video_Main_video_color_planes, MTLPixelFormatRGBA16Float, &error);
+-        s->plane_pipeline = pipeline(s, library, video_Main_video_plane, MTLPixelFormatR32Float, &error);
+         s->scale_pipeline = pipeline(s, library, video_Main_video_scale, MTLPixelFormatRGBA16Float, &error);
+         s->copy_pipeline = pipeline(s, library, video_Main_video_copy, MTLPixelFormatRGBA16Float, &error);
+         s->subtitle_pipeline = pipeline(s, library, video_Main_subtitle_color, MTLPixelFormatRGBA16Float, &error);
+@@ -201,7 +200,7 @@ static void playback_title(BWWindowState *s) {
+             if (!s->slots[i]->trap) { fail(@"GPU trap allocation failed"); return NULL; }
+         }
+         s->current = s->slots[0]; s->trap = s->current->trap; s->asynchronous = !width;
+-        if (!s->queue || !s->plane_pipeline || !s->color_pipeline || !s->scale_pipeline || !s->copy_pipeline || !s->subtitle_pipeline ||
++        if (!s->queue || !s->color_pipeline || !s->scale_pipeline || !s->copy_pipeline || !s->subtitle_pipeline ||
+             !s->osd_pipeline || !s->osd_text_pipeline || !s->filter_pipeline || !s->tone_pipeline || !s->blue_pipeline || !s->blue_noise || !s->deband_pipeline || !s->deband_color_pipeline || !s->output_pipeline || !s->trap) {
+             fail(error.localizedDescription ?: @"Could not allocate renderer"); return NULL;
+         }
+@@ -576,7 +575,7 @@ BWRenderStats bw_window_render_stats(BWWindow *handle) {
+         [s->drawables copyStats:&result];
+         result.hdr = s->tone.hdr; result.source_peak = s->tone.hdr ? s->tone.peak : 0; result.peak_source = s->peak_source;
+         result.intermediate_bytes = s->linear.allocatedSize + s->composition.allocatedSize + s->filter_rows.allocatedSize + s->filter_indices.allocatedSize + s->filter_weights.allocatedSize;
+-        for (int i = 0; i < 3; ++i) result.intermediate_bytes += s->debanded[i].allocatedSize + s->unpacked[i].allocatedSize;
++        for (int i = 0; i < 3; ++i) result.intermediate_bytes += s->debanded[i].allocatedSize + s->packed[i].allocatedSize;
+         for (id<MTLTexture> t in s->render_textures) result.intermediate_bytes += t.allocatedSize;
+         NSMutableSet<id<MTLResource>> *live = [NSMutableSet setWithArray:resources(s)];
+         for (int i = 0; i < 2; ++i) {
+@@ -665,7 +664,7 @@ static void stage_time(BWStageTiming *stage, double started) {
+     #define KEEP(r) do { if ((r) && ![items containsObject:(r)]) [items addObject:(r)]; } while (0)
+     KEEP(s->linear); KEEP(s->composition); KEEP(s->filter_rows); KEEP(s->filter_indices); KEEP(s->filter_weights);
+     KEEP(s->overlay_masks); KEEP(s->osd_masks); KEEP(s->blue_noise);
+-    for (int i = 0; i < 3; ++i) { KEEP(s->unpacked[i]); KEEP(s->debanded[i]); KEEP(s->planes[i]); }
++    for (int i = 0; i < 3; ++i) { KEEP(s->packed[i]); KEEP(s->debanded[i]); KEEP(s->planes[i]); }
+     for (id<MTLTexture> t in s->render_textures) KEEP(t);
+     KEEP(s->trap);
+     #undef KEEP
+@@ -801,25 +800,27 @@ static int32_t select_slot(BWWindowState *s) {
+ }
+ static int32_t encode_source(BWWindowState *s, id<MTLCommandBuffer> commands) {
+     if (!s->linear || !s->color_dirty) return 0;
+-    if (s->source_dirty) for (int i = 0; i < 3; ++i) {
+-        NSUInteger w = i ? s->source.p.chroma_width : s->source.p.width;
+-        NSUInteger h = i ? s->source.p.chroma_height : s->source.p.height;
+-        if (!s->unpacked[i] || s->unpacked[i].width != w || s->unpacked[i].height != h) {
+-            MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Float width:w height:h mipmapped:NO];
+-            d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead; d.storageMode = MTLStorageModePrivate;
+-            s->unpacked[i] = [s->device newTextureWithDescriptor:d];
+-            if (!s->unpacked[i]) return fail(@"Source plane allocation failed");
++    if (s->source_dirty) {
++        id<MTLBlitCommandEncoder> upload = [commands blitCommandEncoder];
++        if (!upload) return fail(@"Could not encode source upload");
++        for (int i = 0; i < 3; ++i) {
++            NSUInteger samples = i ? s->source.p.chroma_width : s->source.p.width;
++            NSUInteger h = i ? s->source.p.chroma_height : s->source.p.height;
++            NSUInteger w = (samples * s->source.p.sample_bytes + 3) / 4;
++            if (!s->packed[i] || s->packed[i].width != w || s->packed[i].height != h) {
++                MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:w height:h mipmapped:NO];
++                d.usage = MTLTextureUsageShaderRead; d.storageMode = MTLStorageModePrivate;
++                s->packed[i] = [s->device newTextureWithDescriptor:d];
++                if (!s->packed[i]) { [upload endEncoding]; return fail(@"Source plane allocation failed"); }
++            }
++            NSUInteger pitch = (samples * s->source.p.sample_bytes + 255) & ~(NSUInteger)255;
++            [upload copyFromBuffer:s->planes[i] sourceOffset:0 sourceBytesPerRow:pitch sourceBytesPerImage:pitch * h
++                sourceSize:MTLSizeMake(w, h, 1) toTexture:s->packed[i] destinationSlice:0 destinationLevel:0
++                destinationOrigin:MTLOriginMake(0, 0, 0)];
+         }
+-        id<MTLRenderCommandEncoder> encoder = begin(s, commands, s->unpacked[i], s->plane_pipeline, 38 + i, BW_PASS_UNPACK_Y + i, 0);
+-        if (!encoder) return fail(@"Could not encode source unpacking");
+-        video_Main_video_plane_arguments args = {.plane = i == 0 ? s->source.y : i == 1 ? s->source.cb : s->source.cr,
+-            .p = s->source.p, .d = {.width = w, .height = h}};
+-        [encoder setFragmentBytes:&args length:sizeof args atIndex:YUGO_ARGUMENTS_BUFFER];
+-        [encoder useResource:s->planes[i] usage:MTLResourceUsageRead stages:MTLRenderStageFragment];
+-        [encoder drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4]; [encoder endEncoding];
+-        ++s->render_stats.video_passes;
++        [upload endEncoding];
++        s->source_dirty = NO;
+     }
+-    s->source_dirty = NO;
+     if (s->deband) for (int i = 0; i < 3; ++i) {
+         NSUInteger w = i ? s->source.p.chroma_width : s->source.p.width;
+         NSUInteger h = i ? s->source.p.chroma_height : s->source.p.height;
+@@ -831,10 +832,10 @@ static int32_t encode_source(BWWindowState *s, id<MTLCommandBuffer> commands) {
+         }
+         id<MTLRenderCommandEncoder> encoder = begin(s, commands, s->debanded[i], s->deband_pipeline, i, BW_PASS_DEBAND_Y + i, 0);
+         if (!encoder) return fail(@"Could not encode deband pass");
+-        video_Main_video_deband_plane_arguments args = {.image = {s->unpacked[i].gpuResourceID._impl, (uint32_t)w, (uint32_t)h}, .p = s->source.p,
++        video_Main_video_deband_plane_arguments args = {.image = {s->packed[i].gpuResourceID._impl, (uint32_t)s->packed[i].width, (uint32_t)s->packed[i].height}, .p = s->source.p,
+             .d = {.width = w, .height = h, .seed = (uint32_t)i + 1}};
+         [encoder setFragmentBytes:&args length:sizeof args atIndex:YUGO_ARGUMENTS_BUFFER];
+-        [encoder useResource:s->unpacked[i] usage:MTLResourceUsageRead stages:MTLRenderStageFragment];
++        [encoder useResource:s->packed[i] usage:MTLResourceUsageRead stages:MTLRenderStageFragment];
+         [encoder drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4]; [encoder endEncoding];
+         ++s->render_stats.video_passes;
+     }
+@@ -852,8 +853,8 @@ static int32_t encode_source(BWWindowState *s, id<MTLCommandBuffer> commands) {
+         video_Main_video_color_planes_arguments args = {.p = s->source.p};
+         YugoTexture *views[] = {&args.y, &args.cb, &args.cr};
+         for (int i = 0; i < 3; ++i) {
+-            *views[i] = (YugoTexture){s->unpacked[i].gpuResourceID._impl, (uint32_t)s->unpacked[i].width, (uint32_t)s->unpacked[i].height};
+-            [encoder useResource:s->unpacked[i] usage:MTLResourceUsageRead stages:MTLRenderStageFragment];
++            *views[i] = (YugoTexture){s->packed[i].gpuResourceID._impl, (uint32_t)s->packed[i].width, (uint32_t)s->packed[i].height};
++            [encoder useResource:s->packed[i] usage:MTLResourceUsageRead stages:MTLRenderStageFragment];
+         }
+         [encoder setFragmentBytes:&args length:sizeof args atIndex:YUGO_ARGUMENTS_BUFFER];
+     }
+@@ -1049,12 +1050,13 @@ int32_t bw_window_present(BWWindow *handle, const BWVideoFrame *frame) {
+         args.p = *p;
+         YugoView *views[] = {&args.y, &args.cb, &args.cr};
+         for (int i = 0; i < 3; ++i) {
+-            size_t bytes = bw_video_plane_size(frame, i);
++            size_t pitch = bw_video_texture_pitch(frame, i);
++            size_t bytes = pitch * (i ? p->chroma_height : p->height);
+             if (!bytes) return fail(@"Invalid video plane dimensions");
+             if (!s->planes[i] || s->planes[i].length != bytes)
+                 s->planes[i] = [s->device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+             if (!s->planes[i]) return fail(@"Video staging allocation failed");
+-            if (bw_video_copy_plane(s->planes[i].contents, s->planes[i].length, frame, i) < 0)
++            if (bw_video_copy_plane_rows(s->planes[i].contents, s->planes[i].length, frame, i, pitch) < 0)
+                 return fail(@"Invalid frame plane or stride");
+             s->current->planes[i] = s->planes[i];
+             *views[i] = (YugoView){s->planes[i].gpuAddress, (int64_t)bytes};
+diff --git a/scripts/test_render_benchmark.py b/scripts/test_render_benchmark.py
+index 6fdbb55..b1bb046 100644
+--- a/scripts/test_render_benchmark.py
++++ b/scripts/test_render_benchmark.py
+@@ -66,7 +66,7 @@ def main():
+                                 hdr=str(int(hdr)), compress=str(int(quality or index == 9)),
+                                 transfer='18' if index == 16 else '16' if hdr else '1',
+                                 primaries='9' if hdr else '1', antiring='0.5' if index == 14 else '0.0')
+-        stages = ['unpack-y', 'unpack-cb', 'unpack-cr']
++        stages = []
+         stages += (['deband-y', 'deband-cb', 'deband-cr'] if deband else []) + ['color'] + graphs[index]
+         stages += ['composition', 'output-blue' if blue else 'output-ordered']
+         records = [fields(line) for line in lines if line.startswith('gpu-pass ')]
+diff --git a/src/shaders/video.yugo b/src/shaders/video.yugo
+index 6fc99c4..3632cb7 100644
+--- a/src/shaders/video.yugo
++++ b/src/shaders/video.yugo
+@@ -214,8 +214,34 @@ func video_plane(_ info: render.FragmentInfo, _ vertex: ScreenVertex,
+                  _ plane: ReadSpan<u8>, _ p: ColorParameters, _ d: DebandParameters) -> f32 {
+     return plane_texel(plane, d.width, d.height, Int(info.x), Int(info.y), p)
+ }
+-func source_texel(_ image: render.TextureRead<render.R32Float>, _ x: Int, _ y: Int) -> f32 {
+-    return image.read(clamp_index(x, image.width()), clamp_index(y, image.height()))
++// Source bytes are packed across RGBA8 channels: four 8-bit samples or two
++// 16-bit words per texel. Read without filtering, recover exact bytes, then
++// apply the original endian/mask rules. Normalized storage is not color data.
++func packed_texel(_ image: render.TextureRead<render.Rgba8Unorm>, _ x: Int, _ y: Int,
++                  _ width: Int, _ height: Int, _ p: ColorParameters) -> f32 {
++    // Plane extents are bounded to 16384. Keep byte addressing in 32 bits,
++    // and use fixed lanes so generated shaders need no dynamically indexed array.
++    let byte = i32(clamp_index(x, width)) * i32(p.sample_bytes)
++    let rgba = image.read(Int(byte >> 2), clamp_index(y, height))
++    let lane = byte & 3
++    let first_channel = if lane == 0 { rgba[0] } else if lane == 1 { rgba[1] } else if lane == 2 { rgba[2] } else { rgba[3] }
++    let first_value = core.floor(first_channel * 255.0 + 0.5)
++    if p.sample_bytes == 1 { return first_value }
++    let first = u32(first_value)
++    let second_channel = if lane == 0 { rgba[1] } else { rgba[3] }
++    let second = u32(core.floor(second_channel * 255.0 + 0.5))
++    let value = if p.big_endian != 0 { (first << 8) | second } else { first | (second << 8) }
++    return f32(value & p.sample_mask)
++}
++func packed_linear(_ image: render.TextureRead<render.Rgba8Unorm>, _ x: f32, _ y: f32,
++                   _ width: Int, _ height: Int, _ p: ColorParameters) -> f32 {
++    let ix = Int(core.floor(x)); let iy = Int(core.floor(y))
++    let dx = x - f32(ix); let dy = y - f32(iy)
++    let a = packed_texel(image, ix, iy, width, height, p)
++    let b = packed_texel(image, ix + 1, iy, width, height, p)
++    let c = packed_texel(image, ix, iy + 1, width, height, p)
++    let d = packed_texel(image, ix + 1, iy + 1, width, height, p)
++    return (a + (b - a) * dx) * (1.0 - dy) + (c + (d - c) * dx) * dy
+ }
+ func deband_offset(_ hash: u32, _ iteration: i32) -> simd.Vector<i32, 2> {
+     let radius = 16 * iteration
+@@ -230,21 +256,21 @@ func deband_offset(_ hash: u32, _ iteration: i32) -> simd.Vector<i32, 2> {
+     return [dx, core.min(dy, limit)]
+ }
+ // Same deterministic neighborhoods and thresholds as deband_value. Read the
+-// unpacked plane through the texture cache instead of repeatedly decoding bytes.
++// packed bytes through the texture cache instead of repeatedly decoding bytes.
+ @fragment
+ func video_deband_plane(_ info: render.FragmentInfo, _ vertex: ScreenVertex,
+-    _ image: render.TextureRead<render.R32Float>, _ p: ColorParameters, _ d: DebandParameters) -> f32 {
++    _ image: render.TextureRead<render.Rgba8Unorm>, _ p: ColorParameters, _ d: DebandParameters) -> f32 {
+     let x = Int(info.x); let y = Int(info.y)
+     let maximum = f32(p.sample_mask)
+-    var value = source_texel(image, x, y) / maximum
++    var value = packed_texel(image, x, y, d.width, d.height, p) / maximum
+     for iteration in 1..<3 {
+         let hash = deband_hash(u32(x) ^ (u32(y) << 16) ^ d.seed ^ (u32(iteration) << 24))
+         let offset = deband_offset(hash, i32(iteration))
+         let dx = Int(offset[0]); let dy = Int(offset[1])
+-        let a = source_texel(image, x + dx, y + dy) / maximum
+-        let b = source_texel(image, x - dx, y - dy) / maximum
+-        let c = source_texel(image, x - dy, y + dx) / maximum
+-        let e = source_texel(image, x + dy, y - dx) / maximum
++        let a = packed_texel(image, x + dx, y + dy, d.width, d.height, p) / maximum
++        let b = packed_texel(image, x - dx, y - dy, d.width, d.height, p) / maximum
++        let c = packed_texel(image, x - dy, y + dx, d.width, d.height, p) / maximum
++        let e = packed_texel(image, x + dy, y - dx, d.width, d.height, p) / maximum
+         let threshold = 0.003 / f32(iteration)
+         if core.abs(a - value) < threshold && core.abs(b - value) < threshold &&
+             core.abs(c - value) < threshold && core.abs(e - value) < threshold {
+@@ -264,13 +290,13 @@ func float_plane(_ image: render.TextureRead<render.R32Float>, _ x: f32, _ y: f3
+ }
+ @fragment
+ func video_color_planes(_ info: render.FragmentInfo, _ vertex: ScreenVertex,
+-    _ y: render.TextureRead<render.R32Float>, _ cb: render.TextureRead<render.R32Float>,
+-    _ cr: render.TextureRead<render.R32Float>, _ p: ColorParameters) -> simd.Vector<f32, 4> {
++    _ y: render.TextureRead<render.Rgba8Unorm>, _ cb: render.TextureRead<render.Rgba8Unorm>,
++    _ cr: render.TextureRead<render.Rgba8Unorm>, _ p: ColorParameters) -> simd.Vector<f32, 4> {
+     // Color conversion always renders one pixel per luma sample. Chroma retains
+     // the explicit bilinear reconstruction and source siting of video_color.
+     let cx = (f32(info.x) - p.chroma_origin_x) / p.subsample_x
+     let cy = (f32(info.y) - p.chroma_origin_y) / p.subsample_y
+-    return yuv_linear(y.read(Int(info.x), Int(info.y)), float_plane(cb, cx, cy), float_plane(cr, cx, cy), p)
++    return yuv_linear(packed_texel(y, Int(info.x), Int(info.y), p.width, p.height, p), packed_linear(cb, cx, cy, p.chroma_width, p.chroma_height, p), packed_linear(cr, cx, cy, p.chroma_width, p.chroma_height, p), p)
+ }
+ @fragment
+ func video_color_debanded(_ info: render.FragmentInfo, _ vertex: ScreenVertex,
+diff --git a/tests/probes/color_gpu.yugo b/tests/probes/color_gpu.yugo
+index c3f0fbe..c07e430 100644
+--- a/tests/probes/color_gpu.yugo
++++ b/tests/probes/color_gpu.yugo
+@@ -22,9 +22,9 @@ func color_oracle_probe(_ p: ColorParameters, _ luma: ReadSpan<u8>, _ blue: Read
+         render.draw_and_wait(device, filtered_color, into: render.clear(linear.write(), to: [0.0, 0.0, 0.0, 0.0]),
+             vertices: 4, instances: 1, (), (fy.read(), fb.read(), fr.read(), p))?
+     } else {
+-    let py = unpack_plane_probe(device, y.read(), p, p.width, p.height)?
+-    let pb = unpack_plane_probe(device, cb.read(), p, p.chroma_width, p.chroma_height)?
+-    let pr = unpack_plane_probe(device, cr.read(), p, p.chroma_width, p.chroma_height)?
++    let py = pack_plane_probe(device, y.read(), p, p.width, p.height)?
++    let pb = pack_plane_probe(device, cb.read(), p, p.chroma_width, p.chroma_height)?
++    let pr = pack_plane_probe(device, cr.read(), p, p.chroma_width, p.chroma_height)?
+     render.draw_and_wait(device, color, into: render.clear(linear.write(), to: [0.0, 0.0, 0.0, 0.0]),
+         vertices: 4, instances: 1, (), (py.read(), pb.read(), pr.read(), p))?
+     }
+@@ -70,7 +70,7 @@ func unpack_oracle_probe(_ p: ColorParameters, _ bytes: ReadSpan<u8>, _ expected
+ func deband_plane_probe(_ device: gpu.Device, _ bytes: ReadSpan<u8>, _ p: ColorParameters,
+                         _ width: Int, _ height: Int, _ seed: u32) -> Result<render.Texture<render.R32Float>, gpu.Error> {
+     var output = render.texture<render.R32Float>(device, width: width, height: height)?
+-    let source = unpack_plane_probe(device, bytes, p, width, height)?
++    let source = pack_plane_probe(device, bytes, p, width, height)?
+     let pipeline = render.pipeline(device, vertex: video_corner, fragment: video_deband_plane,
+         format: render.R32Float(), state: render.State.triangle_strip())?
+     render.draw_and_wait(device, pipeline, into: render.clear(output.write(), to: 0.0), vertices: 4, instances: 1, (),
+diff --git a/tests/probes/quality_gpu.yugo b/tests/probes/quality_gpu.yugo
+index 05c743f..9ead2ef 100644
+--- a/tests/probes/quality_gpu.yugo
++++ b/tests/probes/quality_gpu.yugo
+@@ -32,7 +32,7 @@ func deband_probe(_ p: ColorParameters, _ d: DebandParameters, _ source: ReadSpa
+     let device = gpu.Device.system()?
+     var bytes = device.buffer<u8>(count: source.count)?
+     let write = bytes.write(); for i in 0..<source.count { write[i] = source[i] }
+-    let plane = unpack_plane_probe(device, bytes.read(), p, d.width, d.height)?
++    let plane = pack_plane_probe(device, bytes.read(), p, d.width, d.height)?
+     var output = render.texture<render.R32Float>(device, width: d.width, height: d.height)?
+     let pipeline = render.pipeline(device, vertex: video_corner, fragment: video_deband_plane,
+         format: render.R32Float(), state: render.State.triangle_strip())?
+diff --git a/tests/probes/render_benchmark.yugo b/tests/probes/render_benchmark.yugo
+index c765bf5..7d113b6 100644
+--- a/tests/probes/render_benchmark.yugo
++++ b/tests/probes/render_benchmark.yugo
+@@ -58,7 +58,7 @@ unsafe func bench(_ scenario: benchmark_config.Scenario, _ options: benchmark_co
+     print("cached-redraw case=\(scenario.name) draws=10 video_passes=0 passes=20")
+     if options.profile {
+         // Paused deband toggles rebuild color/filter output but must reuse the
+-        // unpacked source. Keep this validation outside the timed measurement.
++        // packed source. Keep this validation outside the timed measurement.
+         let color_before = platform.bw_window_pass_stats(window, 3).invocations
+         let deband_before = platform.bw_window_pass_stats(window, 0).invocations
+         let source_before = platform.bw_window_pass_stats(window, 38).invocations
+diff --git a/tests/probes/source_plane_gpu.yugo b/tests/probes/source_plane_gpu.yugo
+index a4c765a..f1de446 100644
+--- a/tests/probes/source_plane_gpu.yugo
++++ b/tests/probes/source_plane_gpu.yugo
+@@ -1,10 +1,70 @@
+-// Shared GPU oracle setup: the same byte-to-R32F pass used by the native player.
++// Upload the exact compact layout consumed by the production shaders.
++func pack_plane_probe(_ device: gpu.Device, _ bytes: ReadSpan<u8>, _ p: ColorParameters,
++                      _ width: Int, _ height: Int) -> Result<render.Texture<render.Rgba8Unorm>, gpu.Error> {
++    let row_bytes = width * Int(p.sample_bytes)
++    let packed_width = (row_bytes + 3) / 4
++    var input = device.buffer<simd.Vector<u8, 4>>(count: packed_width * height)?
++    let write = input.write()
++    for y in 0..<height { for x in 0..<packed_width {
++        var rgba: simd.Vector<u8, 4> = [0, 0, 0, 0]
++        for c in 0..<4 { if x * 4 + c < row_bytes { rgba[c] = bytes[y * row_bytes + x * 4 + c] } }
++        write[y * packed_width + x] = rgba
++    } }
++    var image = render.texture<render.Rgba8Unorm>(device, width: packed_width, height: height)?
++    render.upload_and_wait(device, from: input.read(), into: image.write())?
++    return .ok(consume image)
++}
++// R32F output is only an oracle target, to check every decoded integer exactly.
++@fragment
++func unpack_packed_probe(_ info: render.FragmentInfo, _ vertex: ScreenVertex,
++    _ image: render.TextureRead<render.Rgba8Unorm>, _ p: ColorParameters) -> f32 {
++    return packed_texel(image, Int(info.x), Int(info.y), p.width, p.height, p)
++}
+ func unpack_plane_probe(_ device: gpu.Device, _ bytes: ReadSpan<u8>, _ p: ColorParameters,
+                         _ width: Int, _ height: Int) -> Result<render.Texture<render.R32Float>, gpu.Error> {
++    let image = pack_plane_probe(device, bytes, p, width, height)?
+     var output = render.texture<render.R32Float>(device, width: width, height: height)?
+-    let pipeline = render.pipeline(device, vertex: video_corner, fragment: video_plane,
++    let pipeline = render.pipeline(device, vertex: video_corner, fragment: unpack_packed_probe,
+         format: render.R32Float(), state: render.State.triangle_strip())?
+     render.draw_and_wait(device, pipeline, into: render.clear(output.write(), to: -1.0), vertices: 4, instances: 1, (),
+-        (bytes, p, DebandParameters(width: width, height: height, seed: 0, reserved: 0)))?
++        (image.read(), p))?
+     return .ok(consume output)
+ }
++
++func all_packed_words(_ sample_bytes: u32, _ big_endian: u32) -> Result<Bool, gpu.Error> {
++    let device = gpu.Device.system()?
++    let width = if sample_bytes == 1 { 17 } else { 257 }
++    let height = if sample_bytes == 1 { 16 } else { 256 }
++    let mask: u32 = if sample_bytes == 1 { 255 } else { 65535 }
++    var bytes = device.buffer<u8>(count: width * height * Int(sample_bytes))?
++    let write = bytes.write()
++    for i in 0..<(width * height) {
++        let value = u32(i) & mask
++        let low = u8(value & 255); let high = u8(value >> 8)
++        if sample_bytes == 1 { write[i] = low }
++        else {
++            write[i * 2] = if big_endian != 0 { high } else { low }
++            write[i * 2 + 1] = if big_endian != 0 { low } else { high }
++        }
++    }
++    let p = ColorParameters(width: width, height: height, chroma_width: width, chroma_height: height,
++        subsample_x: 1.0, subsample_y: 1.0, chroma_origin_x: 0.0, chroma_origin_y: 0.0,
++        luma_offset: 0.0, luma_scale: 1.0, chroma_scale: 1.0, kr: 0.2126, kb: 0.0722,
++        transfer: 1, primaries: 1, sample_bytes: sample_bytes, sample_mask: mask,
++        big_endian: big_endian, chroma_center: 0.0, reserved: 0)
++    let image = unpack_plane_probe(device, bytes.read(), p, width, height)?
++    var output = device.buffer<f32>(count: width * height)?
++    render.download_and_wait(device, from: image.read(), into: output.write())?
++    let values = output.read()
++    for i in 0..<(width * height) { if values[i] != f32(u32(i) & mask) { return .ok(false) } }
++    return .ok(true)
++}
++@test func all_packed_8bit() {
++    switch all_packed_words(1, 0) { case .ok(let ok): assert(ok); case .err(_): assert(false) }
++}
++@test func all_packed_16bit_le() {
++    switch all_packed_words(2, 0) { case .ok(let ok): assert(ok); case .err(_): assert(false) }
++}
++@test func all_packed_16bit_be() {
++    switch all_packed_words(2, 1) { case .ok(let ok): assert(ok); case .err(_): assert(false) }
++}
+diff --git a/tests/renderer_fake.c b/tests/renderer_fake.c
+index c34b8c9..c163941 100644
+--- a/tests/renderer_fake.c
++++ b/tests/renderer_fake.c
+@@ -103,7 +103,5 @@ int32_t bw_window_present(BWWindow *s, const BWVideoFrame *frame) {
+     s->source_width = w; s->source_height = h;
+     s->chroma_width = (int)frame->color.chroma_width; s->chroma_height = (int)frame->color.chroma_height;
+     s->color_dirty = 1;
+-    for (int i = 0; i < 3; ++i)
+-        pass(s, 38 + i, BW_PASS_UNPACK_Y + i, 0, i ? (int)frame->color.chroma_width : w, i ? (int)frame->color.chroma_height : h);
+     return bw_window_redraw(s);
+ }
+diff --git a/tests/video_plane.c b/tests/video_plane.c
+index 6985647..13ae40a 100644
+--- a/tests/video_plane.c
++++ b/tests/video_plane.c
+@@ -31,6 +31,28 @@ int main(void) {
+     frame.color.sample_bytes=3; assert(bw_video_plane_size(&frame, 0) == 0);
+     frame.color.sample_bytes=2; frame.color.width=16385; assert(bw_video_plane_size(&frame, 0) == 0);
+     assert(bw_video_plane_size(&frame, -1) == 0 && bw_video_plane_size(&frame, 3) == 0);
++    // Compact RGBA8 textures preserve bytes, including partial final texels.
++    // Only padding is zero-filled; negative-stride input must retain row order.
++    uint8_t rows[96], packed[769];
++    for (int i=0; i<96; ++i) rows[i]=(uint8_t)(i * 17 + 3);
++    for (int bytes=1; bytes<=2; ++bytes) for (int width=1; width<=9; ++width) {
++        for (int reverse=0; reverse<=1; ++reverse) {
++            BWVideoFrame f = {.planes={rows + (reverse ? 64 : 0),rows,rows},
++                .strides={reverse ? -32 : 32,32,32},
++                .color={.width=width,.height=3,.chroma_width=1,.chroma_height=1,.sample_bytes=bytes}};
++            size_t pitch=bw_video_texture_pitch(&f, 0);
++            assert(pitch == 256);
++            memset(packed, 0xa5, sizeof packed);
++            assert(bw_video_copy_plane_rows(packed, 767, &f, 0, pitch) == -1);
++            assert(packed[0] == 0xa5);
++            assert(bw_video_copy_plane_rows(packed, 768, &f, 0, pitch) == 0);
++            for (int y=0; y<3; ++y) for (int x=0; x<256; ++x) {
++                uint8_t expected=x<width*bytes ? rows[(reverse ? 2-y : y)*32+x] : 0;
++                assert(packed[y*256+x] == expected);
++            }
++            assert(packed[768] == 0xa5);
++        }
++    }
+     puts("byte-preserving video staging, negative strides, padding and bounds passed");
+     return 0;
+ }

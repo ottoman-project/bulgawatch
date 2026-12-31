@@ -1,0 +1,120 @@
+import core
+import media_file
+import media_error
+
+public struct Number {
+    public let value: Int
+    public let width: Int
+    public let unknown: Bool
+}
+
+public func vint(_ f: inout media_file.File, _ at: Int, _ end: Int, _ id: Bool = false)
+    -> Result<Number, i32> {
+    if at < 0 || at >= end {
+        return .err(media_error.invalid_input)
+    }
+    let first = f.byte(at)?
+    if first == 0 {
+        return .err(media_error.invalid_input)
+    }
+    let width = 1 + core.leading_zeros(u8(first))
+    if (id && width > 4) || width > end - at {
+        return .err(media_error.invalid_input)
+    }
+    var value = if id { first } else { first & (255 >> width) }
+    for i in 1..<width {
+        value = value << 8 | f.byte(at + i)?
+    }
+    return .ok(
+        Number(value: value, width: width, unknown: !id && value == (1 << (7 * width)) - 1)
+    )
+}
+
+public struct Element {
+    public let id: Int
+    public let body: Int
+    public let end: Int
+    public let unknown: Bool = false
+}
+
+public func next(_ f: inout media_file.File, _ at: Int, _ end: Int, cut: Bool = false) -> Result<Element, i32> {
+    let id = vint(&f, at, end, true)?
+    let size = vint(&f, at + id.width, end)?
+    let body = at + id.width + size.width
+    let group = id.value == 0x18538067 || id.value == 0x1f43b675
+    if size.unknown {
+        if !group {
+            return .err(media_error.invalid_input)
+        }
+    } else if cut && group && size.value > end - body {
+        return .ok(Element(id: id.value, body: body, end: end))
+    } else if size.value > end - body {
+        return .err(media_error.invalid_input)
+    }
+    return .ok(
+        Element(
+            id: id.value,
+            body: body,
+            end: if size.unknown { end } else { body + size.value },
+            unknown: size.unknown
+        )
+    )
+}
+
+public func unsigned(_ f: inout media_file.File, _ e: Element) -> Result<u64, i32> {
+    if e.end - e.body > 8 {
+        return .err(media_error.invalid_input)
+    }
+    var v = u64(0)
+    for i in e.body..<e.end {
+        v = (v << 8) | u64(f.byte(i)?)
+    }
+    return .ok(v)
+}
+
+public func uint(_ f: inout media_file.File, _ e: Element) -> Result<Int, i32> {
+    let v = unsigned(&f, e)?
+    return if v > u64(Int.max_value) { .err(media_error.too_large) } else { .ok(Int(v)) }
+}
+
+public func floating(_ f: inout media_file.File, _ e: Element) -> Result<f64, i32> {
+    let n = e.end - e.body
+    if n != 4 && n != 8 {
+        return .err(media_error.invalid_input)
+    }
+    var bits = u64(0)
+    for i in e.body..<e.end {
+        bits = bits << 8 | u64(f.byte(i)?)
+    }
+    let v = if n ==
+        4 { f64(core.f32_from_bits(u32(bits))) } else { core.f64_from_bits(bits) }
+    return if core.is_finite(v) && v >= 0 { .ok(v) } else { .err(media_error.invalid_input) }
+}
+
+public func equals(_ f: inout media_file.File, _ e: Element, _ name: StaticString) -> Result<Bool,
+    i32> {
+    let bytes = core.string_bytes(name)
+    if e.end - e.body < bytes.count {
+        return .ok(false)
+    }
+    for i in 0..<bytes.count {
+        if f.byte(e.body + i)? != Int(bytes[i]) {
+            return .ok(false)
+        }
+    }
+    return .ok(e.end - e.body == bytes.count || f.byte(e.body + bytes.count)? == 0)
+}
+
+public func sint(_ f: inout media_file.File, _ e: Element) -> Result<Int, i32> {
+    if e.end - e.body > 8 {
+        return .err(media_error.invalid_input)
+    }
+    if e.end == e.body {
+        return .ok(0)
+    }
+    var value = Int(i8(truncating: f.byte(e.body)?))
+    for at in (e.body + 1)..<e.end {
+        value = (value << 8) | f.byte(at)?
+    }
+    return .ok(value)
+}

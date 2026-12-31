@@ -1,0 +1,17 @@
+// A compound assignment reads its target before the right side runs, so a call
+// that also changes the target through inout loses its change.
+import core
+import io
+
+func take(_ at: inout Int) -> Int { at += 9; return 1 }
+
+public func main() -> Int {
+    var at = 0
+    at += take(&at)*8
+    print("compound: \(at), expected 17")
+    var other = 0
+    let n = take(&other)
+    other += n*8
+    print("separate: \(other)")
+    return if at == other { 0 } else { 1 }
+}

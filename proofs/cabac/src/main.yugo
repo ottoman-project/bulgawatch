@@ -1,0 +1,14 @@
+import avc_cabac_scan
+import cabac
+import cabac_models
+import core
+import scan
+import step
+func main() -> Int {
+    var range: u64 = u64(510)<<55; var gap: u64 = 1234567; var used: u64 = 0
+    var states: [u8; 1] = [0]
+    let picked = step.decode_bin(&range,&gap,&used,0,cabac_models.rows[0],core.write_span(&states))
+    if picked == 0 { return 1 }
+    for state in 0..<128 { print(cabac_models.rows[state]) }
+    return 0
+}

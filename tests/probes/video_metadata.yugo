@@ -1,0 +1,198 @@
+import core
+import probe_status
+import media
+import platform
+import raw
+import video
+import media_error
+
+unsafe func description(_ frame: *mut media.AVFrame) -> platform.BWVideoFrame {
+    switch video.describe(raw.as_const(frame)) {
+    case .ok(let result): return result
+    case .err(let error): print(error); core.panic("Expected supported video metadata")
+    }
+}
+unsafe func rejected(_ frame: *mut media.AVFrame) -> Bool {
+    switch video.describe(raw.as_const(frame)) {
+    case .ok(_): return false
+    case .err(let error): return error == media_error.unsupported
+    }
+}
+unsafe func defaults(_ frame: *mut media.AVFrame) {
+    media.av_frame_unref(frame)
+    frame.pointee.width = 721; frame.pointee.height = 575
+    frame.pointee.format = media.AV_PIX_FMT_YUV420P
+}
+unsafe func check_metadata(_ frame: *mut media.AVFrame) {
+    defaults(frame)
+    let fallback = description(frame)
+    assert(fallback.color.primaries == media.AVCOL_PRI_BT709)
+    assert(fallback.color.transfer == media.AVCOL_TRC_BT709)
+    assert(fallback.color.kr == 0.299 && fallback.color.kb == 0.114)
+    assert(fallback.color.luma_offset == 16.0)
+    assert(fallback.color.chroma_width == 361 && fallback.color.chroma_height == 288)
+    frame.pointee.height = 1080
+    assert(description(frame).color.kr == 0.2126)
+    frame.pointee.colorspace = media.AVCOL_SPC_BT2020_NCL
+    frame.pointee.color_primaries = media.AVCOL_PRI_SMPTE432
+    frame.pointee.color_trc = media.AVCOL_TRC_BT2020_12
+    let explicit = description(frame).color
+    assert(explicit.kr == 0.2627 && explicit.kb == 0.0593)
+    assert(explicit.primaries == media.AVCOL_PRI_SMPTE432 && explicit.transfer == media.AVCOL_TRC_BT2020_12)
+    frame.pointee.color_primaries = media.AVCOL_PRI_UNSPECIFIED
+    assert(description(frame).color.primaries == media.AVCOL_PRI_BT709)
+    let primaries: [u32; 6] = [1, 5, 6, 7, 9, 12]
+    for i in 0..<6 {
+        frame.pointee.color_primaries = primaries[i]
+        assert(description(frame).color.primaries == primaries[i])
+    }
+    let transfers: [u32; 9] = [1, 4, 5, 6, 7, 8, 13, 14, 15]
+    for i in 0..<9 {
+        frame.pointee.color_trc = transfers[i]
+        assert(description(frame).color.transfer == transfers[i])
+    }
+    frame.pointee.colorspace = media.AVCOL_SPC_SMPTE240M
+    assert(description(frame).color.kr == 0.212 && description(frame).color.kb == 0.087)
+    frame.pointee.color_range = media.AVCOL_RANGE_JPEG
+    assert(description(frame).color.luma_offset == 0.0)
+    assert(description(frame).color.chroma_scale == 1.0 / 255.0)
+    frame.pointee.format = media.AV_PIX_FMT_YUVJ420P
+    frame.pointee.color_range = media.AVCOL_RANGE_MPEG
+    assert(description(frame).color.luma_offset == 16.0)
+    frame.pointee.color_range = media.AVCOL_RANGE_UNSPECIFIED
+    assert(description(frame).color.luma_offset == 0.0)
+    frame.pointee.sample_aspect_ratio = media.AVRational(num: 4, den: 3)
+    assert(core.abs(description(frame).display_aspect - (721.0 / 1080.0 * 4.0 / 3.0)) < 0.000001)
+}
+unsafe func check_chroma(_ frame: *mut media.AVFrame) {
+    defaults(frame)
+    let formats: [i32; 3] = [media.AV_PIX_FMT_YUV420P, media.AV_PIX_FMT_YUV422P, media.AV_PIX_FMT_YUV444P]
+    let xs: [f32; 7] = [0.0, 0.0, 0.5, 0.0, 0.5, 0.0, 0.5]
+    let ys: [f32; 7] = [0.5, 0.5, 0.5, 0.0, 0.0, 1.0, 1.0]
+    for format in 0..<3 {
+        frame.pointee.format = formats[format]
+        for location in 0..<7 {
+            frame.pointee.chroma_location = u32(location)
+            let p = description(frame).color
+            assert(p.chroma_origin_x == if format == 2 { 0.0 } else { xs[location] })
+            assert(p.chroma_origin_y == if format == 0 { ys[location] } else { 0.0 })
+        }
+    }
+}
+unsafe func check_rejections(_ frame: *mut media.AVFrame) {
+    defaults(frame)
+    let unsupported_primaries: [u32; 7] = [0, 3, 4, 8, 10, 11, 999]
+    for i in 0..<7 { frame.pointee.color_primaries = unsupported_primaries[i]; assert(rejected(frame)) }
+    defaults(frame)
+    let unsupported_transfer: [u32; 4] = [0, 16, 18, 999]
+    for i in 0..<4 { frame.pointee.color_trc = unsupported_transfer[i]; assert(rejected(frame)) }
+    defaults(frame)
+    frame.pointee.colorspace = 10
+    assert(rejected(frame))
+    defaults(frame); frame.pointee.chroma_location = 999; assert(rejected(frame))
+    defaults(frame); frame.pointee.color_range = 999; assert(rejected(frame))
+    defaults(frame); frame.pointee.format = -1; assert(rejected(frame))
+}
+unsafe func check_integer_format(_ frame: *mut media.AVFrame, _ name: StaticString,
+                                 _ depth: Int, _ endian: u32, _ sx: f32, _ sy: f32) {
+    defaults(frame)
+    frame.pointee.format = media.av_get_pix_fmt(raw.cast_const<u8, i8>(raw.c_string(name)))
+    assert(frame.pointee.format >= 0)
+    let p = description(frame).color
+    let multiplier = f32(Int(1) << (depth - 8))
+    let maximum = (u32(1) << u32(depth)) - 1
+    assert(p.sample_bytes == 2 && p.sample_mask == maximum && p.big_endian == endian)
+    assert(p.chroma_center == 128.0 * multiplier)
+    assert(p.subsample_x == sx && p.subsample_y == sy)
+    assert(p.luma_offset == 16.0 * multiplier)
+    assert(core.abs(p.luma_scale * (219.0 * multiplier) - 1.0) < 0.000001)
+    assert(core.abs(p.chroma_scale * (224.0 * multiplier) - 1.0) < 0.000001)
+    frame.pointee.color_range = media.AVCOL_RANGE_JPEG
+    let full = description(frame).color
+    assert(full.luma_offset == 0.0)
+    assert(core.abs(full.luma_scale * f32(maximum) - 1.0) < 0.000001)
+}
+unsafe func reject_format(_ frame: *mut media.AVFrame, _ name: StaticString) {
+    defaults(frame)
+    frame.pointee.format = media.av_get_pix_fmt(raw.cast_const<u8, i8>(raw.c_string(name)))
+    assert(frame.pointee.format >= 0 && rejected(frame))
+}
+unsafe func check_integer_formats(_ frame: *mut media.AVFrame) {
+    check_integer_format(frame, "yuv420p9le", 9, 0, 2.0, 2.0)
+    check_integer_format(frame, "yuv420p9be", 9, 1, 2.0, 2.0)
+    check_integer_format(frame, "yuv420p10le", 10, 0, 2.0, 2.0)
+    check_integer_format(frame, "yuv420p10be", 10, 1, 2.0, 2.0)
+    check_integer_format(frame, "yuv420p12le", 12, 0, 2.0, 2.0)
+    check_integer_format(frame, "yuv420p12be", 12, 1, 2.0, 2.0)
+    check_integer_format(frame, "yuv420p14le", 14, 0, 2.0, 2.0)
+    check_integer_format(frame, "yuv420p14be", 14, 1, 2.0, 2.0)
+    check_integer_format(frame, "yuv420p16le", 16, 0, 2.0, 2.0)
+    check_integer_format(frame, "yuv420p16be", 16, 1, 2.0, 2.0)
+    check_integer_format(frame, "yuv422p9le", 9, 0, 2.0, 1.0)
+    check_integer_format(frame, "yuv422p9be", 9, 1, 2.0, 1.0)
+    check_integer_format(frame, "yuv422p10le", 10, 0, 2.0, 1.0)
+    check_integer_format(frame, "yuv422p10be", 10, 1, 2.0, 1.0)
+    check_integer_format(frame, "yuv422p12le", 12, 0, 2.0, 1.0)
+    check_integer_format(frame, "yuv422p12be", 12, 1, 2.0, 1.0)
+    check_integer_format(frame, "yuv422p14le", 14, 0, 2.0, 1.0)
+    check_integer_format(frame, "yuv422p14be", 14, 1, 2.0, 1.0)
+    check_integer_format(frame, "yuv422p16le", 16, 0, 2.0, 1.0)
+    check_integer_format(frame, "yuv422p16be", 16, 1, 2.0, 1.0)
+    check_integer_format(frame, "yuv444p9le", 9, 0, 1.0, 1.0)
+    check_integer_format(frame, "yuv444p9be", 9, 1, 1.0, 1.0)
+    check_integer_format(frame, "yuv444p10le", 10, 0, 1.0, 1.0)
+    check_integer_format(frame, "yuv444p10be", 10, 1, 1.0, 1.0)
+    check_integer_format(frame, "yuv444p12le", 12, 0, 1.0, 1.0)
+    check_integer_format(frame, "yuv444p12be", 12, 1, 1.0, 1.0)
+    check_integer_format(frame, "yuv444p14le", 14, 0, 1.0, 1.0)
+    check_integer_format(frame, "yuv444p14be", 14, 1, 1.0, 1.0)
+    check_integer_format(frame, "yuv444p16le", 16, 0, 1.0, 1.0)
+    check_integer_format(frame, "yuv444p16be", 16, 1, 1.0, 1.0)
+    reject_format(frame, "nv12")
+    reject_format(frame, "p010le")
+    reject_format(frame, "p016le")
+    reject_format(frame, "yuyv422")
+    reject_format(frame, "rgb24")
+    reject_format(frame, "gbrp10le")
+    reject_format(frame, "yuva420p")
+    reject_format(frame, "gray10le")
+    reject_format(frame, "yuv440p")
+    reject_format(frame, "yuv411p")
+    reject_format(frame, "gbrpf32le")
+}
+unsafe func check_hdr(_ frame: *mut media.AVFrame) {
+    defaults(frame)
+    for transfer in [media.AVCOL_TRC_SMPTE2084, media.AVCOL_TRC_ARIB_STD_B67] {
+        frame.pointee.color_trc = transfer
+        assert(rejected(frame))
+        switch video.describe(raw.as_const(frame), hdr: true) {
+        case .err(_): assert(false)
+        case .ok(let value): assert(value.color.transfer == transfer && value.hdr.max_cll == 0.0)
+        }
+    }
+    let light = media.av_content_light_metadata_create_side_data(frame); assert(light != nil)
+    light.pointee.MaxCLL = 1500; light.pointee.MaxFALL = 400
+    let mastering = media.av_mastering_display_metadata_create_side_data(frame); assert(mastering != nil)
+    mastering.pointee.has_luminance = 1
+    mastering.pointee.min_luminance = media.AVRational(num: 1, den: 10000)
+    mastering.pointee.max_luminance = media.AVRational(num: 4000, den: 1)
+    var copied = video.metadata(raw.as_const(frame))
+    assert(copied.max_cll == 1500.0 && copied.max_fall == 400.0 && copied.mastering_max == 4000.0)
+    light.pointee.MaxFALL = 2000; mastering.pointee.max_luminance.den = 0
+    copied = video.metadata(raw.as_const(frame))
+    assert(copied.max_cll == 0.0 && copied.mastering_max == 0.0)
+    defaults(frame)
+    let short = media.av_frame_new_side_data(frame, media.AV_FRAME_DATA_CONTENT_LIGHT_LEVEL, 1)
+    assert(short != nil && video.metadata(raw.as_const(frame)).max_cll == 0.0)
+    defaults(frame)
+}
+func main() -> Int {
+    unsafe {
+        var frame = media.av_frame_alloc()
+        if frame == nil { return probe_status.failure }
+        defer { media.av_frame_free(&frame) }
+        check_metadata(frame); check_hdr(frame); check_chroma(frame); check_rejections(frame); check_integer_formats(frame)
+    }
+    print("video metadata defaults, primaries, transfers, range, chroma and rejection checks passed")
+    return 0
+}

@@ -1,0 +1,51 @@
+import ac3_frame
+import adts
+import alac
+import core
+import flac_frame
+import mp2_frame
+import mp3_frame
+import opus_packet
+import packet_stream
+import vorbis_setup
+import media_error
+
+public struct Meter {
+    let codec: packet_stream.Codec; let size: Int; let modes: Optional<vorbis_setup.Modes>
+    public let rate: Int
+    var block: Int = 0
+    public mutating func reset() { self.block = 0 }
+    public mutating func count(_ b: ReadSpan<u8>) -> Int {
+        if b.count == 0 { return 0 }
+        switch self.codec {
+        case .aac: return self.size
+        case .pcm, .pcm_float: return b.count/self.size
+        case .alac: return alac.length(b,self.size)
+        case .flac: if case .ok(let h) = flac_frame.parse(b) { return h.samples }
+        case .mp3: if case .ok(let h) = mp3_frame.parse(b) { return h.samples() }
+        case .mp1, .mp2: if case .ok(let h) = mp2_frame.parse(b) { return h.samples() }
+        case .ac3, .eac3: if case .ok(let p) = ac3_frame.scan(b) { return p.samples() }
+        case .opus: if case .ok(let n) = opus_packet.duration(b) { return n }
+        case .vorbis:
+            if (b[0]&1) != 0 { return 0 }
+            guard let m = self.modes else { return 0 }
+            let size = m.block(b[0]); let n = if self.block == 0 { 0 } else { (self.block+size)/4 }
+            self.block = size; return n
+        default:
+        }
+        return 0
+    }
+}
+public func meter(_ s: borrowing packet_stream.StreamInfo) -> Meter {
+    var size = 0; var rate = s.audio.rate; var modes: Optional<vorbis_setup.Modes> = .none
+    switch s.codec {
+    case .aac: if case .ok(let c) = adts.read_config(s.config.span()) { size = c.samples; rate = c.rate } else { rate = 0 }
+    case .pcm, .pcm_float: size = s.audio.channels*s.audio.bits/8; if size == 0 { rate = 0 }
+    case .opus: rate = 48000
+    case .vorbis: if case .ok(let m) = vorbis_setup.modes(s.config.span()) { modes = .some(m); rate = m.rate } else { rate = 0 }
+    case .alac: if case .ok(let c) = alac.config(s.config.span()) { size = c.frame; rate = c.rate } else { rate = 0 }
+    case .mp3, .flac, .mp1, .mp2, .ac3, .eac3:
+    default: rate = 0
+    }
+    return Meter(codec: s.codec,size: size,modes: modes,rate: rate)
+}

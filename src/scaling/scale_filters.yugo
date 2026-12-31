@@ -1,0 +1,126 @@
+// Row filters of the integer pipeline. Working samples have 14 bits, so that
+// overshoot fits into i16. Weights are 16384ths whose absolute sum is below
+// 2.7, change of range included, which keeps every i32 sum in range.
+unsafe module
+import core
+import raw
+import scale_kernels
+
+@inline(.always) func at<T: BitwiseCopyable>(_ p: *T, _ i: Int) -> T { return raw.read_unaligned(raw.offset_const(p,by: i)) }
+@inline(.always) func put<T: BitwiseCopyable>(_ p: *mut T, _ i: Int, _ v: T) { raw.write_unaligned(raw.offset(p,by: i),value: v) }
+
+@inline(.always) func value<T: core.Integer>(_ p: *T, _ i: Int) -> i32 {
+    if raw.size_of<T>() == 1 { return i32(truncating: at(p,i)) }
+    return i32(i16(truncating: at(p,i)))
+}
+@inline(.always) func short(_ v: i32) -> i16 { return i16(core.clamp(v,lower: -32768,upper: 32767)) }
+
+func across_portable<T: core.Integer>(_ dst: *mut i16, _ src: *T, _ first: *i32, _ weights: *i16, _ taps: Int, _ shift: Int, _ n: Int) {
+    let half = i32(1)<<i32(shift-1)
+    for i in 0..<n {
+        let from = raw.offset_const(src,by: Int(at(first,i))); let w = raw.offset_const(weights,by: i*taps); var sum = half
+        for k in 0..<taps { sum = sum &+ value(from,k) &* i32(at(w,k)) }
+        put(dst,i,short(sum>>i32(shift)))
+    }
+}
+
+func widen_portable<T: core.Integer>(_ dst: *mut i16, _ src: *T, _ shift: Int, _ n: Int) {
+    for i in 0..<n { put(dst,i,i16(truncating: value(src,i)<<i32(shift))) }
+}
+
+func down_portable<T: core.Integer>(_ dst: *mut T, _ rows: *(*i16), _ weights: *i16, _ taps: Int, _ bias: *i32, _ shift: Int, _ low: i32, _ high: i32, _ n: Int) {
+    for i in 0..<n {
+        var sum = at(bias,i&7)
+        for k in 0..<taps { sum = sum &+ i32(at(at(rows,k),i)) &* i32(at(weights,k)) }
+        put(dst,i,T(truncating: core.clamp(sum>>i32(shift),lower: low,upper: high)))
+    }
+}
+
+func mix_portable<S: core.Integer, T: core.Integer>(_ dst: *mut T, _ rows: *(*S), _ weights: *i16, _ bias: *i32, _ shift: Int, _ low: i32, _ high: i32, _ n: Int) {
+    let a = at(rows,0); let b = at(rows,1); let c = at(rows,2); let u = i32(at(weights,0)); let v = i32(at(weights,1)); let w = i32(at(weights,2))
+    for i in 0..<n {
+        let sum = at(bias,i&7) &+ value(a,i) &* u &+ value(b,i) &* v &+ value(c,i) &* w
+        put(dst,i,T(truncating: core.clamp(sum>>i32(shift),lower: low,upper: high)))
+    }
+}
+
+// Scratch rows have 32 spare samples for full vector blocks. Picture rows
+// have no such padding, so the last block goes through a buffer.
+package const slack: Int = 32
+
+package func across<T: core.Integer>(_ dst: *mut i16, _ src: *T, _ first: *i32, _ weights: *i16, _ taps: Int, _ shift: Int, _ n: Int) {
+    const if scale_kernels.has_scale {
+        if taps&3 == 0 && scale_kernels.available() {
+            if raw.size_of<T>() == 1 { scale_kernels.across<true>(dst,raw.cast_const<T,u8>(src),first,weights,taps,shift,n) }
+            else { scale_kernels.across<false>(dst,raw.cast_const<T,u8>(src),first,weights,taps,shift,n) }
+            return
+        }
+    }
+    across_portable<T>(dst,src,first,weights,taps,shift,n)
+}
+
+package func across_doubled<T: core.Integer>(_ dst: *mut i16, _ src: *T, _ first: *i32, _ weights: *i16, _ shift: Int, _ n: Int) {
+    const if scale_kernels.has_scale { if scale_kernels.available() {
+        let even = raw.cast_const<T,u8>(raw.offset_const(src,by: Int(at(first,0)))); let odd = raw.cast_const<T,u8>(raw.offset_const(src,by: Int(at(first,1))))
+        if raw.size_of<T>() == 1 { scale_kernels.doubled<true>(dst,even,odd,weights,shift,n) } else { scale_kernels.doubled<false>(dst,even,odd,weights,shift,n) }
+        return
+    } }
+    across_portable<T>(dst,src,first,weights,4,shift,n)
+}
+package func widen<T: core.Integer>(_ dst: *mut i16, _ src: *T, _ shift: Int, _ n: Int) {
+    var done = 0
+    const if scale_kernels.has_scale {
+        done = if scale_kernels.available() { n&(~15) } else { 0 }
+        if done > 0 { if raw.size_of<T>() == 1 { scale_kernels.widen<true>(dst,raw.cast_const<T,u8>(src),shift,done) } else { scale_kernels.widen<false>(dst,raw.cast_const<T,u8>(src),shift,done) } }
+    }
+    widen_portable<T>(raw.offset(dst,by: done),raw.offset_const(src,by: done),shift,n-done)
+}
+
+package func down<T: core.Integer>(_ dst: *mut T, _ rows: *(*i16), _ weights: *i16, _ taps: Int, _ bias: *i32, _ shift: Int, _ low: i32, _ high: i32, _ n: Int) {
+    const if scale_kernels.has_scale {
+        let limits = [i16(16-shift),i16(truncating: high)]; let whole = n&(~31); let to = raw.cast<T,u8>(dst); let size = raw.size_of<T>()
+        if (low < 0 || size == 2 || shift == 20) && scale_kernels.available() {
+            if whole > 0 { down_blocks<T>(to,rows,weights,taps,bias,&limits[0],low,0,whole) }
+            if n > whole {
+                var last = [u8(0);64]
+                down_blocks<T>(&last[0],rows,weights,taps,bias,&limits[0],low,2*whole,32)
+                tail(raw.offset(to,by: whole*size),raw.as_const(&last[0]),(n-whole)*size)
+            }
+            return
+        }
+    }
+    down_portable<T>(dst,rows,weights,taps,bias,shift,low,high,n)
+}
+@inline(.always) func down_blocks<T: core.Integer>(_ to: *mut u8, _ rows: *(*i16), _ weights: *i16, _ taps: Int, _ bias: *i32, _ limits: *i16, _ low: i32, _ begin: Int, _ n: Int) {
+    const if scale_kernels.has_scale {
+        if low < 0 { scale_kernels.down<2>(to,rows,weights,taps,bias,limits,begin,n) } else if raw.size_of<T>() == 1 { scale_kernels.down<0>(to,rows,weights,taps,bias,limits,begin,n) }
+        else { scale_kernels.down<1>(to,rows,weights,taps,bias,limits,begin,n) }
+    }
+}
+@inline(.always) func tail(_ to: *mut u8, _ last: *u8, _ n: Int) { for i in 0..<n { put(to,i,at(last,i)) } }
+package func mix<S: core.Integer, T: core.Integer>(_ dst: *mut T, _ rows: *(*S), _ weights: *i16, _ bias: *i32, _ shift: Int, _ low: i32, _ high: i32, _ n: Int) {
+    const if scale_kernels.has_scale {
+        let size = raw.size_of<T>(); let mode = if low < 0 { 3 } else if size == 1 { 4 } else if shift < 16 { 5 } else { 1 }
+        if (mode != 4 || shift == 19) && scale_kernels.available() {
+            let limits = [i16((if mode == 3 || mode == 5 { 0 } else { 16 })-shift),i16(truncating: high)]; let factors = [at(weights,0),at(weights,1),at(weights,2),0]; let whole = n&(~31); let to = raw.cast<T,u8>(dst); let input = raw.size_of<S>()
+            let a = raw.cast_const<S,u8>(at(rows,0)); let b = raw.cast_const<S,u8>(at(rows,1)); let c = raw.cast_const<S,u8>(at(rows,2))
+            if whole > 0 { mix_blocks<S>(to,a,b,c,&factors[0],bias,&limits[0],mode,whole) }
+            if n > whole {
+                var last = [u8(0);64]; var from = [u8(0);192]; let skip = whole*input
+                for i in 0..<((n-whole)*input) { from[i] = at(a,skip+i); from[64+i] = at(b,skip+i); from[128+i] = at(c,skip+i) }
+                mix_blocks<S>(&last[0],raw.as_const(&from[0]),raw.as_const(&from[64]),raw.as_const(&from[128]),&factors[0],bias,&limits[0],mode,32)
+                tail(raw.offset(to,by: whole*size),raw.as_const(&last[0]),(n-whole)*size)
+            }
+            return
+        }
+    }
+    mix_portable<S,T>(dst,rows,weights,bias,shift,low,high,n)
+}
+
+@inline(.always) func mix_blocks<S: core.Integer>(_ to: *mut u8, _ a: *u8, _ b: *u8, _ c: *u8, _ weights: *i16, _ bias: *i32, _ limits: *i16, _ mode: Int, _ n: Int) {
+    const if scale_kernels.has_scale {
+        if mode == 3 { if raw.size_of<S>() == 1 { scale_kernels.mix<3,true>(to,a,b,c,weights,bias,limits,n) } else { scale_kernels.mix<3,false>(to,a,b,c,weights,bias,limits,n) } }
+        else if mode == 4 { scale_kernels.mix<4,false>(to,a,b,c,weights,bias,limits,n) } else if mode == 5 { scale_kernels.mix<5,false>(to,a,b,c,weights,bias,limits,n) }
+        else { scale_kernels.mix<1,false>(to,a,b,c,weights,bias,limits,n) }
+    }
+}

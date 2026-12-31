@@ -1,0 +1,106 @@
+import codec_image
+import codec_picture
+import core
+import jpeg
+import media_error
+import media_file
+import png
+import webp
+
+const max_file: Int = 536870912
+
+public enum Kind: core.Equatable { case none; case jpeg; case png; case webp }
+public func kind(_ b: ReadSpan<u8>) -> Kind {
+    return if jpeg.matches(b) { .jpeg } else if png.matches(b) { .png } else if webp.matches(b) { .webp } else { .none }
+}
+public func matches(_ f: inout media_file.File) -> Result<Kind,i32> {
+    if f.size < 12 { return .ok(.none) }
+    var head = [u8(0);12]
+    f.read(0,core.write_span(&head))?
+    return .ok(kind(core.read_span(head)))
+}
+
+struct Walk { let start: Int; let across: Int; let down: Int }
+func walk(_ orientation: Int, _ w: Int, _ h: Int, _ stride: Int) -> Walk {
+    let right = w-1; let bottom = (h-1)*stride
+    switch orientation {
+    case 2: return Walk(start: right,across: -1,down: stride)
+    case 3: return Walk(start: bottom+right,across: -1,down: -stride)
+    case 4: return Walk(start: bottom,across: 1,down: -stride)
+    case 5: return Walk(start: 0,across: stride,down: 1)
+    case 6: return Walk(start: bottom,across: -stride,down: 1)
+    case 7: return Walk(start: bottom+right,across: -stride,down: -1)
+    case 8: return Walk(start: right,across: stride,down: -1)
+    default: return Walk(start: 0,across: 1,down: stride)
+    }
+}
+public func turn(_ image: codec_image.Image, _ orientation: Int) -> Result<codec_image.Image,i32> {
+    if orientation < 2 || orientation > 8 { return .ok(consume image) }
+    let f = image.format; let swap = orientation > 4
+    var out = f
+    if swap { out.width = f.height; out.height = f.width; out.sar_num = f.sar_den; out.sar_den = f.sar_num }
+    out.coded_width = out.width; out.coded_height = out.height; out.left = 0; out.top = 0
+    // Halved columns would become halved rows, which cannot be shown alone.
+    let widen = swap && f.sub_x != f.sub_y
+    if widen { out.sub_x = 1; out.sub_y = 1 }
+    let last = out.plane(2); let size = f.sample_bytes()
+    var pixels = codec_image.zeroed(last.offset+last.stride*last.rows)?
+    let from = image.pixels.span(); let to = pixels.mutable_span()
+    for i in 0..<3 {
+        let a = f.plane(i); let b = out.plane(i); let columns = b.row_bytes/size
+        let step = walk(orientation,a.row_bytes/size,a.rows,a.stride/size)
+        for y in 0..<b.rows { for x in 0..<columns {
+            var at = step.start+x*step.across+y*step.down
+            if widen && i > 0 { at = step.start+x*step.across+(y/f.sub_x)*step.down }
+            for k in 0..<size { to[b.offset+y*b.stride+x*size+k] = from[a.offset+at*size+k] }
+        } }
+    }
+    return .ok(codec_image.Image(format: out,pixels: consume pixels))
+}
+public func decode(_ b: ReadSpan<u8>) -> Result<codec_image.Image,i32> {
+    switch kind(b) {
+    case .none: return .err(media_error.unsupported)
+    case .png: return png.decode(b)
+    case .webp: return turn(webp.decode(b)?,webp.orientation(b))
+    case .jpeg:
+        var d = jpeg.create()?
+        let f = d.decode(b)?.format
+        return turn(codec_image.Image(format: f,pixels: d.take()),d.orientation)
+    }
+}
+public func load(_ input: media_file.File) -> Result<codec_image.Image,i32> {
+    var f = consume input
+    if f.size > max_file { return .err(media_error.too_large) }
+    var bytes = codec_image.zeroed(f.size)?
+    f.read(0,bytes.mutable_span())?
+    return decode(bytes.span())
+}
+
+public func packed(_ image: borrowing codec_image.Image) -> Result<core.Buffer<u8>,i32> {
+    let f = image.format; let from = image.pixels.span(); let size = f.sample_bytes()
+    var out = codec_image.zeroed(4*f.width*f.height)?; let to = out.mutable_span()
+    let a = f.plane(0); let b = f.plane(1); let c = f.plane(2)
+    let high = size-1
+    for y in 0..<f.height { for x in 0..<f.width {
+        let at = 4*(y*f.width+x); let first = Int(from[a.offset+y*a.stride+x*size+high])
+        if f.gbr {
+            to[at] = from[c.offset+y*c.stride+x*size+high]; to[at+1] = u8(first); to[at+2] = from[b.offset+y*b.stride+x*size+high]
+            continue
+        }
+        let columns = b.row_bytes/size
+        let nx = x/f.sub_x; let ny = y/f.sub_y
+        let fx = if f.sub_x == 1 { nx } else { core.clamp(nx+(if x&1 == 0 { -1 } else { 1 }),lower: 0,upper: columns-1) }
+        let fy = if f.sub_y == 1 { ny } else { core.clamp(ny+(if y&1 == 0 { -1 } else { 1 }),lower: 0,upper: b.rows-1) }
+        var chroma = [0,0]
+        for i in 0..<2 {
+            let p = if i == 0 { b } else { c }; let near = p.offset+ny*p.stride; let far = p.offset+fy*p.stride
+            chroma[i] = 9*Int(from[near+nx*size+high])+3*Int(from[near+fx*size+high])+3*Int(from[far+nx*size+high])+Int(from[far+fx*size+high])-2048
+        }
+        let light = if f.full { first*65536 } else { (first-16)*76309 }
+        let scale = if f.full { [91881,22554,46802,116130] } else { [104597,25675,53279,132201] }
+        let r = light+scale[0]*chroma[1]/16; let g = light-(scale[1]*chroma[0]+scale[2]*chroma[1])/16; let l = light+scale[3]*chroma[0]/16
+        to[at] = u8(core.clamp((r+32768)>>16,lower: 0,upper: 255)); to[at+1] = u8(core.clamp((g+32768)>>16,lower: 0,upper: 255))
+        to[at+2] = u8(core.clamp((l+32768)>>16,lower: 0,upper: 255))
+    } }
+    return .ok(consume out)
+}

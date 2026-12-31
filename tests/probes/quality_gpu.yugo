@@ -1,0 +1,99 @@
+@fragment
+func offset_fragment(_ info: render.FragmentInfo, _ vertex: ScreenVertex, _ radius: i32) -> simd.Vector<f32, 4> {
+    let span = u32(radius) + 1
+    let base = (65536 / span - 1) * span
+    let offset = deband_offset((base + info.x) | ((base + info.y) << 16), f32(radius))
+    return [offset[0], offset[1], 0.0, 1.0]
+}
+func offset_probe(_ radius: Int) -> Result<Bool, gpu.Error> {
+    let device = gpu.Device.system()?
+    let size = radius + 1
+    var output = render.texture<render.Rgba32Float>(device, width: size, height: size)?
+    let pipeline = render.pipeline(device, vertex: video_corner, fragment: offset_fragment,
+        format: render.Rgba32Float(), state: render.State.triangle_strip())?
+    render.draw_and_wait(device, pipeline, into: render.clear(output.write(), to: [-1.0, -1.0, -1.0, -1.0]),
+        vertices: 4, instances: 1, (), i32(radius))?
+    var pixels = device.buffer<simd.Vector<f32, 4>>(count: size * size)?
+    render.download_and_wait(device, from: output.read(), into: pixels.write())?
+    let actual = pixels.read()
+    for y in 0..<size { for x in 0..<size {
+        var dy = y
+        while x * x + dy * dy > radius * radius { dy -= 1 }
+        if actual[y * size + x][0] != f32(x) || actual[y * size + x][1] != f32(dy) { return .ok(false) }
+    } }
+    return .ok(true)
+}
+@test func deband_all_offsets() {
+    for radius in [1, 16, 32, 128] {
+        switch offset_probe(radius) { case .ok(let ok): assert(ok); case .err(_): assert(false) }
+    }
+}
+func deband_probe(_ p: ColorParameters, _ d: DebandParameters, _ source: ReadSpan<u8>,
+                  _ expected: ReadSpan<f32>) -> Result<Bool, gpu.Error> {
+    let device = gpu.Device.system()?
+    var bytes = device.buffer<u8>(count: source.count)?
+    let write = bytes.write(); for i in 0..<source.count { write[i] = source[i] }
+    let plane = unpack_plane_probe(device, bytes.read(), p, d.width, d.height)?
+    var output = render.texture<render.R32Float>(device, width: d.width, height: d.height)?
+    let pipeline = render.pipeline(device, vertex: video_corner, fragment: video_deband_plane,
+        format: render.R32Float(), state: render.State.triangle_strip())?
+    var pixels = device.buffer<f32>(count: expected.count)?
+    for sampled in [u32(0), u32(1)] {
+        render.draw_and_wait(device, pipeline, into: render.clear(output.write(), to: -1.0),
+            vertices: 4, instances: 1, (), (plane.read(), p, d, sampled))?
+        render.download_and_wait(device, from: output.read(), into: pixels.write())?
+        let actual = pixels.read()
+        for i in 0..<expected.count {
+            if !core.is_finite(actual[i]) || core.abs(actual[i] - expected[i]) > 0.000001 {
+                print("Deband mismatch pixel/actual/reference"); print(i); print(actual[i]); print(expected[i]); return .ok(false)
+            }
+        }
+    }
+    return .ok(true)
+}
+func tone_probe(_ source: ReadSpan<simd.Vector<f32, 4>>, _ expected: ReadSpan<simd.Vector<f32, 4>>,
+                _ p: ToneParameters) -> Result<Bool, gpu.Error> {
+    let device = gpu.Device.system()?
+    var upload = device.buffer<simd.Vector<f16, 4>>(count: source.count)?
+    let write = upload.write()
+    for i in 0..<source.count { let v = source[i]; write[i] = [f16(v[0]), f16(v[1]), f16(v[2]), 1.0] }
+    var image = render.texture<render.Rgba16Float>(device, width: source.count, height: 1)?
+    render.upload_and_wait(device, from: upload.read(), into: image.write())?
+    var output = render.texture<render.Rgba16Float>(device, width: source.count, height: 1)?
+    let pipeline = render.pipeline(device, vertex: video_corner, fragment: video_tone,
+        format: render.Rgba16Float(), state: render.State.triangle_strip())?
+    render.draw_and_wait(device, pipeline, into: render.clear(output.write(), to: [0.0, 0.0, 0.0, 0.0]),
+        vertices: 4, instances: 1, (), (image.read(), p))?
+    var pixels = device.buffer<simd.Vector<f16, 4>>(count: source.count)?
+    render.download_and_wait(device, from: output.read(), into: pixels.write())?
+    let actual = pixels.read()
+    for i in 0..<source.count { for c in 0..<4 {
+        if !core.is_finite(f32(actual[i][c])) || core.abs(f32(actual[i][c]) - expected[i][c]) > 0.002 * core.max<f32>(1.0, core.abs(expected[i][c])) {
+            print("Tone mismatch pixel/channel/actual/reference"); print(i); print(c); print(f32(actual[i][c])); print(expected[i][c]); return .ok(false)
+        }
+    } }
+    return .ok(true)
+}
+func blue_probe(_ ranks: ReadSpan<u16>, _ expected: ReadSpan<u8>) -> Result<Bool, gpu.Error> {
+    let device = gpu.Device.system()?
+    var tile = device.buffer<u16>(count: ranks.count)?
+    let tw = tile.write(); for i in 0..<ranks.count { tw[i] = ranks[i] }
+    var upload = device.buffer<simd.Vector<f16, 4>>(count: 4096)?
+    let w = upload.write(); for i in 0..<4096 { w[i] = [0.25, 0.25, 0.25, 1.0] }
+    var image = render.texture<render.Rgba16Float>(device, width: 64, height: 64)?
+    render.upload_and_wait(device, from: upload.read(), into: image.write())?
+    var output = render.texture<render.Bgra8Unorm>(device, width: 64, height: 64)?
+    let pipeline = render.pipeline(device, vertex: video_corner, fragment: video_output_blue,
+        format: render.Bgra8Unorm(), state: render.State.triangle_strip())?
+    var pixels = device.buffer<simd.Vector<u8, 4>>(count: 4096)?
+    for _ in 0..<2 {
+        render.draw_and_wait(device, pipeline, into: render.clear(output.write(), to: [0.0, 0.0, 0.0, 0.0]),
+            vertices: 4, instances: 1, (), (image.read(), tile.read()))?
+        render.download_and_wait(device, from: output.read(), into: pixels.write())?
+        let actual = pixels.read()
+        for i in 0..<4096 {
+            if actual[i][0] != expected[i] || actual[i][1] != expected[i] || actual[i][2] != expected[i] || actual[i][3] != 255 { return .ok(false) }
+        }
+    }
+    return .ok(true)
+}

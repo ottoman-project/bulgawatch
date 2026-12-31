@@ -1,0 +1,235 @@
+import core
+import raw
+
+asm func gather_pick(v: ymm, mask: ymm, const step: Int, const bytes: Bool, const index: Int) {
+    const if bytes && step == 2 {
+        const if index == 0 { vpand v, v, mask } else { vpsrlw v, v, #8 }
+    }
+    const if bytes && step == 4 {
+        const if index == 3 { vpsrld v, v, #24 } else {
+            const if index > 0 { vpsrld v, v, #(8*index) }
+            vpand v, v, mask
+        }
+    }
+    const if !bytes && step == 2 {
+        const if index == 0 { vpand v, v, mask } else { vpsrld v, v, #16 }
+    }
+    const if !bytes && step == 4 {
+        const if index == 3 { vpsrlq v, v, #48 } else {
+            const if index > 0 { vpsrlq v, v, #(16*index) }
+            vpand v, v, mask
+        }
+    }
+}
+@target_features(.avx2) @inline(.never)
+unsafe func gather_rows<const Step: Int, const Bytes: Bool, const Index: Int>(_ dst: *mut u8, _ src: *u8, _ shift: Int, _ count: Int) {
+    asm {
+        var a: ymm("ymm15")
+        var a_x: xmm("xmm15")
+        var b, c, d, mask: ymm
+        var by: xmm
+        var to: r = dst
+        var from: r = src
+        var left: r = count
+        vmovq by, shift
+        vpcmpeqd mask, mask, mask
+        const if Bytes {
+            const if Step == 2 { vpsrlw mask, mask, #8 } else { vpsrld mask, mask, #24 }
+        } else {
+            const if Step == 2 { vpsrld mask, mask, #16 } else { vpsrlq mask, mask, #48 }
+        }
+    again:
+        vmovdqu a, [from]
+        const if Bytes && Step == 2 {
+            gather_pick(a,mask,Step,Bytes,Index)
+            vpackuswb a, a, a
+            vpermq a, a, #0x08
+            vmovdqu [to], a_x
+            add to, #16
+            add from, #32
+        } else {
+            vmovdqu b, [from + 32]
+            gather_pick(a,mask,Step,Bytes,Index)
+            gather_pick(b,mask,Step,Bytes,Index)
+            vpackusdw a, a, b
+            const if Bytes {
+                vpermq a, a, #0xd8
+                vpackuswb a, a, a
+                vpermq a, a, #0x08
+                vmovdqu [to], a_x
+                add to, #16
+                add from, #64
+            }
+            const if !Bytes && Step == 2 {
+                vpermq a, a, #0xd8
+                vpsrlw a, a, by
+                vmovdqu [to], a
+                add to, #32
+                add from, #64
+            }
+            const if !Bytes && Step == 4 {
+                vmovdqu c, [from + 64]
+                vmovdqu d, [from + 96]
+                gather_pick(c,mask,Step,Bytes,Index)
+                gather_pick(d,mask,Step,Bytes,Index)
+                vpackusdw c, c, d
+                vpackusdw a, a, c
+                vpermq a, a, #0xd8
+                vpshufd a, a, #0xd8
+                vpsrlw a, a, by
+                vmovdqu [to], a
+                add to, #32
+                add from, #128
+            }
+        }
+        sub left, #16
+        jg again
+        vzeroupper
+    }
+}
+
+@inline(.always) package unsafe func gather<const Step: Int, const Bytes: Bool, const Low: Bool, const High: Bool>(_ dst: *mut u8, _ src: *u8, _ shift: Int, _ count: Int) {
+    const if High { const if Low { gather_rows<Step,Bytes,3>(dst,src,shift,count) } else { gather_rows<Step,Bytes,2>(dst,src,shift,count) } }
+    else { const if Low { gather_rows<Step,Bytes,1>(dst,src,shift,count) } else { gather_rows<Step,Bytes,0>(dst,src,shift,count) } }
+}
+asm func zip_two(lo: xmm, hi: xmm, a: xmm, b: xmm, const bytes: Bool) {
+    const if bytes {
+        vpunpcklbw lo, a, b
+        vpunpckhbw hi, a, b
+    } else {
+        vpunpcklwd lo, a, b
+        vpunpckhwd hi, a, b
+    }
+}
+asm func load_shifted(s: xmm, from: r, at: r, up: xmm, down: xmm, const bytes: Bool) {
+    vmovdqu s, [from + at]
+    const if !bytes {
+        vpsllw s, s, up
+        vpsrlw s, s, down
+    }
+}
+@target_features(.avx2) @inline(.never)
+unsafe func weave_rows<const Step: Int, const Bytes: Bool>(_ dst: *mut u8, _ a: *u8, _ b: *u8, _ c: *u8, _ d: *u8, _ left: Int, _ right: Int, _ size: Int) {
+    asm {
+        var s, t, u, w, e, f, g, h, up, down: xmm
+        var to: r = dst
+        var p: r = a
+        var q: r = b
+        var v: r = c
+        var x: r = d
+        var end: r = size
+        var at: r
+        vmovq up, left
+        vmovq down, right
+        mov at.d, #0
+    again:
+        load_shifted(s,p,at,up,down,Bytes)
+        const if Step == 1 {
+            vmovdqu [to], s
+            add to, #16
+        }
+        const if Step == 2 {
+            load_shifted(t,q,at,up,down,Bytes)
+            zip_two(e,f,s,t,Bytes)
+            vmovdqu [to], e
+            vmovdqu [to + 16], f
+            add to, #32
+        }
+        const if Step == 4 {
+            load_shifted(t,q,at,up,down,Bytes)
+            load_shifted(u,v,at,up,down,Bytes)
+            load_shifted(w,x,at,up,down,Bytes)
+            zip_two(e,f,s,u,Bytes)
+            zip_two(g,h,t,w,Bytes)
+            zip_two(s,t,e,g,Bytes)
+            zip_two(u,w,f,h,Bytes)
+            vmovdqu [to], s
+            vmovdqu [to + 16], t
+            vmovdqu [to + 32], u
+            vmovdqu [to + 48], w
+            add to, #64
+        }
+        add at, #16
+        cmp at, end
+        jl again
+    }
+}
+
+@inline(.always) package unsafe func weave<const Step: Int, const Bytes: Bool>(_ dst: *mut u8, _ a: *u8, _ b: *u8, _ c: *u8, _ d: *u8, _ shift: Int, _ count: Int) {
+    weave_rows<Step,Bytes>(dst,a,b,c,d,core.max(shift,0),core.max(-shift,0),if Bytes { count } else { 2*count })
+}
+
+const func spread() -> [u8;144] {
+    var t = [u8(255);144]
+    for i in 0..<48 { t[48*(i%3)+i] = u8(i/3) }
+    return t
+}
+const func collect() -> [u8;144] {
+    var t = [u8(255);144]
+    for c in 0..<3 { for j in 0..<16 { let p = 3*j+c; t[48*c+p/16*16+j] = u8(p%16) } }
+    return t
+}
+let spreading: [u8;144] = spread()
+let collecting: [u8;144] = collect()
+@target_features(.avx2) @inline(.never)
+package unsafe func gather3(_ dst: *mut u8, _ src: *u8, _ index: Int, _ count: Int) {
+    let table: *u8 = &collecting[48*index]
+    asm {
+        var a, b, c, i, j, k: xmm
+        var to: r = dst
+        var from: r = src
+        var left: r = count
+        vmovdqu i, [table]
+        vmovdqu j, [table + 16]
+        vmovdqu k, [table + 32]
+    again:
+        vmovdqu a, [from]
+        vmovdqu b, [from + 16]
+        vmovdqu c, [from + 32]
+        vpshufb a, a, i
+        vpshufb b, b, j
+        vpshufb c, c, k
+        vpor a, a, b
+        vpor a, a, c
+        vmovdqu [to], a
+        add to, #16
+        add from, #48
+        sub left, #16
+        jg again
+    }
+}
+asm func weave3_vector(out: xmm, t: xmm, a: xmm, b: xmm, c: xmm, table: r, const at: Int) {
+    vpshufb out, a, [table + #(16*at)]
+    vpshufb t, b, [table + #(16*at+48)]
+    vpor out, out, t
+    vpshufb t, c, [table + #(16*at+96)]
+    vpor out, out, t
+}
+@target_features(.avx2) @inline(.never)
+package unsafe func weave3(_ dst: *mut u8, _ a: *u8, _ b: *u8, _ c: *u8, _ count: Int) {
+    let table: *u8 = &spreading[0]
+    asm {
+        var r0, g, l, x, t: xmm
+        var to: r = dst
+        var p: r = a
+        var q: r = b
+        var v: r = c
+        var left: r = count
+        var at: r
+        mov at.d, #0
+    again:
+        vmovdqu r0, [p + at]
+        vmovdqu g, [q + at]
+        vmovdqu l, [v + at]
+        weave3_vector(x,t,r0,g,l,table,0)
+        vmovdqu [to], x
+        weave3_vector(x,t,r0,g,l,table,1)
+        vmovdqu [to + 16], x
+        weave3_vector(x,t,r0,g,l,table,2)
+        vmovdqu [to + 32], x
+        add to, #48
+        add at, #16
+        cmp at, left
+        jl again
+    }
+}

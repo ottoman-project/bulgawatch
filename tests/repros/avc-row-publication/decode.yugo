@@ -1,0 +1,44 @@
+unsafe module
+import core
+import isobmff
+import mp4
+import mp4_cursor
+import sample_video
+import system
+
+@extern("C") unsafe func bw_row_decode_clock() -> u64
+@extern("C") unsafe func bw_row_dump()
+
+func now() -> u64 { unsafe { return bw_row_decode_clock() } }
+
+func decode(_ path: ReadSpan<u8>) -> Result<(Int,u32),i32> {
+    var codec = sample_video.open(mp4_cursor.select(mp4.open(path)?,isobmff.tag("vide"))?,batch_hevc: true)?
+    var hash = u32(2166136261); var count = 0
+    while true {
+        switch codec.step()? {
+        case .again: continue
+        case .end: return .ok((count,hash))
+        case .frame: count += 1
+        }
+        let pixels = codec.pixels()
+        for k in 0..<3 {
+            let plane = codec.format.plane(k)
+            let center = plane.offset+(plane.rows/2)*plane.stride+plane.row_bytes/2
+            hash = (hash^u32(pixels[center])) &* 16777619
+        }
+    }
+}
+func run() -> Result<Int,system.Error> uses system.Environment {
+    let args = system.Environment.arguments(allocator: core.allocator())?
+    if args.count() != 2 { return .ok(2) }
+    let start = now()
+    switch decode(args[1].span()) {
+    case .err(let e): return .ok(-Int(e))
+    case .ok(let result):
+        let elapsed = now() - start; let (frames,hash) = result
+        print(frames); print(hash); print(elapsed)
+        unsafe { bw_row_dump() }
+        return .ok(0)
+    }
+}
+func main() -> Int { switch run() { case .ok(let n): return n; case .err(_): return 1 } }

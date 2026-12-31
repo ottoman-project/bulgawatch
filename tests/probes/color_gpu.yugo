@@ -1,0 +1,81 @@
+func color_oracle_probe(_ p: ColorParameters, _ luma: ReadSpan<u8>, _ blue: ReadSpan<u8>,
+                        _ red: ReadSpan<u8>, _ expected: ReadSpan<simd.Vector<f32, 4>>,
+                        _ unpacked: ReadSpan<u32>, _ filtered: Bool, _ chroma: u32) -> Result<Bool, gpu.Error> {
+    if !unpack_oracle_probe(p, luma, unpacked)? { return .ok(false) }
+    let device = gpu.Device.system()?
+    var y = device.buffer<u8>(count: luma.count)?
+    var cb = device.buffer<u8>(count: blue.count)?
+    var cr = device.buffer<u8>(count: red.count)?
+    let yw = y.write(); let cbw = cb.write(); let crw = cr.write()
+    for i in 0..<luma.count { yw[i] = luma[i] }
+    for i in 0..<blue.count { cbw[i] = blue[i]; crw[i] = red[i] }
+    var linear = render.texture<render.Rgba16Float>(device, width: p.width, height: p.height)?
+    let color = render.pipeline(device, vertex: video_corner, fragment: video_color_direct,
+        format: render.Rgba16Float(), state: render.State.triangle_strip())?
+    if filtered {
+        let sampled = chroma >> 1
+        let fy = unpack_plane_probe(device, y.read(), p, p.width, p.height)?
+        let fb = deband_plane_probe(device, cb.read(), p, p.chroma_width, p.chroma_height, 2, sampled)?
+        let fr = deband_plane_probe(device, cr.read(), p, p.chroma_width, p.chroma_height, 3, sampled)?
+        let filtered_color = render.pipeline(device, vertex: video_corner, fragment: video_color_debanded,
+            format: render.Rgba16Float(), state: render.State.triangle_strip())?
+        let d = DebandParameters(width: p.width, height: p.height, seed: 1, radius: 16, strength: 3.0, grain: 0.0, one_round: 0, levels: 1.0, bias: 0.5)
+        render.draw_and_wait(device, filtered_color, into: render.clear(linear.write(), to: [0.0, 0.0, 0.0, 0.0]),
+            vertices: 4, instances: 1, (), (fy.read(), fb.read(), fr.read(), p, chroma, u32(0), d))?
+    } else {
+        var words = device.buffer<u16>(count: core.max(1, luma.count / 2))?
+        copy_words(words.write(), luma)
+        let pb = unpack_plane_probe(device, cb.read(), p, p.chroma_width, p.chroma_height)?
+        let pr = unpack_plane_probe(device, cr.read(), p, p.chroma_width, p.chroma_height)?
+        render.draw_and_wait(device, color, into: render.clear(linear.write(), to: [0.0, 0.0, 0.0, 0.0]),
+            vertices: 4, instances: 1, (), (y.read(), words.read(), pb.read(), pr.read(), p, u32(p.width), chroma, u32(0)))?
+    }
+    var output = render.texture<render.Rgba32Float>(device, width: p.width, height: p.height)?
+    let scale = render.pipeline(device, vertex: video_corner, fragment: video_scale,
+        format: render.Rgba32Float(), state: render.State.triangle_strip())?
+    render.draw_and_wait(device, scale, into: render.clear(output.write(), to: [0.0, 0.0, 0.0, 0.0]),
+        vertices: 4, instances: 1, (), (linear.read(), u32(0)))?
+    var pixels = device.buffer<simd.Vector<f32, 4>>(count: expected.count)?
+    render.download_and_wait(device, from: output.read(), into: pixels.write())?
+    let values = pixels.read()
+    for i in 0..<expected.count {
+        for channel in 0..<4 {
+            let reference = expected[i][channel]
+            let magnitude = core.abs(reference)
+            let tolerance: f32 = 0.002 * if magnitude > 1.0 { magnitude } else { 1.0 }
+            if values[i][channel] != values[i][channel] || core.abs(values[i][channel] - reference) > tolerance {
+                print("Color mismatch: pixel, channel, actual, expected")
+                print(i); print(channel); print(values[i][channel]); print(reference)
+                return .ok(false)
+            }
+        }
+    }
+    return .ok(true)
+}
+
+// Check integer unpacking before half-float storage can hide low-bit errors.
+func unpack_oracle_probe(_ p: ColorParameters, _ bytes: ReadSpan<u8>, _ expected: ReadSpan<u32>) -> Result<Bool, gpu.Error> {
+    let device = gpu.Device.system()?
+    var input = device.buffer<u8>(count: bytes.count)?
+    let upload = input.write()
+    for i in 0..<bytes.count { upload[i] = bytes[i] }
+    let output = unpack_plane_probe(device, input.read(), p, p.width, p.height)?
+    var pixels = device.buffer<f32>(count: expected.count)?
+    render.download_and_wait(device, from: output.read(), into: pixels.write())?
+    let values = pixels.read()
+    for i in 0..<expected.count {
+        if values[i] != f32(expected[i]) { print("Exact GPU unpack mismatch"); print(i); return .ok(false) }
+    }
+    return .ok(true)
+}
+
+func deband_plane_probe(_ device: gpu.Device, _ bytes: ReadSpan<u8>, _ p: ColorParameters,
+                        _ width: Int, _ height: Int, _ seed: u32, _ sampled: u32) -> Result<render.Texture<render.R32Float>, gpu.Error> {
+    var output = render.texture<render.R32Float>(device, width: width, height: height)?
+    let source = unpack_plane_probe(device, bytes, p, width, height)?
+    let pipeline = render.pipeline(device, vertex: video_corner, fragment: video_deband_plane,
+        format: render.R32Float(), state: render.State.triangle_strip())?
+    render.draw_and_wait(device, pipeline, into: render.clear(output.write(), to: 0.0), vertices: 4, instances: 1, (),
+        (source.read(), p, DebandParameters(width: width, height: height, seed: seed, radius: 16, strength: 3.0, grain: 0.0, one_round: 0, levels: 1.0, bias: 0.5), sampled))?
+    return .ok(consume output)
+}

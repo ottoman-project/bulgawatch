@@ -1,0 +1,31 @@
+public struct Start {
+    public var x: Int = 0; public var y: Int = 0; public var next_row: Int = 0
+    public var left: Int = 0; public var right: Int = 1<<30
+    @inline(.always)
+    public func allows(_ x: Int, _ y: Int) -> Bool {
+        return (y >= self.next_row || (y >= self.y && x >= self.x)) && x >= self.left && x < self.right
+    }
+}
+
+public struct Stream { public var at: Int = 0; public var first: Int = 0; public var continues: Bool = false }
+public struct List {
+    public var count: Int = 0; public var keep: Int = 0; public var long_slots: Int = 0
+    public var slot: [Int;15] = [0;15]; public var distance: [Int;15] = [0;15]
+    public func is_long(_ index: Int) -> Bool { return (self.long_slots&(1<<self.slot[index])) != 0 }
+}
+package let long_motion: i32 = -2147483648
+public struct Region {
+    public var start: Int = 0; public var end: Int = 0
+    public var disabled: Bool = false; public var beta: Int = 0; public var tc: Int = 0
+    public var across: Bool = false; public var tile: Int = 0; public var lists: [List;2] = [List();2]
+    package func joins(_ other: borrowing Region) -> Bool { return self.across && self.tile == other.tile }
+    package func temporal_distances(_ stride: Int) -> [[i32;16];2] {
+        var distances = [[i32(0);16];2]
+        for dir in 0..<stride {
+            for i in 0..<self.lists[dir].count {
+                distances[dir][1+i] = if self.lists[dir].is_long(i) { long_motion } else { i32(self.lists[dir].distance[i]) }
+            }
+        }
+        return distances
+    }
+}

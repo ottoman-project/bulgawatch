@@ -1,0 +1,73 @@
+import audio_filter
+import core
+import decoder
+import media
+import media_stdout
+import raw
+import system
+
+const input_failed = 1
+const no_audio = 2
+const filter_setup_failed = 3
+const filter_push_failed = 4
+const early_eof = 5
+const filter_read_failed = 6
+const write_failed = 7
+const drain_failed = 8
+const decode_failed = 9
+const seek_failed = 10
+const arguments_failed = 11
+const invalid_speed = 12
+const usage = 13
+
+unsafe func decode(_ input: inout decoder.StreamDecoder, _ speed: f64, _ pitch: Bool, _ start: Optional<f64>) -> Int {
+    if let target = start {
+        switch input.seek(target) { case .err(_): return seek_failed case .ok(_): }
+    }
+    switch input.next() { case .err(_): return input_failed case .ok(let available): if !available { return no_audio } }
+    var absolute: Optional<f64> = .none
+    if let target = start { absolute = .some(input.origin + target) }
+    switch audio_filter.create(input.frame(), input.stream_time_base(), sample_rate: 48000, speed: speed, preserve_pitch: pitch, start: absolute) {
+    case .err(let code): print(code); return filter_setup_failed
+    case .ok(var filter):
+        var end = false
+        while true {
+            switch filter.push(if end { nil } else { input.frame() }) { case .err(_): return filter_push_failed case .ok(_): }
+            while true {
+                let received = filter.next()
+                if received == media.AVERROR_EOF { return if end { 0 } else { early_eof } }
+                if received == media.BW_AVERROR_AGAIN { break }
+                if received < 0 { return filter_read_failed }
+                let stereo = raw.read_span(filter.samples(), count: filter.count() * 2)
+                if case .err(_) = media_stdout.pcm(stereo) { return write_failed }
+            }
+            if end { return drain_failed }
+            switch input.next() {
+            case .err(_): return decode_failed
+            case .ok(let available): end = !available
+            }
+        }
+    }
+}
+
+func main() -> Int {
+    let allocator = core.system_allocator()
+    var speed = 1.0
+    var pitch = true
+    var start: Optional<f64> = .none
+    switch system.Environment.arguments(allocator: allocator) {
+    case .err(_): return arguments_failed
+    case .ok(let args):
+        if args.count() == 4 {
+            switch core.parse_float64(args[1].span()) { case .none: return invalid_speed case .some(let value): speed = value }
+            pitch = args[2][0] == 121
+            start = core.parse_float64(args[3].span())
+        } else if args.count() != 1 { return usage }
+    }
+    unsafe {
+        switch decoder.open_audio(raw.cast_const<u8, i8>(raw.c_string("build/fixtures/edirne-audio.wav"))) {
+        case .err(_): return input_failed
+        case .ok(var input): return decode(&input, speed, pitch, start)
+        }
+    }
+}

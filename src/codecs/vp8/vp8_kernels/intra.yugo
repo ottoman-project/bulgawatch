@@ -1,0 +1,124 @@
+import core
+import simd
+import target
+
+package func vp8_large_portable<const N: Int>(_ dst: WriteSpan<u8>, _ at: Int, _ stride: Int, _ above: Bool, _ side: Bool, _ mode: Int) {
+    var top: simd.Vector<u8,N> = [u8(127);N]
+    if above && mode != 2 { top = simd.load<u8,N>(core.read_only(inout dst[0..<dst.count]),at: at-stride) }
+    if mode <= 1 {
+        if mode == 0 {
+            var sum = 0
+            if above { for k in 0..<N { sum += Int(top.lanes[k]) } }
+            if side { for j in 0..<N { sum += Int(dst[at+j*stride-1]) } }
+            let dc = if above && side { (sum+N)/(2*N) } else if above || side { (sum+N/2)/N } else { 128 }
+            top = [u8(dc);N]
+        }
+        for j in 0..<N { simd.store<u8,N>(top,into: inout dst[0..<dst.count],at: at+j*stride) }
+        return
+    }
+    if mode == 2 {
+        for j in 0..<N {
+            let start = at+j*stride
+            let row: simd.Vector<u8,N> = [if side { dst[start-1] } else { 129 };N]
+            simd.store<u8,N>(row,into: inout dst[0..<dst.count],at: start)
+        }
+        return
+    }
+    let corner: i16 = if above { if side { i16(dst[at-stride-1]) } else { 129 } } else { 127 }
+    var difference: simd.Vector<i16,N> = [i16(0);N]
+    for k in 0..<N { difference.lanes[k] = i16(top.lanes[k]) &- corner }
+    for j in 0..<N {
+        let start = at+j*stride; let left: i16 = if side { i16(dst[start-1]) } else { 129 }
+        var row: simd.Vector<u8,N> = [u8(0);N]
+        for k in 0..<N {
+            row.lanes[k] = u8(truncating: core.clamp(difference.lanes[k] &+ left,lower: i16(0),upper: i16(255)))
+        }
+        simd.store<u8,N>(row,into: inout dst[0..<dst.count],at: start)
+    }
+}
+
+package unsafe func vp8_interior_portable(_ tile: WriteSpan<u8>, _ stride: Int, _ n: Int, _ mode: Int) {
+    if n == 16 { vp8_large_portable<16>(consume tile,stride+1,stride,true,true,mode) }
+    else { vp8_large_portable<8>(consume tile,stride+1,stride,true,true,mode) }
+}
+asm func vp8_interior_rows(tile: x, stride: x, mode: x, const n: Int, done: label) {
+    var top, row, lo, hi, sum, delta: v
+    var edge, out, pixel, left, total: x
+    add out, tile, stride
+    mov edge, out
+    add out, out, #1
+    mov left, #n
+    cmp mode, #2
+    b.eq horizontal
+    add pixel, tile, #1
+    const if n == 16 { ldr top.q, [pixel] } else { ldr top.d, [pixel] }
+    cmp mode, #1
+    b.eq fill
+    cbnz mode, true_motion
+    uxtl lo.8h, top.8b
+    const if n == 16 { uaddw2 lo.8h, lo.8h, top.16b }
+    addv sum.h, lo.8h
+    fmov total.w, sum.s
+    add total, total, #n
+    const for i in 0..<n {
+        ldrb pixel.w, [edge]
+        add total, total, pixel
+        add edge, edge, stride
+    }
+    const if n == 16 { lsr total, total, #5 } else { lsr total, total, #4 }
+    dup top.16b, total.w
+fill:
+    const for i in 0..<n {
+        const if n == 16 { st1 {top.16b}, [out], stride } else { st1 {top.8b}, [out], stride }
+    }
+    b done
+horizontal: unroll 16
+    ldrb pixel.w, [edge]
+    add edge, edge, stride
+    dup row.16b, pixel.w
+    const if n == 16 { st1 {row.16b}, [out], stride } else { st1 {row.8b}, [out], stride }
+    subs left, left, #1
+    b.ne horizontal
+    b done
+true_motion:
+    ldrb pixel.w, [tile]
+    dup delta.8h, pixel.w
+    uxtl lo.8h, top.8b
+    sub lo.8h, lo.8h, delta.8h
+    const if n == 16 {
+        uxtl2 hi.8h, top.16b
+        sub hi.8h, hi.8h, delta.8h
+    }
+tm_row: unroll 16
+    ldrb pixel.w, [edge]
+    add edge, edge, stride
+    dup delta.8h, pixel.w
+    add sum.8h, lo.8h, delta.8h
+    sqxtun row.8b, sum.8h
+    const if n == 16 {
+        add sum.8h, hi.8h, delta.8h
+        sqxtun2 row.16b, sum.8h
+        st1 {row.16b}, [out], stride
+    } else { st1 {row.8b}, [out], stride }
+    subs left, left, #1
+    b.ne tm_row
+    b done
+}
+@verify @inline(.always) @reference(vp8_interior_portable, asm_on: target.is_arm64 || target.is_x86_64)
+package unsafe func vp8_interior(_ tile: WriteSpan<u8>, _ stride: Int, _ n: Int, _ mode: Int)
+    requires (n == 8 || n == 16) && stride > n && MathInt(tile.count) >= MathInt(n)*MathInt(stride)+1+MathInt(n)
+    modifies tile
+{
+    const if target.is_x86_64 {
+        vp8_interior_sse2(consume tile,stride,n,mode)
+    } else {
+        asm {
+            cmp n, #16
+            b.eq wide
+            vp8_interior_rows(tile,stride,mode,8,done)
+        wide:
+            vp8_interior_rows(tile,stride,mode,16,done)
+        done:
+        }
+    }
+}

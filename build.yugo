@@ -1,0 +1,329 @@
+import build
+import harness
+import core
+import text
+
+struct CompilerTools {
+    let compiler: text.String
+    let snapshot: Optional<text.String>
+
+    func binding(_ name: StaticString, _ header: StaticString, _ allow: StaticString,
+                 _ clang: borrowing text.String) -> build.Step {
+        let step = build.bindings("bind-\(name)", header: "{root}/native/\(header)").module_name(name)
+            .clang(clang).standard("gnu11").include("native").allow_file("native/\(allow)_api.txt")
+        if let root = self.snapshot { return step.tool("\(root)/bin/yugo-bindgen") }
+        return step
+    }
+
+    func shader_command(_ name: StaticString, _ b: borrowing build.Builder) -> build.Step {
+        var step = build.command(name, self.compiler).arg("--validation-cache=off")
+        if b.is_release() {
+            step = step.arg("--path-prefix-map=\(b.root())=bulgawatch")
+            if let root = self.snapshot { step = step.arg("--path-prefix-map=\(root)=yugo") }
+        }
+        return step
+    }
+}
+
+func compiler_tools(_ b: inout build.Builder, _ defaults: inout build.Program) -> CompilerTools {
+    let mode = b.choice_option("toolchain-mode", default_value: "live", choices: ["live", "snapshot"])
+    // Keep diagnostic locations in the player and embedded shaders without publishing local paths.
+    if b.is_release() {
+        // An uncached optimized player can take longer than the default five
+        // minutes when several codec and player builds share a machine.
+        defaults = defaults.timeout(seconds: 1200).flag("--path-prefix-map=\(b.root())=bulgawatch")
+    }
+    if mode.equals(build.text_of("live")) {
+        // Leave the program compiler unset so Yugo tracks its own runtime and standard library.
+        return CompilerTools(compiler: build.text_of("{yugoc}"), snapshot: .none)
+    }
+    let snapshot = b.toolchain("bulgawatch")
+    if !snapshot.available {
+        b.error("Configure [toolchain.bulgawatch] in yugo.local.toml or select --option toolchain-mode=live")
+    }
+    let compiler = build.text_of("\(snapshot)/bin/yugoc")
+    if b.is_release() { defaults = defaults.flag("--path-prefix-map=\(snapshot)=yugo") }
+    defaults = defaults.compiler(compiler)
+    return CompilerTools(compiler: compiler, snapshot: .some(build.text_of(snapshot)))
+}
+
+func module_paths(_ b: inout build.Builder, _ imports: inout core.Buffer<text.String>) -> build.Program {
+    var defaults = build.program_defaults().flag("--validation-cache=off")
+    switch b.read_text("src/module-paths.txt", max_bytes: 16384) {
+    case .err(_): b.error("Cannot read src/module-paths.txt")
+    case .ok(let paths):
+        let bytes = text.bytes(paths.view())
+        var start = 0
+        for i in 0..<(bytes.count + 1) {
+            if i < bytes.count && bytes[i] != 10 && bytes[i] != 13 { continue }
+            if start < i {
+                switch text.validate(bytes[start..<i]) {
+                case .ok(let dir):
+                    imports.append(build.text_of("-I"))
+                    imports.append(build.text_of("{root}/src/\(dir)"))
+                    defaults = defaults.module_root("src/\(dir)")
+                case .err(_): b.error("Invalid module directory in src/module-paths.txt")
+                }
+            }
+            start = i + 1
+        }
+    }
+    return defaults
+}
+
+struct Shaders {
+    let api: build.Target
+    let code: build.Target
+    let hook: build.Target
+}
+
+func shaders(_ b: inout build.Builder, _ python: borrowing text.String, _ tools: borrowing CompilerTools,
+             _ linux: Bool) -> Shaders {
+    let video = "src/shaders/video.yugo"
+    let target = if linux { "--gpu-target=vulkan1.3" } else { "--gpu-target=metal3.1" }
+    let api = b.add(tools.shader_command("video-header", b)
+        .arg(target)
+        .arg("--emit-gpu-header").arg("-o").output_arg("video.h").input_arg(video))
+    let source = b.add(tools.shader_command("video-code", b)
+        .arg(target)
+        .arg(if linux { "--emit-spirv" } else { "--emit-msl" })
+        .arg("-o").output_arg(if linux { "video.spv" } else { "video.metal" }).input_arg(video))
+    let code = b.add(build.command("embed-video", python)
+        .input_arg(if linux { "scripts/split_spirv.py" } else { "scripts/embed_shader.py" })
+        .arg(source).output_arg(if linux { "video_spirv.h" } else { "video_source.h" }))
+    let hook = b.add(build.command("shader-hook", python).input_arg("scripts/compile_shader.py")
+        .arg("--compiler").input_arg(tools.compiler).arg("--input").input_arg("examples/shaders/identity.yugo")
+        .arg_pair("--target", if linux { "vulkan" } else { "metal" })
+        .arg("--header").output_arg("hook.h").arg("--output").output_arg("identity.bulgashader")
+        .inputs(["src/shaders/hook_api.yugo", "src/shaders/hook_vertex.yugo", "src/shaders/hook_fragment.yugo"]))
+    return Shaders(api: api, code: code, hook: hook)
+}
+
+struct Backend {
+    let name: text.String
+    let allow_gpl: Bool
+
+    func standalone() -> Bool { return self.name.equals(build.text_of("none")) }
+}
+
+func media_license(_ b: inout build.Builder, _ python: borrowing text.String,
+                   _ provider: borrowing Backend, _ probe: borrowing build.Target, _ include: borrowing text.String) -> build.Target {
+    var check = build.command("media-license", python).input_arg("scripts/check_media_license.py")
+        .arg_pair("--provider", provider.name).arg_pair("--probe", probe)
+        .arg("--output").output_arg("media-license.txt").uncached().publish_as("media-license.txt")
+    if include.byte_count() > 0 { check = check.arg_pair("--include", include) }
+    if provider.allow_gpl { check = check.arg("--enable-gpl") }
+    return b.add(check)
+}
+
+func native_report(_ b: inout build.Builder) -> build.Target {
+    return b.add(build.write("media-license", "media-license.txt", "Media provider: none\n")
+        .publish_as("media-license.txt"))
+}
+
+func licenses(_ b: inout build.Builder, _ report: borrowing build.Target) {
+    let dest = "share/licenses/bulgawatch"
+    b.install(report, to: "\(dest)/media-license.txt")
+    for file in ["LICENSE", "LICENSE-MIT", "LICENSE-APACHE", "licenses/opus.txt", "licenses/vp8.txt"] {
+        b.install(file, to: "\(dest)/\(file)")
+    }
+}
+
+func plan(_ b: inout build.Builder) {
+    b.defaults(build.test_defaults().env("BULGAWATCH_STATE_DIR", "{build}/test-state").timeout(seconds: 300))
+    let python = b.string_option("python", default_value: b.find_program("python3") ?? build.text_of("python3"))
+    var imports = core.buffer<text.String>(capacity: 80)
+    var defaults = module_paths(&b, &imports)
+    let tools = compiler_tools(&b, &defaults)
+    let portable = b.bool_option("portable-kernels", default_value: false)
+    if portable {
+        let config = b.add(build.write("portable-kernels", "settings.yugo", "package const enabled = false\n"))
+        defaults = defaults.flag("--asm-references").module_root("codec_kernel_config=\(config.directory())")
+    }
+    let provider = Backend(
+        name: b.choice_option("media-backend", default_value: "ffmpeg", choices: ["none", "ffmpeg", "librempeg"]),
+        allow_gpl: b.bool_option("enable-gpl", default_value: false)
+    )
+    let native = provider.standalone()
+    b.defaults(defaults.module_root(if native { "src/providers/none" } else { "src/providers/libav" }))
+    for arch in ["aarch64", "x86_64"] {
+        b.add_test(build.test("media_engine_\(arch)", tools.compiler).args(["--validation-cache=off", "--test", "--interpret"])
+            .arg("--target=\(arch)-linux").arg("{root}/src/playback/media_engine.yugo"))
+    }
+    let triple = b.target_triple()
+    if triple.equals(build.text_of("x86_64-unknown-linux-gnu")) || triple.equals(build.text_of("x86_64-linux")) {
+        linux_player(&b, python, provider, tools)
+        return
+    }
+    if !triple.equals(build.text_of("arm64-apple-macosx")) && !triple.equals(build.text_of("arm64-macos")) {
+        b.error("BulgaWatch supports arm64 macOS and x86-64 Linux. Selected \(triple)")
+        return
+    }
+    let standalone = b.bool_option("native-codecs-only", default_value: false)
+    if !native || standalone {
+        harness.kernels(&b, tools.compiler, imports, portable)
+        harness.codecs(&b, python, tools.compiler, imports, portable, standalone)
+    }
+    if standalone { return }
+    let clang = b.string_option("clang", default_value: "/opt/homebrew/opt/llvm/bin/clang")
+    let root = b.string_option("media-root", default_value: "/opt/homebrew/opt/ffmpeg")
+    let ass = b.string_option("libass-root", default_value: "/opt/homebrew/opt/libass")
+    let gpu = shaders(&b, python, tools, false)
+    let platform = b.add(tools.binding("platform", "window.h", "window", clang).include(gpu.api.directory()))
+    let audio = b.add(tools.binding("audio_native", "audio.h", "audio", clang))
+    let subtitle = b.add(tools.binding("ass_native", "subtitle_headers.h", "subtitle", clang).include("\(ass)/include"))
+    let window = b.add(build.native_library("window")
+        .sources(["native/window.m", "native/now_playing.m", "native/cover.m"])
+        .includes([gpu.api.directory(), gpu.code.directory(), gpu.hook.directory()])
+        .flags(["-fobjc-arc", "-Wall", "-Wextra"])
+        .interface_frameworks(["AppKit", "Metal", "QuartzCore", "MediaPlayer", "AVFoundation"]))
+    let sound = b.add(build.native_library("audio").sources(["native/audio.c", "native/audio_ring.c"])
+        .standard("c11").flags(["-Wall", "-Wextra"]).interface_frameworks(["AudioToolbox", "CoreAudio"]))
+    if native {
+        let report = native_report(&b)
+        licenses(&b, report)
+        let media = b.add(tools.binding("media", "hardware_decoder.h", "hardware", clang))
+        let helpers = b.add(build.native_library("media-helpers")
+            .sources(["native/decoded_frame.c", "native/hardware_decoder.c"])
+            .interface_frameworks(["VideoToolbox", "CoreMedia", "CoreVideo", "CoreFoundation"]))
+        let fake_audio = b.add(build.native_library("fake-audio").sources(["tests/audio_fake.c", "native/audio_ring.c"])
+            .include("native").standard("c11").manual())
+        let fake_window = b.add(build.native_library("fake-window").source("tests/window_fake.c").include("native")
+            .includes([gpu.api.directory(), gpu.code.directory(), gpu.hook.directory()]).flag("-UNDEBUG").manual())
+        let captions = b.add(build.program("native_subtitles", "tests/probes/subtitles.yugo")
+            .bindings(subtitle).link_file("\(ass)/lib/libass.dylib").manual())
+        b.add_test(build.test("native_subtitles", captions))
+        let _ = b.add(build.program("native_hardware", "tests/probes/native_hardware.yugo")
+            .module_root("tests/probes").bindings(media).bindings(platform).link(helpers).manual().publish())
+        for name in ["bulgawatch", "bulgawatch_headless"] {
+            let player = build.program(name, "src/main.yugo").bindings(media).bindings(platform)
+                .bindings(audio).bindings(subtitle).depends_on(report).link(helpers)
+                .link_file("\(ass)/lib/libass.dylib").publish()
+            if text.equal(text.literal(name), text.literal("bulgawatch")) {
+                let _ = b.add(player.links([window, sound]).install(to: "bin/bulgawatch"))
+            } else {
+                let test = b.add(player.links([fake_window, fake_audio]).manual())
+                b.add_test(build.test("native_player", python).arg("{root}/scripts/test_native_player.py").arg(test))
+            }
+        }
+        return
+    }
+    let include = build.text_of("\(root)/include")
+    var probe = build.native_program("media-license-probe").source("scripts/media_license.c").include(include)
+    for lib in harness.media_libraries {
+        let path = "\(root)/lib/lib\(lib).dylib"
+        probe = probe.link_file(path)
+    }
+    let inspector = b.add(probe)
+    let report = media_license(&b, python, provider, inspector, include)
+    licenses(&b, report)
+    let media = b.add(tools.binding("media", "media_headers.h", "media", clang).include(include))
+    // A generated source inside native_library gives its object the full artifact path as a name.
+    let glue = b.add(build.native_object("media-inline", media.output(1)).include("native").include(include))
+    let helpers = b.add(build.native_library("media-helpers")
+        .sources(["native/hardware.c", "native/hardware_decoder.c", "native/decoded_frame.c"]).include("native").include(include)
+        .interface_frameworks(["VideoToolbox", "CoreMedia", "CoreVideo", "CoreFoundation"]))
+    let mac = harness.Mac(root: root, ass: ass, report: report, media: media, audio: audio,
+        platform: platform, subtitles: subtitle, glue: glue, helpers: helpers, window: window, sound: sound,
+        api: gpu.api, code: gpu.code, hook: gpu.hook)
+    let _ = b.add(mac.player("bulgawatch").links([window, sound]).install(to: "bin/bulgawatch"))
+    harness.mac_tests(&b, mac, python, tools.compiler)
+}
+
+struct Protocol {
+    let name: StaticString
+    let path: StaticString
+}
+
+struct LinuxMedia {
+    let host: build.Native
+    let media: build.Target
+    let report: build.Target
+}
+
+func linux_media(_ b: inout build.Builder, _ python: borrowing text.String, _ clang: borrowing text.String,
+                 _ provider: borrowing Backend, _ tools: borrowing CompilerTools) -> LinuxMedia {
+    let host = build.native_library("linux-host").include("native")
+    if provider.standalone() {
+        let png = b.add(build.pkg_config("png", package: "libpng"))
+        let media = b.add(tools.binding("media", "hardware_decoder.h", "hardware", clang))
+        return LinuxMedia(host: host.flag("-DBW_NO_PROVIDER").link(png), media: media, report: native_report(&b))
+    }
+    let format = b.add(build.pkg_config("avformat", package: "libavformat"))
+    let codec = b.add(build.pkg_config("avcodec", package: "libavcodec"))
+    let filter = b.add(build.pkg_config("avfilter", package: "libavfilter"))
+    let util = b.add(build.pkg_config("avutil", package: "libavutil"))
+    let libs = [format, codec, filter, util]
+    let probe = b.add(build.native_program("media-license-probe").source("scripts/media_license.c").links(libs))
+    let report = media_license(&b, python, provider, probe, build.text_of(""))
+    let media = b.add(tools.binding("media", "media_headers.h", "media", clang)
+        .link(format).link(codec).link(filter).link(util))
+    let glue = b.add(build.native_object("media-inline", media.output(1)).include("native").links(libs))
+    return LinuxMedia(host: host.sources(["native/hardware.c", "native/linux/hardware_copy.c"]).links(libs).link(glue),
+        media: media, report: report)
+}
+
+func linux_player(_ b: inout build.Builder, _ python: borrowing text.String,
+                  _ provider: borrowing Backend, _ tools: borrowing CompilerTools) {
+    let default_clang = b.find_program("clang-22") ?? b.find_program("clang") ?? build.text_of("clang")
+    let clang = b.string_option("clang", default_value: default_clang)
+    let protocols = b.string_option("wayland-protocols", default_value: "/usr/share/wayland-protocols")
+    let backend = linux_media(&b, python, clang, provider, tools)
+    licenses(&b, backend.report)
+    let ass = b.add(build.pkg_config("ass", package: "libass"))
+    let wayland = b.add(build.pkg_config("wayland", package: "wayland-client"))
+    let cursor = b.add(build.pkg_config("cursor", package: "wayland-cursor"))
+    let keyboard = b.add(build.pkg_config("keyboard", package: "xkbcommon"))
+    let decor = b.add(build.pkg_config("decor", package: "libdecor-0"))
+    let vulkan = b.add(build.pkg_config("vulkan", package: "vulkan").minimum("1.4.317"))
+    let sound = b.add(build.pkg_config("alsa", package: "alsa"))
+    let bus = b.add(build.pkg_config("systemd", package: "libsystemd"))
+    let gpu = shaders(&b, python, tools, true)
+    let platform = b.add(tools.binding("platform", "window.h", "window", clang).include(gpu.api.directory()))
+    let audio = b.add(tools.binding("audio_native", "audio.h", "audio", clang))
+    let subtitle = b.add(tools.binding("ass_native", "subtitle_headers.h", "subtitle", clang).link(ass))
+    var host = backend.host
+        .includes([gpu.api.directory(), gpu.code.directory(), gpu.hook.directory()])
+        .sources(["native/linux/window.c", "native/linux/gpu.c", "native/linux/shader_package.c",
+                  "native/linux/picture.c", "native/linux/media_keys.c", "native/linux/audio.c",
+                  "native/audio_ring.c", "native/decoded_frame.c", "native/linux/vulkan_instance.c",
+                  "native/linux/vulkan_decoder.c",
+                  "native/linux/picture_slots.c", "native/linux/shared_picture.c"])
+        .flags(["-Wall", "-Wextra"])
+        .links([ass, wayland, cursor, keyboard, decor, vulkan, sound, bus])
+    for item in [
+        Protocol(name: "viewporter", path: "stable/viewporter/viewporter"),
+        Protocol(name: "tablet-v2", path: "stable/tablet/tablet-v2"),
+        Protocol(name: "fractional-scale-v1", path: "staging/fractional-scale/fractional-scale-v1"),
+        Protocol(name: "cursor-shape-v1", path: "staging/cursor-shape/cursor-shape-v1"),
+        Protocol(name: "idle-inhibit-v1", path: "unstable/idle-inhibit/idle-inhibit-unstable-v1")
+    ] {
+        let xml = "\(protocols)/\(item.path).xml"
+        let header = b.add(build.command("\(item.name)-header", "wayland-scanner")
+            .arg("client-header").input_arg(xml).output_arg("\(item.name).h"))
+        let code = b.add(build.command("\(item.name)-code", "wayland-scanner")
+            .arg("private-code").input_arg(xml).output_arg("\(item.name).c"))
+        let object = b.add(build.native_object("\(item.name)-object", code).link(wayland))
+        host = host.include(header.directory()).link(object)
+    }
+    let native = b.add(host)
+    let _ = b.add(build.native_program("renderer_pictures").source("tests/renderer_pictures.c")
+        .include("native").include(gpu.api.directory()).include(gpu.hook.directory()).flag("-UNDEBUG")
+        .link(native).system_libraries(["pthread", "m"]).manual().publish())
+    let player = b.add(build.program("bulgawatch", "src/main.yugo").source("native/linux/drawing.yugo")
+        .flag("--gpu-target=none").bindings(backend.media).bindings(platform).bindings(audio).bindings(subtitle)
+        .depends_on(backend.report).link(native).system_libraries(["pthread", "m"]).publish().install(to: "bin/bulgawatch"))
+    for name in ["hdr_output", "hdr_measure", "deband", "shared_picture", "device_change", "shader_hooks"] {
+        let test = b.add(build.native_program("linux_\(name)").source("tests/linux_\(name).c")
+            .include("native").include(gpu.api.directory()).include(gpu.hook.directory())
+            .flag("-UNDEBUG").link(native).system_libraries(["pthread", "m"]).manual())
+        if text.equal(text.literal(name), text.literal("shader_hooks")) {
+            b.add_test(build.test(name, python).arg("{root}/scripts/test_shader_hooks.py")
+                .arg_pair("--compiler", tools.compiler).arg_pair("--native", test).arg_pair("--player", player)
+                .timeout(seconds: 120))
+        } else { b.add_test(build.test(name, test)) }
+    }
+    if let _ = b.find_program("mutter") {
+        b.add_test(build.test("linux_window", python).arg("{root}/scripts/test_linux_window.py").arg(player))
+    }
+}

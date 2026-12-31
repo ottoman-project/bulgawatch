@@ -1,0 +1,78 @@
+import core
+import packet_stream
+import timestamps
+import media_error
+
+let limit_bytes: Int = 67108864
+let limit_seconds: f64 = 10.0
+let inspected: Int = 64
+
+struct Held { var packet: packet_stream.Packet; var data: core.Buffer<u8> }
+struct Lane {
+    let num: Int; let den: Int; let reorder: Int; let video: Bool
+    // Subtitles are rare, so nothing waits for them.
+    let sparse: Bool
+    var ended: Bool = false; var queue: core.Deque<Held>
+    var ready: Int = 0; var times: Optional<timestamps.DecodeTimes> = .none
+    func seconds(_ tick: Int) -> f64 { return f64(tick)*f64(self.num)/f64(self.den) }
+    mutating func assign(_ last: Bool) -> Result<(),i32> {
+        while self.ready < self.queue.count() {
+            let p = self.queue.at(self.ready).pointee.packet
+            if let _ = p.dts { self.ready += 1; continue }
+            if !self.video { self.queue.at_mut(self.ready).pointee.packet.dts = .some(p.pts); self.ready += 1; continue }
+            if case .none = self.times {
+                let n = self.queue.count()-self.ready
+                if n < inspected && !last { return .ok(()) }
+                var list = core.buffer<Int>(capacity: n); var step = 0
+                for i in self.ready..<self.queue.count() { list.append(self.queue.at(i).pointee.packet.pts) }
+                let pts = list.span()
+                for i in 1..<pts.count { let gap = if pts[i] > pts[0] { pts[i]-pts[0] } else { pts[0]-pts[i] }; if gap > 0 && (step == 0 || gap < step) { step = gap } }
+                self.times = .some(timestamps.decode_times(pts,core.max(self.reorder,timestamps.reorder_depth(pts)),step))
+            }
+            guard let t = inout self.times else { return .err(media_error.failed) }
+            self.queue.at_mut(self.ready).pointee.packet.dts = .some(t.pointee.next(p.pts)); self.ready += 1
+        }
+        return .ok(())
+    }
+}
+public struct Interleaver {
+    var lanes: core.Buffer<Lane>; var held: Int = 0; var data: core.Buffer<u8>
+    public mutating func add(_ s: borrowing packet_stream.StreamInfo) -> Result<(),i32> {
+        let lane = Lane(num: s.num,den: s.den,reorder: s.video.reorder,video: s.kind == .video,sparse: s.kind != .video && s.kind != .audio,queue: core.deque<Held>(capacity: 0))
+        if case .err(_) = self.lanes.try_append(consume lane) { return .err(media_error.out_of_memory) }
+        return .ok(())
+    }
+    public mutating func push(_ p: packet_stream.Packet, _ bytes: ReadSpan<u8>) -> Result<(),i32> {
+        if p.stream < 0 || p.stream >= self.lanes.count() || self.lanes.at(p.stream).pointee.ended { return .err(media_error.invalid_input) }
+        var copy = core.buffer<u8>(capacity: 0); packet_stream.append(&copy,bytes)?
+        let lane = self.lanes.at_mut(p.stream)
+        if case .err(_) = lane.pointee.queue.try_push_back(Held(packet: p,data: consume copy)) { return .err(media_error.out_of_memory) }
+        self.held += bytes.count
+        return lane.pointee.assign(false)
+    }
+    public mutating func end(_ stream: Int = -1) -> Result<(),i32> {
+        for i in 0..<self.lanes.count() {
+            if stream >= 0 && stream != i { continue }
+            let lane = self.lanes.at_mut(i); lane.pointee.ended = true; lane.pointee.assign(true)?
+        }
+        return .ok(())
+    }
+    public mutating func next() -> Result<Optional<packet_stream.Packet>,i32> {
+        var best = -1; var time = 0.0; var latest = 0.0; var waiting = false
+        for i in 0..<self.lanes.count() {
+            let lane = self.lanes.at(i); let n = lane.pointee.queue.count()
+            if lane.pointee.ready == 0 { if !lane.pointee.ended && !lane.pointee.sparse { waiting = true }; continue }
+            let first = lane.pointee.queue.at(0).pointee.packet; let last = lane.pointee.queue.at(n-1).pointee.packet
+            let t = lane.pointee.seconds(first.dts ?? first.pts); let end = lane.pointee.seconds(last.dts ?? last.pts)
+            if best < 0 || t < time { best = i; time = t }
+            latest = core.max(latest,end)
+        }
+        if best < 0 || (waiting && self.held <= limit_bytes && latest-time <= limit_seconds) { return .ok(.none) }
+        let lane = self.lanes.at_mut(best); lane.pointee.ready -= 1
+        guard var e = lane.pointee.queue.pop_front() else { return .ok(.none) }
+        self.data = core.replace(&e.data,core.buffer<u8>(capacity: 0)); self.held -= self.data.count()
+        return .ok(.some(e.packet))
+    }
+    public func bytes() -> ReadSpan<u8> from self { return self.data.span() }
+}
+public func interleaver() -> Interleaver { return Interleaver(lanes: core.buffer<Lane>(capacity: 2),data: core.buffer<u8>(capacity: 0)) }

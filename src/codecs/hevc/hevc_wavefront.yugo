@@ -1,0 +1,189 @@
+import core
+import raw
+import sync
+import codec_workers
+import hevc_band
+import hevc_filter
+import hevc_params
+import hevc_reference
+import hevc_residual
+import hevc_samples
+import hevc_slice
+import hevc_tables
+import media_error
+
+enum Transfer: core.Equatable { case receive_edge; case publish_edge; case finish_row }
+
+struct RowPart<T: BitwiseCopyable> {
+    let address: *mut T; let count: Int
+
+    @inline(.always) func transfer(_ operation: Transfer, _ local: WriteSpan<T>, _ bottom: Int,
+        _ stride: Int, _ left: Int, _ right: Int) {
+        let offset = if operation == .finish_row { 0 } else { self.count-stride+left }
+        let length = if operation == .finish_row { self.count } else { right-left }
+        let at = bottom-self.count+offset
+        assert(offset >= 0 && length >= 0 && offset <= self.count-length)
+        let samples = inout local[at..<(at+length)]
+        unsafe {
+            let target = raw.offset(self.address,by: offset)
+            if operation != .receive_edge { hevc_samples.copy_row(raw.write_span(target,count: length),core.read_only(consume samples)) }
+            else { hevc_samples.copy_row(consume samples,raw.read_span(raw.as_const(target),count: length)) }
+        }
+    }
+}
+
+unsafe extension RowPart: Send where T: Send {}
+
+unsafe func part<T: BitwiseCopyable>(_ span: WriteSpan<T>) -> RowPart<T> {
+    return RowPart<T>(address: &span[0],count: span.count)
+}
+struct Progress {
+    let planes: [RowPart<u8>;3]; let grid: RowPart<hevc_filter.Cell>; let sao: RowPart<hevc_filter.Sao>
+    var error: i32 = 0; var columns: Int = 0; var contexts: hevc_tables.States
+
+    func transfer(_ operation: Transfer, _ band: inout hevc_band.Band, _ bottom: Int, _ first: Int, _ end: Int) {
+        let w = band.s.format.coded_width; let n = 1<<band.s.ctb; let cols = (w+n-1)/n
+        let bytes = band.s.format.sample_bytes(); let left = first*n; let right = core.min(end*n,w)
+        let pixels = band.pixels.mutable_span<u8>()
+        for k in 0..<3 {
+            let sub = if k == 0 { 1 } else { 2 }; let base = if k == 0 { 0 } else { (3+k)*(pixels.count/6) }
+            let stride = w*bytes/sub
+            self.planes[k].transfer(operation,inout pixels[0..<pixels.count],base+(bottom/sub)*stride,
+                stride,left*bytes/sub,right*bytes/sub)
+        }
+        self.grid.transfer(operation,band.grid.mutable_span(),bottom/4*(w/4),w/4,left/4,right/4)
+        self.sao.transfer(operation,band.offsets.mutable_span(),((bottom+n-1)/n)*cols,cols,first,end)
+    }
+}
+scoped struct Picture {
+    let s: hevc_params.Sequence; let p: hevc_params.Parameters
+    let slice: Ref<hevc_band.Slice>; let refs: Ref<hevc_reference.Buffer>
+    let bytes: ReadSpan<u8>; let streams: ReadSpan<hevc_slice.Stream>
+    let rows: ReadSpan<Mutex<Progress>>; let changed: ReadSpan<sync.Condvar>
+    let cols: Int; let lanes: Int
+
+    func fail(_ error: i32) {
+        // Row zero records the first error. Set every predicate before waking
+        // the lanes, including workers that have yet to enter their wait.
+        {
+            let first = core.lock_mutex(self.rows[0])
+            if first.pointee.error != 0 { return }
+            first.pointee.error = error
+        }
+        for row in 1..<self.rows.count { let held = core.lock_mutex(self.rows[row]); held.pointee.error = error }
+        for lane in 0..<self.lanes { self.changed[lane].notify_one() }
+    }
+    func receive(_ band: inout hevc_band.Band, _ r: inout hevc_residual.Reader, _ row: Int, _ copied: Int, _ need: Int) -> Result<Int,i32> {
+        var waiting = { [need] mutating (state: borrowing Progress) -> Bool in
+            return state.error == 0 && state.columns < need
+        }
+        let held = core.lock_mutex(self.rows[row-1])
+        let ready = self.changed[row%self.lanes].wait_while(consume held,self.rows[row-1],&waiting)
+        if ready.pointee.error != 0 { return .err(ready.pointee.error) }
+        let available = ready.pointee.columns; let n = 1<<self.s.ctb
+        if copied == 0 { r.states = ready.pointee.contexts }
+        ready.pointee.transfer(.receive_edge,&band,n,copied,available)
+        return .ok(available)
+    }
+    func row<T: core.UnsignedInteger, const Depth: Int>(_ band: inout hevc_band.Band, _ row: Int) -> Result<(),i32> {
+        let n = 1<<self.s.ctb; let y = row*n; let halo = if row == 0 { 0 } else { n }
+        let height = core.min(n,self.s.format.coded_height-y)
+        if !band.prepare(self.s,self.p,y-halo,height+halo) || !band.begin_slice(self.slice.pointee,0) { return .err(media_error.out_of_memory) }
+        let data = self.bytes[self.streams[row].at..<self.streams[row+1].at]
+        var r = hevc_residual.reader(data,0)
+        if row == 0 { r.start(self.slice.pointee.qp,self.slice.pointee.init_type)? }
+        else { r.engine.start(data,&r.pos)? }
+        // The upper CTU diagonally to the right supplies the last required
+        // prediction samples. The final column only needs the CTU above it.
+        let last = row == self.streams.count-2
+        var x = 0; var copied = 0
+        while x < self.cols {
+            let end = core.min(self.cols,x+2)
+            for col in x..<end {
+                let need = core.min(self.cols,col+2)
+                if row > 0 && copied < need { copied = self.receive(&band,&r,row,copied,need)? }
+                band.ctu<T,Depth>(&r,(halo/n)*self.cols+col,self.cols,self.slice.pointee,self.refs.pointee)?
+                let terminated = r.engine.terminate(data,&r.pos)?
+                if col+1 == self.cols { hevc_band.finish_stream(&r,terminated,last || self.streams[row+1].continues)? }
+                else if terminated { return .err(media_error.invalid_input) }
+            }
+            if !last || end == self.cols {
+                let progress = core.lock_mutex(self.rows[row])
+                if progress.pointee.error != 0 { return .err(progress.pointee.error) }
+                if end == self.cols { progress.pointee.transfer(.finish_row,&band,halo+height,0,end) }
+                else { progress.pointee.transfer(.publish_edge,&band,halo+n,x,end) }
+                if end == 2 { progress.pointee.contexts = r.states }
+                progress.pointee.columns = end
+                drop(progress)
+                if !last { self.changed[(row+1)%self.lanes].notify_one() }
+            }
+            x = end
+        }
+        return .ok(())
+    }
+    func run(_ band: inout hevc_band.Band, _ lane: Int) {
+        var row = lane
+        while row < self.streams.count-1 {
+            let result = if self.s.format.depth == 10 { self.row<u16,10>(&band,row) }
+                else if self.s.format.depth == 9 { self.row<u16,9>(&band,row) }
+                else { self.row<u8,8>(&band,row) }
+            switch result { case .err(let error): self.fail(error); return; case .ok(_): }
+            row += self.lanes
+        }
+    }
+    func dispatch(_ workers: inout codec_workers.Team, _ bands: WriteSpan<hevc_band.Band>) {
+        let (first,helpers) = core.split_write(consume bands,at: 1)
+        let decode = { [picture = self] (band: inout hevc_band.Band,index: Int) -> () in
+            picture.run(&band,index+1)
+        }
+        workers.run(consume helpers,decode,{ [band = consume first,picture = self] consuming () -> () in
+            picture.run(&band[0],0)
+            return ()
+        })
+    }
+}
+package struct Pool {
+    var bands: core.Buffer<hevc_band.Band>
+    package mutating func decode(_ frame: inout hevc_band.Band, _ bytes: ReadSpan<u8>, _ streams: ReadSpan<hevc_slice.Stream>,
+        _ slice: borrowing hevc_band.Slice, _ refs: borrowing hevc_reference.Buffer, _ workers: inout codec_workers.Team, _ budget: Int) -> Result<Bool,i32> {
+        let s = frame.s; let p = frame.p; let n = 1<<s.ctb
+        let rows = (s.format.coded_height+n-1)/n; let cols = (s.format.coded_width+n-1)/n
+        if streams.count != rows+1 { return .ok(false) }
+        for row in 0..<rows { if streams[row].first != row*cols { return .ok(false) } }
+        let changed = [sync.condvar(),sync.condvar(),sync.condvar(),sync.condvar()]
+        let signals = core.read_span(changed)
+        let lanes = 1+workers.prepare(core.min(rows,core.min(budget,signals.count))-1)
+        if lanes == 1 { return .ok(false) }
+        while self.bands.count() < lanes {
+            switch self.bands.try_append(hevc_band.storage()) { case .ok(_): case .err(_): return .ok(false) }
+        }
+        let allocator = core.allocator()
+        guard case .some(var outputs) = core.try_buffer<Mutex<Progress>>(capacity: rows,allocator: allocator) else { return .ok(false) }
+        let pixels = frame.pixels.mutable_span<u8>(); let grid = frame.grid.mutable_span(); let sao = frame.offsets.mutable_span()
+        let w = s.format.coded_width; let h = s.format.coded_height; let stride = w*s.format.sample_bytes()
+        let cb = stride*h; let cr = cb+cb/4
+        for row in 0..<rows {
+            let begin = n*row; let end = core.min(h,begin+n)
+            let a = begin*stride; let b = end*stride
+            let target: Progress
+            unsafe {
+                let planes = [part(inout pixels[a..<b]),part(inout pixels[(cb+a/4)..<(cb+b/4)]),
+                    part(inout pixels[(cr+a/4)..<(cr+b/4)])]
+                target = Progress(planes: planes,grid: part(inout grid[(begin*w/16)..<(end*w/16)]),
+                    sao: part(inout sao[(row*cols)..<((row+1)*cols)]),contexts: hevc_tables.empty_states)
+            }
+            switch core.try_mutex(consume target,allocator: allocator) {
+            case .err(_): return .ok(false)
+            case .ok(let lock): outputs.append(consume lock)
+            }
+        }
+        let picture = Picture(s: s,p: p,slice: borrow slice,refs: borrow refs,bytes: bytes,streams: streams,
+            rows: outputs.span(),changed: signals,cols: cols,lanes: lanes)
+        let bands = self.bands.mutable_span()
+        picture.dispatch(&workers,inout bands[0..<lanes])
+        let first = core.lock_mutex(picture.rows[0]); let result = first.pointee.error
+        if result == media_error.out_of_memory { return .ok(false) }
+        return if result == 0 { .ok(true) } else { .err(result) }
+    }
+}
+package func pool() -> Pool { return Pool(bands: core.buffer<hevc_band.Band>(capacity: 0)) }

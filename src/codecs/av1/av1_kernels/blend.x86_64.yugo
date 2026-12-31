@@ -1,0 +1,202 @@
+import raw
+
+@repr("C") struct Blend { var stride: Int; var pitch: Int; var mask_pitch: Int; var rows: Int; var first: Int; var most: Int; var two: Int }
+const blend_even = 0
+const blend_weights = 1
+const blend_mask = 2
+const blend_halved = 3
+asm func blend_load(v: ymm, v_x: xmm, at: r, const place: Int, const size: Int) {
+    const if size == 16 { vmovdqu v, [at + #place] }
+    const if size == 8 { vmovdqu v_x, [at + #place] }
+    const if size == 4 { vmovq v_x, [at + #place] }
+}
+@target_features(.avx2) @inline(.never)
+unsafe func blend_strip<const Kind: Int, const Bytes: Bool, const Size: Int>(_ dst: *mut u8, _ first: *i16, _ second: *i16, _ mask: *u8, _ work: *Blend) {
+    asm {
+        var lo: ymm("ymm15")
+        var lo_x: xmm("xmm15")
+        var a: ymm("ymm14")
+        var a_x: xmm("xmm14")
+        var b: ymm("ymm13")
+        var b_x: xmm("xmm13")
+        var m: ymm("ymm12")
+        var m_x: xmm("xmm12")
+        var n: ymm("ymm11")
+        var n_x: xmm("xmm11")
+        var hi, weights, round, most, zero, ones, full: ymm
+        var to: r = dst
+        var p: r = first
+        var q: r = second
+        var from: r = mask
+        var stride, pitch, step, rows, two: r
+        mov stride, [work]
+        mov pitch, [work + 8]
+        mov step, [work + 16]
+        mov rows, [work + 24]
+        mov two, [work + 48]
+        vpbroadcastw most, [work + 40]
+        vpxor zero, zero, zero
+        vpcmpeqw ones, ones, ones
+        const if Kind == blend_even {
+            vpsrlw round, ones, #15
+            vpsllw round, round, #10
+        }
+        const if Kind == blend_weights {
+            vpbroadcastd weights, [work + 32]
+            vpsrld round, ones, #31
+            vpslld round, round, #7
+        }
+        const if Kind >= blend_mask {
+            vpsrlw full, ones, #15
+            vpsllw full, full, #6
+            vpsrld round, ones, #31
+            vpslld round, round, #9
+            const if Kind == blend_halved {
+                vpsrlw weights, ones, #15
+                vpaddw weights, weights, weights
+                vpabsb ones, ones
+            }
+        }
+    row:
+        blend_load(a,a_x,p,0,Size)
+        blend_load(b,b_x,q,0,Size)
+        const if Kind == blend_even {
+            vpaddsw lo, a, b
+            vpmulhrsw lo, lo, round
+        } else {
+            const if Kind == blend_mask {
+                const if Size == 16 { vpmovzxbw m, [from] }
+                const if Size == 8 { vpmovzxbw m_x, [from] }
+                const if Size == 4 {
+                    vmovd m_x, [from]
+                    vpmovzxbw m_x, m_x
+                }
+                add from, step
+            }
+            const if Kind == blend_halved {
+                blend_load(m,m_x,from,0,Size)
+                add from, step
+                blend_load(n,n_x,from,0,Size)
+                add from, step
+                vpmaddubsw m, m, ones
+                vpmaddubsw n, n, ones
+                vpaddw m, m, n
+                vpaddw m, m, weights
+                vpsrlw m, m, #2
+            }
+            const if Kind >= blend_mask {
+                vpsubw n, full, m
+                const if Size > 4 {
+                    vpunpckhwd lo, m, n
+                    vpunpckhwd hi, a, b
+                    vpmaddwd hi, hi, lo
+                }
+                vpunpcklwd m, m, n
+                vpunpcklwd lo, a, b
+                vpmaddwd lo, lo, m
+                vpaddd lo, lo, round
+                vpsrad lo, lo, #10
+                const if Size > 4 {
+                    vpaddd hi, hi, round
+                    vpsrad hi, hi, #10
+                }
+            } else {
+                const if Size > 4 {
+                    vpunpckhwd hi, a, b
+                    vpmaddwd hi, hi, weights
+                    vpaddd hi, hi, round
+                    vpsrad hi, hi, #8
+                }
+                vpunpcklwd lo, a, b
+                vpmaddwd lo, lo, weights
+                vpaddd lo, lo, round
+                vpsrad lo, lo, #8
+            }
+            const if Size > 4 { vpackssdw lo, lo, hi } else { vpackssdw lo, lo, lo }
+        }
+        const if !Bytes {
+            vpmaxsw lo, lo, zero
+            vpminsw lo, lo, most
+        }
+        subpel_store(lo,lo_x,to,two,Bytes,Size)
+        add to, stride
+        add p, pitch
+        add q, pitch
+        sub rows, #1
+        jne row
+        vzeroupper
+    }
+}
+@inline(.always) unsafe func blend<const Kind: Int, const Bytes: Bool>(_ dst: *mut u8, _ stride: Int, _ a: *i16, _ b: *i16, _ pitch: Int, _ w: Int, _ h: Int, _ mask: *u8, _ mask_pitch: Int, _ weights: Int, _ top: Int) {
+    let work = Blend(stride: stride,pitch: pitch,mask_pitch: mask_pitch,rows: h,first: weights,most: top,two: if w == 2 { 1 } else { 0 })
+    if w < 8 { blend_strip<Kind,Bytes,4>(dst,a,b,mask,&work); return }
+    let n = if Bytes { 1 } else { 2 }; let near = if Kind == blend_halved { 2 } else { if Kind == blend_mask { 1 } else { 0 } }; var x = 0
+    while x+16 <= w { blend_strip<Kind,Bytes,16>(raw.offset(dst,by: x*n),raw.offset_const(a,by: x),raw.offset_const(b,by: x),raw.offset_const(mask,by: x*near),&work); x += 16 }
+    if x < w { blend_strip<Kind,Bytes,8>(raw.offset(dst,by: x*n),raw.offset_const(a,by: x),raw.offset_const(b,by: x),raw.offset_const(mask,by: x*near),&work) }
+}
+
+@target_features(.avx2) @inline(.never)
+unsafe func average_lines<const Bytes: Bool>(_ dst: *mut u8, _ first: *i16, _ second: *i16, _ work: *Blend, _ width: Int) {
+    asm {
+        var a, b, round, most, zero: ymm
+        var to: r = dst
+        var p: r = first
+        var q: r = second
+        var limit: r = width
+        var stride, pitch, rows, x: r
+        mov stride, [work]
+        mov pitch, [work + 8]
+        mov rows, [work + 24]
+        vpbroadcastw most, [work + 40]
+        vpxor zero, zero, zero
+        vpcmpeqw round, round, round
+        vpsrlw round, round, #15
+        vpsllw round, round, #10
+    row:
+        xor x.d, x.d
+    group:
+        vmovdqu a, [p + x*2]
+        vmovdqu b, [p + x*2 + 32]
+        vpaddsw a, a, [q + x*2]
+        vpaddsw b, b, [q + x*2 + 32]
+        vpmulhrsw a, a, round
+        vpmulhrsw b, b, round
+        const if Bytes {
+            vpackuswb a, a, b
+            vpermq a, a, #0xd8
+            vmovdqu [to + x], a
+        } else {
+            vpmaxsw a, a, zero
+            vpmaxsw b, b, zero
+            vpminsw a, a, most
+            vpminsw b, b, most
+            vmovdqu [to + x*2], a
+            vmovdqu [to + x*2 + 32], b
+        }
+        add x, #32
+        cmp x, limit
+        jl group
+        add to, stride
+        add p, pitch
+        add q, pitch
+        sub rows, #1
+        jne row
+        vzeroupper
+    }
+}
+
+package unsafe func average<const Bytes: Bool>(_ dst: *mut u8, _ stride: Int, _ a: *i16, _ b: *i16, _ pitch: Int, _ w: Int, _ h: Int, _ top: Int) {
+    if w >= 32 {
+        let work = Blend(stride: stride,pitch: pitch,mask_pitch: 0,rows: h,first: 0,most: top,two: 0)
+        average_lines<Bytes>(dst,a,b,&work,w); return
+    }
+    blend<blend_even,Bytes>(dst,stride,a,b,pitch,w,h,raw.cast_const<i16,u8>(a),0,0,top)
+}
+
+package unsafe func weigh<const Bytes: Bool>(_ dst: *mut u8, _ stride: Int, _ a: *i16, _ b: *i16, _ pitch: Int, _ w: Int, _ h: Int, _ weights: *i16, _ top: Int) {
+    blend<blend_weights,Bytes>(dst,stride,a,b,pitch,w,h,raw.cast_const<i16,u8>(a),0,Int(raw.read_unaligned(raw.cast_const<i16,i32>(weights))),top)
+}
+
+package unsafe func mask_blend<const Halved: Bool, const Bytes: Bool>(_ dst: *mut u8, _ stride: Int, _ a: *i16, _ b: *i16, _ pitch: Int, _ w: Int, _ h: Int, _ mask: *u8, _ mask_pitch: Int, _ top: Int) {
+    const if Halved { blend<blend_halved,Bytes>(dst,stride,a,b,pitch,w,h,mask,mask_pitch,0,top) } else { blend<blend_mask,Bytes>(dst,stride,a,b,pitch,w,h,mask,mask_pitch,0,top) }
+}

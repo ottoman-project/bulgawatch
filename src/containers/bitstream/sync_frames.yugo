@@ -1,0 +1,90 @@
+import ac3_config
+import ac3_frame
+import adts
+import core
+import mp2_frame
+import mp3_frame
+import packet_stream
+import media_error
+
+public const head_bytes = 16
+public struct Frame {
+    public let codec: packet_stream.Codec
+    public var bytes: Int; public let skip: Int
+    public let rate: Int; public let samples: Int; public let channels: Int; public var layout: Int
+    let kind: Int
+    public let config: Int
+    var group: Optional<ac3_frame.Packet>
+    public func same(_ o: borrowing Frame) -> Bool { return self.codec == o.codec && self.rate == o.rate && self.channels == o.channels && self.kind == o.kind }
+    public func open() -> Bool { if let _ = self.group { return true }; return false }
+    public mutating func extend(_ b: ReadSpan<u8>) -> Bool {
+        guard let g = inout self.group else { return false }
+        guard case .ok(let h) = ac3_frame.parse(b) else { return false }
+        if !g.pointee.extend(h) { return false }
+        self.bytes = g.pointee.bytes; self.layout = Int(g.pointee.layout.mask); return true
+    }
+}
+public func copy(_ f: borrowing Frame) -> Frame {
+    return Frame(codec: f.codec,bytes: f.bytes,skip: f.skip,rate: f.rate,samples: f.samples,channels: f.channels,layout: f.layout,kind: f.kind,config: f.config,group: f.group)
+}
+func dolby(_ codec: packet_stream.Codec) -> Bool { return codec == .ac3 || codec == .eac3 }
+
+public func parse(_ codec: packet_stream.Codec, _ b: ReadSpan<u8>) -> Result<Frame,i32> {
+    if codec == .aac {
+        let h = adts.parse(b)?
+        return .ok(Frame(codec: .aac,bytes: h.bytes,skip: h.header,rate: h.rate(),samples: 1024,channels: if h.channels == 7 { 8 } else { h.channels },layout: 0,kind: h.object,config: adts.word(h),group: .none))
+    }
+    if codec == .mp3 {
+        let h = mp3_frame.parse(b)?
+        if h.bytes == 0 { return .err(media_error.unsupported) }
+        return .ok(Frame(codec: .mp3,bytes: h.bytes,skip: 0,rate: h.rate,samples: h.samples(),channels: h.channels,layout: 0,kind: h.version,config: 0,group: .none))
+    }
+    if codec == .mp1 || codec == .mp2 {
+        let h = mp2_frame.parse(b)?
+        if (h.layer == 1) != (codec == .mp1) { return .err(media_error.invalid_input) }
+        return .ok(Frame(codec: codec,bytes: h.bytes,skip: 0,rate: h.rate,samples: h.samples(),channels: h.channels,layout: 0,kind: h.layer,config: 0,group: .none))
+    }
+    if dolby(codec) {
+        let h = ac3_frame.parse(b)?; let g = ac3_frame.packet(h)?; let layout = h.layout()
+        return .ok(Frame(codec: codec,bytes: h.bytes,skip: 0,rate: h.rate,samples: ac3_frame.packet_samples,channels: layout.channels(),layout: Int(layout.mask),
+            kind: h.mode,config: 0,group: .some(g)))
+    }
+    return .err(media_error.unsupported)
+}
+// What the bytes at a frame start are, or unknown. The MPEG sync word is short,
+// so callers check that more frames follow.
+public func detect(_ b: ReadSpan<u8>) -> packet_stream.Codec {
+    if case .ok(let h) = ac3_frame.parse(b) { return if h.enhanced { .eac3 } else { .ac3 } }
+    for codec in [packet_stream.Codec.aac,.mp3,.mp2,.mp1] { if case .ok(_) = parse(codec,b) { return codec } }
+    return .unknown
+}
+
+public func follows(_ codec: packet_stream.Codec, _ b: ReadSpan<u8>, _ at: Int) -> Int {
+    if at > b.count-(if dolby(codec) { head_bytes } else { 7 }) { return -1 }
+    return if core.is_err(parse(codec,b[at..<b.count])) { 0 } else { 1 }
+}
+
+public func continues(_ f: borrowing Frame, _ b: ReadSpan<u8>, _ at: Int) -> Bool {
+    guard case .ok(let next) = parse(f.codec,b[at..<b.count]) else { return false }
+    return f.same(next)
+}
+
+public func update(_ config: Int, _ s: inout packet_stream.StreamInfo) -> Result<Bool,i32> {
+    let old = s.config.span()
+    if old.count == 2 && Int(old[0])<<8 | Int(old[1]) == config { return .ok(false) }
+    s.config.clear(); packet_stream.put(&s.config,config,2)?
+    let c = adts.read_config(s.config.span())?
+    s.audio.rate = c.rate; s.audio.channels = c.channels
+    return .ok(true)
+}
+
+public func describe(_ f: borrowing Frame, _ header: ReadSpan<u8>, _ s: inout packet_stream.StreamInfo) -> Result<(),i32> {
+    s.codec = f.codec; s.kind = .audio; s.audio.rate = f.rate
+    s.audio.layout = f.layout; s.audio.channels = if f.layout != 0 { Int(core.count_ones(u64(f.layout))) } else { f.channels }
+    if dolby(f.codec) {
+        ac3_config.write(header[0..<f.bytes],&s.config)?
+        if let g = f.group { s.codec = if g.enhanced { .eac3 } else { .ac3 } }
+    }
+    if f.codec == .aac { adts.config(adts.parse(header)?,&s.config)? }
+    return .ok(())
+}

@@ -1,0 +1,139 @@
+import core
+import simd
+import codec_kernels
+import vp8_kernels
+import vp8_modes
+
+@inline func pixel(_ v: Int) -> u8 { return u8(core.clamp(v,lower: 0,upper: 255)) }
+func smooth(_ a: Int, _ b: Int, _ c: Int) -> Int { return (a+2*b+c+2)>>2 }
+func mean(_ a: Int, _ b: Int) -> Int { return (a+b+1)>>1 }
+
+func angular(_ e: borrowing [Int;14], _ mode: Int, _ x: Int, _ y: Int) -> Int {
+    if mode == 2 { return smooth(e[4+x],e[5+x],e[6+x]) }
+    if mode == 3 { let i = 3-y; return smooth(e[i+1],e[i],e[core.max(0,i-1)]) }
+    if mode == 4 { let i = 5+x+y; return smooth(e[i],e[i+1],e[i+2]) }
+    if mode == 5 { let i = 4+x-y; return smooth(e[i-1],e[i],e[i+1]) }
+    if mode == 6 || mode == 8 {
+        let vertical = mode == 6; let z = if vertical { 2*x-y } else { 2*y-x }
+        let sign = if vertical { 1 } else { -1 }
+        if z < 0 { let i = 4+sign*(z+1); return smooth(e[i-1],e[i],e[i+1]) }
+        let i = 4+sign*(z>>1)
+        if (z&1) == 0 { return mean(e[i],e[i+sign]) }
+        return smooth(e[i],e[i+sign],e[i+2*sign])
+    }
+    if mode == 7 {
+        let i = 5+x+(y>>1)
+        if x == 3 && y >= 2 { let j = 9+y-2; return smooth(e[j],e[j+1],e[j+2]) }
+        return if (y&1) == 0 { mean(e[i],e[i+1]) } else { smooth(e[i],e[i+1],e[i+2]) }
+    }
+    let i = core.max(0,3-y-(x>>1))
+    return if (x&1) == 0 { mean(e[i],e[core.max(0,i-1)]) } else { smooth(e[i],e[core.max(0,i-1)],e[core.max(0,i-2)]) }
+}
+public func intra(_ dst: WriteSpan<u8>, _ base: Int, _ stride: Int, _ x: Int, _ y: Int, _ n: Int, _ mode: Int) {
+    let at = base+y*stride+x
+    if n != 4 {
+        assert(n == 8 || n == 16)
+        if x > 0 && y > 0 {
+            assert(stride > n)
+            unsafe { vp8_kernels.vp8_interior(inout dst[(at-stride-1)..<(at+(n-1)*stride+n)],stride,n,mode) }
+        } else if n == 16 { vp8_kernels.vp8_large_portable<16>(consume dst,at,stride,y>0,x>0,mode) }
+        else { vp8_kernels.vp8_large_portable<8>(consume dst,at,stride,y>0,x>0,mode) }
+        return
+    }
+    var top = [127;4]; var left = [129;4]; var corner = 127
+    if y > 0 {
+        corner = if x > 0 { Int(dst[at-stride-1]) } else { 129 }
+        for i in 0..<4 { top[i] = Int(dst[at-stride+i]) }
+    }
+    if x > 0 { for i in 0..<4 { left[i] = Int(dst[at+i*stride-1]) } }
+    if mode >= 2 {
+        var edge = [0;14]
+        for i in 0..<4 { edge[3-i] = left[i]; edge[5+i] = top[i] }
+        edge[4] = corner
+        let above = if (x&15) == 12 { (y & ~15)-1 } else { y-1 }
+        for i in 0..<4 { edge[9+i] = if above < 0 { 127 } else { Int(dst[base+above*stride+core.min(stride-1,x+4+i)]) } }
+        edge[13] = edge[12]
+        for j in 0..<4 { for i in 0..<4 { dst[at+j*stride+i] = u8(angular(edge,mode,i,j)) } }
+        return
+    }
+    var sum = 4
+    if mode == 0 { for i in 0..<4 { sum += top[i]+left[i] } }
+    for j in 0..<4 { for i in 0..<4 {
+        dst[at+j*stride+i] = if mode == 0 { u8(sum>>3) } else { pixel(top[i]+left[j]-corner) }
+    } }
+}
+let taps: [[Int;6];8] = [[0,0,128,0,0,0],[0,-6,123,12,-1,0],[2,-11,108,36,-8,1],[0,-9,93,50,-6,0],
+    [3,-16,77,77,-16,3],[0,-6,50,93,-9,0],[1,-8,36,108,-11,2],[0,-1,12,123,-6,0]]
+// Shifting unsigned samples by 128 keeps every signed six-tap sum within
+// 16 bits. Each pass rounds and saturates before the next axis reads it.
+func axis<const N: Int>(_ src: ReadSpan<u8>, _ at: Int, _ stride: Int, _ step: Int, _ phase: Int,
+    _ version: Int, _ dst: WriteSpan<u8>, _ out: Int, _ pitch: Int, _ height: Int) {
+    const if N >= 8 {
+        if version == 0 {
+            let first = at-2*step; let extent = (height-1)*stride+5*step+8
+            let written = (height-1)*pitch+8
+            assert(height >= 1 && stride >= 0 && step >= 0 && pitch >= 0)
+            assert(first >= 0 && first+extent+N-8 <= src.count && out+written+N-8 <= dst.count)
+            var weights = u64(0)
+            for k in 0..<6 { weights |= u64(u8(truncating: taps[phase][k]))<<u64(8*k) }
+            for i in 0..<(N/8) {
+                let a = first+8*i; let d = out+8*i
+                unsafe { vp8_kernels.vp8_axis(src[a..<(a+extent)],stride,step,inout dst[d..<(d+written)],pitch,height,weights) }
+            }
+            return
+        }
+    }
+    let bilinear = version != 0; let count = if bilinear { 2 } else { 6 }
+    let first = if bilinear { 0 } else { -2 }
+    for y in 0..<height {
+        var sum: simd.Vector<i16,N> = [i16(64);N]
+        for t in 0..<count {
+            let v = simd.load<u8,N>(src,at: at+y*stride+(first+t)*step)
+            let c = i16(if bilinear { (if t == 0 { 8-phase } else { phase })*16 } else { taps[phase][t] })
+            for i in 0..<N { sum.lanes[i] = sum.lanes[i] &+ ((i16(v.lanes[i]) &- 128) &* c) }
+        }
+        var row: simd.Vector<u8,N> = [u8(0);N]
+        for i in 0..<N { row.lanes[i] = u8(truncating: core.clamp((sum.lanes[i]>>7) &+ 128,lower: i16(0),upper: i16(255))) }
+        simd.store<u8,N>(row,into: inout dst[0..<dst.count],at: out+y*pitch)
+    }
+}
+func interpolate<const N: Int>(_ src: ReadSpan<u8>, _ at: Int, _ stride: Int, _ dst: WriteSpan<u8>, _ out: Int,
+    _ pitch: Int, _ n: Int, _ fx: Int, _ fy: Int, _ version: Int) {
+    if fx == 0 && fy == 0 {
+        for y in 0..<n { let row = simd.load<u8,N>(src,at: at+y*stride)
+            simd.store<u8,N>(row,into: inout dst[0..<dst.count],at: out+y*pitch) }
+    } else if fx == 0 { axis<N>(src,at,stride,stride,fy,version,consume dst,out,pitch,n) }
+    else if fy == 0 { axis<N>(src,at,stride,1,fx,version,consume dst,out,pitch,n) }
+    else {
+        var rows = [u8(0);336]
+        axis<N>(src,at-2*stride,stride,1,fx,version,inout rows[0..<336],0,N,n+5)
+        axis<N>(rows[0..<336],2*N,N,N,fy,version,consume dst,out,pitch,n)
+    }
+}
+func predict(_ src: ReadSpan<u8>, _ at: Int, _ stride: Int, _ dst: WriteSpan<u8>, _ out: Int,
+    _ pitch: Int, _ n: Int, _ fx: Int, _ fy: Int, _ version: Int) {
+    if n == 4 { interpolate<4>(src,at,stride,consume dst,out,pitch,n,fx,fy,version) }
+    else if n == 8 { interpolate<8>(src,at,stride,consume dst,out,pitch,n,fx,fy,version) }
+    else { interpolate<16>(src,at,stride,consume dst,out,pitch,n,fx,fy,version) }
+}
+public func motion(_ dst: WriteSpan<u8>, _ src: ReadSpan<u8>, _ base: Int, _ stride: Int, _ height: Int,
+    _ x: Int, _ y: Int, _ n: Int, _ mv: vp8_modes.MV, _ version: Int) {
+    let sx = x+(mv.x>>3); let sy = y+(mv.y>>3); let fx = mv.x&7; let fy = mv.y&7
+    let out = base+y*stride+x
+    if fx == 0 && fy == 0 && sx >= 0 && sy >= 0 && sx+n <= stride && sy+n <= height {
+        let origin = base+sy*stride+sx
+        if n >= 8 { codec_kernels.copy_or_average(inout dst[out..<dst.count],stride,src[origin..<src.count],stride,n,n,false) }
+        else { interpolate<4>(src,origin,stride,consume dst,out,stride,4,0,0,version) }
+        return
+    }
+    if sx >= 2 && sy >= 2 && sx+n+3 <= stride && sy+n+3 <= height {
+        predict(src,base+sy*stride+sx,stride,consume dst,out,stride,n,fx,fy,version)
+    } else {
+        var edge = [u8(0);462]
+        for j in 0..<(n+5) {
+            let row = base+core.clamp(sy+j-2,lower: 0,upper: height-1)*stride
+            for i in 0..<(n+5) { edge[22*j+i] = src[row+core.clamp(sx+i-2,lower: 0,upper: stride-1)] }
+        }
+        predict(edge[0..<462],46,22,consume dst,out,stride,n,fx,fy,version)
+    }
+}

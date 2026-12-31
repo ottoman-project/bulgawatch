@@ -1,0 +1,239 @@
+import core
+import raw
+import vvc_cabac
+import vvc_tables
+
+const func diagonals() -> [[u8;64];25] {
+    var out = [[u8(0);64];25]
+    for lw in 0..<5 {
+        for lh in 0..<5 {
+            if lw+lh > 6 { continue }
+            var x = 0; var y = 0; var n = 0
+            while n < 1<<(lw+lh) {
+                while y >= 0 {
+                    if x < 1<<lw && y < 1<<lh { out[lw*5+lh][n] = u8(x|(y<<4)); n += 1 }
+                    x += 1; y -= 1
+                }
+                y = x; x = 0
+            }
+        }
+    }
+    return out
+}
+const scans: [[u8;64];25] = diagonals()
+const rice: [u8;32] = [0,0,0,0,0,0,0,1,1,1,1,1,1,1,2,2,2,2,2,2,2,2,2,2,2,2,2,2,3,3,3,3]
+const last_offset: [u8;7] = [0,0,0,3,6,10,15]
+const func diagonal_contexts() -> [u8;128] {
+    var out = [u8(0);128]
+    for d in 0..<64 {
+        out[d] = u8((if d < 2 { 8 } else { if d < 5 { 4 } else { 0 } })|((if d == 0 { 15 } else { if d < 3 { 10 } else { if d < 10 { 5 } else { 0 } } })<<4))
+        out[64+d] = u8((if d < 2 { 4 } else { 0 })|((if d == 0 { 5 } else { 0 })<<4))
+    }
+    return out
+}
+const places: [u8;128] = diagonal_contexts()
+const next_state: [u8;8] = [0,2,2,0,1,3,3,1]
+
+public struct Block {
+    public var lw: Int = 0; public var lh: Int = 0; public var zw: Int = 0; public var zh: Int = 0
+    public var chroma: Bool = false; public var skip: Bool = false; public var bdpcm: Bool = false
+    public var dependent: Bool = false; public var hidden: Bool = false; public var rice: Int = 1
+}
+
+public func packed(_ level: Int, _ x: Int, _ y: Int) -> i32 { return i32((level<<10)|(y<<5)|x) }
+public func level(_ v: i32) -> Int { return Int(v>>10) }
+
+public struct Found {
+    public var count: Int = 0; public var columns: Int = 0; public var rows: Int = 0
+    public var single: Bool = true; public var secondary: Bool = true; public var low: Bool = true; public var dc: Bool = true
+}
+let stride: Int = 34
+public struct Work {
+    var near: [u8;1156] = [0;1156]; var full: [u8;1156] = [0;1156]
+    public var out: [i32;1024] = [0;1024]
+}
+public func work() -> Work { return Work() }
+
+func remainder(_ d: inout vvc_cabac.Decoder, _ rice: Int) -> Int {
+    var n = 0
+    while n < 6 && d.bypass() != 0 { n += 1 }
+    if n < 6 { return (n<<rice)+d.bypass_bits(rice) }
+    var extra = 0; let k = rice+1
+    while extra < 11 && d.bypass() != 0 { extra += 1 }
+    return (6<<rice)+(((1<<extra)-1)<<k)+d.bypass_bits(if extra == 11 { 15 } else { extra+k })
+}
+func last(_ d: inout vvc_cabac.Decoder, _ m: inout vvc_cabac.Models, _ first: Int, _ size: Int, _ zone: Int, _ chroma: Bool) -> Int {
+    if size == 0 { return 0 }
+    let offset = first+(if chroma { 20 } else { Int(last_offset[size]) }); let shift = if chroma { core.min(2,(1<<size)>>3) } else { (size+1)>>2 }
+    var n = 0
+    while n < 2*zone-1 && d.flag(&m[offset+(n>>shift)]) { n += 1 }
+    return n
+}
+func position(_ d: inout vvc_cabac.Decoder, _ prefix: Int) -> Int {
+    if prefix < 4 { return prefix }
+    let n = (prefix>>1)-1
+    return ((2+(prefix&1))<<n)+d.bypass_bits(n)
+}
+
+@inline(.always) func spread(_ w: inout [u8;1156], _ at: Int, _ v: u8) {
+    w[at-1] &+= v; w[at-2] &+= v; w[at-stride] &+= v; w[at-stride-1] &+= v; w[at-2*stride] &+= v
+}
+@inline(.always) func spread_capped(_ w: inout [u8;1156], _ at: Int, _ v: Int) {
+    for i in [at-1,at-2,at-stride,at-stride-1,at-2*stride] { w[i] = u8(core.min(63,Int(w[i])+v)) }
+}
+func clear(_ w: inout [u8;1156], _ lw: Int, _ lh: Int) {
+    unsafe { raw.fill_bytes(&w[0],with: 0,count: ((1<<lh)+2)*stride) }
+}
+
+public func regular(_ d: inout vvc_cabac.Decoder, _ m: inout vvc_cabac.Models, _ b: Block, _ w: inout Work) -> Found {
+    var f = Found(); let zw = b.zw; let zh = b.zh
+    let px = last(&d,&m,vvc_tables.last_x,b.lw,zw,b.chroma); let py = last(&d,&m,vvc_tables.last_y,b.lh,zh,b.chroma)
+    // A prefix can name a position past the end of a damaged block.
+    let lx = core.min((1<<zw)-1,position(&d,px)); let ly = core.min((1<<zh)-1,position(&d,py))
+    var bins = ((1<<(zw+zh))*7)>>2
+    var sw = if core.min(zw,zh) < 2 { 1 } else { 2 }; var sh = sw
+    if zw+zh > 3 { if zw < 2 { sw = zw; sh = 4-zw } else if zh < 2 { sh = zh; sw = 4-zh } }
+    let n_group = 1<<(sw+sh); let gw = zw-sw; let gh = zh-sh
+    let group_scan = core.read_span(scans[gw*5+gh]); let scan = core.read_span(scans[sw*5+sh])
+    let gx = lx>>sw; let gy = ly>>sh; var last_group = 0; var last_at = 0
+    while Int(group_scan[last_group]) != (gx|(gy<<4)) { last_group += 1 }
+    let inner = (lx&((1<<sw)-1))|((ly&((1<<sh)-1))<<4)
+    while Int(scan[last_at]) != inner { last_at += 1 }
+    let square = zw >= 2 && zh >= 2
+    if square && !b.skip && last_group == 0 && last_at > 0 { f.single = false }
+    if last_group > 0 || last_at > 0 { f.dc = false }
+    f.secondary = !((last_group > 0 && square) || (last_at > 7 && zw == zh && (zw == 2 || zw == 3)))
+    clear(&w.near,zw,zh); clear(&w.full,zw,zh)
+    let sig_base = vvc_tables.significant+(if b.chroma { 36 } else { 0 }); let sig_step = if b.chroma { 8 } else { 12 }
+    let par_base = vvc_tables.parity; let gt_base = vvc_tables.greater
+    let kind = if b.chroma { 64 } else { 0 }; let gt_kind = if b.chroma { 21 } else { 0 }
+    var coded = u64(0); var state = 0
+    var i = last_group
+    while i >= 0 {
+        let at = Int(group_scan[i]); let xs = at&15; let ys = at>>4; let bit = ys*8+xs
+        var present = true; var infer = false
+        if i < last_group && i > 0 {
+            let near = (xs < 7 && (coded>>u64(bit+1))&1 != 0) || (ys < 7 && (coded>>u64(bit+8))&1 != 0)
+            present = d.flag(&m[vvc_tables.coded_group+(if b.chroma { 2 } else { 0 })+(if near { 1 } else { 0 })]); infer = true
+        }
+        let start = if i == last_group { last_at } else { n_group-1 }
+        if !present { i -= 1; continue }
+        coded |= u64(1)<<u64(bit)
+        if (xs > 3 || ys > 3) && !b.chroma { f.low = false }
+        var level = [i32(0);16]; var spot = [i16(0);16]; var odd = [u8(0);16]; var found = 0; var n = start
+        var rest = [u8(0);16]; var rests = 0
+        while n >= 0 && bins >= 4 {
+            let p = Int(scan[n]); let x = (xs<<sw) &+ (p&15); let y = (ys<<sh) &+ (p>>4); let cell = (y &+ 2) &* stride &+ x &+ 2
+            let sum = Int(w.near[cell]); let abs1 = sum&31; let place = Int(places[kind|((x &+ y)&63)]); let is_last = i == last_group && n == last_at
+            var sig = true
+            if !is_last && (n > 0 || !infer) {
+                let ctx = sig_base &+ sig_step &* core.max(0,state &- 1) &+ core.min(3,(abs1 &+ 1)>>1) &+ (place&15)
+                sig = d.flag(&m[ctx]); bins = bins &- 1
+                if sig { infer = false }
+            }
+            var v = 0
+            if sig {
+                let ctx = gt_kind &+ (if is_last { 0 } else { 1 &+ core.min(4,abs1 &- (sum>>5)) &+ (place>>4) })
+                v = 1; bins = bins &- 1
+                if d.flag(&m[gt_base &+ ctx]) {
+                    v = 2 &+ d.bin(&m[par_base &+ ctx]); bins = bins &- 2
+                    if d.flag(&m[gt_base &+ 32 &+ ctx]) { v = v &+ 2; rest[rests] = u8(truncating: found); rests = rests &+ 1 }
+                }
+                spread(&w.near,cell,u8(truncating: 32 &+ v)); spot[found] = i16(truncating: cell); level[found] = i32(truncating: v); odd[found] = u8(truncating: ((if state > 1 { 1 } else { 0 })<<4)|n); found = found &+ 1
+            }
+            if b.dependent { state = Int(next_state[(state&3)<<1|(v&1)]) }
+            n = n &- 1
+        }
+        if rests > 0 || n >= 0 {
+            var r = 0
+            for k in 0..<found {
+                var v = Int(level[k]); let cell = Int(spot[k])
+                if r < rests && Int(rest[r]) == k {
+                    let c = core.max(0,core.min(31,Int(w.full[cell])-20))
+                    v += 2*remainder(&d,Int(rice[c])); level[k] = i32(v); r += 1
+                }
+                spread_capped(&w.full,cell,core.min(63,v))
+            }
+        } else { for k in 0..<found { spread_capped(&w.full,Int(spot[k]),Int(level[k])) } }
+        while n >= 0 {
+            let p = Int(scan[n]); let x = (xs<<sw)+(p&15); let y = (ys<<sh)+(p>>4); let cell = (y+2)*stride+x+2
+            let k = Int(rice[core.min(31,Int(w.full[cell]))]); let zero = (if state < 2 { 1 } else { 2 })<<k; let code = remainder(&d,k)
+            let v = if code == zero { 0 } else { if code < zero { code+1 } else { code } }
+            if v > 0 {
+                spread_capped(&w.full,cell,core.min(63,v))
+                spot[found] = i16(cell); level[found] = i32(v); odd[found] = u8(((if state > 1 { 1 } else { 0 })<<4)|n); found += 1
+            }
+            if b.dependent { state = Int(next_state[state*2+(v&1)]) }
+            n -= 1
+        }
+        if found > 0 {
+            let hide = b.hidden && Int(odd[0]&15)-Int(odd[found-1]&15) > 3; let signs = if hide { found-1 } else { found }
+            let word = d.bypass_bits(signs)<<(if hide { 1 } else { 0 }); var sum = 0
+            for k in 0..<found {
+                let a = Int(level[k]); sum += a; var v = if b.dependent { 2*a-Int(odd[k]>>4) } else { a }
+                if (word>>(found-1-k))&1 != 0 { v = -v }
+                if hide && k == found-1 && (sum&1) != 0 { v = -v }
+                let cell = Int(spot[k]); let x = cell%stride-2; let y = cell/stride-2
+                f.columns = core.max(f.columns,x+1); f.rows = core.max(f.rows,y+1)
+                w.out[f.count] = packed(core.max(-32768,core.min(32767,v)),x,y); f.count += 1
+            }
+        }
+        i -= 1
+    }
+    return f
+}
+
+public func skipped(_ d: inout vvc_cabac.Decoder, _ m: inout vvc_cabac.Models, _ b: Block, _ w: inout Work) -> Found {
+    var f = Found(); let lw = b.lw; let lh = b.lh
+    var sw = if core.min(lw,lh) < 2 { 1 } else { 2 }; var sh = sw
+    if lw+lh > 3 { if lw < 2 { sw = lw; sh = 4-lw } else if lh < 2 { sh = lh; sw = 4-lh } }
+    let n_group = 1<<(sw+sh); let groups = 1<<(lw+lh-sw-sh); var bins = ((1<<(lw+lh))*7)>>2
+    let group_scan = core.read_span(scans[(lw-sw)*5+lh-sh]); let scan = core.read_span(scans[sw*5+sh])
+    clear(&w.near,lw,lh); var levels = [i32(0);1156]
+    var coded = u64(0); var none = true
+    for i in 0..<groups {
+        let at = Int(group_scan[i]); let xs = at&15; let ys = at>>4; let bit = ys*8+xs; var present = true
+        if i != groups-1 || !none {
+            let near = (if xs > 0 { Int((coded>>u64(bit-1))&1) } else { 0 })+(if ys > 0 { Int((coded>>u64(bit-8))&1) } else { 0 }); present = d.flag(&m[vvc_tables.coded_group+4+near])
+        }
+        if !present { continue }
+        coded |= u64(1)<<u64(bit)
+        if i < groups-1 { none = false }
+        var value = [0;16]; var infer = true; var n = 0
+        while n < n_group && bins >= 4 {
+            let p = Int(scan[n]); let cell = ((ys<<sh)+(p>>4)+2)*stride+(xs<<sw)+(p&15)+2; let left = Int(w.near[cell-1]); let above = Int(w.near[cell-stride])
+            let near = (if left != 0 { 1 } else { 0 })+(if above != 0 { 1 } else { 0 }); var sig = true
+            if n != n_group-1 || !infer { sig = d.flag(&m[vvc_tables.significant+60+near]); bins -= 1; if sig { infer = false } }
+            if sig {
+                var ctx = if left+above == 0 || left+above == 3 { 0 } else { if left != 2 && above != 2 { 1 } else { 2 } }
+                if b.bdpcm { ctx += 3 }
+                w.near[cell] = u8(1+d.bin(&m[vvc_tables.sign+ctx])); value[n] = 1; bins -= 2
+                if d.flag(&m[vvc_tables.greater+(if b.bdpcm { 67 } else { 64+near })]) { value[n] = 2+d.bin(&m[vvc_tables.parity+32]); bins -= 1 }
+            }
+            n += 1
+        }
+        let first = n; n = 0
+        while n < n_group && bins >= 4 {
+            if value[n] >= 2 {
+                var j = 1
+                while j < 5 { bins -= 1; if !d.flag(&m[vvc_tables.greater+67+j]) { break }; value[n] += 2; j += 1 }
+            }
+            n += 1
+        }
+        let second = n
+        for k in 0..<n_group {
+            let p = Int(scan[k]); let x = (xs<<sw)+(p&15); let y = (ys<<sh)+(p>>4); let cell = (y+2)*stride+x+2; var v = value[k]
+            if k < second && k < first { if v >= 10 { v += 2*remainder(&d,b.rice) } }
+            else if k < first { if v >= 2 { v += 2*remainder(&d,b.rice) } }
+            else { v = remainder(&d,b.rice); if v != 0 { w.near[cell] = u8(1+d.bypass()) } }
+            if v == 0 { continue }
+            if !b.bdpcm && k < first {
+                let near = core.max(Int(levels[cell-1]),Int(levels[cell-stride]))
+                if v == 1 && near > 0 { v = near } else if v <= near { v -= 1 }
+            }
+            levels[cell] = i32(v); f.columns = core.max(f.columns,x+1); f.rows = core.max(f.rows,y+1)
+            w.out[f.count] = packed(if w.near[cell] == 2 { core.max(-32768,-v) } else { core.min(32767,v) },x,y); f.count += 1
+        }
+    }
+    return f
+}

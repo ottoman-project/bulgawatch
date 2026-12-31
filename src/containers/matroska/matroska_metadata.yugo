@@ -1,0 +1,106 @@
+import container_text
+import core
+import matroska
+import matroska_ebml
+import text
+import media_error
+
+public func find(_ cursor: inout matroska.Cursor, _ parent: matroska_ebml.Element, _ id: Int)
+    -> Result<Optional<matroska_ebml.Element>, i32> {
+    var at = parent.body
+    while at < parent.end {
+        let e = cursor.child(parent, at)?
+        at = e.end
+        if e.id == id {
+            return .ok(.some(e))
+        }
+    }
+    return .ok(.none)
+}
+
+public struct Attachment {
+    public let uid: u64
+    public let name: matroska_ebml.Element
+    public let media_type: matroska_ebml.Element
+    public let data: matroska_ebml.Element
+}
+
+public func attachment(_ cursor: inout matroska.Cursor, _ entry: matroska_ebml.Element)
+    -> Result<Attachment, i32> {
+    if entry.id != 0x61a7 {
+        return .err(media_error.invalid_input)
+    }
+    guard let name = find(&cursor, entry, 0x466e)?, let mime = find(&cursor, entry, 0x4660)?,
+        let data = find(&cursor, entry, 0x465c)?, let uid = find(&cursor, entry, 0x46ae)? else {
+        return .err(media_error.invalid_input)
+    }
+    return .ok(
+        Attachment(uid: cursor.unsigned(uid)?, name: name, media_type: mime, data: data)
+    )
+}
+
+public struct Chapter {
+    public let uid: u64
+    public let start_ns: u64
+    public let end_ns: Optional<u64>
+    public let entry: matroska_ebml.Element
+}
+
+public func chapter(_ cursor: inout matroska.Cursor, _ entry: matroska_ebml.Element)
+    -> Result<Chapter, i32> {
+    if entry.id != 0xb6 {
+        return .err(media_error.invalid_input)
+    }
+    guard let start = find(&cursor, entry, 0x91)?, let uid = find(&cursor, entry, 0x73c4)? else {
+        return .err(media_error.invalid_input)
+    }
+    var end: Optional<u64> = .none
+    if let e = find(&cursor, entry, 0x92)? {
+        end = .some(cursor.unsigned(e)?)
+    }
+    return .ok(
+        Chapter(
+            uid: cursor.unsigned(uid)?,
+            start_ns: cursor.unsigned(start)?,
+            end_ns: end,
+            entry: entry
+        )
+    )
+}
+
+public struct SimpleTag {
+    public let name: matroska_ebml.Element
+    public let string: Optional<matroska_ebml.Element>
+    public let binary: Optional<matroska_ebml.Element>
+}
+
+public func simple_tag(_ cursor: inout matroska.Cursor, _ entry: matroska_ebml.Element)
+    -> Result<SimpleTag, i32> {
+    if entry.id != 0x67c8 {
+        return .err(media_error.invalid_input)
+    }
+    guard let name = find(&cursor, entry, 0x45a3)? else {
+        return .err(media_error.invalid_input)
+    }
+    return .ok(
+        SimpleTag(
+            name: name,
+            string: find(&cursor, entry, 0x4487)?,
+            binary: find(&cursor, entry, 0x4485)?
+        )
+    )
+}
+
+public func label(
+    _ cursor: inout matroska.Cursor,
+    _ value: Optional<matroska_ebml.Element>,
+    missing: StaticString = ""
+) -> Result<text.MutableString, i32> {
+    guard let e = value else {
+        return container_text.printable(core.string_bytes(missing))
+    }
+    var bytes = [u8(0); 512]
+    let n = core.min(512, e.end - e.body)
+    cursor.read_data(e, inout bytes[0..<n])?
+    return container_text.printable(bytes[0..<n])
+}

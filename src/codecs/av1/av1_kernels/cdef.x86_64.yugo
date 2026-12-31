@@ -1,0 +1,283 @@
+import raw
+
+asm func cdef_fetch(row: ymm, row_x: xmm, t_x: xmm, at: r, pitch: r, three: r, const wide: Bool) {
+    const if wide {
+        vmovdqu row_x, [at]
+        vinserti128 row, row, [at + pitch], #1
+    } else {
+        vmovq row_x, [at]
+        vpinsrq row_x, row_x, [at + pitch], #1
+        vmovq t_x, [at + pitch*2]
+        vpinsrq t_x, t_x, [at + three], #1
+        vinserti128 row, row, t_x, #1
+    }
+}
+
+asm func cdef_tap(sum: ymm, tap: ymm, tap_x: xmm, d: ymm, d_x: xmm, a: ymm, center: ymm, limit: ymm, shift: xmm, least: ymm, most: ymm, missing: ymm, at: r, pitch: r, three: r,
+    const range: Bool, const edge: Bool, const wide: Bool) {
+    cdef_fetch(tap,tap_x,d_x,at,pitch,three,wide)
+    const if range { vpminsw least, least, tap }
+    vpsubw d, tap, center
+    const if range && edge {
+        vpcmpeqw a, tap, missing
+        vpandn tap, a, tap
+    }
+    const if range { vpmaxsw most, most, tap }
+    vpabsw a, d
+    vpsrlw tap, a, shift
+    vpsubusw tap, limit, tap
+    vpminsw a, a, tap
+    vpsignw a, a, d
+    vpaddw sum, sum, a
+}
+
+asm func cdef_pair(sum: ymm, tap: ymm, tap_x: xmm, d: ymm, d_x: xmm, a: ymm, center: ymm, limit: ymm, shift: xmm, least: ymm, most: ymm, missing: ymm, src: r, offsets: r, p: r, q: r, pitch: r, three: r,
+    const which: Int, const range: Bool, const edge: Bool, const wide: Bool) {
+    mov q, [offsets + #(8*which)]
+    lea p, [src + q]
+    cdef_tap(sum,tap,tap_x,d,d_x,a,center,limit,shift,least,most,missing,p,pitch,three,range,edge,wide)
+    mov p, src
+    sub p, q
+    cdef_tap(sum,tap,tap_x,d,d_x,a,center,limit,shift,least,most,missing,p,pitch,three,range,edge,wide)
+}
+
+@target_features(.avx2) @inline(.never)
+package unsafe func cdef<const Primary: Bool, const Secondary: Bool, const Edge: Bool, const Wide: Bool, const Bytes: Bool>(
+    _ dst: *mut u8, _ stride: Int, _ first: *u8, _ pitch: Int, _ rows: Int, _ offsets: *Int, _ values: *i16) {
+    asm {
+        var tap: ymm("ymm15")
+        var tap_x: xmm("xmm15")
+        var d: ymm("ymm14")
+        var d_x: xmm("xmm14")
+        var center: ymm("ymm13")
+        var center_x: xmm("xmm13")
+        var a, sum, part, least, most, pri, sec, near, far, missing: ymm
+        var pri_shift, sec_shift: xmm
+        var to: r = dst
+        var src: r = first
+        var left: r = rows
+        var p, q, three: r
+        lea three, [pitch + pitch*2]
+        vpbroadcastw pri, [values]
+        movsx p, [values + 2].w
+        neg p
+        vmovd pri_shift, p.d
+        vpbroadcastw near, [values + 4]
+        vpbroadcastw far, [values + 6]
+        vpbroadcastw sec, [values + 8]
+        movsx p, [values + 10].w
+        neg p
+        vmovd sec_shift, p.d
+        vpbroadcastw missing, [values + 12]
+    line:
+        cdef_fetch(center,center_x,d_x,src,pitch,three,Wide)
+        vpxor sum, sum, sum
+        const if Primary && Secondary {
+            vmovdqa least, center
+            vmovdqa most, center
+        }
+        const if Primary {
+            vpxor part, part, part
+            cdef_pair(part,tap,tap_x,d,d_x,a,center,pri,pri_shift,least,most,missing,src,offsets,p,q,pitch,three,0,Secondary,Edge,Wide)
+            vpmullw sum, part, near
+            vpxor part, part, part
+            cdef_pair(part,tap,tap_x,d,d_x,a,center,pri,pri_shift,least,most,missing,src,offsets,p,q,pitch,three,1,Secondary,Edge,Wide)
+            vpmullw part, part, far
+            vpaddw sum, sum, part
+        }
+        const if Secondary {
+            vpxor part, part, part
+            cdef_pair(part,tap,tap_x,d,d_x,a,center,sec,sec_shift,least,most,missing,src,offsets,p,q,pitch,three,2,Primary,Edge,Wide)
+            cdef_pair(part,tap,tap_x,d,d_x,a,center,sec,sec_shift,least,most,missing,src,offsets,p,q,pitch,three,3,Primary,Edge,Wide)
+            vpaddw part, part, part
+            vpaddw sum, sum, part
+            cdef_pair(sum,tap,tap_x,d,d_x,a,center,sec,sec_shift,least,most,missing,src,offsets,p,q,pitch,three,4,Primary,Edge,Wide)
+            cdef_pair(sum,tap,tap_x,d,d_x,a,center,sec,sec_shift,least,most,missing,src,offsets,p,q,pitch,three,5,Primary,Edge,Wide)
+        }
+        vpsraw a, sum, #15
+        vpaddw sum, sum, a
+        vpcmpeqw a, a, a
+        vpsrlw a, a, #15
+        vpsllw a, a, #3
+        vpaddw sum, sum, a
+        vpsraw sum, sum, #4
+        vpaddw center, center, sum
+        const if Primary && Secondary {
+            vpmaxsw center, center, least
+            vpminsw center, center, most
+        }
+        const if Bytes { vpackuswb center, center, center }
+        vextracti128 d_x, center, #1
+        const if Wide && Bytes {
+            vmovq [to], center_x
+            vmovq [to + stride], d_x
+        }
+        const if Wide && !Bytes {
+            vmovdqu [to], center_x
+            vmovdqu [to + stride], d_x
+        }
+        const if Wide {
+            lea to, [to + stride*2]
+            lea src, [src + pitch*2]
+        } else {
+            lea p, [to + stride*2]
+            const if Bytes {
+                vmovd [to], center_x
+                vpextrd [to + stride], center_x, #1
+                vmovd [p], d_x
+                vpextrd [p + stride], d_x, #1
+            } else {
+                vmovq [to], center_x
+                vpextrq [to + stride], center_x, #1
+                vmovq [p], d_x
+                vpextrq [p + stride], d_x, #1
+            }
+            lea to, [to + stride*4]
+            lea src, [src + pitch*4]
+        }
+        sub left, #(if Wide { 2 } else { 4 })
+        jne line
+        vzeroupper
+    }
+}
+
+@repr("C") struct DirectionTable {
+    var near: [i32;4]; var next: [i32;4]; var steep: [i32;4]; var even: [i32;4]
+    var turned: [u8;16]; var turned_short: [u8;16]; var places: [i32;8]
+}
+let direction_table: DirectionTable = DirectionTable(near: [840,420,280,210],next: [168,140,120,105],steep: [420,210,140,105],even: [105,105,105,105],
+    turned: [12,13,10,11,8,9,6,7,4,5,2,3,0,1,255,255],turned_short: [4,5,2,3,0,1,255,255,255,255,255,255,255,255,255,255],
+    places: [0,1,3,5,4,6,7,2])
+asm func direction_rows(row: ymm, row_x: xmm, first: r, last: r, pitch: r, shift: xmm, bias: ymm) {
+    vmovdqu row_x, [first]
+    vinserti128 row, row, [last], #1
+    vpsrlw row, row, shift
+    vpsubw row, row, bias
+    add first, pitch
+    sub last, pitch
+}
+
+asm func direction_move(lo: ymm, hi: ymm, row: ymm, t: ymm, const by: Int) {
+    vpslldq t, row, #by
+    vpaddw lo, lo, t
+    vpsrldq t, row, #(16-by)
+    vpaddw hi, hi, t
+}
+
+asm func direction_energy(lo: ymm, hi: ymm, t: ymm, table: r, const turn: Int, const near: Int, const next: Int) {
+    vbroadcasti128 t, [table + #turn]
+    vpshufb hi, hi, t
+    vpunpcklwd t, lo, hi
+    vpunpckhwd lo, lo, hi
+    vpmaddwd t, t, t
+    vpmaddwd lo, lo, lo
+    vbroadcasti128 hi, [table + #near]
+    vpmulld t, t, hi
+    vbroadcasti128 hi, [table + #next]
+    vpmulld lo, lo, hi
+    vpaddd lo, lo, t
+}
+
+@target_features(.avx2) @inline(.never)
+package unsafe func direction(_ src: *u8, _ pitch: Int, _ shift: Int, _ costs: *mut i32) {
+    let table: *DirectionTable = &direction_table; let far = raw.offset_const(src,by: 7*pitch); let down = 0-shift
+    asm {
+        var a: ymm("ymm15")
+        var a_x: xmm("xmm15")
+        var b: ymm("ymm14")
+        var b_x: xmm("xmm14")
+        var c: ymm("ymm13")
+        var c_x: xmm("xmm13")
+        var d: ymm("ymm12")
+        var d_x: xmm("xmm12")
+        var lo, hi, t, u, e04, e13, e75, ones, zero: ymm
+        var by: xmm
+        var first: r = src
+        var last: r = far
+        vmovd by, down.d
+        vpcmpeqw ones, ones, ones
+        vpsrlw ones, ones, #15
+        vpsllw t, ones, #7
+        direction_rows(a,a_x,first,last,pitch,by,t)
+        direction_rows(b,b_x,first,last,pitch,by,t)
+        direction_rows(c,c_x,first,last,pitch,by,t)
+        direction_rows(d,d_x,first,last,pitch,by,t)
+        vpxor zero, zero, zero
+        vmovdqa lo, a
+        vpxor hi, hi, hi
+        direction_move(lo,hi,b,t,2)
+        direction_move(lo,hi,c,t,4)
+        direction_move(lo,hi,d,t,6)
+        vpermq u, d, #0x4e
+        direction_move(lo,hi,u,t,8)
+        vpermq u, c, #0x4e
+        direction_move(lo,hi,u,t,10)
+        vpermq u, b, #0x4e
+        direction_move(lo,hi,u,t,12)
+        vpermq u, a, #0x4e
+        direction_move(lo,hi,u,t,14)
+        direction_energy(lo,hi,t,table,64,0,16)
+        vmovdqa e04, lo
+        vpaddw e13, a, b
+        vpaddw e75, c, d
+        vmovdqa lo, e13
+        vpxor hi, hi, hi
+        direction_move(lo,hi,e75,t,2)
+        vpermq u, e75, #0x4e
+        direction_move(lo,hi,u,t,4)
+        vpermq u, e13, #0x4e
+        direction_move(lo,hi,u,t,6)
+        direction_energy(lo,hi,t,table,80,32,48)
+        vpaddw e13, e13, e75
+        vmovdqa e75, lo
+        vpermq u, e13, #0x4e
+        vpaddw e13, e13, u
+        vpmaddwd a, a, ones
+        vpmaddwd b, b, ones
+        vpackssdw a, a, b
+        vpmaddwd c, c, ones
+        vpmaddwd d, d, ones
+        vpackssdw c, c, d
+        vpmaddwd e13, e13, e13
+        vpmaddwd b, a, ones
+        vpmaddwd d, c, ones
+        vpackssdw b, b, d
+        vpmaddwd b, b, ones
+        vpmulld b, b, b
+        vpermq d, b, #0x4e
+        vpaddd b, b, d
+        vpblendd b, b, e13, #0xf0
+        vbroadcasti128 t, [table + 48]
+        vpmulld b, b, t
+        vpunpcklqdq lo, a, zero
+        vpsrldq t, a, #8
+        vpslldq t, t, #2
+        vpaddw lo, lo, t
+        vpunpcklqdq t, c, zero
+        vpslldq t, t, #4
+        vpaddw lo, lo, t
+        vpsrldq t, c, #8
+        vpslldq t, t, #6
+        vpaddw lo, lo, t
+        vpermq c, c, #0x1b
+        vpermq a, a, #0x1b
+        vpslldq t, c, #8
+        vpaddw lo, lo, t
+        vpsrldq t, c, #8
+        vpslldq u, t, #10
+        vpaddw lo, lo, u
+        vpsrldq hi, t, #6
+        vpunpcklqdq t, a, zero
+        direction_move(lo,hi,t,u,12)
+        vpsrldq t, a, #8
+        direction_move(lo,hi,t,u,14)
+        direction_energy(lo,hi,t,table,80,32,48)
+        vphaddd e04, e04, lo
+        vphaddd e75, e75, b
+        vphaddd e04, e04, e75
+        vmovdqu t, [table + 96]
+        vpermd e04, t, e04
+        vmovdqu [costs], e04
+        vzeroupper
+    }
+}

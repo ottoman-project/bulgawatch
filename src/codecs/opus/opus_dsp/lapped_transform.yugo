@@ -1,0 +1,119 @@
+unsafe module
+import opus_transform_plan
+import simd
+import raw
+
+typealias Float4 = simd.Vector<f32,4>
+struct Quartet { var re: Float4; var im: Float4 }
+@inline(.always) func plus(_ a: Quartet, _ b: Quartet) -> Quartet {
+    return Quartet(re: a.re+b.re, im: a.im+b.im)
+}
+@inline(.always) func minus(_ a: Quartet, _ b: Quartet) -> Quartet {
+    return Quartet(re: a.re-b.re, im: a.im-b.im)
+}
+@inline(.always) func times(_ a: Quartet, _ v: f32) -> Quartet {
+    let scale = Float4(lanes: [v;4])
+    return Quartet(re: a.re*scale, im: a.im*scale)
+}
+@inline(.always) func quarter_turn(_ a: Quartet) -> Quartet {
+    return Quartet(re: -a.im, im: a.re)
+}
+
+@inline(.always) func three(_ a: Quartet, _ b: Quartet, _ c: Quartet) -> [Quartet;3] {
+    let pair = plus(b,c)
+    let center = minus(a,times(pair,0.5))
+    let side = quarter_turn(times(minus(b,c),0.8660254037844386))
+    return [plus(a,pair), plus(center,side), minus(center,side)]
+}
+@inline(.always) func five(_ x: borrowing [Quartet;5]) -> [Quartet;5] {
+    let a = plus(x[1],x[4])
+    let b = plus(x[2],x[3])
+    let ab = plus(a,b)
+    let center = minus(x[0],times(ab,0.25))
+    let tilt = times(minus(a,b),0.5590169943749475)
+    let d = minus(x[1],x[4])
+    let e = minus(x[2],x[3])
+    let odd1 = quarter_turn(plus(times(d,0.9510565162951536),times(e,0.5877852522924731)))
+    let odd2 = quarter_turn(minus(times(d,0.5877852522924731),times(e,0.9510565162951536)))
+    let even1 = plus(center,tilt)
+    let even2 = minus(center,tilt)
+    return [plus(x[0],ab), plus(even1,odd1), plus(even2,odd2), minus(even2,odd2), minus(even1,odd1)]
+}
+
+func transform<const F: Int, const LOG: Int>(_ input: *mut f32, _ stride: Int, _ output: *mut f32,
+    _ table: borrowing opus_transform_plan.TransformPlan<F>) {
+    const P = F/15
+    var real = [f32(0);F]
+    var imag = [f32(0);F]
+    for q in 0..<15 {
+        let base = q*P
+        for j in 0..<P {
+            let k = Int(table.gather[base+j])
+            let a = input[(2*k)*stride]
+            let b = input[(2*F-1-2*k)*stride]
+            let w = table.before[base+j]
+            real[base+j] = a*w.c+b*w.s
+            imag[base+j] = a*w.s-b*w.c
+        }
+        const for stage in 0..<LOG {
+            const h = 1<<stage
+            for group in 0..<(P/(2*h)) {
+                const for j in 0..<h {
+                    let lo = base+2*h*group+j
+                    let hi = lo+h
+                    let w = opus_transform_plan.binary_roots[j*(16/h)]
+                    let x = real[hi]*w.c-imag[hi]*w.s
+                    let y = imag[hi]*w.c+real[hi]*w.s
+                    real[hi] = real[lo]-x
+                    imag[hi] = imag[lo]-y
+                    real[lo] += x
+                    imag[lo] += y
+                }
+            }
+        }
+    }
+    let zero = Float4(lanes: [f32(0);4])
+    for group in 0..<(P/4) {
+        var grid = [[Quartet(re: zero, im: zero);5];3]
+        const for a in 0..<5 {
+            var column = [Quartet(re: zero, im: zero);3]
+            const for b in 0..<3 {
+                let i = (b*5+a)*P+4*group
+                column[b] = Quartet(re: simd.load<f32,4>(real[0..<F],at: i), im: simd.load<f32,4>(imag[0..<F],at: i))
+            }
+            let values = three(column[0],column[1],column[2])
+            const for b in 0..<3 { grid[b][a] = values[b] }
+        }
+        const for b in 0..<3 {
+            let bins = five(grid[b])
+            const for a in 0..<5 {
+                const for lane in 0..<4 {
+                    let slot = (b*5+a)*P+4*group+lane
+                    let k = Int(table.output[slot])
+                    let w = table.after[slot]
+                    let x = bins[a].re.lanes[lane]
+                    let y = bins[a].im.lanes[lane]
+                    output[2*F-1-2*k] = y*w.s-x*w.c
+                    output[2*k] = -x*w.s-y*w.c
+                }
+            }
+        }
+    }
+}
+
+func inverse_lapped(_ input: *mut f32, _ output: *mut f32, _ window: *f32, _ samples: i32, _ stride: i32) {
+    let dst = raw.offset(output,by: 60)
+    switch samples {
+    case 120: transform<60,2>(input,Int(stride),dst,opus_transform_plan.short_plan)
+    case 240: transform<120,3>(input,Int(stride),dst,opus_transform_plan.medium_plan)
+    case 480: transform<240,4>(input,Int(stride),dst,opus_transform_plan.long_plan)
+    default: transform<480,5>(input,Int(stride),dst,opus_transform_plan.full_plan)
+    }
+    for i in 0..<60 {
+        let j = 119-i
+        let previous = output[i]
+        let current = output[j]
+        output[i] = previous*window[j]-current*window[i]
+        output[j] = previous*window[i]+current*window[j]
+    }
+}

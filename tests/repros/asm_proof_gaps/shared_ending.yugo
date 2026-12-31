@@ -1,0 +1,20 @@
+// yugoc --verify: no loop here. The second case branches back to a shared ending.
+import core
+@verify unsafe func choose(_ dst: WriteSpan<u8>, _ strong: Int)
+    requires dst.count >= 16
+    modifies dst
+{
+    asm {
+        var x: v
+        cbnz strong, second
+        movi x.16b, #1
+        store:
+        str x.q, [dst]
+        b done
+        second:
+        movi x.16b, #2
+        b store
+        done:
+    }
+}
+func main() { }

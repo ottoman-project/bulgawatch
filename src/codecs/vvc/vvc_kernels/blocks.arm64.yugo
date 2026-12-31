@@ -1,0 +1,282 @@
+import raw
+
+asm func map_four(at: x, table: x) {
+    var s, a, b, c, d: x
+    ldr s, [at]
+    ubfx a, s, #0, #10
+    ubfx b, s, #16, #10
+    ubfx c, s, #32, #10
+    ubfx d, s, #48, #10
+    ldrh a.w, [table, a, lsl #1]
+    ldrh b.w, [table, b, lsl #1]
+    ldrh c.w, [table, c, lsl #1]
+    ldrh d.w, [table, d, lsl #1]
+    orr a, a, b, lsl #16
+    orr c, c, d, lsl #16
+    orr a, a, c, lsl #32
+    str a, [at]
+}
+asm func map_rows(dst: x, stride: x, table: x, width: x, height: x) {
+    var line, at, left, rows: x
+    mov line, dst
+    mov rows, height
+row:
+    mov at, line
+    mov left, width
+four:
+    map_four(at,table)
+    add at, at, #8
+    subs left, left, #4
+    b.gt four
+    add line, line, stride
+    subs rows, rows, #1
+    b.ne row
+}
+
+package unsafe func map(_ dst: *mut u8, _ stride: Int, _ table: *u16, _ width: Int, _ height: Int) {
+    asm { map_rows(dst,stride,table,width,height) }
+}
+
+asm func rim_line(to: x, from: x, count: x, const bytes: Bool, const shift: Int) {
+    var p, q, left: x
+    var s: v
+    mov p, to
+    mov q, from
+    mov left, count
+part:
+    const if bytes {
+        ldr s.d, [q], #8
+        ushll s.8h, s.8b, #shift
+    } else {
+        ldr s.q, [q], #16
+        shl s.8h, s.8h, #shift
+    }
+    str s.q, [p], #16
+    subs left, left, #8
+    b.gt part
+}
+asm func rim_rows(to: x, from: x, stride: x, width: x, height: x, const bytes: Bool, const shift: Int) {
+    var p, q, count, left, a, b: x
+    add count, width, #2
+    rim_line(to,from,count,bytes,shift)
+    add p, to, #row_bytes
+    add q, from, stride
+    add count, width, #1
+    mov left, height
+line:
+    const if bytes {
+        ldrb a.w, [q]
+        ldrb b.w, [q, count]
+    } else {
+        ldrh a.w, [q]
+        ldrh b.w, [q, count, lsl #1]
+    }
+    lsl a, a, #shift
+    lsl b, b, #shift
+    strh a.w, [p]
+    strh b.w, [p, count, lsl #1]
+    add p, p, #row_bytes
+    add q, q, stride
+    subs left, left, #1
+    b.ne line
+    add count, width, #2
+    rim_line(p,q,count,bytes,shift)
+}
+
+package unsafe func rim<const Bytes: Bool>(_ to: *mut i16, _ from: *u8, _ stride: Int, _ width: Int, _ height: Int) {
+    asm { rim_rows(to,from,stride,width,height,Bytes,if Bytes { 6 } else { 4 }) }
+}
+
+asm func split_rows(dst: x, stride: x, a: x, b: x, width: x, height: x, first: x, across: x, down: x, const bytes: Bool, const shift: Int) {
+    var steps, next, more, eight, zero, start, top: v
+    var line, p, q, rows: x
+    dup start.8h, first.w
+    dup steps.8h, across.w
+    dup more.8h, down.w
+    shl next.8h, steps.8h, #3
+    movi eight.8h, #8
+    movi zero.8h, #0
+    mvni top.8h, #252, lsl #8
+    var count: v
+    movz line, #1, lsl #16
+    movk line, #0
+    fmov count.d, line
+    movz line, #3, lsl #16
+    movk line, #2
+    ins count.s[1], line.w
+    movz line, #5, lsl #16
+    movk line, #4
+    ins count.s[2], line.w
+    movz line, #7, lsl #16
+    movk line, #6
+    ins count.s[3], line.w
+    mla start.8h, steps.8h, count.8h
+    mov line, dst
+    mov p, a
+    mov q, b
+    mov rows, height
+row:
+    var to, at, left: x
+    var weight: v
+    mov to, line
+    mov at, #0
+    mov left, width
+    mov weight.16b, start.16b
+part:
+    var m, n, s, t, lo, hi: v
+    sshr m.8h, weight.8h, #3
+    smax m.8h, m.8h, zero.8h
+    smin m.8h, m.8h, eight.8h
+    sub n.8h, eight.8h, m.8h
+    ldr s.q, [p, at]
+    ldr t.q, [q, at]
+    smull lo.4s, s.4h, m.4h
+    smull2 hi.4s, s.8h, m.8h
+    smlal lo.4s, t.4h, n.4h
+    smlal2 hi.4s, t.8h, n.8h
+    sqrshrun lo.4h, lo.4s, #shift
+    sqrshrun2 lo.8h, hi.4s, #shift
+    const if bytes { uqxtn lo.8b, lo.8h } else { umin lo.8h, lo.8h, top.8h }
+    add weight.8h, weight.8h, next.8h
+    add at, at, #16
+    cmp left, #8
+    b.lt half
+    const if bytes { str lo.d, [to], #8 } else { str lo.q, [to], #16 }
+    subs left, left, #8
+    b.gt part
+    b done
+half:
+    const if bytes { str lo.s, [to] } else { str lo.d, [to] }
+done:
+    add start.8h, start.8h, more.8h
+    add p, p, #row_bytes
+    add q, q, #row_bytes
+    add line, line, stride
+    subs rows, rows, #1
+    b.ne row
+}
+
+package unsafe func split<const Bytes: Bool>(_ dst: *mut u8, _ stride: Int, _ a: *i16, _ b: *i16, _ width: Int, _ height: Int, _ first: Int, _ across: Int, _ down: Int) {
+    asm { split_rows(dst,stride,a,b,width,height,first,across,down,Bytes,if Bytes { 9 } else { 7 }) }
+}
+
+asm func correct_two(to: x, stride: x, p: x, d: x, const second: Bool) {
+    var up, at, below, last: x
+    var s, gx, gy, l, u, dx, dy, lo, hi, limit: v
+    sub up, p, #row_bytes
+    add below, p, #row_bytes
+    add last, below, #row_bytes
+    ldur gx.d, [p, #2]
+    ldur l.d, [p, #-2]
+    ldr s.d, [p]
+    ldr u.d, [up]
+    ldr gy.d, [below]
+    mov s.d[1], gy.d[0]
+    mov u.d[1], s.d[0]
+    ldr hi.d, [last]
+    mov gy.d[1], hi.d[0]
+    ldur lo.d, [below, #2]
+    ldur hi.d, [below, #-2]
+    mov gx.d[1], lo.d[0]
+    mov l.d[1], hi.d[0]
+    sshr gx.8h, gx.8h, #6
+    sshr l.8h, l.8h, #6
+    sshr gy.8h, gy.8h, #6
+    sshr u.8h, u.8h, #6
+    sub gx.8h, gx.8h, l.8h
+    sub gy.8h, gy.8h, u.8h
+    const if second { ldr dx.q, [d, #16] } else { ldr dx.q, [d] }
+    sshr dy.8h, dx.8h, #8
+    shl dx.8h, dx.8h, #8
+    sshr dx.8h, dx.8h, #8
+    smull lo.4s, gx.4h, dx.4h
+    smull2 hi.4s, gx.8h, dx.8h
+    smlal lo.4s, gy.4h, dy.4h
+    smlal2 hi.4s, gy.8h, dy.8h
+    movi limit.4s, #32, lsl #8
+    neg limit.4s, limit.4s
+    smax lo.4s, lo.4s, limit.4s
+    smax hi.4s, hi.4s, limit.4s
+    mvn limit.16b, limit.16b
+    smin lo.4s, lo.4s, limit.4s
+    smin hi.4s, hi.4s, limit.4s
+    xtn lo.4h, lo.4s
+    xtn2 lo.8h, hi.4s
+    add s.8h, s.8h, lo.8h
+    str s.d, [to]
+    ext s.16b, s.16b, s.16b, #8
+    add at, to, stride
+    str s.d, [at]
+}
+asm func correct_block(to: x, p: x, d: x) {
+    var stride, t, q: x
+    mov stride, #row_bytes
+    correct_two(to,stride,p,d,false)
+    add t, to, #(2*row_bytes)
+    add q, p, #(2*row_bytes)
+    correct_two(t,stride,q,d,true)
+}
+
+package unsafe func correct(_ to: *mut i16, _ p: *i16, _ d: *i8) {
+    asm { correct_block(to,p,d) }
+}
+
+asm func fetch_rows(base: x, skip: x, stride: x, width: x, rows: x) {
+    var at, end, left: x
+    add at, base, skip
+    mov left, rows
+row:
+    add end, at, width
+    prfm #0, [at]
+    prfm #0, [end]
+    add at, at, stride
+    subs left, left, #1
+    b.ne row
+}
+// Bring rows into the cache that are read soon. They can lie outside the
+// picture, because this never faults. All sizes but the last are in bytes.
+package unsafe func fetch(_ base: *u8, _ skip: Int, _ stride: Int, _ width: Int, _ rows: Int) {
+    asm { fetch_rows(base,skip,stride,width,rows) }
+}
+
+asm func stamp_strip(to: x, stride: x, rows: x, v: v, const size: Int) {
+    var at, left: x
+    mov at, to
+    mov left, rows
+row:
+    const if size == 16 { str v.q, [at] } else { const if size == 8 { str v.d, [at] } else { const if size == 4 { str v.s, [at] } else { const if size == 2 { str v.h, [at] } else { str v.b, [at] } } } }
+    add at, at, stride
+    subs left, left, #1
+    b.ne row
+    add to, to, #size
+}
+asm func stamp_block(dst: x, stride: x, value: x, bytes: x, rows: x) {
+    var v: v
+    var to, left: x
+    dup v.2d, value
+    mov to, dst
+    mov left, bytes
+wide:
+    cmp left, #16
+    b.lt eight
+    stamp_strip(to,stride,rows,v,16)
+    sub left, left, #16
+    b wide
+eight:
+    tbz left, #3, four
+    stamp_strip(to,stride,rows,v,8)
+four:
+    tbz left, #2, two
+    stamp_strip(to,stride,rows,v,4)
+two:
+    tbz left, #1, one
+    stamp_strip(to,stride,rows,v,2)
+one:
+    tbz left, #0, done
+    stamp_strip(to,stride,rows,v,1)
+done:
+}
+
+package unsafe func stamp(_ to: *mut u8, _ stride: Int, _ value: u64, _ bytes: Int, _ rows: Int) {
+    asm { stamp_block(to,stride,value,bytes,rows) }
+}

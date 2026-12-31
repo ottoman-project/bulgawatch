@@ -1,0 +1,245 @@
+import core
+import ebml_write
+import media_output
+import opus_packet
+import packet_stream
+import timestamps
+import media_error
+
+let cluster_bytes: Int = 5242880
+let cluster_ms: Int = 5000
+let shortest_ms: Int = 500
+let directory_bytes: Int = 80
+
+struct Track { let num: Int; let den: Int; let kind: packet_stream.Kind; let delay_ns: Int }
+struct Block { let track: Int; let time: Int; let key: Bool; let start: Int; let size: Int; let duration: Int; let discard_ns: Int }
+struct Cue { let time: Int; let track: Int; let cluster: Int }
+struct Writer: packet_stream.Writer {
+    var sink: Unique<any media_output.Sink & Send>; let webm: Bool
+    var tracks: core.Buffer<Track>; var entries: core.Buffer<u8>; var video: Int = -1
+    var begun: Bool = false; var finished: Bool = false
+    var segment: Int = 0; var info: Int = 0; var track_list: Int = 0; var duration_at: Int = 0; var last: Int = 0
+    var blocks: core.Buffer<Block>; var data: core.Buffer<u8>; var cues: core.Buffer<Cue>
+    var shift: Int = 0; var started: Bool = false; var lowest: Int = 0; var highest: Int = 0; var scratch: core.Buffer<u8>
+
+    mutating func add_stream(_ s: borrowing packet_stream.StreamInfo) -> Result<Int,i32> {
+        if self.begun || self.tracks.count() >= 126 { return .err(media_error.invalid_input) }
+        if s.num <= 0 || s.den <= 0 { return .err(media_error.invalid_input) }
+        let number = self.tracks.count()+1; let delay = delay_ns(s)?
+        let entry = track(s,number,self.webm,delay)?
+        ebml_write.bytes(&self.entries,0xae,entry.span())?
+        if s.kind == .video && self.video < 0 { self.video = number-1 }
+        if case .err(_) = self.tracks.try_append(Track(num: s.num,den: s.den,kind: s.kind,delay_ns: delay)) { return .err(media_error.out_of_memory) }
+        return .ok(number-1)
+    }
+    mutating func begin() -> Result<(),i32> {
+        if self.begun || self.tracks.count() == 0 { return .err(media_error.invalid_input) }
+        self.begun = true
+        var out = core.buffer<u8>(capacity: 0); var head = core.buffer<u8>(capacity: 0)
+        for v in [(0x4286,1),(0x42f7,1),(0x42f2,4),(0x42f3,8)] { ebml_write.uint(&head,v.0,v.1)? }
+        ebml_write.string(&head,0x4282,if self.webm { "webm" } else { "matroska" })?
+        ebml_write.uint(&head,0x4287,4)?; ebml_write.uint(&head,0x4285,2)?
+        ebml_write.bytes(&out,0x1a45dfa3,head.span())?
+        ebml_write.id(&out,0x18538067)?; packet_stream.put(&out,(1<<56)|((1<<56)-1),8)?
+        self.segment = self.sink.pointee.position()+out.count()
+        let seekable = self.sink.pointee.seekable()
+        if seekable { ebml_write.void(&out,directory_bytes)? }
+        let base = self.segment-self.sink.pointee.position()
+        self.info = out.count()-base
+        var info = core.buffer<u8>(capacity: 0)
+        ebml_write.uint(&info,0x2ad7b1,1000000)?
+        ebml_write.string(&info,0x4d80,"bulga")?; ebml_write.string(&info,0x5741,"bulga")?
+        if seekable { ebml_write.void(&info,11)? }
+        ebml_write.bytes(&out,0x1549a966,info.span())?
+        self.duration_at = out.count()-base-11; self.track_list = out.count()-base
+        ebml_write.bytes(&out,0x1654ae6b,self.entries.span())?
+        return self.sink.pointee.append(out.span())
+    }
+    mutating func write(_ p: packet_stream.Packet, _ bytes: ReadSpan<u8>) -> Result<(),i32> {
+        if !self.begun || self.finished || p.stream < 0 || p.stream >= self.tracks.count() { return .err(media_error.invalid_input) }
+        let t = self.tracks.at(p.stream).pointee
+        let ns = timestamps.rescale(p.pts*t.num,1000000000,t.den)?+t.delay_ns
+        let time = timestamps.rescale(ns,1,1000000)?
+        let length = timestamps.rescale(p.duration*t.num,1000000000,t.den)?
+        if self.blocks.count() > 0 {
+            let age = time-self.lowest; let next = p.key && p.stream == self.video && age >= shortest_ms
+            let spread = core.max(self.highest,time)-core.min(self.lowest,time)
+            if next || age >= cluster_ms || self.data.count() >= cluster_bytes || spread > 30000 { self.flush()? }
+        }
+        if self.blocks.count() == 0 { self.lowest = time; self.highest = time }
+        self.lowest = core.min(self.lowest,time); self.highest = core.max(self.highest,time)
+        let b = Block(track: p.stream,time: time,key: p.key || t.kind != .video,start: self.data.count(),size: bytes.count,
+            duration: if t.kind == .subtitle { timestamps.rescale(length,1,1000000)? } else { 0 },discard_ns: core.max(0,p.discard_ns))
+        if case .err(_) = self.blocks.try_append(b) { return .err(media_error.out_of_memory) }
+        self.last = core.max(self.last,ns-t.delay_ns+length-b.discard_ns)
+        return packet_stream.append(&self.data,bytes)
+    }
+    mutating func flush() -> Result<(),i32> {
+        if self.blocks.count() == 0 { return .ok(()) }
+        if !self.started {
+            self.started = true
+            if self.lowest < -1 { self.shift = -self.lowest }
+        }
+        let base = core.max(0,self.lowest+self.shift); let at = self.sink.pointee.position()-self.segment; var cued = false
+        self.scratch.clear(); ebml_write.uint(&self.scratch,0xe7,base)?
+        let data = self.data.span()
+        for b in self.blocks.span() {
+            let time = core.max(0,b.time+self.shift); let relative = time-base
+            if relative > 32767 { return .err(media_error.invalid_input) }
+            let indexed = if self.video >= 0 { b.track == self.video && b.key } else { true }
+            if indexed && !cued {
+                cued = true
+                if case .err(_) = self.cues.try_append(Cue(time: time,track: b.track+1,cluster: at)) { return .err(media_error.out_of_memory) }
+            }
+            let grouped = b.discard_ns > 0 || b.duration > 0
+            var extra = core.buffer<u8>(capacity: 0)
+            if b.duration > 0 { ebml_write.uint(&extra,0x9b,b.duration)? }
+            if b.discard_ns > 0 { ebml_write.sint(&extra,0x75a2,b.discard_ns)? }
+            if grouped {
+                var inner = core.buffer<u8>(capacity: 0)
+                ebml_write.id(&inner,0xa1)?; ebml_write.size(&inner,b.size+4)?
+                ebml_write.id(&self.scratch,0xa0)?; ebml_write.size(&self.scratch,inner.count()+b.size+4+extra.count())?
+                packet_stream.append(&self.scratch,inner.span())?
+            } else { ebml_write.id(&self.scratch,0xa3)?; ebml_write.size(&self.scratch,b.size+4)? }
+            packet_stream.put(&self.scratch,129+b.track,1)?; packet_stream.put(&self.scratch,relative,2)?
+            packet_stream.put(&self.scratch,if b.key && !grouped { 128 } else { 0 },1)?
+            packet_stream.append(&self.scratch,data[b.start..<(b.start+b.size)])?
+            packet_stream.append(&self.scratch,extra.span())?
+        }
+        var head = core.buffer<u8>(capacity: 0); ebml_write.id(&head,0x1f43b675)?; ebml_write.size(&head,self.scratch.count())?
+        self.sink.pointee.append(head.span())?; self.sink.pointee.append(self.scratch.span())?
+        self.blocks.clear(); self.data.clear()
+        return .ok(())
+    }
+    mutating func finish() -> Result<(),i32> {
+        if !self.begun || self.finished { return .err(media_error.invalid_input) }
+        self.finished = true; self.flush()?
+        let index = self.sink.pointee.position()-self.segment
+        if self.cues.count() > 0 {
+            var list = core.buffer<u8>(capacity: 0)
+            for c in self.cues.span() {
+                var place = core.buffer<u8>(capacity: 0); ebml_write.uint(&place,0xf7,c.track)?; ebml_write.uint(&place,0xf1,c.cluster)?
+                var point = core.buffer<u8>(capacity: 0); ebml_write.uint(&point,0xb3,c.time)?; ebml_write.bytes(&point,0xb7,place.span())?
+                ebml_write.bytes(&list,0xbb,point.span())?
+            }
+            var out = core.buffer<u8>(capacity: 0); ebml_write.bytes(&out,0x1c53bb6b,list.span())?
+            self.sink.pointee.append(out.span())?
+        }
+        if self.sink.pointee.seekable() {
+            let end = self.sink.pointee.position()-self.segment
+            var out = core.buffer<u8>(capacity: 0); packet_stream.put(&out,end|(1<<56),8)?
+            self.sink.pointee.patch(self.segment-8,out.span())?
+            out.clear(); ebml_write.float(&out,0x4489,f64(core.max(0,self.last+self.shift*1000000))/1000000)?
+            self.sink.pointee.patch(self.segment+self.duration_at,out.span())?
+            var list = core.buffer<u8>(capacity: 0)
+            for e in [(0x1549a966,self.info),(0x1654ae6b,self.track_list),(0x1c53bb6b,index)] {
+                if e.0 == 0x1c53bb6b && self.cues.count() == 0 { continue }
+                var name = core.buffer<u8>(capacity: 0); packet_stream.put(&name,e.0,4)?
+                var seek = core.buffer<u8>(capacity: 0); ebml_write.bytes(&seek,0x53ab,name.span())?; ebml_write.uint(&seek,0x53ac,e.1)?
+                ebml_write.bytes(&list,0x4dbb,seek.span())?
+            }
+            out.clear(); ebml_write.bytes(&out,0x114d9b74,list.span())?
+            let left = directory_bytes-out.count(); ebml_write.void(&out,left)?
+            self.sink.pointee.patch(self.segment,out.span())?
+        }
+        return self.sink.pointee.finish()
+    }
+}
+// Players subtract CodecDelay from block times. For Opus it must repeat the
+// pre-skip in the codec header.
+func delay_ns(_ s: borrowing packet_stream.StreamInfo) -> Result<Int,i32> {
+    if s.kind != .audio { return .ok(0) }
+    if s.codec == .opus {
+        let b = s.config.span()
+        if b.count < 19 { return .err(media_error.invalid_input) }
+        return timestamps.rescale(Int(b[10]) | Int(b[11])<<8,1000000000,48000)
+    }
+    if s.audio.rate <= 0 { return .ok(0) }
+    return timestamps.rescale(core.max(0,s.audio.delay),1000000000,s.audio.rate)
+}
+func codec_id(_ s: borrowing packet_stream.StreamInfo, _ webm: Bool) -> Result<StaticString,i32> {
+    switch s.codec {
+    case .vp8: return .ok("V_VP8")
+    case .vp9: return .ok("V_VP9")
+    case .av1: return .ok("V_AV1")
+    case .opus: return .ok("A_OPUS")
+    case .vorbis: return .ok("A_VORBIS")
+    default: if webm { return .err(media_error.unsupported) }
+    }
+    switch s.codec {
+    case .h264: return .ok("V_MPEG4/ISO/AVC")
+    case .hevc: return .ok("V_MPEGH/ISO/HEVC")
+    case .vvc: return .ok("V_MPEGI/ISO/VVC")
+    case .mpeg2: return .ok("V_MPEG2")
+    case .mjpeg: return .ok("V_MJPEG")
+    case .aac: return .ok("A_AAC")
+    case .mp3: return .ok("A_MPEG/L3")
+    case .mp2: return .ok("A_MPEG/L2")
+    case .mp1: return .ok("A_MPEG/L1")
+    case .ac3: return .ok("A_AC3")
+    case .eac3: return .ok("A_EAC3")
+    case .flac: return .ok("A_FLAC")
+    case .alac: return .ok("A_ALAC")
+    case .pcm: return .ok("A_PCM/INT/LIT")
+    case .pcm_float: return .ok("A_PCM/FLOAT/IEEE")
+    default: return .ok("")
+    }
+}
+func track(_ s: borrowing packet_stream.StreamInfo, _ number: Int, _ webm: Bool, _ delay: Int) -> Result<core.Buffer<u8>,i32> {
+    let name = codec_id(s,webm)?; var out = core.buffer<u8>(capacity: 0); let source = s.source_id.span()
+    if s.codec == .unknown {
+        if source.count < 3 || source[1] != 95 || (source[0] != 86 && source[0] != 65 && source[0] != 83) { return .err(media_error.unsupported) }
+    }
+    if s.config.count() == 0 {
+        switch s.codec { case .h264, .hevc, .vvc, .av1, .aac, .opus, .vorbis, .flac, .alac: return .err(media_error.invalid_input); default: }
+    }
+    let kind = if s.kind == .video { 1 } else if s.kind == .audio { 2 } else if s.kind == .subtitle { 17 } else { 0 }
+    if kind == 0 { return .err(media_error.unsupported) }
+    for v in [(0xd7,number),(0x73c5,number),(0x83,kind),(0x9c,0)] { ebml_write.uint(&out,v.0,v.1)? }
+    if !s.is_default { ebml_write.uint(&out,0x88,0)? }
+    if s.forced { ebml_write.uint(&out,0x55aa,1)? }
+    // A missing language would mean English.
+    if s.language.count() == 0 { ebml_write.string(&out,0x22b59c,"und")? }
+    else { ebml_write.bytes(&out,if s.language.count() == 3 { 0x22b59c } else { 0x22b59d },s.language.span())? }
+    if s.title.count() > 0 { ebml_write.bytes(&out,0x536e,s.title.span())? }
+    if s.codec == .unknown { ebml_write.bytes(&out,0x86,source)? } else { ebml_write.string(&out,0x86,name)? }
+    if s.codec == .flac {
+        var file = core.buffer<u8>(capacity: 0); packet_stream.append(&file,core.string_bytes("fLaC"))?; packet_stream.append(&file,s.config.span())?
+        ebml_write.bytes(&out,0x63a2,file.span())?
+    } else if s.config.count() > 0 && s.codec != .vp9 && s.codec != .ac3 && s.codec != .eac3 { ebml_write.bytes(&out,0x63a2,s.config.span())? }
+    if delay > 0 { ebml_write.uint(&out,0x56aa,delay)? }
+    if s.codec == .opus { ebml_write.uint(&out,0x56bb,80000000)? } else if s.audio.preroll_ns > 0 { ebml_write.uint(&out,0x56bb,s.audio.preroll_ns)? }
+    if s.kind == .video {
+        if s.duration > 0 { ebml_write.uint(&out,0x23e383,timestamps.rescale(s.duration*s.num,1000000000,s.den)?)? }
+        let v = s.video; var body = core.buffer<u8>(capacity: 0)
+        if v.width <= 0 || v.height <= 0 { return .err(media_error.invalid_input) }
+        ebml_write.uint(&body,0xb0,v.width)?; ebml_write.uint(&body,0xba,v.height)?
+        if v.sar_num != v.sar_den && v.sar_num > 0 && v.sar_den > 0 {
+            let w = v.width*v.sar_num
+            if w%v.sar_den == 0 || webm { ebml_write.uint(&body,0x54b0,(w+v.sar_den/2)/v.sar_den)?; ebml_write.uint(&body,0x54ba,v.height)? }
+            else {
+                let h = v.height*v.sar_den; let common = timestamps.divisor(w,h)
+                ebml_write.uint(&body,0x54b0,w/common)?; ebml_write.uint(&body,0x54ba,h/common)?; ebml_write.uint(&body,0x54b2,3)?
+            }
+        }
+        var color = core.buffer<u8>(capacity: 0)
+        if v.matrix != 2 { ebml_write.uint(&color,0x55b1,v.matrix)? }
+        if v.range == 1 || v.range == 2 { ebml_write.uint(&color,0x55b9,v.range)? }
+        if v.transfer != 2 { ebml_write.uint(&color,0x55ba,v.transfer)? }
+        if v.primaries != 2 { ebml_write.uint(&color,0x55bb,v.primaries)? }
+        if color.count() > 0 { ebml_write.bytes(&body,0x55b0,color.span())? }
+        ebml_write.bytes(&out,0xe0,body.span())?
+    }
+    if s.kind == .audio {
+        if s.audio.rate <= 0 || s.audio.channels <= 0 { return .err(media_error.invalid_input) }
+        var body = core.buffer<u8>(capacity: 0)
+        ebml_write.float(&body,0xb5,f64(s.audio.rate))?; ebml_write.uint(&body,0x9f,s.audio.channels)?
+        if s.audio.bits > 0 { ebml_write.uint(&body,0x6264,s.audio.bits)? }
+        ebml_write.bytes(&out,0xe1,body.span())?
+    }
+    return .ok(consume out)
+}
+public func create(_ sink: Unique<any media_output.Sink & Send>, webm: Bool = false) -> Unique<any packet_stream.Writer & Send> {
+    return Unique<any packet_stream.Writer & Send>(core.unique(Writer(sink: consume sink,webm: webm,tracks: core.buffer<Track>(capacity: 2),entries: core.buffer<u8>(capacity: 0),
+        blocks: core.buffer<Block>(capacity: 0),data: core.buffer<u8>(capacity: 0),cues: core.buffer<Cue>(capacity: 0),scratch: core.buffer<u8>(capacity: 0))))
+}

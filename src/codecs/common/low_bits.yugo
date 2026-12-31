@@ -1,0 +1,29 @@
+import bits
+import core
+import media_error
+import raw
+
+public struct Reader {
+    public var word: u64 = 0; public var count: Int = 0; public var at: Int = 0
+    // Bits past the end are zero and make the count negative once used.
+    @inline(.always) public mutating func fill(_ b: ReadSpan<u8>) {
+        if self.at <= b.count-8 {
+            self.word |= bits.from_little(raw.read_value<u64>(b,at: self.at))<<u64(self.count)
+            let n = (63-self.count)>>3
+            self.at += n; self.count += 8*n
+        } else {
+            while self.count <= 55 && self.at < b.count { self.word |= u64(b[self.at])<<u64(self.count); self.at += 1; self.count += 8 }
+        }
+    }
+    @inline(.always) public mutating func take(_ n: Int) -> Int {
+        let value = Int(self.word & ((u64(1)<<u64(n))-1))
+        self.word >>= u64(n); self.count -= n
+        return value
+    }
+    public mutating func bits(_ b: ReadSpan<u8>, _ n: Int) -> Result<Int,i32> {
+        self.fill(b)
+        let value = self.take(n)
+        return if self.count >= 0 { .ok(value) } else { .err(media_error.invalid_input) }
+    }
+}
+public func reader(_ at: Int) -> Reader { return Reader(at: at) }

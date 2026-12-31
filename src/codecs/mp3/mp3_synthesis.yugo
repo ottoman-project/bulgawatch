@@ -1,0 +1,438 @@
+import core
+import codec_kernel_config
+import raw
+import math
+import simd
+import mp3_tables
+import mp3_spectrum
+import mp3_frame
+
+const pi: f64 = 3.14159265358979323846
+const func windows() -> [[f32; 36]; 4] {
+    var a = [[f32(0); 36]; 4]
+    for n in 0..<36 {
+        let s = f32(math.sin(pi * (f64(n) + 0.5) / 36))
+        a[0][n] = s
+        a[1][n] = if n < 18 {
+            s
+        } else {
+            if n < 24 {
+                1
+            } else { if n < 30 { f32(math.sin(pi * (f64(n) - 17.5) / 12)) } else { 0 } }
+        }
+        a[3][35 - n] = a[1][n]
+        if n < 12 {
+            a[2][n] = f32(math.sin(pi * (f64(n) + 0.5) / 12))
+        }
+    }
+    return a
+}
+
+let win: [[f32; 36]; 4] = windows()
+const func rotations() -> [f32; 32] {
+    var a = [f32(0); 32]
+    var n = 2
+    while n <= 32 {
+        for i in 0..<(n / 2) {
+            a[n / 2 + i] = f32(0.5 / math.cos((f64(i) + 0.5) * pi / f64(n)))
+        }
+        n *= 2
+    }
+    return a
+}
+
+let rot: [f32; 32] = rotations()
+@inline(.always) func dct<const N: Int>(_ x: borrowing [Four; N]) -> [Four; N] {
+    var y = [zero; N]
+    const if N == 1 {
+        y[0] = x[0]
+    } else {
+        const M = N / 2
+        var a = [zero; M]
+        var b = [zero; M]
+        const for i in 0..<M {
+            a[i] = x[i] + x[N - 1 - i]
+            b[i] = (x[i] - x[N - 1 - i]) * broadcast(rot[M + i])
+        }
+        let e = dct<M>(a)
+        let o = dct<M>(b)
+        const for i in 0..<M {
+            y[2 * i] = e[i]
+            y[2 * i + 1] = o[i]
+        }
+        const for i in 0..<(M - 1) {
+            y[2 * i + 1] += o[i + 1]
+        }
+    }
+    return y
+}
+
+const ca: [f32; 8] = [
+    -0.514495755,
+    -0.471731969,
+    -0.313377454,
+    -0.1819132,
+    -0.094574193,
+    -0.040965583,
+    -0.014198569,
+    -0.003699975
+]
+const cs: [f32; 8] = [
+    0.857492926,
+    0.881741997,
+    0.949628649,
+    0.983314592,
+    0.995517816,
+    0.999160558,
+    0.999899195,
+    0.999993155
+]
+typealias Four = simd.Vector<f32, 4>
+const zero = Four(lanes: [f32(0); 4])
+@inline(.always) func broadcast(_ x: f32) -> Four {
+    return Four(lanes: [x, x, x, x])
+}
+
+@inline(.always) func accumulate(_ a: Four, _ b: Four, _ sum: Four) -> Four {
+    var result = zero
+    const for k in 0..<4 {
+        result.lanes[k] = core.fma(a.lanes[k], b.lanes[k], sum.lanes[k])
+    }
+    return result
+}
+
+const func diagonal<const N: Int>() -> [f32; N] {
+    var a = [f32(0); N]
+    for i in 0..<N {
+        a[i] = f32(0.5 / math.cos(pi * (f64(i) + 0.5) / f64(2 * N)))
+    }
+    return a
+}
+
+let diag18: [f32; 18] = diagonal<18>()
+let diag9: [f32; 9] = diagonal<9>()
+let diag6: [f32; 6] = diagonal<6>()
+let diag3: [f32; 3] = diagonal<3>()
+const func odd_matrix<const N: Int>() -> [f32; N * (N / 2)] {
+    var a = [f32(0); N * (N / 2)]
+    for k in 0..<N {
+        for i in 0..<(N / 2) {
+            a[k * (N / 2) + i] = f32(math.cos(pi / f64(N) * f64(k) * (f64(i) + 0.5)))
+        }
+    }
+    return a
+}
+
+let nine: [f32; 36] = odd_matrix<9>()
+let three: [f32; 3] = odd_matrix<3>()
+@inline(.always) func odd<const M: Int>(_ x: borrowing [Four; M]) -> [Four; M] {
+    const K = M / 2
+    var sums = [zero; K]
+    var diffs = [zero; K]
+    var out = [zero; M]
+    const for i in 0..<K {
+        sums[i] = x[i] + x[M - 1 - i]
+        diffs[i] = x[i] - x[M - 1 - i]
+    }
+    const for k in 0..<M {
+        var acc = zero
+        const if (k & 1) == 0 {
+            const if (k & 2) == 0 {
+                acc = x[K]
+            } else {
+                acc = zero - x[K]
+            }
+        }
+        const for i in 0..<K {
+            var scale = f32(0)
+            const if M == 9 {
+                scale = nine[k * K + i]
+            } else {
+                scale = three[k * K + i]
+            }
+            const if (k & 1) == 0 {
+                acc = acc + sums[i] * broadcast(scale)
+            } else {
+                acc = acc + diffs[i] * broadcast(scale)
+            }
+        }
+        out[k] = acc
+    }
+    return out
+}
+
+@inline(.always) func inverse<const N: Int>(
+    _ x: borrowing [Four; 18],
+    _ offset: Int,
+    _ stride: Int
+) -> [Four; N] {
+    const M = N / 2
+    var a = [zero; N / 2]
+    var b = [zero; N / 2]
+    const for i in 0..<M {
+        var lo = x[offset + i * stride]
+        var hi = x[offset + (N - 1 - i) * stride]
+        var factor = f32(0)
+        const if N == 18 {
+            lo = lo * broadcast(diag18[i])
+            hi = hi * broadcast(diag18[N - 1 - i])
+            factor = diag9[i]
+        } else {
+            lo = lo * broadcast(diag6[i])
+            hi = hi * broadcast(diag6[N - 1 - i])
+            factor = diag3[i]
+        }
+        a[i] = lo + hi
+        b[i] = (lo - hi) * broadcast(factor)
+    }
+    let even = odd<N / 2>(a)
+    let half = odd<N / 2>(b)
+    var y = [zero; N]
+    const for i in 0..<M {
+        var middle = half[i]
+        const if i + 1 < M {
+            middle = middle + half[i + 1]
+        }
+        y[2 * i] = even[i] + middle
+        y[2 * i + 1] = middle
+        const if i + 1 < M {
+            y[2 * i + 1] = middle + even[i + 1]
+        }
+    }
+    return y
+}
+
+@inline(.always) func unfolded<const N: Int>(_ y: borrowing [Four; N], _ i: Int) -> Four {
+    if i < N / 2 {
+        return y[i + N / 2]
+    }
+    if i < 3 * N / 2 {
+        return zero - y[3 * N / 2 - 1 - i]
+    }
+    return zero - y[i - 3 * N / 2]
+}
+
+const func matrix<const N: Int>() -> [f32; 2 * N * N] {
+    var a = [f32(0); 2 * N * N]
+    for i in 0..<(2 * N) {
+        for k in 0..<N {
+            a[i * N + k] = f32(
+                math.cos(pi / f64(N) * (f64(i) + 0.5 + f64(N) / 2) * (f64(k) + 0.5))
+            )
+        }
+    }
+    return a
+}
+
+let long_matrix: [f32; 648] = matrix<18>()
+let short_matrix: [f32; 72] = matrix<6>()
+func direct(_ data: ReadSpan<f32>, _ kind: Int) -> [Four; 36] {
+    var result = [zero; 36]
+    for lane in 0..<4 {
+        if kind == 2 {
+            for w in 0..<3 {
+                for i in 0..<12 {
+                    var sum = f32(0)
+                    for k in 0..<6 {
+                        sum += data[18 * lane + 3 * k + w] * short_matrix[6 * i + k]
+                    }
+                    result[6 + 6 * w + i].lanes[lane] += sum * win[2][i]
+                }
+            }
+        } else {
+            for i in 0..<36 {
+                var sum = f32(0)
+                for k in 0..<18 {
+                    sum += data[18 * lane + k] * long_matrix[18 * i + k]
+                }
+                result[i].lanes[lane] = sum * win[kind][i]
+            }
+        }
+    }
+    return result
+}
+
+@inline func four_bands(_ lines: ReadSpan<f32>, _ kind: Int) -> [Four; 36] {
+    const if !codec_kernel_config.enabled {
+        return direct(lines, kind)
+    }
+    var x = [zero; 18]
+    var block = [zero; 36]
+    const for j in 0..<18 {
+        x[j] = Four(lanes: [lines[j], lines[18 + j], lines[36 + j], lines[54 + j]])
+    }
+    if kind == 2 {
+        for w in 0..<3 {
+            let y = inverse<6>(x, w, 3)
+            const for j in 0..<12 {
+                block[6 + 6 * w + j] = block[6 + 6 * w + j] + unfolded<6>(y, j) *
+                    broadcast(win[2][j])
+            }
+        }
+    } else {
+        let y = inverse<18>(x, 0, 1)
+        const for i in 0..<36 {
+            block[i] = unfolded<18>(y, i) * broadcast(win[kind][i])
+        }
+    }
+    return block
+}
+
+const func polyphase_window() -> [Four; 128] {
+    var w = [zero; 128]
+    for k in 0..<128 {
+        w[k] = Four(
+            lanes: [
+                mp3_tables.window[k * 4],
+                mp3_tables.window[k * 4 + 1],
+                mp3_tables.window[k * 4 + 2],
+                mp3_tables.window[k * 4 + 3]
+            ]
+        )
+    }
+    return w
+}
+
+let taps: [Four; 128] = polyphase_window()
+public struct History {
+    var overlap: [Four; 144] = [zero; 144]
+    var rows: [[Four; 16]; 32] = [[zero; 16]; 32]
+    var head: Int = 0
+    public mutating func reset_filter() {
+        self.rows = [[zero; 16]; 32]
+        self.head = 0
+    }
+    @inline(.always) mutating func push<const L: Int>(_ bins: borrowing [Four; 32]) {
+        self.head = (self.head + 15) & 15
+        const for v in 0..<16 {
+            var row = zero
+            const for lane in 0..<4 {
+                const j = 4 * v + lane
+                const if j < 16 {
+                    row.lanes[lane] = bins[16 + j].lanes[L]
+                } else {
+                    const if j > 16 {
+                        const if j < 48 {
+                            row.lanes[lane] = -bins[48 - j].lanes[L]
+                        } else {
+                            row.lanes[lane] = -bins[j - 48].lanes[L]
+                        }
+                    }
+                }
+            }
+            self.rows[self.head][v] = row
+        }
+        // Mirror the row so all sixteen consecutive rows are contiguous
+        // at every filter phase, including a wrap at the end of the ring.
+        self.rows[self.head + 16] = self.rows[self.head]
+    }
+    @inline(.never) func filter(_ output: WriteSpan<f32>, _ channels: Int) {
+        var sums = [zero; 8]
+        let rows = self.rows[self.head..<(self.head + 16)]
+        const for pair in 0..<8 {
+            const for v in 0..<8 {
+                sums[v] = accumulate(rows[2 * pair][v], taps[16 * pair + v], sums[v])
+                sums[v] = accumulate(rows[2 * pair + 1][8 + v], taps[16 * pair + 8 + v], sums[v])
+            }
+        }
+        if channels == 1 {
+            const for v in 0..<8 {
+                simd.store(sums[v], into: inout output[0..<32], at: 4 * v)
+            }
+        } else {
+            let row = inout output[0..<63]
+            unsafe {
+                let dest = &row[0]
+                const for v in 0..<8 {
+                    const for j in 0..<4 {
+                        dest[8 * v + 2 * j] = sums[v].lanes[j]
+                    }
+                }
+            }
+        }
+    }
+    @inline(.never) public mutating func synthesize(
+        _ g: mp3_frame.Granule,
+        _ c: inout mp3_spectrum.Channel,
+        _ output: WriteSpan<f32>,
+        _ channels: Int
+    ) {
+        // Mixed windows keep the first two synthesis subbands long, including
+        // at 8 kHz where the scalefactor and Huffman splits occur elsewhere.
+        const mixed_bands = 2
+        let longs = if g.block != 2 { 32 } else { if g.mixed { mixed_bands } else { 0 } }
+        let boundaries = core.min(longs, (c.active + 17) / 18 + 1)
+        for sb in 1..<core.max(1, boundaries) {
+            let cut = 18 * sb
+            const for j in 0..<8 {
+                let lo = c.lines[cut - 1 - j]
+                let hi = c.lines[cut + j]
+                c.lines[cut - 1 - j] = lo * cs[j] - hi * ca[j]
+                c.lines[cut + j] = hi * cs[j] + lo * ca[j]
+            }
+        }
+        var slots = [[f32(0); 32]; 18]
+        let flip = Four(lanes: [1, -1, 1, -1])
+        for group in 0..<8 {
+            let sb = 4 * group
+            let base = sb * 18
+            let kind = if g.mixed && sb < mixed_bands { 0 } else { g.block }
+            var block = [zero; 36]
+            if base < core.max(c.active, (boundaries - 1) * 18 + 8) {
+                block = four_bands(c.lines[base..<(base + 72)], kind)
+            }
+            if g.mixed && sb < mixed_bands && sb + 4 > mixed_bands {
+                let short = four_bands(c.lines[base..<(base + 72)], g.block)
+                for i in 0..<36 {
+                    block[i].lanes[2] = short[i].lanes[2]
+                    block[i].lanes[3] = short[i].lanes[3]
+                }
+            }
+            const for t in 0..<18 {
+                let v = self.overlap[group * 18 + t] + block[t]
+                self.overlap[group * 18 + t] = block[t + 18]
+                const if (t & 1) == 0 {
+                    simd.store(v, into: inout slots[t][0..<32], at: sb)
+                } else {
+                    simd.store(v * flip, into: inout slots[t][0..<32], at: sb)
+                }
+            }
+        }
+        self.subbands(slots[0..<18], inout output[0..<output.count], channels)
+    }
+    public mutating func subbands(
+        _ slots: ReadSpan<[f32; 32]>,
+        _ output: WriteSpan<f32>,
+        _ channels: Int
+    ) {
+        // Compute four neighbouring time slots together. Padded lanes in the
+        // last quartet never enter the history ring.
+        for batch in 0..<((slots.count + 3) / 4) {
+            let first = batch * 4
+            let last = slots.count - 1
+            var x = [zero; 32]
+            const for k in 0..<32 {
+                x[k] = Four(
+                    lanes: [
+                        slots[first][k],
+                        slots[core.min(first + 1, last)][k],
+                        slots[core.min(first + 2, last)][k],
+                        slots[core.min(first + 3, last)][k]
+                    ]
+                )
+            }
+            let bins = dct<32>(x)
+            const for lane in 0..<4 {
+                let t = first + lane
+                if t < slots.count {
+                    self.push<lane>(bins)
+                    self.filter(inout output[(32 * t * channels)..<output.count], channels)
+                }
+            }
+        }
+    }
+}
+
+public const func history() -> History {
+    return History()
+}

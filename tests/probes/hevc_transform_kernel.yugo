@@ -1,0 +1,139 @@
+import core
+import hevc_kernels
+import hevc_residual
+import hevc_tables
+import hevc_transform
+
+func weight(_ x: Int, _ k: Int, _ log: Int, _ sine: Bool) -> Int {
+    if sine { return [29,74,84,55,55,74,-29,-84,74,0,-74,74,84,-74,55,-29][4*x+k] }
+    return Int(hevc_tables.inverse_cosine[32*x+(k<<(5-log))])
+}
+func check<T: core.UnsignedInteger, const Depth: Int>(_ log: Int, _ sine: Bool, _ pattern: Int) {
+    let n = 1<<log; let stride = n+3; let at = stride+1; let max_sample = (1<<Depth)-1
+    var src = [i32(0);1024]; var heights = [0;32]; var width = 0
+    for y in 0..<n { for x in 0..<n {
+        let i = y*n+x
+        let v = if pattern == 0 { if i == 0 { -513 } else { 0 } }
+            else if pattern == 1 { if i == 0 { 32767 } else { 0 } }
+            else if pattern == 2 { if x == n-1 && y == n-1 { -193 } else { 0 } }
+            else if pattern == 3 { if (x&3) == 1 && y < n/2 { 193-((i*53)%389) } else { 0 } }
+            else if pattern == 4 { if ((x+2*y)%3) == 0 { -32768 } else { 32767 } }
+            else if pattern == 5 { ((i*71+19*x*y)%179)-89 }
+            else { if i == 0 { [0,1,-1,1<<(13-Depth),-(1<<(13-Depth))-1][pattern-6] } else { 0 } }
+        src[i] = i32(v)
+        if v != 0 { heights[x] = y+1; width = core.max(width,x+1) }
+    } }
+    var expected = [T(0);1200]; var middle = [0;1024]
+    for i in 0..<1200 { expected[i] = T((97*i+max_sample/2)&max_sample) }
+    let original = expected; var output = expected
+    for y in 0..<n { for x in 0..<n {
+        var sum = 64
+        for k in 0..<n { sum += weight(y,k,log,sine)*Int(src[k*n+x]) }
+        middle[y*n+x] = core.clamp(sum>>7,lower: -32768,upper: 32767)
+    } }
+    for y in 0..<n { for x in 0..<n {
+        var sum = 1<<(19-Depth)
+        for k in 0..<n { sum += weight(x,k,log,sine)*middle[y*n+k] }
+        let i = at+y*stride+x
+        expected[i] = T(core.clamp(Int(expected[i])+(sum>>(20-Depth)),lower: 0,upper: max_sample))
+    } }
+    if (pattern < 2 || pattern >= 6) && !sine { hevc_transform.add_dc<T,Depth>(core.write_span(&output),at,stride,n,src[0]) }
+    else if log == 2 { hevc_transform.add4x4<T,Depth>(core.write_span(&output),at,stride,core.read_span(src),sine) }
+    else if log == 3 { hevc_transform.add_butterfly<T,Depth,8>(core.write_span(&output),at,stride,core.read_span(src)) }
+    else if log == 4 { hevc_transform.add_butterfly<T,Depth,16>(core.write_span(&output),at,stride,core.read_span(src)) }
+    else { hevc_transform.add_cosine<T,Depth>(core.write_span(&output),at,stride,core.read_span(src),log,heights,width) }
+    for i in 0..<1200 { assert(output[i] == expected[i]) }
+    if !hevc_kernels.has_transform || !hevc_kernels.available() || log == 2 || width == 0 { return }
+    var height = 0
+    for h in heights { height = core.max(height,h) }
+    for loose in 0..<2 {
+        var words = src; output = original
+        let rows = if loose == 0 { height } else { n }; let cols = if loose == 0 { width } else { n }
+        if log == 3 { hevc_transform.add_in_place<T,Depth,8>(core.write_span(&output),at,stride,core.write_span(&words),rows,cols) }
+        else if log == 4 { hevc_transform.add_in_place<T,Depth,16>(core.write_span(&output),at,stride,core.write_span(&words),rows,cols) }
+        else { hevc_transform.add_in_place<T,Depth,32>(core.write_span(&output),at,stride,core.write_span(&words),rows,cols) }
+        for i in 0..<1200 { assert(output[i] == expected[i]) }
+    }
+}
+
+func check_scaling(_ depth: Int) {
+    for qp in 0..<(52+6*(depth-8)) { for log in 2..<6 {
+        let scale = hevc_residual.scaling(qp,log,depth)
+        let multiplier = 16*[40,45,51,57,64,72][qp%6]<<(qp/6)
+        let shift = log+depth-5
+        let limit = (32768<<shift)/multiplier
+        for center in [-32768,-limit,0,limit,32768] { for delta in -3..<4 {
+            let level = core.clamp(center+delta,lower: -32768,upper: 32768)
+            let expected = core.clamp((level*multiplier+(1<<(shift-1)))>>shift,lower: -32768,upper: 32767)
+            assert(Int(scale.apply(i32(level))) == expected)
+        } }
+    } }
+}
+
+func check_blocks(_ depth: Int) {
+    if !hevc_kernels.has_transform || !hevc_kernels.available() { return }
+    var state = u32(11)
+    for round in 0..<96 {
+        let log = 2+round%4; let n = 1<<log; let scale = hevc_residual.scaling((round*7)%(52+6*(depth-8)),log,depth)
+        var coeff = [i32(0);1024]; var width = 0; var height = 0
+        for i in 0..<(n*n) {
+            state = state &* 1664525 &+ 1013904223; let v = Int(state>>12)%65537-32768
+            if (round/4)%3 == 0 { continue }
+            if (round/4)%3 == 1 && (state>>28) != 0 { continue }
+            coeff[i] = i32(if (round&16) != 0 { v } else { v/2048 })
+        }
+        if (round/4)%3 == 0 { coeff[(round*37)%(n*n)] = i32(round*300-32768) }
+        var expected = coeff
+        for i in 0..<(n*n) {
+            if coeff[i] != 0 { width = core.max(width,i%n+1); height = core.max(height,i/n+1) }
+            expected[i] = scale.apply(coeff[i])
+        }
+        if log == 2 {
+            var four = [i32(0);16]; for i in 0..<16 { four[i] = coeff[i] }
+            hevc_residual.scale_all<16>(core.write_span(&four),scale)
+            for i in 0..<16 { coeff[i] = four[i] }
+        } else {
+            let (columns,rows) = hevc_residual.scale_area(core.write_span(&coeff),n,scale)
+            assert(columns >= width && columns <= ((width+7)&(-8)) && rows >= height && rows <= ((height+3)&(-4)))
+        }
+        assert(coeff == expected)
+    }
+}
+
+func basis<T: core.UnsignedInteger, const Depth: Int, const Size: Int>(_ log: Int) {
+    let stride = Size+3; let at = stride+1; let mid = 1<<(Depth-1)
+    var coeff = [i32(0);Size*Size]
+    for v in 0..<Size { for u in 0..<Size {
+        let level = if (u^v)&1 == 0 { 2311 } else { -2791 }
+        coeff[v*Size+u] = i32(level)
+        var pixels = [T(mid);(Size+3)*(Size+2)]
+        hevc_transform.add_butterfly<T,Depth,Size>(core.write_span(&pixels),at,stride,core.read_span(coeff))
+        if hevc_kernels.has_transform && hevc_kernels.available() {
+            var again = [T(mid);(Size+3)*(Size+2)]; var words = coeff
+            hevc_transform.add_in_place<T,Depth,Size>(core.write_span(&again),at,stride,core.write_span(&words),v+1,u+1)
+            assert(again == pixels)
+        }
+        for i in 0..<(stride*(Size+2)) {
+            let y = i/stride-1; let x = i%stride-1; var expected = mid
+            if x >= 0 && x < Size && y >= 0 && y < Size {
+                let column = (level*weight(y,v,log,false)+64)>>7
+                let delta = (column*weight(x,u,log,false)+(1<<(19-Depth)))>>(20-Depth)
+                expected = core.clamp(mid+delta,lower: 0,upper: (1<<Depth)-1)
+            }
+            assert(Int(pixels[i]) == expected)
+        }
+        coeff[v*Size+u] = 0
+    } }
+}
+func depth<T: core.UnsignedInteger, const Depth: Int>() {
+    check_scaling(Depth); check_blocks(Depth)
+    basis<T,Depth,8>(3); basis<T,Depth,16>(4)
+    for p in 0..<11 {
+        for log in 2..<6 { check<T,Depth>(log,false,p) }
+        check<T,Depth>(2,true,p)
+    }
+}
+func main() -> Int {
+    depth<u8,8>(); depth<u16,9>(); depth<u16,10>()
+    return 0
+}

@@ -1,0 +1,295 @@
+unsafe module
+import core
+import raw
+import media_error
+import av1_lanes
+import av1_storage
+import vvc_aps
+import vvc_deblock
+import vvc_grids
+import vvc_header
+import vvc_intra
+import vvc_kernels
+import vvc_loop
+import vvc_inter
+import vvc_mapping
+import vvc_motion
+import vvc_params
+import vvc_predict
+import vvc_reach
+import vvc_records
+import vvc_transform
+
+typealias Unit = vvc_records.Unit
+typealias Piece = vvc_records.Piece
+package struct Picture {
+    package var planes: [*mut u8;3]; package var strides: [Int;3] = [0;3]; package var width: Int = 0; package var height: Int = 0
+    package var scaling: *vvc_aps.Scaling; package var mapping: *vvc_mapping.Tables
+    package var grids: vvc_grids.Grids
+}
+
+package struct Setting {
+    package var depth: Int = 10; package var ctb: Int = 7; package var chroma: Bool = true
+    package var dependent: Bool = false; package var mts: Bool = false; package var mts_intra: Bool = false
+    package var min_skip_qp: Int = 4; package var sign: Int = 1; package var centered: Bool = false; package var wavefront: Bool = false
+    package var qps: [[[i8;76];7];3] = [[[i8(0);76];7];3]
+    package var scaled: Bool = false; package var scaling_not_lfnst: Bool = false
+    package var mapped: Bool = false; package var chroma_scaling: Bool = false
+    package var copies: Int = 0; package var max_tb: Int = 6
+    package var edges: vvc_deblock.Rules = vvc_deblock.Rules(); package var filters: vvc_loop.Choice = vvc_loop.Choice()
+}
+package func setting(_ s: borrowing vvc_params.Sequence, _ p: borrowing vvc_params.Parameters, _ h: borrowing vvc_header.Picture, _ q: borrowing vvc_header.Slice, _ to: *mut Setting) {
+    (*to).depth = s.depth; (*to).ctb = s.ctb; (*to).chroma = s.chroma; (*to).dependent = q.dependent_quant; (*to).mts = s.mts; (*to).mts_intra = s.mts_intra
+    (*to).min_skip_qp = s.min_skip_qp; (*to).sign = if h.joint_sign { -1 } else { 1 }; (*to).centered = s.chroma_top; (*to).wavefront = s.wavefront; (*to).copies = s.ibc_count; (*to).max_tb = s.max_tb
+    (*to).scaling_not_lfnst = s.scaling_not_lfnst; (*to).chroma_scaling = h.chroma_scaling
+    (*to).edges.depth = s.depth; (*to).edges.chroma = s.chroma; (*to).edges.offsets = q.filter; (*to).edges.levels = s.ladf; (*to).edges.level_offset = s.ladf_offset; (*to).edges.level_bound = s.ladf_bound
+    (*to).filters.luma = q.alf.sets; (*to).filters.chroma = u8(q.alf.chroma); for i in 0..<2 { (*to).filters.cross[i] = u8(core.max(0,q.alf.cross[i])) }
+    let low = 6*(s.depth-8)
+    for c in 0..<3 { for k in 0..<7 {
+        let offset = q.chroma_qp[c]+(if k > 0 { Int(p.choice[k-1][c]) } else { 0 })
+        for i in 0..<76 { (*to).qps[c][k][i] = i8(core.clamp(Int(s.chroma_qp[c][i])+offset,lower: 0-low,upper: 63)+low) }
+    } }
+}
+
+package struct Lane {
+    var transform: vvc_transform.Scratch; var reach: vvc_reach.Reach
+    var work: vvc_inter.Work; var mixed: [u16;4096]
+    var scale: Int; var scale_x: Int; var scale_y: Int
+}
+package typealias Lanes = av1_storage.Zeroed<Lane>
+package func lanes() -> Lanes { return av1_storage.zeroed<Lane>() }
+
+@inline(.always) func plane<T: core.UnsignedInteger>(_ p: *Picture, _ i: Int, _ x: Int, _ y: Int) -> *mut T {
+    return raw.offset(raw.cast<u8,T>((*p).planes[i]),by: y &* (*p).strides[i] &+ x)
+}
+package func begin(_ l: *mut Lane, _ p: *Picture, _ ctb: Int, _ rx: Int, _ ry: Int, _ left: Bool, _ up: Bool, _ x1: Int, _ wave: Bool) {
+    (*l).reach.begin((*p).width,(*p).height,ctb,rx,ry,left,up,x1,wave); (*l).scale_x = -1; (*l).scale_y = -1
+}
+
+func residual(_ l: *mut Lane, _ q: *Picture, _ s: *Setting, _ u: *Unit, _ p: *Piece, _ c: Int, _ levels: *i32) -> *i16 {
+    var j = vvc_transform.Job(matrix: nil); let skip = ((*p).skipped>>u8(c))&1 != 0; let depth = (*s).depth; j.depth = depth; j.skip = skip; j.dependent = (*s).dependent
+    j.lw = Int(if c == 0 { (*p).lw } else { (*p).clw }); j.lh = Int(if c == 0 { (*p).lh } else { (*p).clh }); j.columns = Int((*p).columns[c]); j.rows = Int((*p).rows[c])
+    let both = (*p).joint && (*p).coded&6 == 6; let low = 6*(depth-8)
+    j.qp = if c == 0 { Int((*u).qp)+low } else { Int((*s).qps[if both { 2 } else { c-1 }][Int((*u).choice)][Int((*u).qp)+12]) }
+    let intra = (*u).mode == .intra
+    if skip {
+        j.qp = core.max(j.qp,(*s).min_skip_qp)
+        if c == 0 && (*u).bdpcm { j.bdpcm = if (*u).luma == 50 { 2 } else { 1 } }
+        if c > 0 && (*u).bdpcm_chroma { j.bdpcm = if (*u).chroma == 50 { 2 } else { 1 } }
+    } else {
+        if (*u).lfnst > 0 && (c == 0 || (*u).tree == .chroma) {
+            var mode = Int(if c == 0 { (*u).luma } else { (*u).chroma }); if c == 0 && (*u).mip { mode = 0 }; if mode > 80 { mode = Int((*u).luma) }
+            mode = if c == 0 && (*u).isp != 0 { vvc_intra.wide_mode(mode,Int((*u).lw),Int((*u).lh)) } else { vvc_intra.wide_mode(mode,j.lw,j.lh) }
+            j.lfnst = Int((*u).lfnst); j.turned = mode > 34
+            j.set = if mode < 0 { 1 } else { if mode < 2 { 0 } else { if mode < 13 { 1 } else { if mode < 24 { 2 } else { if mode < 45 { 3 } else { if mode < 56 { 2 } else { 1 } } } } } }
+        }
+        if c == 0 {
+            let small = (*u).sbt != 0 && j.lw <= 5 && j.lh <= 5
+            if (*u).isp != 0 && (*u).lfnst != 0 { }
+            else if (*s).mts && small {
+                let second = (*u).sbt&4 != 0; let horizontal = (*u).sbt&1 != 0
+                j.across = if !horizontal && !second { 2 } else { 1 }; j.down = if horizontal && !second { 2 } else { 1 }
+            } else if (*s).mts && ((*u).isp != 0 || (!(*s).mts_intra && intra && (*u).lfnst == 0 && !(*u).mip)) {
+                j.across = if j.lw >= 2 && j.lw <= 4 { 1 } else { 0 }; j.down = if j.lh >= 2 && j.lh <= 4 { 1 } else { 0 }
+            } else if (*u).mts > 0 { let k = Int((*u).mts)-1; j.across = 1+(k&1); j.down = 1+(k>>1) }
+        }
+        if (*s).scaled && !((*s).scaling_not_lfnst && j.lfnst > 0) {
+            let k = core.max(j.lw,j.lh); let id = core.min(27,(if intra { 2 } else { 5 })+6*(k-2)+c)
+            j.matrix = &(*(*q).scaling).matrix[id][0]; j.size = if id < 2 { 1 } else { if id < 8 { 2 } else { 3 } }
+            if id > 13 { j.dc = Int((*(*q).scaling).dc[id-14]) }
+        }
+    }
+    vvc_transform.residual(&(*l).transform,j,levels,Int((*p).count[c])); return raw.as_const(&(*l).transform.out[0])
+}
+func add<T: core.UnsignedInteger>(_ dst: *mut T, _ stride: Int, _ r: *i16, _ lw: Int, _ lh: Int, _ depth: Int) {
+    let w = 1<<lw; let pitch = vvc_transform.stride(lw); let top = i32((1<<depth)-1)
+    const if vvc_kernels.has_transform {
+        if w >= 4 && vvc_kernels.available() {
+            let n = raw.size_of<T>(); let to = raw.cast<T,u8>(dst)
+            if n == 1 { vvc_kernels.add<true>(to,stride,r,w,1<<lh,Int(top)) } else { vvc_kernels.add<false>(to,2*stride,r,w,1<<lh,Int(top)) }
+            return
+        }
+    }
+    for y in 0..<(1<<lh) {
+        let to = raw.offset(dst,by: y &* stride); let from = raw.offset_const(r,by: y &* pitch)
+        for x in 0..<w { let q = raw.offset(to,by: x); raw.write_unaligned(q,value: T(truncating: core.clamp(i32(truncating: raw.read_unaligned(raw.as_const(q))) &+ i32(raw.read_unaligned(raw.offset_const(from,by: x))),lower: 0,upper: top))) }
+    }
+}
+
+func chroma_scale<T: core.UnsignedInteger>(_ l: *mut Lane, _ s: *Setting, _ p: *Picture, _ u: *Unit, _ px: Int, _ py: Int) -> Int {
+    let bits = core.min((*s).ctb,6); let n = 1<<bits; let large = (*u).lw > 6 || (*u).lh > 6; let x = if large { Int((*u).x) } else { px&(0-n) }; let y = if large { Int((*u).y) } else { py&(0-n) }
+    if (*l).scale_x == x && (*l).scale_y == y { return (*l).scale }
+    var sum = 0; var count = 0
+    if x > (*l).reach.x || (*l).reach.left { for i in 0..<n { sum += Int(raw.read_unaligned(raw.as_const(plane<T>(p,0,x-1,core.min(y+i,(*p).height-1))))) }; count += 1 }
+    if y > (*l).reach.y || (*l).reach.up { for i in 0..<n { sum += Int(raw.read_unaligned(raw.as_const(plane<T>(p,0,core.min(x+i,(*p).width-1),y-1)))) }; count += 1 }
+    let mean = if count == 0 { 1<<((*s).depth-1) } else { (sum+((count<<bits)>>1))>>(bits+count-1) }
+    (*l).scale = (*(*p).mapping).chroma(mean); (*l).scale_x = x; (*l).scale_y = y; return (*l).scale
+}
+
+func change(_ r: *mut i16, _ lw: Int, _ lh: Int, _ sign: Int, _ shift: Int, _ scale: Int, _ depth: Int) {
+    if sign == 1 && shift == 0 && scale == 0 { return }
+    let top = i32(1<<depth)
+    for i in 0..<(vvc_transform.stride(lw)<<lh) {
+        let q = raw.offset(r,by: i); var v = (i32(*q) &* i32(sign))>>i32(shift)
+        if scale > 0 { v = core.clamp(v,lower: -top,upper: top-1); let size = ((if v < 0 { -v } else { v }) &* i32(scale) &+ 1024)>>11; v = if v < 0 { -size } else { size } }
+        *q = i16(truncating: core.clamp(v,lower: -32768,upper: 32767))
+    }
+}
+
+func chroma<T: core.UnsignedInteger>(_ l: *mut Lane, _ s: *Setting, _ p: *Picture, _ u: *Unit, _ t: *Piece, _ levels: *i32) {
+    let coded = Int((*t).coded)>>1; if coded == 0 { return }
+    let lw = Int((*t).clw); let lh = Int((*t).clh); let x = Int((*t).cx); let y = Int((*t).cy); let depth = (*s).depth
+    let scale = if (*s).mapped && (*s).chroma_scaling && lw+lh > 2 { chroma_scale<T>(l,s,p,u,2*x,2*y) } else { 0 }
+    let r: *mut i16 = &(*l).transform.out[0]; var at = raw.offset_const(levels,by: if (*t).coded&1 != 0 { Int((*t).count[0]) } else { 0 })
+    if !(*t).joint {
+        for c in 1..<3 {
+            if coded&c == 0 { continue }
+            _ = residual(l,p,s,u,t,c,at); at = raw.offset_const(at,by: Int((*t).count[c])); change(r,lw,lh,1,0,scale,depth); add<T>(plane<T>(p,c,x,y),(*p).strides[c],raw.as_const(r),lw,lh,depth)
+        }
+        return
+    }
+    let c = if coded&1 != 0 { 1 } else { 2 }; _ = residual(l,p,s,u,t,c,at); var copy = raw.uninit<[i16;1024]>(); let other = raw.cast<[i16;1024],i16>(raw.uninit_pointer<[i16;1024]>(&copy))
+    for i in 0..<(vvc_transform.stride(lw)<<lh) { *raw.offset(other,by: i) = *raw.offset(r,by: i) }
+    change(r,lw,lh,1,0,scale,depth); change(other,lw,lh,(*s).sign,if coded == 3 { 0 } else { 1 },scale,depth)
+    add<T>(plane<T>(p,c,x,y),(*p).strides[c],raw.as_const(r),lw,lh,depth); add<T>(plane<T>(p,3-c,x,y),(*p).strides[3-c],raw.as_const(other),lw,lh,depth)
+}
+
+func intra_luma<T: core.UnsignedInteger>(_ l: *mut Lane, _ s: *Setting, _ p: *Picture, _ u: *Unit, _ t: *Piece) {
+    let x = Int((*t).x); let y = Int((*t).y); let dst = plane<T>(p,0,x,y); let stride = (*p).strides[0]; var e = (*l).reach.edges(0,x,y)
+    if (*u).mip { vvc_intra.matrix<T>(dst,stride,Int((*t).lw),Int((*t).lh),(*s).depth,Int((*u).luma),(*u).transposed,e); return }
+    var j = vvc_intra.Job(); j.mode = Int((*u).luma); j.lw = Int((*t).lw); j.lh = Int((*t).lh); j.depth = (*s).depth; j.line = Int((*u).line); j.bdpcm = (*u).bdpcm
+    if (*u).isp != 0 {
+        if (*t).lw < 2 { if x&3 != 0 { return }; j.lw = 2 }
+        j.parted = true; j.cw = Int((*u).lw); j.ch = Int((*u).lh)
+        if y > Int((*u).y) { e.above = Int((*u).x)+(1<<j.cw)-x }
+        if x > Int((*u).x) { e.left = Int((*u).y)+(1<<j.ch)-y }
+    }
+    vvc_intra.predict<T>(dst,stride,j,e)
+}
+func intra_chroma<T: core.UnsignedInteger>(_ l: *mut Lane, _ s: *Setting, _ p: *Picture, _ u: *Unit, _ t: *Piece) {
+    let x = Int((*t).cx); let y = Int((*t).cy); var e = (*l).reach.edges(1,2*x,2*y); e.above = e.above>>1; e.left = e.left>>1; let lw = Int((*t).clw); let lh = Int((*t).clh)
+    if (*u).chroma > 80 {
+        var c = vvc_intra.Cross(); c.mode = Int((*u).chroma); c.centered = (*s).centered; c.edge = 2*y == (*l).reach.y
+        for i in 1..<3 { vvc_intra.from_luma<T>(plane<T>(p,i,x,y),(*p).strides[i],raw.as_const(plane<T>(p,0,2*x,2*y)),(*p).strides[0],lw,lh,(*s).depth,c,e) }
+        return
+    }
+    var j = vvc_intra.Job(); j.mode = Int((*u).chroma); j.lw = lw; j.lh = lh; j.depth = (*s).depth; j.luma = false; j.bdpcm = (*u).bdpcm_chroma
+    for i in 1..<3 { vvc_intra.predict<T>(plane<T>(p,i,x,y),(*p).strides[i],j,e) }
+}
+// Copy a block from this CTU or the ones to its left. Vectors address a
+// buffer that wraps around, so positions outside it fold back.
+func copy<T: core.UnsignedInteger>(_ l: *mut Lane, _ s: *Setting, _ p: *Picture, _ u: *Unit, _ v: vvc_motion.Vector) {
+    let w = 1<<Int((*u).lw); let h = 1<<Int((*u).lh); let size = 1<<(*s).ctb; let end = (*l).reach.x+size; let window = 32768>>(*s).ctb
+    let sx = Int((*u).x)+Int(v.x>>4); let sy = Int((*u).y)+Int(v.y>>4)
+    for c in 0..<(if (*s).chroma && (*u).tree == .single { 3 } else { 1 }) {
+        let k = if c > 0 { 1 } else { 0 }; let dx = Int((*u).x)>>k; let dy = Int((*u).y)>>k; let fx = dx+Int(v.x>>i32(4+k)); let fy = dy+Int(v.y>>i32(4+k)); let stride = (*p).strides[c]; let dst = plane<T>(p,c,dx,dy)
+        if sx >= core.max(0,end-window) && sx+w <= core.min(end,(*p).width) && sy >= (*l).reach.y && sy+h <= core.min((*l).reach.y+size,(*p).height) {
+            let from = raw.as_const(plane<T>(p,c,fx,fy))
+            for y in 0..<(h>>k) { for x in 0..<(w>>k) { let at = y &* stride &+ x; raw.write_unaligned(raw.offset(dst,by: at),value: raw.read_unaligned(raw.offset_const(from,by: at))) } }
+            continue
+        }
+        let last = (end>>k)-1; let top = (*l).reach.y>>k
+        for y in 0..<(h>>k) { for x in 0..<(w>>k) {
+            let px = core.clamp(last-((last-fx-x)&((window>>k)-1)),lower: 0,upper: ((*p).width>>k)-1); let py = core.min(top+((fy+y)&((size>>k)-1)),((*p).height>>k)-1)
+            raw.write_unaligned(raw.offset(dst,by: y &* stride &+ x),value: raw.read_unaligned(raw.as_const(plane<T>(p,c,px,py))))
+        } }
+    }
+}
+
+func flags(_ u: *Unit, _ chroma: Bool) -> u16 {
+    return (if (*u).mode == .intra { vvc_grids.intra } else { 0 })|(if (if chroma { (*u).bdpcm_chroma } else { (*u).bdpcm }) { vvc_grids.bdpcm } else { 0 })
+}
+func chroma_qps(_ s: *Setting, _ u: *Unit, _ both: Bool) -> u16 {
+    let i = Int((*u).qp)+12; let k = Int((*u).choice); let shift = 64-6*((*s).depth-8); let cb = Int((*s).qps[if both { 2 } else { 0 }][k][i])+shift; let cr = Int((*s).qps[if both { 2 } else { 1 }][k][i])+shift
+    return u16(cb|(cr<<8))
+}
+func mark_unit(_ p: *Picture, _ s: *Setting, _ u: *Unit, _ extra: u16) {
+    let x = Int((*u).x); let y = Int((*u).y); let w = 1<<Int((*u).lw); let h = 1<<Int((*u).lh); let g: *vvc_grids.Grids = &(*p).grids
+    if (*u).mode == .inter && (*u).count == 0 && core.max(w,h) > 1<<(*s).max_tb {
+        let tw = core.min(w,1<<(*s).max_tb); let th = core.min(h,1<<(*s).max_tb); let lw = u16(core.min(Int((*u).lw),(*s).max_tb)); let lh = u16(core.min(Int((*u).lh),(*s).max_tb)); var j = 0
+        while j < h {
+            var i = 0
+            while i < w { vvc_grids.fill((*g).luma,(*g).stride,x+i,y+j,tw,th,extra|lw|(lh<<3)); if (*s).chroma { vvc_grids.fill((*g).chroma,(*g).stride,x+i,y+j,tw,th,extra|(lw-1)|((lh-1)<<3)) }; i += tw }
+            j += th
+        }
+        if (*s).chroma { vvc_grids.paint((*g).chroma_qp,(*g).stride,x,y,w,h,chroma_qps(s,u,false)) }
+        return
+    }
+    if (*u).sbt != 0 {
+        let flat = (*u).sbt&1 != 0; let whole = if flat { h } else { w }; let first = if (*u).sbt&2 == 0 { whole/2 } else { if (*u).sbt&4 != 0 { 3*whole/4 } else { whole/4 } }
+        for i in 0..<2 {
+            let from = if i == 0 { 0 } else { first }; let size = if i == 0 { first } else { whole-first }; let k = 63-Int(core.leading_zeros(u64(size)))
+            let lw = if flat { Int((*u).lw) } else { k }; let lh = if flat { k } else { Int((*u).lh) }; let px = if flat { x } else { x+from }; let py = if flat { y+from } else { y }; let pw = if flat { w } else { size }; let ph = if flat { size } else { h }
+            vvc_grids.fill((*g).luma,(*g).stride,px,py,pw,ph,extra|u16(lw)|(u16(lh)<<3))
+            if (*s).chroma { vvc_grids.fill((*g).chroma,(*g).stride,px,py,pw,ph,extra|u16(core.max(0,lw-1))|(u16(core.max(0,lh-1))<<3)) }
+        }
+        if (*s).chroma { vvc_grids.paint((*g).chroma_qp,(*g).stride,x,y,w,h,chroma_qps(s,u,false)) }
+        return
+    }
+    if (*u).tree != .chroma { vvc_grids.fill((*g).luma,(*g).stride,x,y,w,h,flags(u,false)|extra|u16(core.min(6,Int((*u).lw)))|(u16(core.min(6,Int((*u).lh)))<<3)) }
+    if (*u).tree != .luma && (*s).chroma {
+        vvc_grids.fill((*g).chroma,(*g).stride,x,y,w,h,flags(u,true)|extra|u16(core.min(6,Int((*u).lw)-1))|(u16(core.min(6,Int((*u).lh)-1))<<3))
+        vvc_grids.paint((*g).chroma_qp,(*g).stride,x,y,w,h,chroma_qps(s,u,false))
+    }
+}
+func mark_piece(_ p: *Picture, _ s: *Setting, _ u: *Unit, _ t: *Piece, _ extra: u16) {
+    let g: *vvc_grids.Grids = &(*p).grids; let c = (*t).coded
+    if (*t).has_luma && ((*t).x&3 == 0 && (*t).y&3 == 0) { vvc_grids.fill((*g).luma,(*g).stride,Int((*t).x),Int((*t).y),1<<Int((*t).lw),1<<Int((*t).lh),flags(u,false)|extra|u16((*t).lw)|(u16((*t).lh)<<3)|(if c&1 != 0 { vvc_grids.coded } else { 0 })) }
+    if (*t).has_chroma {
+        let cb = c&2 != 0 || (*t).joint; let cr = c&4 != 0 || (*t).joint; let x = 2*Int((*t).cx); let y = 2*Int((*t).cy); let w = 2<<Int((*t).clw); let h = 2<<Int((*t).clh)
+        vvc_grids.fill((*g).chroma,(*g).stride,x,y,w,h,flags(u,true)|extra|u16((*t).clw)|(u16((*t).clh)<<3)|(if cb { vvc_grids.coded } else { 0 })|(if cr { vvc_grids.coded_cr } else { 0 }))
+        if (*t).joint && c&6 == 6 { vvc_grids.paint((*g).chroma_qp,(*g).stride,x,y,w,h,chroma_qps(s,u,true)) }
+    }
+}
+
+package struct Moves { package let scene: *vvc_predict.Scene; package let board: *vvc_motion.Board; package let motions: *vvc_records.Motion; package let moves: *vvc_motion.Move }
+@inline(.always) func few<T: core.UnsignedInteger>(_ p: *T, _ width: Int) -> av1_lanes.V { return if width >= 8 { av1_lanes.load<T>(p) } else { av1_lanes.pair<T>(p,p) } }
+func inter<T: core.UnsignedInteger>(_ l: *mut Lane, _ s: *Setting, _ p: *Picture, _ u: *Unit, _ q: *vvc_records.Motion, _ m: *vvc_motion.Move, _ from: *Moves) {
+    let x = Int((*u).x); let y = Int((*u).y); let w = 1<<Int((*u).lw); let h = 1<<Int((*u).lh)
+    vvc_predict.unit<T>(&(*l).work,(*from).scene,&(*p).planes,&(*p).strides,(*from).board,u,q,m)
+    if (*s).mapped { vvc_mapping.apply<T>(&(*(*p).mapping).forward[0],plane<T>(p,0,x,y),(*p).strides[0],w,h) }
+    if !(*q).ciip { return }
+    let g: *vvc_grids.Grids = &(*p).grids; let e = (*l).reach.edges(0,x,y); let cell = (y>>2)*(*g).stride+(x>>2); var weight = 1
+    if e.left > 0 && *raw.offset((*g).luma,by: cell+((h>>2)-1)*(*g).stride-1)&vvc_grids.intra != 0 { weight += 1 }
+    if e.above > 0 && *raw.offset((*g).luma,by: cell-(*g).stride+(w>>2)-1)&vvc_grids.intra != 0 { weight += 1 }
+    for c in 0..<(if (*s).chroma && w > 4 { 3 } else { 1 }) {
+        let k = if c > 0 { 1 } else { 0 }; let cw = w>>k; let ch = h>>k; let dst = plane<T>(p,c,x>>k,y>>k); let stride = (*p).strides[c]; let kept: *mut u16 = &(*l).mixed[0]
+        for j in 0..<ch { var i = 0; while i < cw { let v = few<T>(raw.as_const(raw.offset(dst,by: j &* stride &+ i)),cw); av1_lanes.store_part<u16>(raw.offset(kept,by: j &* cw &+ i),v,cw); i = i &+ 8 } }
+        var edges = (*l).reach.edges(k,x,y); edges.above = edges.above>>k; edges.left = edges.left>>k
+        var job = vvc_intra.Job(); job.lw = Int((*u).lw)-k; job.lh = Int((*u).lh)-k; job.depth = (*s).depth; job.luma = c == 0; vvc_intra.predict<T>(dst,stride,job,edges)
+        let more = i16(truncating: weight); let less = i16(truncating: 4-weight)
+        for j in 0..<ch { var i = 0; while i < cw {
+            let to = raw.offset(dst,by: j &* stride &+ i); var v = few<T>(raw.as_const(to),cw); let a = few<u16>(raw.as_const(raw.offset(kept,by: j &* cw &+ i)),cw)
+            for n in 0..<8 { v.lanes[n] = (more &* v.lanes[n] &+ less &* a.lanes[n] &+ 2)>>2 }
+            av1_lanes.store_part<T>(to,v,cw); i = i &+ 8
+        } }
+    }
+}
+
+package func unit<T: core.UnsignedInteger>(_ l: *mut Lane, _ s: *Setting, _ p: *Picture, _ u: *Unit, _ pieces: *Piece, _ levels: *i32, _ v: vvc_motion.Vector, _ from: *Moves) {
+    let intra = (*u).mode == .intra; let depth = (*s).depth; var extra = u16(0); var split = false
+    if (*u).mode == .inter {
+        let q = raw.offset_const((*from).motions,by: Int((*u).motion)); let m = raw.offset_const((*from).moves,by: Int((*u).motion)); split = (*m).subblocks || (*m).field.model > 0
+        if (*q).ciip { extra = vvc_grids.ciip }
+        inter<T>(l,s,p,u,q,m,from)
+    }
+    mark_unit(p,s,u,extra)
+    if (*u).mode == .ibc { copy<T>(l,s,p,u,v) }
+    for i in 0..<Int((*u).count) {
+        let t = raw.offset_const(pieces,by: Int((*u).first)+i); let from = raw.offset_const(levels,by: Int((*t).first))
+        mark_piece(p,s,u,t,extra)
+        if (*t).has_luma {
+            if intra { intra_luma<T>(l,s,p,u,t) }
+            if (*t).coded&1 != 0 { let r = residual(l,p,s,u,t,0,from); add<T>(plane<T>(p,0,Int((*t).x),Int((*t).y)),(*p).strides[0],r,Int((*t).lw),Int((*t).lh),depth) }
+            if intra && (*u).isp == 0 { (*l).reach.mark(0,Int((*t).x),Int((*t).y),1<<Int((*t).lw),1<<Int((*t).lh)) }
+        }
+        if (*t).has_chroma {
+            if intra { intra_chroma<T>(l,s,p,u,t) }
+            chroma<T>(l,s,p,u,t,from)
+            if intra { (*l).reach.mark(1,2*Int((*t).cx),2*Int((*t).cy),2<<Int((*t).clw),2<<Int((*t).clh)) }
+        }
+    }
+    let x = Int((*u).x); let y = Int((*u).y); let w = 1<<Int((*u).lw); let h = 1<<Int((*u).lh)
+    if (*u).tree != .chroma { (*l).reach.mark(0,x,y,w,h); if !intra { vvc_grids.seams((*p).grids.luma,(*p).grids.stride,x,y,w,h,split) } }
+    if (*u).tree != .luma { (*l).reach.mark(1,x,y,w,h) }
+}

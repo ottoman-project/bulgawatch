@@ -1,0 +1,114 @@
+import media
+import raw
+
+const open_failed = 1
+const stream_info_failed = 2
+const video_stream_missing = 3
+const codec_allocation_failed = 4
+const codec_parameters_failed = 5
+const codec_open_failed = 6
+const buffer_allocation_failed = 7
+const read_failed = 8
+const send_failed = 9
+const receive_failed = 10
+const flush_failed = 11
+const drain_failed = 12
+const wrong_frame_count = 13
+
+const unexpected_dimensions: i32 = -1
+const invalid_timestamp: i32 = -2
+const invalid_luma_plane: i32 = -3
+
+struct DecodeStats {
+    var count: Int
+    var hash: u64
+    var last_pts: Int
+}
+
+unsafe func receive(_ codec: *mut media.AVCodecContext, _ frame: *mut media.AVFrame,
+                    _ stats: inout DecodeStats) -> i32 {
+    while true {
+        let result = media.avcodec_receive_frame(codec, frame)
+        if result < 0 { return result }
+        if frame.pointee.width != 48 || frame.pointee.height != 32 { return unexpected_dimensions }
+        let pts = frame.pointee.best_effort_timestamp
+        if pts == media.AV_NOPTS_VALUE || pts <= stats.last_pts { return invalid_timestamp }
+        stats.last_pts = pts
+        let plane = frame.pointee.data[0]
+        let stride = Int(frame.pointee.linesize[0])
+        if plane == nil || stride < 48 { return invalid_luma_plane }
+        for y in 0..<32 {
+            for x in 0..<48 {
+                let value = raw.offset(plane, by: y * stride + x).pointee
+                stats.hash = (stats.hash * 31 + u64(value)) % 1000000007
+            }
+        }
+        stats.count += 1
+        media.av_frame_unref(frame)
+    }
+}
+
+func main() -> Int {
+    unsafe {
+        var format_storage = raw.manual<*mut media.AVFormatContext>(nil)
+        defer {
+            media.avformat_close_input(raw.manual_pointer(&format_storage))
+            raw.destroy_manual(consume format_storage)
+        }
+        let opened = media.avformat_open_input(raw.manual_pointer(&format_storage),
+            raw.cast_const<u8, i8>(raw.c_string("build/fixtures/edirne.mp4")), nil, nil)
+        if opened < 0 { print(opened); return open_failed }
+        let format = raw.manual_pointer(&format_storage).pointee
+        if media.avformat_find_stream_info(format, nil) < 0 { return stream_info_failed }
+        var decoder_storage = raw.manual<*media.AVCodec>(nil)
+        defer { raw.destroy_manual(consume decoder_storage) }
+        let stream_index = media.av_find_best_stream(format, media.AVMEDIA_TYPE_VIDEO,
+            -1, -1, raw.manual_pointer(&decoder_storage), 0)
+        if stream_index < 0 { return video_stream_missing }
+        let decoder = raw.manual_pointer(&decoder_storage).pointee
+        var codec_storage = raw.manual(media.avcodec_alloc_context3(decoder))
+        defer {
+            media.avcodec_free_context(raw.manual_pointer(&codec_storage))
+            raw.destroy_manual(consume codec_storage)
+        }
+        let codec = raw.manual_pointer(&codec_storage).pointee
+        if codec == nil { return codec_allocation_failed }
+        let stream = raw.offset(format.pointee.streams, by: Int(stream_index)).pointee
+        if media.avcodec_parameters_to_context(codec, raw.as_const(stream.pointee.codecpar)) < 0 { return codec_parameters_failed }
+        codec.pointee.pkt_timebase = stream.pointee.time_base
+        if media.avcodec_open2(codec, decoder, nil) < 0 { return codec_open_failed }
+        var packet_storage = raw.manual(media.av_packet_alloc())
+        defer {
+            media.av_packet_free(raw.manual_pointer(&packet_storage))
+            raw.destroy_manual(consume packet_storage)
+        }
+        var frame_storage = raw.manual(media.av_frame_alloc())
+        defer {
+            media.av_frame_free(raw.manual_pointer(&frame_storage))
+            raw.destroy_manual(consume frame_storage)
+        }
+        let packet = raw.manual_pointer(&packet_storage).pointee
+        let frame = raw.manual_pointer(&frame_storage).pointee
+        if packet == nil || frame == nil { return buffer_allocation_failed }
+        var stats = DecodeStats(count: 0, hash: 0, last_pts: media.AV_NOPTS_VALUE)
+        while true {
+            let read_result = media.av_read_frame(format, packet)
+            if read_result == media.AVERROR_EOF { break }
+            if read_result < 0 { print(read_result); return read_failed }
+            if packet.pointee.stream_index == stream_index {
+                let sent = media.avcodec_send_packet(codec, raw.as_const(packet))
+                if sent < 0 { print(sent); return send_failed }
+                let received = receive(codec, frame, &stats)
+                if received != media.BW_AVERROR_AGAIN { print(received); return receive_failed }
+            }
+            media.av_packet_unref(packet)
+        }
+        let sent = media.avcodec_send_packet(codec, nil)
+        if sent < 0 { print(sent); return flush_failed }
+        let drained = receive(codec, frame, &stats)
+        if drained != media.AVERROR_EOF { print(drained); return drain_failed }
+        print(stats.count)
+        print(stats.hash)
+        return if stats.count == 24 { 0 } else { wrong_frame_count }
+    }
+}

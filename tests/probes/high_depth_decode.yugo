@@ -1,0 +1,46 @@
+import core
+import probe_status
+import decoder
+import media
+import raw
+import video
+
+unsafe func collect(_ input: inout decoder.VideoDecoder, _ minimum: f64) -> Result<(), i32> {
+    var count = 0
+    var hash: u64 = 0
+    var previous: f64 = -1.0
+    var mask: u32 = 0
+    while input.next()? {
+        let pts = input.timestamp()
+        if pts < minimum { continue }
+        assert(pts > previous); previous = pts
+        let frame = video.describe(input.frame())?
+        assert(frame.color.width == 48 && frame.color.height == 32)
+        assert(frame.color.sample_bytes == 2 && frame.color.big_endian == 0)
+        mask = frame.color.sample_mask
+        for plane in 0..<3 {
+            let width = if plane == 0 { frame.color.width } else { frame.color.chroma_width }
+            let height = if plane == 0 { frame.color.height } else { frame.color.chroma_height }
+            let stride = Int(frame.strides[plane])
+            assert(frame.planes[plane] != nil && stride >= width * 2)
+            for row in 0..<height {
+                for byte in 0..<(width * 2) {
+                    hash = (hash * 31 + u64(frame.planes[plane][row * stride + byte])) % 1000000007
+                }
+            }
+        }
+        count += 1
+    }
+    print(count); print(mask); print(hash)
+    return .ok(())
+}
+unsafe func check() -> Result<(), i32> {
+    var input = decoder.open(raw.cast_const<u8, i8>(raw.c_string("clip.media")))?
+    collect(&input, 0.0)?
+    input.seek(0.5)?
+    collect(&input, 0.5)?
+    return .ok(())
+}
+func main() -> Int {
+    unsafe { switch check() { case .ok(_): return 0 case .err(let error): print(error); return probe_status.failure } }
+}

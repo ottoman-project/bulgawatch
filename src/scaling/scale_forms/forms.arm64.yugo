@@ -1,0 +1,15 @@
+// The interpreter lacks these instructions. Bounds tests substitute
+// scale_forms_checked because neither implementation accesses memory.
+
+package asm func add_pairs(out: v, a: v, b: v) {
+    addp out.4s, a.4s, b.4s
+}
+
+package asm func multiply_lane(lo: v, hi: v, s: v, w: v, const lane: Int) {
+    smull lo.4s, s.4h, w.h[lane]
+    smull2 hi.4s, s.8h, w.h[lane]
+}
+package asm func add_lane(lo: v, hi: v, s: v, w: v, const lane: Int) {
+    smlal lo.4s, s.4h, w.h[lane]
+    smlal2 hi.4s, s.8h, w.h[lane]
+}

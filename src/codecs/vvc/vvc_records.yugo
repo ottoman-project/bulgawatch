@@ -1,0 +1,50 @@
+import core
+import media_error
+
+public enum Tree: core.Equatable { case single; case luma; case chroma }
+public enum Mode: core.Equatable { case intra; case inter; case ibc }
+
+public func push<T: Copyable>(_ b: inout core.Buffer<T>, _ v: T) -> Result<(),i32> {
+    if case .err(_) = b.try_append(v) { return .err(media_error.out_of_memory) }
+    return .ok(())
+}
+
+public struct Unit {
+    public var x: u16 = 0; public var y: u16 = 0; public var lw: u8 = 0; public var lh: u8 = 0
+    public var tree: Tree = Tree.single; public var mode: Mode = Mode.intra
+    public var luma: u8 = 0; public var chroma: u8 = 0; public var line: u8 = 0
+    public var isp: u8 = 0; public var mip: Bool = false; public var transposed: Bool = false
+    public var bdpcm: Bool = false; public var bdpcm_chroma: Bool = false
+    public var lfnst: u8 = 0; public var mts: u8 = 0
+    public var sbt: u8 = 0; public var skip: Bool = false
+    public var qp: i8 = 0; public var choice: u8 = 0
+    public var first: u32 = 0; public var count: u16 = 0; public var motion: i32 = -1
+}
+
+public struct Piece {
+    public var x: u16 = 0; public var y: u16 = 0; public var lw: u8 = 0; public var lh: u8 = 0
+    public var cx: u16 = 0; public var cy: u16 = 0; public var clw: u8 = 0; public var clh: u8 = 0; public var has_chroma: Bool = false; public var has_luma: Bool = false
+    public var coded: u8 = 0; public var skipped: u8 = 0; public var joint: Bool = false
+    public var first: u32 = 0; public var count: [u16;3] = [u16(0);3]; public var columns: [u8;3] = [u8(0);3]; public var rows: [u8;3] = [u8(0);3]
+}
+
+public struct Motion {
+    public var merge: Bool = false; public var subblock: Bool = false; public var regular: Bool = false; public var mmvd: Bool = false; public var ciip: Bool = false; public var gpm: Bool = false
+    public var index: u8 = 0; public var second: u8 = 0; public var partition: u8 = 0; public var distance: u8 = 0; public var direction: u8 = 0
+    public var lists: u8 = 0; public var affine: u8 = 0; public var symmetric: Bool = false; public var shift: u8 = 2; public var bcw: u8 = 0
+    public var reference: [i8;2] = [i8(0);2]; public var predictor: [u8;2] = [u8(0);2]
+    public var difference: [i32;12] = [i32(0);12]
+}
+public struct Offsets { public var kind: u8 = 0; public var place: u8 = 0; public var offset: [i8;4] = [i8(0);4] }
+public struct Ctu {
+    public var first: u32 = 0; public var count: u32 = 0; public var slice: u16 = 0
+    public var sao: [Offsets;3] = [Offsets();3]
+    public var alf: u8 = 0; public var set: u8 = 0; public var alternative: [u8;2] = [u8(0);2]; public var cross: [u8;2] = [u8(0);2]
+}
+public struct Strip {
+    public var units: core.Buffer<Unit>; public var pieces: core.Buffer<Piece>; public var levels: core.Buffer<i32>; public var motions: core.Buffer<Motion>
+    public mutating func clear() { self.units.clear(); self.pieces.clear(); self.levels.clear(); self.motions.clear() }
+}
+public func strip() -> Strip {
+    return Strip(units: core.buffer<Unit>(capacity: 0),pieces: core.buffer<Piece>(capacity: 0),levels: core.buffer<i32>(capacity: 0),motions: core.buffer<Motion>(capacity: 0))
+}

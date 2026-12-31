@@ -1,0 +1,63 @@
+import core
+import opus_dsp
+import opus_packet
+import media_error
+
+public struct Decoder {
+    public let channels: Int
+    private var layers: opus_dsp.FrameDecoder
+    private var output: core.Buffer<f32>
+    private var count: Int = 0
+    public var final_range: u32 = 0
+
+    public func pcm() -> ReadSpan<f32> from self {
+        let samples = self.output.span()
+        return samples[0..<self.count]
+    }
+
+    public mutating func apply_gain(_ gain: f32) {
+        if gain == 1.0 { return }
+        let samples = self.output.mutable_span()
+        for i in 0..<self.count { samples[i] *= gain }
+    }
+
+    public mutating func reset() -> Result<(),i32> {
+        self.count = 0
+        self.final_range = 0
+        unsafe { self.layers.reset() }
+        return .ok(())
+    }
+
+    public mutating func decode(_ bytes: ReadSpan<u8>) -> Result<Int,i32> {
+        self.count = 0
+        return self.decode_packet(opus_packet.parse(bytes)?,bytes)
+    }
+    public mutating func decode_packet(_ packet: opus_packet.Packet, _ bytes: ReadSpan<u8>) -> Result<Int,i32> {
+        self.count = 0
+        let stride = packet.format.samples*self.channels
+        var cursor = packet.payload_start
+        for i in 0..<packet.frame_count {
+            let end = cursor+packet.size(i)
+            let out = self.output.mutable_span()
+            unsafe {
+                switch self.layers.frame(packet.format,bytes[cursor..<end],inout out[(i*stride)..<((i+1)*stride)]) {
+                case .ok(range): self.final_range = range
+                case .err(code): self.reset()?; return .err(code)
+                }
+            }
+            cursor = end
+        }
+        self.count = packet.samples()*self.channels
+        return .ok(packet.samples())
+    }
+}
+
+public func create(_ channels: Int) -> Result<Decoder,i32> {
+    if channels != 1 && channels != 2 { return .err(media_error.unsupported) }
+    var output = core.buffer<f32>(capacity: 0)
+    if !core.try_resize_buffer(&output,count: 5760*channels,fill: f32(0)) { return .err(media_error.out_of_memory) }
+    unsafe {
+        return .ok(Decoder(channels: channels,layers: opus_dsp.frame_decoder(channels),
+            output: consume output))
+    }
+}

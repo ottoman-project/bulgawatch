@@ -1,0 +1,52 @@
+import core
+import media_error
+
+public let invalid: i32 = media_error.invalid_input
+public let unsupported: i32 = media_error.unsupported
+public let too_large: i32 = media_error.too_large
+public struct Region { public let start: Int; public let end: Int }
+public struct Box { public let kind: Int; public let body: Region }
+@inline public func tag(_ name: StaticString) -> Int {
+    let s = core.string_bytes(name)
+    return Int(s[0]) << 24 | Int(s[1]) << 16 | Int(s[2]) << 8 | Int(s[3])
+}
+public func uint(_ bytes: ReadSpan<u8>, _ r: Region, _ offset: Int, _ width: Int) -> Result<Int, i32> {
+    if r.start < 0 || r.end > bytes.count || offset < 0 || width < 1 || width > 8 ||
+        offset > r.end - r.start - width { return .err(invalid) }
+    let at = r.start + offset
+    if width == 8 && bytes[at] >= 128 { return .err(too_large) }
+    var n = 0
+    for i in 0..<width { n = n << 8 | Int(bytes[at + i]) }
+    return .ok(n)
+}
+public func signed(_ bytes: ReadSpan<u8>, _ r: Region, _ offset: Int, _ width: Int) -> Result<Int, i32> {
+    if width != 4 && width != 8 { return .err(invalid) }
+    if offset < 0 || offset > r.end - r.start - width || r.start < 0 || r.end > bytes.count { return .err(invalid) }
+    let at = r.start + offset
+    var n = if bytes[at] >= 128 { -1 } else { 0 }
+    for i in 0..<width { n = n << 8 | Int(bytes[at + i]) }
+    return .ok(n)
+}
+public func box(_ bytes: ReadSpan<u8>, _ at: Int, _ end: Int) -> Result<Box, i32> {
+    let r = Region(start: at, end: end)
+    var size = uint(bytes, r, 0, 4)?
+    let kind = uint(bytes, r, 4, 4)?
+    var header = 8
+    if size == 1 { size = uint(bytes, r, 8, 8)?; header = 16 }
+    else if size == 0 { size = end - at }
+    if size < header || size > end - at { return .err(invalid) }
+    return .ok(Box(kind: kind, body: Region(start: at + header, end: at + size)))
+}
+public func find(_ bytes: ReadSpan<u8>, _ parent: Region, _ kind: Int) -> Result<Optional<Region>, i32> {
+    var at = parent.start
+    while at < parent.end {
+        let entry = box(bytes, at, parent.end)?
+        if entry.kind == kind { return .ok(.some(entry.body)) }
+        at = entry.body.end
+    }
+    return .ok(.none)
+}
+public func require(_ bytes: ReadSpan<u8>, _ parent: Region, _ kind: Int) -> Result<Region, i32> {
+    if let found = find(bytes, parent, kind)? { return .ok(found) }
+    return .err(invalid)
+}

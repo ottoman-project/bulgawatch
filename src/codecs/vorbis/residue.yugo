@@ -1,0 +1,135 @@
+unsafe module
+import core
+import media_error
+
+func partition(
+    _ book: borrowing Book,
+    _ r: inout Reader,
+    _ spectrum: WriteSpan<f32>,
+    _ base: Int,
+    _ size: Int,
+    _ kind: Int,
+    _ bundle: [Int; 8],
+    _ channels: Int,
+    _ stride: Int
+) {
+    let vectors = book.values.span()
+    let dim = book.dimension
+    if kind == 0 {
+        let step = size / dim
+        for i in 0..<step {
+            let entry = book.scalar(&r)
+            if entry < 0 {
+                return
+            }
+            for j in 0..<dim {
+                spectrum[base + i + j * step] += vectors[entry * dim + j]
+            }
+        }
+    } else {
+        var i = 0
+        while i < size {
+            let entry = book.scalar(&r)
+            if entry < 0 {
+                return
+            }
+            let count = core.min(dim, size - i)
+            for j in 0..<count {
+                let at = base + i + j
+                let pos = if kind == 2 {
+                    bundle[at % channels] * stride + at / channels
+                } else { at }
+                spectrum[pos] += vectors[entry * dim + j]
+            }
+            i += count
+        }
+    }
+}
+func residues(
+    _ res: borrowing Residue,
+    _ r: inout Reader,
+    _ books: borrowing core.Buffer<Book>,
+    _ spectrum: WriteSpan<f32>,
+    _ bins: Int,
+    _ bundle: [Int; 8],
+    _ channels: Int,
+    _ active: [Bool; 8],
+    _ classes: WriteSpan<u8>
+) -> Result<(), i32> {
+    if channels == 0 || r.failed {
+        return .ok(())
+    }
+    var any = false
+    for c in 0..<channels {
+        if active[bundle[c]] {
+            any = true
+        }
+    }
+    if !any {
+        return .ok(())
+    }
+    let lanes = if res.kind == 2 { 1 } else { channels }
+    let end = core.min(res.end, if res.kind == 2 { bins * channels } else { bins })
+    let parts = core.max(0, end - res.begin) / res.size
+    let phrase = books.at(res.phrase)
+    let dim = phrase.pointee.dimension
+    for pass in 0..<8 {
+        var i = 0
+        while i < parts {
+            if pass == 0 {
+                for lane in 0..<lanes {
+                    if res.kind != 2 && !active[bundle[lane]] {
+                        continue
+                    }
+                    var value = phrase.pointee.scalar(&r)
+                    if value < 0 {
+                        return .ok(())
+                    }
+                    var j = dim
+                    while j > 0 && value != 0 {
+                        j -= 1
+                        if i + j < parts {
+                            classes[lane * parts + i + j] = u8(value % res.classes)
+                        }
+                        value /= res.classes
+                    }
+                    for k in 0..<core.min(j, parts - i) {
+                        classes[lane * parts + i + k] = 0
+                    }
+                    if value != 0 {
+                        return .err(media_error.invalid_input)
+                    }
+                }
+            }
+            for _ in 0..<core.min(dim, parts - i) {
+                for lane in 0..<lanes {
+                    if res.kind != 2 && !active[bundle[lane]] {
+                        continue
+                    }
+                    let b = res.books[Int(classes[lane * parts + i]) * 8 + pass]
+                    if b >= 0 {
+                        let base = res.begin + i * res.size + (
+                            if res.kind == 2 { 0 } else { bundle[lane] * bins }
+                        )
+                        partition(
+                            books.at(b).pointee,
+                            &r,
+                            inout spectrum[0..<spectrum.count],
+                            base,
+                            res.size,
+                            res.kind,
+                            bundle,
+                            channels,
+                            bins
+                        )
+                        if r.failed {
+                            return .ok(())
+                        }
+                    }
+                }
+                i += 1
+            }
+        }
+    }
+    return .ok(())
+}

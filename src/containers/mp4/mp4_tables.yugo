@@ -1,0 +1,93 @@
+import core
+import isobmff
+import sample_cursor
+import media_error
+
+struct Table { let region: isobmff.Region; let count: Int; let width: Int }
+func table(_ bytes: ReadSpan<u8>, _ region: isobmff.Region, _ width: Int) -> Result<Table, i32> {
+    let count = isobmff.uint(bytes, region, 4, 4)?
+    if region.end - region.start - 8 != count * width { return .err(isobmff.invalid) }
+    return .ok(Table(region: region, count: count, width: width))
+}
+func field(_ bytes: ReadSpan<u8>, _ t: Table, _ row: Int, _ col: Int, _ width: Int = 4) -> Result<Int, i32> {
+    if row < 0 || row >= t.count { return .err(isobmff.invalid) }
+    return isobmff.uint(bytes, t.region, 8 + row * t.width + col, width)
+}
+struct Run { let table: Table; var row: Int; var left: Int; var value: Int; let signed: Bool }
+func advance(_ bytes: ReadSpan<u8>, _ run: inout Run) -> Result<Int, i32> {
+    if run.left == 0 {
+        run.left = field(bytes, run.table, run.row, 0)?
+        if run.left == 0 { return .err(isobmff.invalid) }
+        run.value = field(bytes, run.table, run.row, 4)?
+        if run.signed && run.value >= 2147483648 { run.value -= 4294967296 }
+        run.row += 1
+    }
+    run.left -= 1
+    return .ok(run.value)
+}
+public func add(_ a: Int, _ b: Int) -> Result<Int, i32> {
+    if let n = core.checked_add(a, b) { return .ok(n) }
+    return .err(isobmff.invalid)
+}
+public func samples(_ bytes: ReadSpan<u8>, _ stbl: isobmff.Region, _ shift: Int, _ descriptions: Int,
+    _ budget: Int) -> Result<core.Columns<sample_cursor.Sample>, i32> {
+    let sizes = isobmff.require(bytes, stbl, isobmff.tag("stsz"))?
+    let fixed = isobmff.uint(bytes, sizes, 4, 4)?
+    let count = isobmff.uint(bytes, sizes, 8, 4)?
+    if count > budget { return .err(isobmff.too_large) }
+    if sizes.end - sizes.start != 12 + (if fixed == 0 { count * 4 } else { 0 }) { return .err(isobmff.invalid) }
+    let chunks = table(bytes, isobmff.require(bytes, stbl, isobmff.tag("stsc"))?, 12)?
+    let timing = table(bytes, isobmff.require(bytes, stbl, isobmff.tag("stts"))?, 8)?
+    var durations = Run(table: timing, row: 0, left: 0, value: 0, signed: false)
+    var composition = Run(table: timing, row: 0, left: 0, value: 0, signed: false)
+    var has_composition = false
+    if let c = isobmff.find(bytes, stbl, isobmff.tag("ctts"))? {
+        let version = isobmff.uint(bytes, c, 0, 1)?
+        if version > 1 { return .err(isobmff.unsupported) }
+        composition = Run(table: table(bytes, c, 8)?, row: 0, left: 0, value: 0, signed: version == 1)
+        has_composition = true
+    }
+    var syncs = Table(region: stbl, count: 0, width: 4)
+    var all_sync = true
+    if let keys = isobmff.find(bytes, stbl, isobmff.tag("stss"))? { syncs = table(bytes, keys, 4)?; all_sync = false }
+    var key_row = 0; var key = 0
+    if syncs.count > 0 { key = field(bytes, syncs, 0, 0)? }
+    var offsets = Table(region: stbl, count: 0, width: 4)
+    if let narrow = isobmff.find(bytes, stbl, isobmff.tag("stco"))? { offsets = table(bytes, narrow, 4)? }
+    else { offsets = table(bytes, isobmff.require(bytes, stbl, isobmff.tag("co64"))?, 8)? }
+    var out = core.columns<sample_cursor.Sample>(capacity: 0)
+    if !out.try_reserve(count) { return .err(media_error.out_of_memory) }
+    var chunk_row = 0; var next_chunk = 1; var desc = 0; var per_chunk = 0
+    var dts = shift
+    for chunk in 0..<offsets.count {
+        if chunk + 1 == next_chunk {
+            if field(bytes, chunks, chunk_row, 0)? != next_chunk { return .err(isobmff.invalid) }
+            per_chunk = field(bytes, chunks, chunk_row, 4)?
+            desc = field(bytes, chunks, chunk_row, 8)?
+            if per_chunk == 0 || desc < 1 || desc > descriptions { return .err(isobmff.invalid) }
+            chunk_row += 1
+            next_chunk = if chunk_row < chunks.count { field(bytes, chunks, chunk_row, 0)? } else { offsets.count + 1 }
+            if next_chunk <= chunk + 1 || next_chunk > offsets.count + 1 { return .err(isobmff.invalid) }
+        }
+        var offset = field(bytes, offsets, chunk, 0, offsets.width)?
+        if per_chunk > count - out.count() { return .err(isobmff.invalid) }
+        for _ in 0..<per_chunk {
+            let i = out.count()
+            let size = if fixed == 0 { isobmff.uint(bytes, sizes, 12 + i * 4, 4)? } else { fixed }
+            let duration = advance(bytes, &durations)?
+            let pts = if has_composition { add(dts, advance(bytes, &composition)?)? } else { dts }
+            let sync = all_sync || key == i + 1
+            if key == i + 1 {
+                key_row += 1
+                key = if key_row < syncs.count { field(bytes, syncs, key_row, 0)? } else { 0 }
+            }
+            out.append(sample_cursor.Sample(offset: offset, size: size, dts: dts, pts: pts, duration: duration, description: desc, sync: sync))
+            dts = add(dts, duration)?; offset = add(offset, size)?
+        }
+    }
+    if out.count() != count || chunk_row != chunks.count || durations.left != 0 || durations.row != timing.count ||
+        key_row != syncs.count || (has_composition && (composition.left != 0 || composition.row != composition.table.count)) {
+        return .err(isobmff.invalid)
+    }
+    return .ok(consume out)
+}

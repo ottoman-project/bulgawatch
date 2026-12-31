@@ -1,0 +1,12 @@
+import avc_kernels
+import codec_kernels
+
+public func copy_or_average(_ dst: WriteSpan<u8>, _ dst_stride: Int, _ src: ReadSpan<u8>, _ src_stride: Int,
+    _ width: Int, _ height: Int, _ average: Bool) {
+    codec_kernels.copy_or_average(consume dst,dst_stride,src,src_stride,width,height,average)
+}
+
+public func blend(_ dst: WriteSpan<u8>, _ first: ReadSpan<u8>, _ second: ReadSpan<u8>,
+    _ stride: Int, _ width: Int, _ height: Int, _ w0: Int, _ w1: Int, _ shift: Int) {
+    avc_kernels.blend(consume dst,first,second,stride,width,height,w0,w1,shift)
+}

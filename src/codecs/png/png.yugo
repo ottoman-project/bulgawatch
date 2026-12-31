@@ -1,0 +1,177 @@
+import codec_image
+import core
+import digest
+import inflate
+import media_error
+
+struct Header {
+    var width: Int = 0; var height: Int = 0; var depth: Int = 0; var color: Int = 0
+    var interlaced: Bool = false
+    func channels() -> Int { return if self.color == 2 { 3 } else if self.color == 4 { 2 } else if self.color == 6 { 4 } else { 1 } }
+    func row_bytes(_ width: Int) -> Int { return (width*self.channels()*self.depth+7)>>3 }
+}
+struct Colors {
+    var palette: [[u8;4];256] = [[0,0,0,255];256]
+    var entries: Int = 0
+    var key: [Int;3] = [-1,-1,-1]
+}
+func big(_ b: ReadSpan<u8>, _ at: Int) -> Int { return Int(b[at])<<24 | Int(b[at+1])<<16 | Int(b[at+2])<<8 | Int(b[at+3]) }
+func pair(_ b: ReadSpan<u8>, _ at: Int) -> Int { return Int(b[at])<<8 | Int(b[at+1]) }
+let signature: [u8;8] = [137,80,78,71,13,10,26,10]
+public func matches(_ b: ReadSpan<u8>) -> Bool { return b.count >= 8 && core.bytes_equal(b[0..<8],core.read_span(signature)) }
+
+func header(_ d: ReadSpan<u8>) -> Result<Header,i32> {
+    if d.count != 13 { return .err(media_error.invalid_input) }
+    let h = Header(width: big(d,0),height: big(d,4),depth: Int(d[8]),color: Int(d[9]),interlaced: d[12] == 1)
+    let depth = h.depth
+    let allowed = switch h.color {
+    case 0: depth == 1 || depth == 2 || depth == 4 || depth == 8 || depth == 16
+    case 3: depth == 1 || depth == 2 || depth == 4 || depth == 8
+    case 2, 4, 6: depth == 8 || depth == 16
+    default: false
+    }
+    if !allowed || d[10] != 0 || d[11] != 0 || d[12] > 1 { return .err(media_error.invalid_input) }
+    codec_image.check(h.width,h.height,core.max(3,h.channels())*(if depth == 16 { 2 } else { 1 }))?
+    return .ok(h)
+}
+
+let passes: [[Int;4];7] = [[0,0,8,8],[4,0,8,8],[0,4,4,8],[2,0,4,4],[0,2,2,4],[1,0,2,2],[0,1,1,2]]
+struct Pass { let x: Int; let y: Int; let dx: Int; let dy: Int; let width: Int; let height: Int }
+func pass(_ h: Header, _ index: Int) -> Pass {
+    if !h.interlaced { return Pass(x: 0,y: 0,dx: 1,dy: 1,width: h.width,height: h.height) }
+    let p = passes[index]
+    return Pass(x: p[0],y: p[1],dx: p[2],dy: p[3],width: core.max(0,(h.width-p[0]+p[2]-1)/p[2]),height: core.max(0,(h.height-p[1]+p[3]-1)/p[3]))
+}
+@inline(.always) func distance(_ v: Int) -> Int { return if v < 0 { -v } else { v } }
+@inline(.always) func paeth(_ a: Int, _ b: Int, _ c: Int) -> Int {
+    let pa = distance(b-c); let pb = distance(a-c); let pc = distance(a+b-2*c)
+    return if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c }
+}
+
+func unfilter(_ d: WriteSpan<u8>, _ at: Int, _ above: Int, _ n: Int, _ step: Int, _ kind: Int) -> Result<(),i32> {
+    if kind > 4 { return .err(media_error.invalid_input) }
+    let top = above >= 0
+    switch kind {
+    case 1: for i in core.min(step,n)..<n { d[at+i] = d[at+i] &+ d[at+i-step] }
+    case 2: if top { for i in 0..<n { d[at+i] = d[at+i] &+ d[above+i] } }
+    case 3:
+        for i in 0..<n {
+            let a = if i >= step { Int(d[at+i-step]) } else { 0 }; let b = if top { Int(d[above+i]) } else { 0 }
+            d[at+i] = u8(truncating: Int(d[at+i])+(a+b)/2)
+        }
+    case 4:
+        for i in 0..<n {
+            let a = if i >= step { Int(d[at+i-step]) } else { 0 }; let b = if top { Int(d[above+i]) } else { 0 }
+            let c = if top && i >= step { Int(d[above+i-step]) } else { 0 }
+            d[at+i] = u8(truncating: Int(d[at+i])+paeth(a,b,c))
+        }
+    default:
+    }
+    return .ok(())
+}
+@inline(.always) func over(_ value: Int, _ alpha: Int, _ full: Int) -> Int { return (value*alpha+full/2)/full }
+
+func store(_ h: Header, _ c: borrowing Colors, _ row: ReadSpan<u8>, _ p: Pass, _ y: Int, _ out: WriteSpan<u8>) -> Result<(),i32> {
+    let size = h.width*h.height; let line = (p.y+y*p.dy)*h.width+p.x
+    let n = h.channels(); let color = h.color == 2 || h.color == 6; let clear = h.color == 4 || h.color == 6
+    if h.depth == 16 {
+        for x in 0..<p.width {
+            let at = 2*n*x; let to = line+x*p.dx
+            var r = pair(row,at); var g = if color { pair(row,at+2) } else { r }; var b = if color { pair(row,at+4) } else { r }
+            var alpha = if clear { pair(row,at+2*n-2) } else { 65535 }
+            if r == c.key[0] && g == c.key[1] && b == c.key[2] { alpha = 0 }
+            if alpha != 65535 { r = over(r,alpha,65535); g = over(g,alpha,65535); b = over(b,alpha,65535) }
+            out[2*to] = u8(g&255); out[2*to+1] = u8(g>>8)
+            out[2*(to+size)] = u8(b&255); out[2*(to+size)+1] = u8(b>>8)
+            out[2*(to+2*size)] = u8(r&255); out[2*(to+2*size)+1] = u8(r>>8)
+        }
+        return .ok(())
+    }
+    if h.depth == 8 && h.color != 3 {
+        for x in 0..<p.width {
+            let at = n*x; let to = line+x*p.dx
+            var r = Int(row[at]); var g = if color { Int(row[at+1]) } else { r }; var b = if color { Int(row[at+2]) } else { r }
+            var alpha = if clear { Int(row[at+n-1]) } else { 255 }
+            if r == c.key[0] && g == c.key[1] && b == c.key[2] { alpha = 0 }
+            if alpha != 255 { r = over(r,alpha,255); g = over(g,alpha,255); b = over(b,alpha,255) }
+            out[to] = u8(g); out[to+size] = u8(b); out[to+2*size] = u8(r)
+        }
+        return .ok(())
+    }
+    let top = (1<<h.depth)-1
+    for x in 0..<p.width {
+        let bit = x*h.depth; let to = line+x*p.dx
+        let v = (Int(row[bit>>3])>>(8-h.depth-(bit&7)))&top
+        if h.color == 3 {
+            if v >= c.entries { return .err(media_error.invalid_input) }
+            let e = c.palette[v]; let alpha = Int(e[3])
+            out[to] = u8(over(Int(e[1]),alpha,255)); out[to+size] = u8(over(Int(e[2]),alpha,255)); out[to+2*size] = u8(over(Int(e[0]),alpha,255))
+        } else {
+            let gray = u8(if v == c.key[0] { 0 } else { v*255/top })
+            out[to] = gray; out[to+size] = gray; out[to+2*size] = gray
+        }
+    }
+    return .ok(())
+}
+public func decode(_ b: ReadSpan<u8>) -> Result<codec_image.Image,i32> {
+    if !matches(b) { return .err(media_error.invalid_input) }
+    var h = Header(); var c = Colors(); var data = core.buffer<u8>(capacity: 0)
+    var primaries = 1; var transfer = 13; var full = true
+    var at = 8; var done = false
+    while !done {
+        if at > b.count-12 { return .err(media_error.invalid_input) }
+        let size = big(b,at)
+        if size > b.count-at-12 { return .err(media_error.invalid_input) }
+        let kind = big(b,at+4); let d = b[(at+8)..<(at+8+size)]
+        let sound = Int(digest.crc32(b[(at+4)..<(at+8+size)])) == big(b,at+8+size)
+        at += size+12
+        // A lowercase first letter marks a chunk that can be skipped.
+        let optional = kind & 0x20000000 != 0
+        if !sound { if optional { continue }; return .err(media_error.invalid_input) }
+        if h.width == 0 && kind != 0x49484452 { return .err(media_error.invalid_input) }
+        switch kind {
+        case 0x49484452:
+            if h.width != 0 { return .err(media_error.invalid_input) }
+            h = header(d)?
+        case 0x504c5445:
+            if size%3 != 0 || size == 0 || size > 768 { return .err(media_error.invalid_input) }
+            c.entries = size/3
+            for i in 0..<c.entries { for j in 0..<3 { c.palette[i][j] = d[3*i+j] } }
+        case 0x74524e53:
+            if h.color == 3 { for i in 0..<core.min(size,256) { c.palette[i][3] = d[i] } }
+            else if h.color == 0 && size == 2 { let v = pair(d,0)&((1<<h.depth)-1); c.key = [v,v,v] }
+            else if h.color == 2 && size == 6 { for i in 0..<3 { c.key[i] = pair(d,2*i)&((1<<h.depth)-1) } }
+        case 0x63494350:
+            if size == 4 && d[2] == 0 { primaries = Int(d[0]); transfer = Int(d[1]); full = d[3] != 0 }
+        case 0x49444154:
+            if !core.try_append_bytes(&data,d) { return .err(media_error.out_of_memory) }
+        case 0x49454e44: done = true
+        default: if !optional { return .err(media_error.unsupported) }
+        }
+    }
+    if h.width == 0 || (h.color == 3 && c.entries == 0) { return .err(media_error.invalid_input) }
+    let count = if h.interlaced { 7 } else { 1 }
+    var total = 0
+    for i in 0..<count { let p = pass(h,i); if p.width > 0 { total += (h.row_bytes(p.width)+1)*p.height } }
+    var packed = codec_image.zeroed(total)?
+    inflate.zlib(data.span(),packed.mutable_span())?
+    let depth = if h.depth == 16 { 16 } else { 8 }
+    var pixels = codec_image.zeroed(3*h.width*h.height*(depth/8))?
+    let step = core.max(1,h.channels()*h.depth/8)
+    var from = 0
+    for i in 0..<count {
+        let p = pass(h,i)
+        if p.width == 0 { continue }
+        let n = h.row_bytes(p.width); var above = -1
+        for y in 0..<p.height {
+            let kind = Int(packed.at(from).pointee); from += 1
+            unfilter(packed.mutable_span(),from,above,n,step,kind)?
+            let rows = packed.span()
+            store(h,c,rows[from..<(from+n)],p,y,pixels.mutable_span())?
+            above = from; from += n
+        }
+    }
+    var format = codec_image.rgb(h.width,h.height,depth)
+    format.primaries = primaries; format.transfer = transfer; format.full = full
+    return .ok(codec_image.Image(format: format,pixels: consume pixels))
+}

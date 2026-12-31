@@ -1,0 +1,221 @@
+unsafe module
+import audio_rate
+import channel_layout
+import core
+import media_error
+import raw
+
+public const again = media_error.would_block
+public const ended: i32 = 1
+
+public struct Base {
+    public let num: i32
+    public let den: i32
+}
+
+// The decoder owns these samples until the next read. The session drains the
+// converter to "again" before advancing the decoder.
+public struct Frame {
+    let samples: *f32
+    let layout: channel_layout.Layout
+    let rate: Int
+    let pts: Int
+    public let nb_samples: Int
+}
+
+public func allocate() -> *mut Frame {
+    guard let frame = raw.allocate<Frame>(count: 1, allocator: raw.system_allocator()) else { return nil }
+    raw.initialize(frame, to: Frame(samples: nil, layout: channel_layout.stereo, rate: 0, pts: 0, nb_samples: 0))
+    return frame
+}
+
+public func free(_ frame: inout *mut Frame) {
+    if frame != nil {
+        raw.deallocate(frame, count: 1, allocator: raw.system_allocator())
+        frame = nil
+    }
+}
+
+public func pcm_frame(
+    _ frame: *mut Frame, _ pcm: ReadSpan<f32>, _ layout: channel_layout.Layout, _ rate: Int, _ pts: Int
+) -> Result<Bool, i32> {
+    let channels = layout.channels()
+    if channels < 1 || channels > channel_layout.max_channels || rate < 1000 || rate > 384000 ||
+        pcm.count == 0 || pcm.count % channels != 0 {
+        return .err(media_error.invalid_input)
+    }
+    frame.pointee = Frame(samples: &pcm[0], layout: layout, rate: rate, pts: pts, nb_samples: pcm.count / channels)
+    return .ok(true)
+}
+
+typealias Matrix = [[f32; 8]; 8]
+
+func mix(_ input: channel_layout.Layout, _ output: channel_layout.Layout) -> Matrix {
+    var matrix = [[f32(0.0); 8]; 8]
+    let left = channel_layout.front_left
+    let right = channel_layout.front_right
+    let center = channel_layout.front_center
+    let surround: f32 = 0.70710678
+    for bit in 0..<11 {
+        let speaker = u32(1) << u32(bit)
+        if !input.has(speaker) { continue }
+        let from = input.position(speaker)
+        if output.has(speaker) {
+            matrix[output.position(speaker)][from] = 1.0
+        } else if speaker == channel_layout.low_frequency {
+            continue
+        } else if output == channel_layout.mono {
+            matrix[0][from] = 1.0
+        } else if speaker == center || speaker == channel_layout.back_center {
+            let gain: f32 = if input == channel_layout.mono { 1.0 } else { surround }
+            matrix[output.position(left)][from] = gain
+            matrix[output.position(right)][from] = gain
+        } else {
+            let on_left = speaker == left || speaker == channel_layout.back_left ||
+                speaker == channel_layout.side_left || speaker == channel_layout.front_left_center
+            let back = if on_left { channel_layout.back_left } else { channel_layout.back_right }
+            let side = if on_left { channel_layout.side_left } else { channel_layout.side_right }
+            let alternate = if speaker == side { back } else { side }
+            if (speaker == side || speaker == back) && output.has(alternate) {
+                matrix[output.position(alternate)][from] = 1.0
+            } else {
+                matrix[output.position(if on_left { left } else { right })][from] = surround
+            }
+        }
+    }
+    var peak: f32 = 1.0
+    for channel in 0..<output.channels() {
+        var sum: f32 = 0.0
+        for i in 0..<input.channels() { sum += matrix[channel][i] }
+        peak = core.max(peak, sum)
+    }
+    for channel in 0..<output.channels() {
+        for i in 0..<input.channels() { matrix[channel][i] /= peak }
+    }
+    return matrix
+}
+
+public struct Converter {
+    public let speed: f64
+    public let channels: Int
+    private let layout: channel_layout.Layout
+    private let output_rate: Int
+    private let base: Base
+    private var expected: Optional<f64>
+    private var input_rate: Int
+    private var source: *Frame = nil
+    private var matrix: Matrix = [[f32(0.0); 8]; 8]
+    private var position: Int = 0
+    private var offset: Int = 0
+    private var resampler: audio_rate.Processor
+    private var playback: audio_rate.Processor
+    private var eof: Bool = false
+
+    public func count() -> Int { return self.playback.count() }
+    public func samples() -> *f32 {
+        let values = self.playback.samples()
+        return &values[0]
+    }
+
+    public mutating func push(_ frame: *Frame) -> Result<(), i32> {
+        if frame == nil {
+            self.eof = true
+            self.resampler.finish()
+            return .ok(())
+        }
+        let f = frame.pointee
+        if f.rate != self.input_rate { self.resampler.finish() }
+        self.source = frame
+        if f.layout != self.layout { self.matrix = mix(f.layout, self.layout) }
+        self.position = 0
+        if let expected = self.expected {
+            let timestamp = f64(f.pts) * f64(self.base.num) / f64(self.base.den)
+            let delta = (expected - timestamp) * f64(f.rate)
+            if !core.is_finite(delta) || core.abs(delta) > 9e18 { return .err(media_error.invalid_input) }
+            // A positive offset skips preroll. A negative offset emits silence
+            // in bounded chunks so a timestamp gap never allocates a large buffer.
+            if core.abs(delta) >= f64(f.rate) * 0.001 {
+                self.position = Int(core.floor(delta + 0.5))
+            }
+            self.expected = .some(expected + f64(core.max(0, f.nb_samples - self.position)) / f64(f.rate))
+        }
+        return .ok(())
+    }
+
+    private mutating func feed(_ frame: Frame) -> Int {
+        let width = frame.layout.channels()
+        if self.position >= 0 && frame.layout == self.layout {
+            let samples = raw.offset_const(frame.samples, by: self.position * width)
+            return self.resampler.write(raw.read_span(samples, count: (frame.nb_samples - self.position) * width))
+        }
+        var chunk = [f32(0.0); 2048]
+        if self.position < 0 {
+            let silence = core.read_span(chunk)
+            let count = core.min(256, -self.position)
+            return self.resampler.write(silence[0..<(count * self.channels)])
+        }
+        let count = core.min(256, frame.nb_samples - self.position)
+        for i in 0..<count {
+            let index = self.position + i
+            for out in 0..<self.channels {
+                var sum: f32 = 0.0
+                for c in 0..<width { sum += frame.samples[index * width + c] * self.matrix[out][c] }
+                chunk[i * self.channels + out] = sum
+            }
+        }
+        let values = core.read_span(chunk)
+        return self.resampler.write(values[0..<(count * self.channels)])
+    }
+
+    public mutating func next() -> i32 {
+        while true {
+            if self.playback.next() { return 0 }
+            if self.playback.done() { return ended }
+            if self.offset < self.resampler.count() {
+                let samples = self.resampler.samples()
+                let limit = self.resampler.count() * self.channels
+                let used = self.playback.write(samples[(self.offset * self.channels)..<limit])
+                if used == 0 { return media_error.invalid_input }
+                self.offset += used
+                continue
+            }
+            self.offset = 0
+            if self.resampler.next() { continue }
+            if self.eof {
+                self.playback.finish()
+                continue
+            }
+            if self.source == nil { return again }
+            let frame = self.source.pointee
+            if self.input_rate != frame.rate {
+                self.input_rate = frame.rate
+                self.resampler = audio_rate.resampler(frame.rate, self.output_rate, self.layout)
+            }
+            if self.position >= frame.nb_samples {
+                self.source = nil
+                return again
+            }
+            let used = self.feed(frame)
+            if used == 0 { return media_error.invalid_input }
+            self.position += used
+        }
+    }
+}
+
+public func create(
+    _ frame: *Frame, _ base: Base, sample_rate: i32, speed: f64 = 1.0, preserve_pitch: Bool = true,
+    start: Optional<f64> = .none, layout: channel_layout.Layout = channel_layout.Layout(mask: 3)
+) -> Result<Converter, i32> {
+    if frame == nil || base.den <= 0 || base.num <= 0 || !audio_rate.valid(speed) ||
+        sample_rate < 8000 || sample_rate > 384000 || layout.channels() > channel_layout.max_channels ||
+        (layout != channel_layout.mono && (!layout.has(channel_layout.front_left) || !layout.has(channel_layout.front_right))) {
+        return .err(media_error.invalid_input)
+    }
+    let input = frame.pointee.rate
+    let output = Int(sample_rate)
+    return .ok(Converter(
+        speed: speed, channels: layout.channels(), layout: layout, output_rate: output, base: base,
+        expected: start, input_rate: input, resampler: audio_rate.resampler(input, output, layout),
+        playback: audio_rate.create(sample_rate: output, speed: speed, preserve_pitch: preserve_pitch, layout: layout)
+    ))
+}

@@ -1,0 +1,90 @@
+import simd
+
+asm func sao_step(to: x, from: x, near: x, far: x, table: v, base: v, top: v,
+    const bytes: Bool, const edge: Bool, const depth: Int, const wide: Bool) {
+    var s, a, b, index: v
+    const if bytes {
+        const if wide { ldr s.q, [from], #16 } else { ldr s.d, [from], #8 }
+        const if edge {
+            const if wide { ldr a.q, [near], #16 } else { ldr a.d, [near], #8 }
+            const if wide { ldr b.q, [far], #16 } else { ldr b.d, [far], #8 }
+            cmhi index.16b, s.16b, a.16b
+            cmhi a.16b, a.16b, s.16b
+            sub a.16b, a.16b, index.16b
+            cmhi index.16b, s.16b, b.16b
+            cmhi b.16b, b.16b, s.16b
+            sub b.16b, b.16b, index.16b
+            movi index.16b, #2
+            add index.16b, index.16b, a.16b
+            add index.16b, index.16b, b.16b
+        } else {
+            ushr index.16b, s.16b, #3
+            sub index.16b, index.16b, base.16b
+            and index.16b, index.16b, top.16b
+        }
+        tbl index.16b, {table.16b}, index.16b
+        usqadd s.16b, index.16b
+        const if wide { str s.q, [to], #16 } else { str s.d, [to], #8 }
+    } else {
+        ldr s.q, [from], #16
+        const if edge {
+            ldr a.q, [near], #16
+            ldr b.q, [far], #16
+            cmhi index.8h, s.8h, a.8h
+            cmhi a.8h, a.8h, s.8h
+            sub a.8h, a.8h, index.8h
+            cmhi index.8h, s.8h, b.8h
+            cmhi b.8h, b.8h, s.8h
+            sub b.8h, b.8h, index.8h
+            movi index.8h, #2
+            add index.8h, index.8h, a.8h
+            add index.8h, index.8h, b.8h
+            xtn index.8b, index.8h
+        } else {
+            shrn index.8b, s.8h, #(depth-5)
+            sub index.8b, index.8b, base.8b
+            movi a.8b, #31
+            and index.8b, index.8b, a.8b
+        }
+        tbl index.8b, {table.16b}, index.8b
+        saddw s.8h, s.8h, index.8b
+        movi a.8h, #0
+        smax s.8h, s.8h, a.8h
+        smin s.8h, s.8h, top.8h
+        str s.q, [to], #16
+    }
+}
+
+package unsafe func sao_run<const Depth: Int, const Edge: Bool>(_ dst: *mut u8, _ src: *u8, _ step: Int, _ count: Int,
+    _ base: Int, _ offsets: simd.Vector<u8,16>) {
+    let limit = if Depth == 8 { 31+31*256 } else { (1<<Depth)-1 }
+    asm {
+        var table, first, top: v
+        var to, from, near, far, left: x
+        mov table.16b, offsets.16b
+        dup first.16b, base.w
+        dup top.8h, limit.w
+        mov to, dst
+        mov from, src
+        sub near, src, step
+        add far, src, step
+        mov left, count
+        const if Depth == 8 {
+            subs left, left, #16
+            b.lt tail
+        wide:
+            sao_step(to,from,near,far,table,first,top,true,Edge,Depth,true)
+            subs left, left, #16
+            b.ge wide
+        tail:
+            tbz left, #3, done
+            sao_step(to,from,near,far,table,first,top,true,Edge,Depth,false)
+        } else {
+        words:
+            sao_step(to,from,near,far,table,first,top,false,Edge,Depth,true)
+            subs left, left, #8
+            b.gt words
+        }
+    done:
+    }
+}

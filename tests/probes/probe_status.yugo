@@ -1,0 +1,40 @@
+import core
+import media_error
+import system
+
+public const success = 0
+public const failure = 1
+public const usage = 2
+public const verification_failed: i32 = -5
+
+public func arguments() -> Result<core.Array<core.Array<u8>>, i32> uses system.Environment {
+    switch system.Environment.arguments(allocator: core.allocator()) {
+        case .ok(let args): return .ok(consume args)
+        case .err(_): return .err(media_error.failed)
+    }
+}
+
+public func magnitude(_ error: i32) -> Int {
+    return if error < 0 { -Int(error) } else { Int(error) }
+}
+
+public func exit_code(_ result: Result<Int, i32>) -> Int {
+    switch result {
+        case .ok(let status): return status
+        case .err(let error):
+            // Process status exposes only eight bits. Never truncate an error to success.
+            let code = magnitude(error) & 0xff
+            return if code == success { failure } else { code }
+    }
+}
+
+@test
+func process_status() {
+    assert(exit_code(.ok(success)) == success)
+    assert(exit_code(.ok(usage)) == usage)
+    assert(exit_code(.err(media_error.invalid_input)) == 22)
+    assert(exit_code(.err(media_error.unsupported)) == 38)
+    assert(exit_code(.err(media_error.stream_not_found)) != success)
+    assert(exit_code(.err(-256)) == failure)
+    assert(exit_code(.err(-2147483648)) == failure)
+}

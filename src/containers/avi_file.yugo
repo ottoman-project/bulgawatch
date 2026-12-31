@@ -1,0 +1,274 @@
+import core
+import media_error
+import media_file
+import mp3_frame
+import packet_stream
+
+struct Entry { let at: Int; let size: Int; let stream: Int; let key: Bool; var tick: Int = 0 }
+struct Lane {
+    var scale: Int = 1; var rate: Int = 1; var sample: Int = 0
+    var ticks: Int = 0
+    var index: Int = 0; var index_size: Int = 0
+}
+typealias Table = core.Buffer<Entry>
+const max_streams: Int = 16
+const max_entries: Int = 16777216
+
+func little(_ b: ReadSpan<u8>, _ at: Int, _ width: Int = 4) -> Int {
+    var v = 0
+    for i in 0..<width { v |= Int(b[at+i])<<(8*i) }
+    return v
+}
+func name(_ text: StaticString) -> Int { return little(core.string_bytes(text),0) }
+func head(_ f: inout media_file.File, _ at: Int) -> Result<[u8;12],i32> {
+    var b = [u8(0);12]; let n = core.min(12,f.size-at)
+    if n < 8 { return .err(media_error.invalid_input) }
+    let out = core.write_span(&b)
+    f.read(at,inout out[0..<n])?
+    return .ok(b)
+}
+public func matches(_ f: inout media_file.File) -> Result<Bool,i32> {
+    if f.size < 12 { return .ok(false) }
+    let b = head(&f,0)?; let h = core.read_span(b)
+    return .ok(little(h,0) == name("RIFF") && little(h,8) == name("AVI "))
+}
+
+func stream(_ id: Int, _ count: Int) -> Int {
+    let a = id&255; let b = (id>>8)&255; let kind = id>>16
+    let known = kind == 0x6364 || kind == 0x6264 || kind == 0x6277
+    if !known || a < 48 || a > 57 || b < 48 || b > 57 { return -1 }
+    let n = 10*(a-48)+b-48
+    return if n < count { n } else { -1 }
+}
+struct Reader: packet_stream.Reader {
+    var file: media_file.File
+    var info: core.Buffer<packet_stream.StreamInfo>; var lanes: core.Buffer<Lane>
+    var table: Table; var position: Int = 0; var wanted: Int = -1
+    var data: core.Buffer<u8>
+    // MP3 frames can cross chunks, so they are cut again here.
+    var joined: core.Buffer<u8>; var joining: Int = -1; var cut: Int = 0; var samples: Int = -1
+    func streams() -> ReadSpan<packet_stream.StreamInfo> from self { return self.info.span() }
+    func bytes() -> ReadSpan<u8> from self { return self.data.span() }
+    mutating func select(_ stream: Int) { self.wanted = stream }
+    func duration() -> f64 {
+        var longest = 0.0
+        for i in 0..<self.lanes.count() { let l = self.lanes[i]; longest = core.max(longest,f64(l.ticks)*f64(l.scale)/f64(l.rate)) }
+        return longest
+    }
+    mutating func next() -> Result<Optional<packet_stream.Packet>,i32> {
+        while true {
+            if self.joining >= 0 {
+                if let p = self.frame()? { return .ok(.some(p)) }
+            }
+            if self.position >= self.table.count() { return .ok(.none) }
+            let e = self.table[self.position]; self.position += 1
+            if self.wanted >= 0 && e.stream != self.wanted { continue }
+            self.file.packet(e.at,e.size,&self.data)?
+            let codec = self.info.at(e.stream).pointee.codec
+            if codec != .mp3 {
+                let sample = self.lanes[e.stream].sample
+                return .ok(.some(packet_stream.Packet(stream: e.stream,pts: e.tick,duration: if sample > 0 { e.size/sample } else { 1 },key: e.key)))
+            }
+            if self.joining >= 0 && self.joining != e.stream { continue }
+            if self.samples < 0 {
+                let l = self.lanes[e.stream]
+                self.samples = Int(f64(e.tick)*f64(l.scale)/f64(l.rate)*f64(self.info.at(e.stream).pointee.den)+0.5)
+            }
+            self.joining = e.stream
+            if !core.try_append_bytes(&self.joined,self.data.span()) { return .err(media_error.out_of_memory) }
+        }
+    }
+    mutating func frame() -> Result<Optional<packet_stream.Packet>,i32> {
+        let b = self.joined.span(); var at = self.cut
+        while at <= b.count-4 {
+            guard case .ok(let h) = mp3_frame.parse(b[at..<b.count]) else { at += 1; continue }
+            if h.bytes <= 0 { at += 1; continue }
+            if h.bytes > b.count-at { break }
+            self.data.clear()
+            packet_stream.append(&self.data,b[at..<(at+h.bytes)])?
+            self.cut = at+h.bytes
+            let pts = self.samples; self.samples += h.samples()
+            return .ok(.some(packet_stream.Packet(stream: self.joining,pts: pts,duration: h.samples(),key: true)))
+        }
+        var rest = core.buffer<u8>(capacity: 0)
+        packet_stream.append(&rest,b[at..<b.count])?
+        self.joined = consume rest; self.cut = 0
+        return .ok(.none)
+    }
+    mutating func seek(_ seconds: f64) -> Result<(),i32> {
+        if !core.is_finite(seconds) || seconds < 0 || seconds >= 9e9 { return .err(media_error.invalid_input) }
+        self.joined.clear(); self.joining = -1; self.cut = 0; self.samples = -1
+        var last = [-1;16]
+        for i in 0..<self.table.count() {
+            let e = self.table[i]; let l = self.lanes[e.stream]
+            if e.key && (last[e.stream] < 0 || f64(e.tick)*f64(l.scale)/f64(l.rate) <= seconds) { last[e.stream] = i }
+        }
+        self.position = self.table.count()
+        for i in 0..<self.lanes.count() { if last[i] >= 0 && (self.wanted < 0 || i == self.wanted) { self.position = core.min(self.position,last[i]) } }
+        return .ok(())
+    }
+}
+func motion_jpeg(_ code: Int) -> Bool {
+    for text in ["MJPG","mjpg","JPEG","jpeg","AVRn","AVDJ","dmb1","MJPA","ijpg"] { if code == name(text) { return true } }
+    return false
+}
+func describe(_ kind: Int, _ handler: Int, _ b: ReadSpan<u8>, _ lane: inout Lane) -> packet_stream.StreamInfo {
+    var info = packet_stream.info(.unknown,lane.scale,lane.rate)
+    if kind == name("vids") {
+        info.kind = .video; lane.sample = 0
+        if b.count >= 20 {
+            let code = little(b,16)
+            if motion_jpeg(code) || (code == 0 && motion_jpeg(handler)) { info.codec = .mjpeg }
+            info.video.width = little(b,4); let h = little(b,8); info.video.height = if h >= 1<<31 { (1<<32)-h } else { h }
+            for i in 0..<4 { info.source_id.append(b[16+i]) }
+        }
+    } else if kind == name("auds") {
+        info.kind = .audio
+        if b.count >= 16 {
+            var format = little(b,0,2); let align = little(b,12,2)
+            info.audio.channels = little(b,2,2); info.audio.rate = little(b,4); info.audio.bits = little(b,14,2)
+            if format == 0xfffe && b.count >= 40 { info.audio.layout = little(b,20); format = little(b,24,2) }
+            let whole = info.audio.channels > 0 && info.audio.rate > 0
+            if (format == 1 || format == 3) && whole && align > 0 && 8*align == info.audio.channels*info.audio.bits {
+                info.codec = if format == 3 { .pcm_float } else { .pcm }
+                lane.scale = 1; lane.rate = info.audio.rate; lane.sample = align; info.num = 1; info.den = info.audio.rate
+            } else if format == 0x55 && whole { info.codec = .mp3; info.num = 1; info.den = info.audio.rate }
+        }
+    }
+    return consume info
+}
+func add(_ table: inout Table, _ e: Entry, _ size: Int) -> Result<(),i32> {
+    if e.size < 0 || e.at < 0 || e.at > size-e.size { return .ok(()) }
+    if table.count() >= max_entries { return .err(media_error.too_large) }
+    return if case .err(_) = table.try_append(e) { .err(media_error.out_of_memory) } else { .ok(()) }
+}
+struct Build {
+    var info: core.Buffer<packet_stream.StreamInfo>; var lanes: core.Buffer<Lane>
+    var table: Table; var movie: Int = 0; var old: Int = 0; var old_size: Int = 0
+    mutating func header(_ f: inout media_file.File, _ start: Int, _ end: Int) -> Result<(),i32> {
+        var at = start; var kind = 0; var handler = 0; var lane = Lane(); var body = core.buffer<u8>(capacity: 0); var format = core.buffer<u8>(capacity: 0)
+        while at <= end-8 {
+            let b = head(&f,at)?; let h = core.read_span(b); let id = little(h,0); let size = little(h,4)
+            if size > end-at-8 { break }
+            if id == name("strh") && size >= 48 {
+                f.packet(at+8,size,&body)?; let s = body.span()
+                kind = little(s,0); handler = little(s,4)
+                lane.scale = core.max(1,little(s,20)); lane.rate = core.max(1,little(s,24)); lane.sample = little(s,44)
+            } else if id == name("strf") && size > 0 && size < 65536 { f.packet(at+8,size,&format)? }
+            else if id == name("indx") { lane.index = at+8; lane.index_size = size }
+            at += 8+size+(size&1)
+        }
+        if self.info.count() == max_streams { return .err(media_error.unsupported) }
+        var info = describe(kind,handler,format.span(),&lane)
+        info.id = self.info.count()
+        self.info.append(consume info); self.lanes.append(lane)
+        return .ok(())
+    }
+    mutating func scan(_ f: inout media_file.File, _ start: Int, _ end: Int) -> Result<(),i32> {
+        var at = start
+        while at <= end-8 {
+            let b = head(&f,at)?; let h = core.read_span(b); let id = little(h,0); let size = little(h,4)
+            if id == name("LIST") { at += 12; continue }
+            let s = stream(id,self.lanes.count())
+            if s >= 0 { add(&self.table,Entry(at: at+8,size: size,stream: s,key: true),f.size)? }
+            at += 8+size+(size&1)
+        }
+        return .ok(())
+    }
+    mutating func plain_index(_ f: inout media_file.File) -> Result<(),i32> {
+        var b = core.buffer<u8>(capacity: 0)
+        f.packet(self.old,core.min(self.old_size,f.size-self.old)/16*16,&b)?
+        let v = b.span()
+        var base = self.movie
+        for i in 0..<(v.count/16) {
+            if stream(little(v,16*i),self.lanes.count()) < 0 { continue }
+            let there = head(&f,core.min(base+little(v,16*i+8),f.size-8))?
+            if little(core.read_span(there),0) != little(v,16*i) { base = 0 }
+            break
+        }
+        for i in 0..<(v.count/16) {
+            let s = stream(little(v,16*i),self.lanes.count())
+            if s >= 0 { add(&self.table,Entry(at: base+little(v,16*i+8)+8,size: little(v,16*i+12),stream: s,key: v[16*i+4]&16 != 0),f.size)? }
+        }
+        return .ok(())
+    }
+    func large_index(_ f: inout media_file.File, _ s: Int, _ at: Int, _ size: Int, _ nested: Bool, _ out: inout Table) -> Result<(),i32> {
+        var body = core.buffer<u8>(capacity: 0)
+        f.packet(at,size,&body)?
+        let b = body.span()
+        if b.count < 24 { return .err(media_error.invalid_input) }
+        let width = 4*little(b,0,2); let count = little(b,4)
+        if b[3] == 0 {
+            if nested || width < 16 { return .err(media_error.invalid_input) }
+            for i in 0..<core.min(count,(b.count-24)/width) {
+                let from = little(b,24+i*width,8); let length = little(b,24+i*width+8)
+                if from <= 0 || from > f.size-32 { continue }
+                let part = core.min(length-8,f.size-from-8)
+                self.large_index(&f,s,from+8,part,true,&out)?
+            }
+            return .ok(())
+        }
+        if b[3] != 1 || width < 8 { return .err(media_error.unsupported) }
+        let base = little(b,12,8)
+        for i in 0..<core.min(count,(b.count-24)/width) {
+            let size = little(b,24+i*width+4)
+            add(&out,Entry(at: base+little(b,24+i*width),size: size&0x7fffffff,stream: s,key: size>>31 == 0),f.size)?
+        }
+        return .ok(())
+    }
+    mutating func large_indexes(_ f: inout media_file.File) -> Result<(),i32> {
+        var tables = core.buffer<Table>(capacity: max_streams); var next = [0;16]
+        for s in 0..<self.lanes.count() {
+            var t = core.buffer<Entry>(capacity: 0); let l = self.lanes[s]
+            if l.index > 0 { self.large_index(&f,s,l.index,l.index_size,false,&t)? }
+            tables.append(consume t)
+        }
+        while true {
+            var best = -1
+            for s in 0..<tables.count() {
+                if next[s] >= tables.at(s).pointee.count() { continue }
+                if best < 0 || tables.at(s).pointee[next[s]].at < tables.at(best).pointee[next[best]].at { best = s }
+            }
+            if best < 0 { return .ok(()) }
+            add(&self.table,tables.at(best).pointee[next[best]],f.size)?; next[best] += 1
+        }
+    }
+    mutating func times() {
+        var kept = 0
+        for i in 0..<self.table.count() {
+            var e = self.table[i]; let l = self.lanes.at_mut(e.stream)
+            e.tick = l.pointee.ticks
+            l.pointee.ticks += if l.pointee.sample > 0 { e.size/l.pointee.sample } else { 1 }
+            // An empty chunk repeats the picture before it.
+            if e.size > 0 { self.table.at_mut(kept).pointee = e; kept += 1 }
+        }
+        _ = core.try_resize_buffer(&self.table,count: kept,fill: Entry(at: 0,size: 0,stream: 0,key: false))
+    }
+}
+public func open(_ input: media_file.File) -> Result<Unique<any packet_stream.Reader & Send>,i32> {
+    var f = consume input
+    var b = Build(info: core.buffer<packet_stream.StreamInfo>(capacity: max_streams),lanes: core.buffer<Lane>(capacity: max_streams),table: core.buffer<Entry>(capacity: 0))
+    var movies = core.buffer<[Int;2]>(capacity: 0); var at = 0
+    while at <= f.size-12 {
+        let h = head(&f,at)?; let v = core.read_span(h); let id = little(v,0); let size = little(v,4); let kind = little(v,8)
+        if id == name("RIFF") { at += 12; continue }
+        let end = if size > f.size-at-8 || (size == 0 && kind == name("movi")) { f.size } else { at+8+size }
+        if id == name("LIST") && kind == name("hdrl") { at += 12; continue }
+        if id == name("LIST") && kind == name("strl") { b.header(&f,at+12,end)? }
+        else if id == name("LIST") && kind == name("movi") {
+            if b.movie == 0 { b.movie = at+8 }
+            if case .err(_) = movies.try_append([at+12,end]) { return .err(media_error.out_of_memory) }
+        } else if id == name("idx1") && b.old == 0 { b.old = at+8; b.old_size = end-at-8 }
+        at = end+(size&1)
+    }
+    if b.info.count() == 0 || b.movie == 0 { return .err(media_error.invalid_input) }
+    var large = false
+    for i in 0..<b.lanes.count() { large = large || b.lanes[i].index > 0 }
+    if large { if case .err(_) = b.large_indexes(&f) { b.table.clear() } }
+    if b.table.count() == 0 && b.old_size >= 16 { if case .err(_) = b.plain_index(&f) { b.table.clear() } }
+    if b.table.count() == 0 { for i in 0..<movies.count() { b.scan(&f,movies[i][0],movies[i][1])? } }
+    b.times()
+    let empty = core.buffer<u8>(capacity: 0)
+    return .ok(Unique<any packet_stream.Reader & Send>(core.unique(Reader(file: consume f,info: core.replace(&b.info,core.buffer<packet_stream.StreamInfo>(capacity: 0)),
+        lanes: core.replace(&b.lanes,core.buffer<Lane>(capacity: 0)),table: core.replace(&b.table,core.buffer<Entry>(capacity: 0)),data: consume empty,joined: core.buffer<u8>(capacity: 0)))))
+}

@@ -1,0 +1,119 @@
+unsafe module
+import core
+import probe_status
+import io
+import system
+import vpx_output
+import mpeg2
+import mpeg_video
+import media_file
+import mpeg_file
+import codec_bits
+import matroska
+import matroska_video
+import media_error
+
+enum Input {
+    case file(mpeg_file.Cursor)
+    case mkv(matroska.Cursor)
+    mutating func next(_ stream: inout mpeg_video.Stream) -> Result<mpeg_video.Step,i32> {
+        switch inout self {
+            case .file(let f): return stream.step_file(&f.pointee)
+            case .mkv(let m): return stream.step_mkv(&m.pointee)
+        }
+    }
+}
+func open(_ path: ReadSpan<u8>) -> Result<Input,i32> {
+    if matroska.matches(path)? {
+        var cursor = matroska.open(path)?
+        _ = matroska_video.select(&cursor,.mpeg2)?
+        return .ok(.mkv(consume cursor))
+    }
+    return .ok(.file(mpeg_file.open(path)?))
+}
+func decode(_ path: ReadSpan<u8>, _ target: Int, _ warm: Bool, _ times: Bool, _ parallel: Bool) -> Result<(),i32> {
+    var input = open(path)?
+    var stream = mpeg_video.create(parallel: parallel)
+    if warm {
+        var done = false
+        while !done { if case .end = input.next(&stream)? { done = true } }
+    }
+    if target >= 0 { stream.seek(f64(target)/1000.0)? }
+    while true {
+        switch input.next(&stream)? {
+            case .again: continue
+            case .end: return .ok(())
+            case .frame:
+                if stream.pts < target*1000000 { continue }
+                let f = stream.format
+                if times {
+                    print("\(stream.pts) \(stream.duration) \(f.width) \(f.height) \(f.sar_num) \(f.sar_den)")
+                } else { vpx_output.emit(stream.pixels(),f)? }
+        }
+    }
+}
+func nanos() -> Int uses system.Clock {
+    switch system.Clock.monotonic() {
+        case .ok(let t): return t.seconds*1000000000+t.nanoseconds
+        case .err(_): return 0
+    }
+}
+func measure(_ path: ReadSpan<u8>, _ serial: Bool, _ transform: Bool) -> Result<(),i32> uses system.Clock {
+    var file = media_file.open(path)?
+    var storage = core.buffer<u8>(capacity: 0)
+    file.packet(0,file.size,&storage)?
+    let data = storage.span()
+    var pos = 0
+    if transform {
+        while pos < data.count*8 {
+            var a = [0;64]
+            for i in 0..<64 { a[i] = codec_bits.read(data,&pos,16)?-2048 }
+            mpeg2.idct(&a)
+            for i in 0..<64 { print(a[i]) }
+        }
+        return .ok(())
+    }
+    var d = mpeg2.create(parallel: !serial)
+    var count = 0
+    var frames = 0
+    while pos < data.count {
+        let bytes = codec_bits.next_nal(data,&pos,4)?
+        let start = nanos()
+        let f = d.decode(bytes)?
+        let elapsed = nanos()-start
+        if let _ = f { frames += 1 }
+        count += 1
+        print(elapsed)
+    }
+    let start = nanos()
+    if let _ = d.drain() { frames += 1 }
+    print(nanos()-start)
+    if frames != count { return .err(media_error.invalid_input) }
+    return .ok(())
+}
+func run() -> Result<Int, i32> uses system.Environment, system.Clock {
+    let args = probe_status.arguments()?
+    if args.count() < 2 || args.count() > 4 { return .ok(probe_status.usage) }
+    let flag = args[1].span()
+    let path = args[args.count()-1].span()
+    let transform = core.bytes_equal(flag,core.string_bytes("--idct"))
+    let single = core.bytes_equal(flag,core.string_bytes("--benchmark-serial"))
+    if args.count() == 3 && (transform || single || core.bytes_equal(flag,core.string_bytes("--benchmark"))) {
+        measure(path,single,transform)?
+        return .ok(probe_status.success)
+    }
+    let warm = core.bytes_equal(flag,core.string_bytes("--warm-seek-ms"))
+    let times = core.bytes_equal(flag,core.string_bytes("--timestamps"))
+    let serial = core.bytes_equal(flag,core.string_bytes("--serial"))
+    var target = -1
+    if args.count() == 4 && (warm || core.bytes_equal(flag,core.string_bytes("--seek-ms"))) {
+        let value = args[2].span()
+        if value.count == 0 || value.count > 12 { return .ok(probe_status.usage) }
+        target = 0
+        for c in value { if c < 48 || c > 57 { return .ok(probe_status.usage) }; target = 10*target+Int(c)-48 }
+    } else if args.count() != 2 && !times && !serial { return .ok(probe_status.usage) }
+    decode(path,target,warm,times,!serial)?
+    return .ok(probe_status.success)
+}
+
+func main() -> Int { return probe_status.exit_code(run()) }

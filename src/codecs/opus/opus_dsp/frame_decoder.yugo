@@ -1,0 +1,162 @@
+unsafe module
+import core
+import raw
+import opus_transform_plan
+import opus_packet
+import media_error
+
+enum Transition: core.Equatable { case none; case leading; case trailing }
+struct Tail { let side: Transition; let bytes: Int }
+
+func transition_tail(_ reader: *mut RangeReader, _ size: Int, _ mode: opus_packet.Mode) -> Tail {
+    let none = Tail(side: .none,bytes: 0)
+    if mode == .celt { return none }
+    let hybrid = mode == .hybrid
+    let available = 8*size-Int(bits_used(reader))
+    if available < (if hybrid { 37 } else { 17 }) { return none }
+    if hybrid && range_flag(reader,12) == 0 { return none }
+    let side: Transition = if range_flag(reader,1) != 0 { .leading } else { .trailing }
+    let bytes = if hybrid { 2+Int(uniform_symbol(reader,256)) } else { size-(Int(bits_used(reader))+7)/8 }
+    if 8*(size-bytes) < Int(bits_used(reader)) { return none }
+    reader.pointee.size = u32(size-bytes)
+    return Tail(side: side,bytes: bytes)
+}
+
+func crossfade(_ left: *f32, _ right: *f32, _ out: *mut f32, _ channels: Int) {
+    for i in 0..<120 {
+        let weight = opus_transform_plan.window[i]*opus_transform_plan.window[i]
+        for c in 0..<channels {
+            let j = i*channels+c
+            out[j] = (1-weight)*left[j]+weight*right[j]
+        }
+    }
+}
+func fade_in_frame(_ previous: *f32, _ pcm: *mut f32, _ samples: Int, _ channels: Int) {
+    let prefix = if samples >= 240 { 120*channels } else { 0 }
+    for i in 0..<prefix { pcm[i] = previous[i] }
+    let dst = raw.offset(pcm,by: prefix)
+    crossfade(raw.offset_const(previous,by: prefix),raw.as_const(dst),dst,channels)
+}
+
+
+
+struct PlaybackHistory {
+    var pcm: [f32;2048] = [f32(0);2048]
+    var head: Int = 0
+    var count: Int = 0
+
+    mutating func append(_ data: *f32, _ n: Int, _ channels: Int) {
+        let retained = core.min(1024,n)
+        let first = core.min(1024-self.head,retained)
+        let src = raw.offset_const(data,by: (n-retained)*channels)
+        copy_samples(&self.pcm[self.head*channels],from: src,count: first*channels)
+        if first < retained {
+            copy_samples(&self.pcm[0],from: raw.offset_const(src,by: first*channels),count: (retained-first)*channels)
+        }
+        self.head = (self.head+retained)&1023
+        self.count = core.min(1024,self.count+n)
+    }
+
+    func extrapolate(_ dst: *mut f32, _ n: Int, _ channels: Int) {
+        if self.count == 0 { for i in 0..<(n*channels) { dst[i] = 0 }; return }
+        var period = core.min(120,self.count)
+        var best: f32 = 0
+        // Match the last 2 ms against plausible pitch periods. Normalize by
+        // candidate energy so a louder past cycle does not dominate.
+        if self.count >= 240 {
+            for lag in 48..<core.min(721,self.count-96) {
+                var cross: f32 = 0
+                var power: f32 = 1e-20
+                for j in 0..<24 {
+                    let k = self.head-1-4*j
+                    let sample = self.pcm[((k-lag)&1023)*channels]
+                    cross += sample*self.pcm[(k&1023)*channels]
+                    power += sample*sample
+                }
+                let score = if cross > 0 { cross*cross/power } else { f32(0) }
+                if score > best { best = score; period = lag }
+            }
+        }
+        var gain: f32 = 1
+        for i in 0..<n {
+            let j = (self.head-period+i%period)&1023
+            for c in 0..<channels { dst[i*channels+c] = self.pcm[j*channels+c]*gain }
+            gain *= 0.9993
+        }
+    }
+}
+
+public struct FrameDecoder {
+    var speech: SpeechDecoder = SpeechDecoder()
+    var transform: TransformDecoder = TransformDecoder()
+    var work: SpectralWorkspace = SpectralWorkspace()
+    var history: PlaybackHistory = PlaybackHistory()
+    let channels: Int
+    var preceding: opus_packet.Mode = .silk
+    var started: Bool = false
+    var primed: Bool = false
+
+    public mutating func reset() { self = FrameDecoder(channels: self.channels) }
+
+    public mutating func frame(_ format: opus_packet.Format, _ data: ReadSpan<u8>, _ output: WriteSpan<f32>) -> Result<u32,i32> {
+        let n = format.samples
+        if output.count != self.channels*n { return .err(media_error.invalid_input) }
+        let pcm = &output[0]
+        if data.count <= 1 {
+            self.history.extrapolate(pcm,n,self.channels)
+            self.history.append(raw.as_const(pcm),n,self.channels)
+            return .ok(0)
+        }
+        var r = open_range(&data[0],u32(data.count))
+        let mode = format.mode
+        let switching = self.started && (mode == .celt) != (self.preceding == .celt)
+        if mode != .celt {
+            if switching { self.speech = SpeechDecoder() }
+            self.speech.decode(&r,format.channels,self.channels,Int(format.speech_rate)/1000,n,pcm)
+        }
+        let tail = transition_tail(&r,data.count,mode)
+        var transition_pcm = [f32(0);480]
+        var side_range: u32 = 0
+        if tail.side == .leading {
+            var extra = open_range(&data[data.count-tail.bytes],u32(tail.bytes))
+            side_range = self.transform.decode(&self.work,&extra,240,0,Int(format.end_band),format.channels,self.channels,&transition_pcm[0],false)?
+        }
+        var final_range = r.width
+        if mode != .silk {
+            if self.started && mode != self.preceding && !self.primed { self.transform = TransformDecoder() }
+            final_range = self.transform.decode(&self.work,&r,n,if mode == .hybrid { 17 } else { 0 },Int(format.end_band),
+                format.channels,self.channels,pcm,mode == .hybrid)?
+        } else { if self.started && self.preceding == .hybrid && !(tail.side == .leading && self.primed) {
+            var empty: Spectrum = [[f32(0);960];2]
+            self.transform.synthesize(&empty,120,false,format.channels,self.channels,Comb(),pcm,true)
+        } }
+        switch tail.side {
+        case .trailing:
+            self.transform = TransformDecoder()
+            var extra = open_range(&data[data.count-tail.bytes],u32(tail.bytes))
+            side_range = self.transform.decode(&self.work,&extra,240,0,Int(format.end_band),format.channels,self.channels,&transition_pcm[0],false)?
+            let dst = raw.offset(pcm,by: (n-120)*self.channels)
+            crossfade(raw.as_const(dst),raw.as_const(&transition_pcm[120*self.channels]),dst,self.channels)
+        case .leading:
+            if !self.started || self.preceding != .silk || self.primed {
+                fade_in_frame(raw.as_const(&transition_pcm[0]),pcm,n,self.channels)
+            }
+        case .none:
+            if switching && !(mode == .celt && self.primed) {
+                self.history.extrapolate(&transition_pcm[0],core.min(n,240),self.channels)
+                fade_in_frame(raw.as_const(&transition_pcm[0]),pcm,n,self.channels)
+            }
+        }
+        self.history.append(raw.as_const(pcm),n,self.channels)
+        self.preceding = mode
+        self.started = true
+        self.primed = tail.side == .trailing
+        return .ok(if data.count-tail.bytes <= 1 { 0 } else { final_range^side_range })
+    }
+}
+
+public func frame_decoder(_ channels: Int) -> FrameDecoder { return FrameDecoder(channels: channels) }
+
+@inline(.always) func copy_samples(_ dst: *mut f32, from src: *f32, count: Int) {
+    raw.copy_bytes(raw.cast<f32,u8>(dst),from: raw.cast_const<f32,u8>(src),count: count*4)
+}

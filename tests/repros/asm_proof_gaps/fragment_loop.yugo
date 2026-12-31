@@ -1,0 +1,16 @@
+// yugoc --verify: a loop in an asm func cannot have an invariant.
+import core
+asm func count_down(left: x) {
+    again: invariant left > 0 decreases MathInt(left)
+    subs left, left, #1
+    b.ne again
+}
+@verify unsafe func count(_ n: Int)
+    requires n > 0
+{
+    asm {
+        var left: x = n
+        count_down(left)
+    }
+}
+func main() { }

@@ -1,0 +1,35 @@
+unsafe module
+import core
+import av1_tables
+import av1_lanes
+import codec_kernels
+
+typealias V = av1_lanes.V
+// The rest of the 16-bit range is far more than rounding can add.
+package const plain_limit: i32 = 24000
+package const identity_limit: i32 = 6000
+const planned = codec_kernels.x64_enabled
+package struct Plan { var ready: Int = 0; var start: [Int;17] = [0;17]; var code: [u64;if planned { 2400 } else { 1 }] = [0;if planned { 2400 } else { 1 }]; var order: [u32;if planned { 1920 } else { 1 }] = [0;if planned { 1920 } else { 1 }] }
+
+package struct Scratch {
+    package var input: [V;130] = [[i16(0);8];130]
+    package var line: [V;64] = [[i16(0);8];64]; package var work: [V;130] = [[i16(0);8];130]; package var middle: [V;520] = [[i16(0);8];520]
+    package var plan: Plan = Plan()
+}
+package let column_kind: [u8;16] = [0,1,0,1,2,0,2,1,2,3,0,3,1,3,2,3]
+package let row_kind: [u8;16] = [0,0,1,1,0,2,2,2,1,3,3,0,3,1,3,2]
+
+@inline(.always) package safe const func reversed(_ bits: Int, _ x: Int) -> Int {
+    var v = 0
+    for i in 0..<bits { v = v | (((x>>i)&1)<<(bits-1-i)) }
+    return v
+}
+safe const func cosines(_ quarter: borrowing [i16;65]) -> [i32;256] {
+    var t = [i32(0);256]
+    for i in 0..<256 {
+        t[i] = if i <= 64 { i32(quarter[i]) } else { if i <= 128 { -i32(quarter[128-i]) }
+            else { if i <= 192 { -i32(quarter[i-128]) } else { i32(quarter[256-i]) } } }
+    }
+    return t
+}
+package let cosine: [i32;256] = cosines(av1_tables.cos128_lookup)

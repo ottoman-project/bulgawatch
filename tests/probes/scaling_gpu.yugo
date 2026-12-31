@@ -1,0 +1,43 @@
+func scaling_oracle_probe(_ width: Int, _ height: Int, _ out_width: Int, _ out_height: Int,
+                          _ source: ReadSpan<simd.Vector<f32, 4>>,
+                          _ expected: ReadSpan<simd.Vector<f32, 4>>) -> Result<Bool, gpu.Error> {
+    let device = gpu.Device.system()?
+    var input = device.buffer<simd.Vector<f16, 4>>(count: width * height)?
+    let upload = input.write()
+    for i in 0..<source.count {
+        let p = source[i]
+        upload[i] = [f16(p[0]), f16(p[1]), f16(p[2]), f16(p[3])]
+    }
+    var image = render.texture<render.Rgba16Float>(device, width: width, height: height)?
+    render.upload_and_wait(device, from: input.read(), into: image.write())?
+    var horizontal = render.texture<render.Rgba16Float>(device, width: out_width, height: height)?
+    let x_pass = render.pipeline(device, vertex: video_corner, fragment: video_lanczos,
+        format: render.Rgba16Float(), state: render.State.triangle_strip())?
+    render.draw_and_wait(device, x_pass,
+        into: render.clear(horizontal.write(), to: [0.0, 0.0, 0.0, 0.0]), vertices: 4, instances: 1,
+        (), (image.read(), ScaleParameters(axis: 0, output_size: out_width)))?
+    var output = render.texture<render.Rgba32Float>(device, width: out_width, height: out_height)?
+    let y_pass = render.pipeline(device, vertex: video_corner, fragment: video_lanczos,
+        format: render.Rgba32Float(), state: render.State.triangle_strip())?
+    render.draw_and_wait(device, y_pass,
+        into: render.clear(output.write(), to: [0.0, 0.0, 0.0, 0.0]), vertices: 4, instances: 1,
+        (), (horizontal.read(), ScaleParameters(axis: 1, output_size: out_height)))?
+    var pixels = device.buffer<simd.Vector<f32, 4>>(count: out_width * out_height)?
+    render.download_and_wait(device, from: output.read(), into: pixels.write())?
+    let values = pixels.read()
+    var maximum: f32 = 0.0
+    for i in 0..<expected.count {
+        for channel in 0..<4 {
+            let actual = values[i][channel]
+            let error = core.abs(actual - expected[i][channel])
+            if actual != actual || error > 0.002 {
+                print("Scaling mismatch: pixel, channel, actual, expected")
+                print(i); print(channel); print(actual); print(expected[i][channel])
+                return .ok(false)
+            }
+            if error > maximum { maximum = error }
+        }
+    }
+    print(maximum)
+    return .ok(true)
+}

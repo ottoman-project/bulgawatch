@@ -1,0 +1,143 @@
+import codec_kernels
+asm func vp9_flat_pixel(result: v, center: v, sum: v, flat: v, temp: v) {
+    uaddw temp.8h, sum.8h, center.8b
+    rshrn temp.8b, temp.8h, #3
+    bit result.8b, temp.8b, flat.8b
+}
+
+package unsafe func vp9_short_filter<const VERTICAL: Bool, const EIGHT: Bool>(_ window: WriteSpan<u8>,
+    _ pitch: Int, _ limit: Int, _ bound: Int, _ threshold: Int) -> Bool {
+    let base = &window[0]
+    let wrote = asm -> (wrote: Int) {
+        var p3,p2,p1,p0,q0,q1,q2,q3: v
+        var op1,op0,oq0,oq1: v
+        var mask,near,hev,flat,a,b,t,delta: v
+        var cursor,any: x
+        mov wrote, #0
+        mov cursor, base
+        codec_kernels.load_tile_rows(p3,p2,p1,p0,q0,q1,q2,q3,cursor,pitch,false,false)
+        const if VERTICAL { codec_kernels.transpose_8x8(p3,p2,p1,p0,q0,q1,q2,q3) }
+
+        // The boundary score can exceed 255 even though the taps are bytes.
+        uabd a.8b, p0.8b, q0.8b
+        uabd b.8b, p1.8b, q1.8b
+        ushr b.8b, b.8b, #1
+        uaddl t.8h, a.8b, a.8b
+        uaddw t.8h, t.8h, b.8b
+        dup mask.8h, bound.w
+        cmhs mask.8h, mask.8h, t.8h
+        xtn mask.8b, mask.8h
+
+        uabd a.8b, p1.8b, p0.8b
+        uabd b.8b, q1.8b, q0.8b
+        umax near.8b, a.8b, b.8b
+        uabd a.8b, p2.8b, p1.8b
+        uabd b.8b, q2.8b, q1.8b
+        umax a.8b, a.8b, b.8b
+        uabd b.8b, p3.8b, p2.8b
+        umax a.8b, a.8b, b.8b
+        uabd b.8b, q3.8b, q2.8b
+        umax a.8b, a.8b, b.8b
+        umax a.8b, a.8b, near.8b
+        dup t.8h, limit.w
+        uqxtn t.8b, t.8h
+        cmhs a.8b, t.8b, a.8b
+        and mask.8b, a.8b, mask.8b
+        fmov any, mask.d
+        cbz any, done
+
+        dup t.8h, threshold.w
+        uqxtn t.8b, t.8h
+        cmhi hev.8b, near.8b, t.8b
+        usubl a.8h, p1.8b, q1.8b
+        sqxtn a.8b, a.8h
+        and a.8b, a.8b, hev.8b
+        usubl delta.8h, q0.8b, p0.8b
+        shl t.8h, delta.8h, #1
+        add delta.8h, delta.8h, t.8h
+        saddw delta.8h, delta.8h, a.8b
+        sqxtn delta.8b, delta.8h
+        and delta.8b, delta.8b, mask.8b
+        movi a.8b, #3
+        movi b.8b, #4
+        sqadd a.8b, delta.8b, a.8b
+        sqadd b.8b, delta.8b, b.8b
+        sshr a.8b, a.8b, #3
+        sshr b.8b, b.8b, #3
+        srshr t.8b, b.8b, #1
+        bic t.8b, t.8b, hev.8b
+
+        mov op0.8b, p0.8b
+        mov oq0.8b, q0.8b
+        mov op1.8b, p1.8b
+        mov oq1.8b, q1.8b
+        usqadd op0.8b, a.8b
+        neg b.8b, b.8b
+        usqadd oq0.8b, b.8b
+        usqadd op1.8b, t.8b
+        neg t.8b, t.8b
+        usqadd oq1.8b, t.8b
+
+        const if EIGHT {
+            uabd a.8b, p2.8b, p0.8b
+            uabd b.8b, q2.8b, q0.8b
+            umax a.8b, a.8b, b.8b
+            uabd b.8b, p3.8b, p0.8b
+            umax a.8b, a.8b, b.8b
+            uabd b.8b, q3.8b, q0.8b
+            umax a.8b, a.8b, b.8b
+            umax a.8b, a.8b, near.8b
+            movi b.8b, #1
+            cmhs flat.8b, b.8b, a.8b
+            and flat.8b, flat.8b, mask.8b
+            fmov any, flat.d
+            cbz any, store_pixels
+
+            // Start at 3*p3 + p2 + p1 + p0 + q0. Save p2 since the window
+            // still needs its original value after storing its filtered result.
+            mov b.8b, p2.8b
+            uaddl delta.8h, p3.8b, p3.8b
+            uaddw delta.8h, delta.8h, p3.8b
+            uaddw delta.8h, delta.8h, p2.8b
+            uaddw delta.8h, delta.8h, p1.8b
+            uaddw delta.8h, delta.8h, p0.8b
+            uaddw delta.8h, delta.8h, q0.8b
+            vp9_flat_pixel(p2,p2,delta,flat,t)
+            usubw delta.8h, delta.8h, p3.8b
+            uaddw delta.8h, delta.8h, q1.8b
+            vp9_flat_pixel(op1,p1,delta,flat,t)
+            usubw delta.8h, delta.8h, p3.8b
+            uaddw delta.8h, delta.8h, q2.8b
+            vp9_flat_pixel(op0,p0,delta,flat,t)
+            usubw delta.8h, delta.8h, p3.8b
+            uaddw delta.8h, delta.8h, q3.8b
+            vp9_flat_pixel(oq0,q0,delta,flat,t)
+            usubw delta.8h, delta.8h, b.8b
+            uaddw delta.8h, delta.8h, q3.8b
+            vp9_flat_pixel(oq1,q1,delta,flat,t)
+            usubw delta.8h, delta.8h, p1.8b
+            uaddw delta.8h, delta.8h, q3.8b
+            vp9_flat_pixel(q2,q2,delta,flat,t)
+        }
+    store_pixels:
+        mov cursor, base
+        const if VERTICAL {
+            codec_kernels.transpose_8x8(p3,p2,op1,op0,oq0,oq1,q2,q3)
+            codec_kernels.store_tile_columns(p3,p2,op1,op0,oq0,oq1,q2,q3,cursor,pitch,false)
+        } else {
+            const if EIGHT {
+                add cursor, cursor, pitch
+                codec_kernels.store_middle_rows(p2,op1,op0,oq0,oq1,q2,cursor,pitch,false,false)
+            } else {
+                add cursor, cursor, pitch, lsl #1
+                codec_kernels.store_tile_row(op1,cursor,pitch,false,false)
+                codec_kernels.store_tile_row(op0,cursor,pitch,false,false)
+                codec_kernels.store_tile_row(oq0,cursor,pitch,false,false)
+                codec_kernels.store_tile_row(oq1,cursor,pitch,false,false)
+            }
+        }
+        mov wrote, #1
+    done:
+    }
+    return wrote != 0
+}

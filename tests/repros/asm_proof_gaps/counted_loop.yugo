@@ -1,0 +1,19 @@
+// yugoc --verify: a plain counted loop needs a handwritten invariant.
+import core
+@verify unsafe func fill_rows(_ dst: WriteSpan<u8>, _ stride: Int, _ rows: Int, _ v: u64)
+    requires stride >= 16 && stride <= 65536 && rows >= 1 && rows <= 16384 && dst.count >= (rows-1)*stride+16
+    modifies dst
+{
+    asm {
+        var x: v
+        var row, left: x
+        dup x.16b, v
+        mov row, dst
+        mov left, rows
+        loop:
+        st1 {x.16b}, [row], stride
+        subs left, left, #1
+        b.gt loop
+    }
+}
+func main() { }

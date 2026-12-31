@@ -1,0 +1,127 @@
+unsafe module
+import core
+import raw
+import scale_format
+import scale_kernels
+
+package func narrow(_ c: scale_format.Component) -> Bool { return c.depth <= 8 }
+
+package func plain(_ f: borrowing scale_format.PixelFormat, _ part: Int) -> Bool {
+    let c = f.parts[part]
+    return c.step == f.word && c.shift == 0 && !f.shared && (f.word == 1 || !f.big) && !f.float
+}
+@inline(.always) func word<T: core.UnsignedInteger>(_ p: *u8, _ big: Bool) -> UInt {
+    let v = raw.read_unaligned(raw.cast_const<u8,T>(p))
+    return UInt(if big { core.byte_swap(v) } else { v })
+}
+@inline(.always) func gather<W: core.UnsignedInteger, T: core.UnsignedInteger>(_ dst: *mut T, _ src: *u8, _ c: scale_format.Component, _ big: Bool, _ shared: Bool, _ n: Int) {
+    let mask = if shared { (UInt(1)<<UInt(c.depth))-1 } else { ~UInt(0) }; let shift = UInt(c.shift)
+    for i in 0..<n { raw.write_unaligned(raw.offset(dst,by: i),value: T(truncating: (word<W>(raw.offset_const(src,by: i*c.step),big)>>shift)&mask)) }
+}
+@inline(.always) func scatter<W: core.UnsignedInteger, T: core.UnsignedInteger>(_ dst: *mut u8, _ src: *T, _ c: scale_format.Component, _ big: Bool, _ shared: Bool, _ n: Int) {
+    let shift = UInt(c.shift)
+    for i in 0..<n {
+        let p = raw.offset(dst,by: i*c.step); var v = UInt(raw.read_unaligned(raw.offset_const(src,by: i)))<<shift
+        if shared { v = v|word<W>(raw.as_const(p),big) }
+        let w = W(truncating: v)
+        raw.write_unaligned(raw.cast<u8,W>(p),value: if big { core.byte_swap(w) } else { w })
+    }
+}
+
+package func load<T: core.UnsignedInteger>(_ dst: *mut T, _ row: *u8, _ f: borrowing scale_format.PixelFormat, _ part: Int, _ n: Int) {
+    let c = f.parts[part]; let done = load_blocks(raw.cast<T,u8>(dst),row,f,c,n)
+    if done == n { return }
+    let to = raw.offset(dst,by: done); let p = raw.offset_const(row,by: c.offset+done*c.step)
+    if f.word == 1 { gather<u8,T>(to,p,c,false,f.shared,n-done) } else if f.word == 2 { gather<u16,T>(to,p,c,f.big,f.shared,n-done) } else { gather<u32,T>(to,p,c,f.big,f.shared,n-done) }
+}
+
+func load_blocks(_ dst: *mut u8, _ row: *u8, _ f: borrowing scale_format.PixelFormat, _ c: scale_format.Component, _ n: Int) -> Int {
+    const if scale_kernels.has_scale {
+        let count = n&(~15); let step = c.step/f.word; let index = c.offset/f.word
+        if count == 0 || !scale_kernels.available() || f.big || f.shared || f.word > 2 || f.float { return 0 }
+        if f.word == 1 {
+            if step == 2 { if index == 0 { scale_kernels.gather<2,true,false,false>(dst,row,0,count) } else { scale_kernels.gather<2,true,true,false>(dst,row,0,count) }; return count }
+            if step == 3 { scale_kernels.gather3(dst,row,index,count); return count }
+            if step == 4 { gather4<true>(dst,row,index,0,count); return count }
+        } else {
+            if step == 1 { shift_right(dst,row,c.shift,count); return count }
+            if step == 2 { if index == 0 { scale_kernels.gather<2,false,false,false>(dst,row,c.shift,count) } else { scale_kernels.gather<2,false,true,false>(dst,row,c.shift,count) }; return count }
+            if step == 4 { gather4<false>(dst,row,index,c.shift,count); return count }
+        }
+    }
+    return 0
+}
+@inline(.always) func shift_right(_ dst: *mut u8, _ row: *u8, _ shift: Int, _ count: Int) {
+    const if scale_kernels.has_scale { scale_kernels.weave<1,false>(dst,row,row,row,row,-shift,count) }
+}
+@inline(.always) func gather4<const Bytes: Bool>(_ dst: *mut u8, _ row: *u8, _ index: Int, _ shift: Int, _ count: Int) {
+    const if scale_kernels.has_scale {
+        if index == 0 { scale_kernels.gather<4,Bytes,false,false>(dst,row,shift,count) } else if index == 1 { scale_kernels.gather<4,Bytes,true,false>(dst,row,shift,count) }
+        else if index == 2 { scale_kernels.gather<4,Bytes,false,true>(dst,row,shift,count) } else { scale_kernels.gather<4,Bytes,true,true>(dst,row,shift,count) }
+    }
+}
+
+package func join(_ row: *mut u8, _ parts: *(*u8), _ f: borrowing scale_format.PixelFormat, _ plane: Int, _ width: Int) {
+    if f.shared { clear(row,f.row_bytes(plane,width)) }
+    let done = join_blocks(row,parts,f,plane,width)
+    for part in 0..<4 {
+        if f.parts[part].plane != plane || f.parts[part].depth == 0 { continue }
+        let c = f.parts[part]; let n = f.columns(part,width); let from = if chroma_steps(f,part) { done/2 } else { done }; let source = raw.read_unaligned(raw.offset_const(parts,by: part))
+        if narrow(c) { store<u8>(row,source,f,c,from,n) } else if c.depth > 16 { store<u32>(row,raw.cast_const<u8,u32>(source),f,c,from,n) } else { store<u16>(row,raw.cast_const<u8,u16>(source),f,c,from,n) }
+    }
+}
+
+func chroma_steps(_ f: borrowing scale_format.PixelFormat, _ part: Int) -> Bool { return f.planes == 1 && f.shift_x == 1 && (part == 1 || part == 2) }
+func store<T: core.UnsignedInteger>(_ row: *mut u8, _ src: *T, _ f: borrowing scale_format.PixelFormat, _ c: scale_format.Component, _ from: Int, _ n: Int) {
+    if from == n { return }
+    let p = raw.offset(row,by: c.offset+from*c.step); let s = raw.offset_const(src,by: from)
+    if f.word == 1 { scatter<u8,T>(p,s,c,false,f.shared,n-from) } else if f.word == 2 { scatter<u16,T>(p,s,c,f.big,f.shared,n-from) } else { scatter<u32,T>(p,s,c,f.big,f.shared,n-from) }
+}
+
+func join_blocks(_ row: *mut u8, _ parts: *(*u8), _ f: borrowing scale_format.PixelFormat, _ plane: Int, _ width: Int) -> Int {
+    const if scale_kernels.has_scale {
+        if !scale_kernels.available() || f.big || f.shared || f.word > 2 || f.float { return 0 }
+        var order: [*u8;4] = [nil,nil,nil,nil]; var shift = 0; var steps = 0; var n = width; let count_words = f.unit[plane]/f.word
+        for part in 0..<4 {
+            let c = f.parts[part]
+            if c.plane != plane || c.depth == 0 { continue }
+            order[c.offset/f.word] = raw.read_unaligned(raw.offset_const(parts,by: part)); shift = c.shift; steps += 1; n = f.columns(part,width)
+        }
+        if f.planes == 1 && f.shift_x == 1 {
+            let y = raw.read_unaligned(parts); let u = raw.read_unaligned(raw.offset_const(parts,by: 1)); let v = raw.read_unaligned(raw.offset_const(parts,by: 2))
+            return join_pairs(row,y,u,v,f,shift,width&(~31))
+        }
+        let count = n&(~15)
+        if count == 0 || steps != count_words { return 0 }
+        if f.word == 1 {
+            if steps == 2 { scale_kernels.weave<2,true>(row,order[0],order[1],order[0],order[0],0,count) } else if steps == 3 { scale_kernels.weave3(row,order[0],order[1],order[2],count) }
+            else if steps == 4 { scale_kernels.weave<4,true>(row,order[0],order[1],order[2],order[3],0,count) } else { return 0 }
+        } else {
+            if steps == 1 { scale_kernels.weave<1,false>(row,order[0],order[0],order[0],order[0],shift,count) } else if steps == 2 { scale_kernels.weave<2,false>(row,order[0],order[1],order[0],order[0],shift,count) }
+            else if steps == 4 { scale_kernels.weave<4,false>(row,order[0],order[1],order[2],order[3],shift,count) } else { return 0 }
+        }
+        return count
+    }
+    return 0
+}
+
+func join_pairs(_ row: *mut u8, _ y: *u8, _ u: *u8, _ v: *u8, _ f: borrowing scale_format.PixelFormat, _ shift: Int, _ n: Int) -> Int {
+    const if scale_kernels.has_scale {
+        var between = [u8(0);1024]; let w = f.word; let swapped = f.parts[1].offset > f.parts[2].offset; let first = if swapped { v } else { u }; let second = if swapped { u } else { v }
+        var x = 0
+        while x < n {
+            let count = core.min(n-x,512); let a = raw.offset_const(first,by: x/2*w); let b = raw.offset_const(second,by: x/2*w); let l = raw.offset_const(y,by: x*w); let to = raw.offset(row,by: 2*x*w); let c = raw.as_const(&between[0])
+            if w == 1 { scale_kernels.weave<2,true>(&between[0],a,b,a,a,0,count/2) } else { scale_kernels.weave<2,false>(&between[0],a,b,a,a,0,count/2) }
+            let p = if f.parts[0].offset == 0 { l } else { c }; let q = if f.parts[0].offset == 0 { c } else { l }
+            if w == 1 { scale_kernels.weave<2,true>(to,p,q,p,p,0,count) } else { scale_kernels.weave<2,false>(to,p,q,p,p,shift,count) }
+            x += count
+        }
+        return n
+    }
+    return 0
+}
+package func clear(_ row: *mut u8, _ bytes: Int) { for i in 0..<bytes { raw.write_unaligned(raw.offset(row,by: i),value: u8(0)) } }
+package func fill<T: core.UnsignedInteger>(_ dst: *mut T, _ value: Int, _ n: Int) { let v = T(truncating: value); for i in 0..<n { raw.write_unaligned(raw.offset(dst,by: i),value: v) } }
+package func copy(_ dst: *mut u8, _ src: *u8, _ n: Int) {
+    if n > 0 { _ = core.copy_bytes(raw.write_span(dst,count: n),from: raw.read_span(src,count: n)) }
+}

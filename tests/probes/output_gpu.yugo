@@ -1,0 +1,89 @@
+func verify_output(_ device: gpu.Device, _ image: borrowing render.Texture<render.Rgba16Float>,
+                   _ ordered: u32, _ low: ReadSpan<simd.Vector<u8, 4>>,
+                   _ high: ReadSpan<simd.Vector<u8, 4>>) -> Result<Bool, gpu.Error> {
+    let pipeline = render.pipeline(device, vertex: video_corner, fragment: video_output,
+        format: render.Bgra8Unorm(), state: render.State.triangle_strip())?
+    var output = render.texture<render.Bgra8Unorm>(device, width: image.width(), height: image.height())?
+    var pixels = device.buffer<simd.Vector<u8, 4>>(count: low.count)?
+    var previous = device.buffer<simd.Vector<u8, 4>>(count: low.count)?
+    for repeat in 0..<2 {
+        render.draw_and_wait(device, pipeline, into: render.clear(output.write(), to: [1.0, 0.0, 1.0, 0.0]),
+            vertices: 4, instances: 1, (), (image.read(), ordered))?
+        render.download_and_wait(device, from: output.read(), into: pixels.write())?
+        let values = pixels.read()
+        for i in 0..<low.count {
+            for channel in 0..<4 {
+                let value = values[i][channel]
+                if value < low[i][channel] || value > high[i][channel] {
+                    print("Output mismatch: pixel, BGRA channel, actual, low, high")
+                    print(i); print(channel); print(value); print(low[i][channel]); print(high[i][channel])
+                    return .ok(false)
+                }
+                if repeat == 1 && value != previous.read()[i][channel] { return .ok(false) }
+            }
+        }
+        if repeat == 0 {
+            let saved = previous.write()
+            for i in 0..<low.count { saved[i] = values[i] }
+        }
+    }
+    return .ok(true)
+}
+
+func output_oracle_probe(_ width: Int, _ height: Int, _ source: ReadSpan<simd.Vector<f32, 4>>,
+                         _ ordered: u32, _ low: ReadSpan<simd.Vector<u8, 4>>,
+                         _ high: ReadSpan<simd.Vector<u8, 4>>) -> Result<Bool, gpu.Error> {
+    let device = gpu.Device.system()?
+    var input = device.buffer<simd.Vector<f16, 4>>(count: source.count)?
+    let upload = input.write()
+    for i in 0..<source.count {
+        let p = source[i]
+        upload[i] = [f16(p[0]), f16(p[1]), f16(p[2]), f16(p[3])]
+    }
+    var image = render.texture<render.Rgba16Float>(device, width: width, height: height)?
+    render.upload_and_wait(device, from: input.read(), into: image.write())?
+    return verify_output(device, image, ordered, low, high)
+}
+
+func composition_oracle_probe(_ lanczos: Bool, _ ordered: u32,
+                              _ low: ReadSpan<simd.Vector<u8, 4>>,
+                              _ high: ReadSpan<simd.Vector<u8, 4>>) -> Result<Bool, gpu.Error> {
+    let device = gpu.Device.system()?
+    var input = device.buffer<simd.Vector<f16, 4>>(count: 32)?
+    let upload = input.write()
+    for i in 0..<32 { upload[i] = [0.25, 0.0625, 0.75, 1.0] }
+    var image = render.texture<render.Rgba16Float>(device, width: 8, height: 4)?
+    render.upload_and_wait(device, from: input.read(), into: image.write())?
+    var composition = render.texture<render.Rgba16Float>(device, width: 16, height: 8)?
+    if lanczos {
+        var horizontal = render.texture<render.Rgba16Float>(device, width: 16, height: 4)?
+        let scale = render.pipeline(device, vertex: video_corner, fragment: video_lanczos,
+            format: render.Rgba16Float(), state: render.State.triangle_strip())?
+        render.draw_and_wait(device, scale, into: render.clear(horizontal.write(), to: [0.0, 0.0, 0.0, 1.0]),
+            vertices: 4, instances: 1, (), (image.read(), ScaleParameters(axis: 0, output_size: 16)))?
+        render.draw_and_wait(device, scale, into: render.clear(composition.write(), to: [0.0, 0.0, 0.0, 1.0]),
+            vertices: 4, instances: 1, (), (horizontal.read(), ScaleParameters(axis: 1, output_size: 8)))?
+    } else {
+        let scale = render.pipeline(device, vertex: video_corner, fragment: video_scale,
+            format: render.Rgba16Float(), state: render.State.triangle_strip())?
+        render.draw_and_wait(device, scale, into: render.clear(composition.write(), to: [0.0, 0.0, 0.0, 1.0]),
+            vertices: 4, instances: 1, (), (image.read(), u32(0)))?
+    }
+    let overlay = render.pipeline(device, vertex: subtitle_corner, fragment: subtitle_color,
+        format: render.Rgba16Float(), state: render.State.triangle_strip().blend(.alpha))?
+    for layer in 0..<2 {
+        let p = if layer == 0 {
+            OverlayParameters(width: 12, height: 6, canvas_width: 16, canvas_height: 8, x: 1, y: 1, color: 0xe0604080)
+        } else {
+            OverlayParameters(width: 8, height: 4, canvas_width: 16, canvas_height: 8, x: 6, y: 2, color: 0x20c0ff40)
+        }
+        var mask = device.buffer<u8>(count: p.width * p.height)?
+        let write = mask.write()
+        for y in 0..<p.height {
+            for x in 0..<p.width { write[y * p.width + x] = if (x + y) % 3 == 0 { 0 } else { if (x + y) % 3 == 1 { 128 } else { 255 } } }
+        }
+        render.draw_and_wait(device, overlay, into: render.keep(composition.write()),
+            vertices: 4, instances: 1, p, (mask.read(), p))?
+    }
+    return verify_output(device, composition, ordered, low, high)
+}

@@ -1,0 +1,289 @@
+unsafe module
+import channel_layout
+import core
+import opus_streams
+import matroska
+import matroska_feed
+import matroska_opus
+import matroska_vorbis
+import packet_audio
+import media_error
+
+public typealias Step = matroska.AudioStep
+
+struct OpusAudio {
+    private let header: matroska_opus.Head
+    private var decoder: opus_streams.Decoder
+    private let origin: Int
+    private var first: Int = 0
+    private var end: Int = 0
+    private var target: Int = 0
+    private var pre_skip: Int
+    private var predicted: Optional<Int> = .none
+    private var seeking: Bool = false
+    var taken: Bool = false
+    public func pcm() -> ReadSpan<f32> from self {
+        let samples = self.decoder.pcm()
+        return samples[(self.first * self.header.channels)..<(self.end * self.header.channels)]
+    }
+    public mutating func seek(_ cursor: inout matroska.Cursor, _ seconds: f64) -> Result<(), i32> {
+        if !core.is_finite(seconds) || seconds < 0.0 || seconds >= 9e9 {
+            return .err(media_error.invalid_input)
+        }
+        let t = cursor.tracks.at(cursor.selected()).pointee
+        self.target = Int(core.floor(seconds * 48000.0 + 0.5))
+        let preroll = core.max(t.seek_preroll, 80000000)
+        cursor.seek(core.max(0.0, seconds - f64(preroll) * 1e-9))?
+        self.decoder.reset()
+        self.seeking = true
+        self.predicted = .none
+        self.first = 0
+        self.end = 0
+        return .ok(())
+    }
+    mutating func skip() {
+        self.decoder.reset()
+        self.predicted = .none
+        self.first = 0
+        self.end = 0
+    }
+    public mutating func step(_ cursor: inout matroska.Cursor, _ pts: inout Int) -> Result<Step,
+        i32> {
+        self.taken = false
+        if self.seeking {
+            if cursor.scan_packet_seek(independent_frames: true)? {
+                return .ok(.again)
+            }
+            self.pre_skip = if cursor.at_track_start() { self.header.pre_skip } else { 0 }
+            self.seeking = false
+        }
+        guard let packet = cursor.next_packet()? else {
+            return .ok(.end)
+        }
+        self.taken = true
+        if packet.lost {
+            return .err(media_error.invalid_input)
+        }
+        let count = self.decoder.decode(cursor.bytes.span())?
+        self.taken = false
+        let padding = matroska_opus.samples(packet.discard_padding_ns)
+        let before = matroska_opus.samples(packet.lace_offset_ns)
+        let after = if packet.lace_count ==
+            1 { 0 } else { matroska_opus.samples(packet.block_duration_ns) - before - count }
+        if padding > before + count + after || -padding > before + count + after {
+            return .err(media_error.invalid_input)
+        }
+        let trim_start = core.min(count, core.max(0, -padding - before))
+        let trim_end = core.min(count, core.max(0, padding - after))
+        // Timestamps of contiguous packets can differ from sample time by a
+        // container tick. Anchor once and advance by exact Opus frame lengths.
+        let stamp = matroska_opus.samples(packet.block_ns + packet.lace_offset_ns) -
+            self.header.pre_skip
+        let tolerance = core.max(1, matroska_opus.samples(cursor.scale))
+        var start = stamp
+        let expected = self.predicted ?? Int.max_value
+        if self.predicted != .none && stamp >= expected - tolerance && stamp <= expected + tolerance {
+            start = expected
+        } else {
+            // All Opus frame lengths are multiples of 120 samples. Recover
+            // the original phase when restarting in a millisecond-scale file or after a gap.
+            let delta = stamp - (self.origin - self.header.pre_skip)
+            let rounded = ((delta + 60) / 120) * 120
+            if delta >= 0 && tolerance < 60 && rounded >= delta - tolerance && rounded <= delta +
+                tolerance {
+                start += rounded - delta
+            }
+        }
+        self.predicted = .some(start + count)
+        let skip = core.min(count, self.pre_skip)
+        self.pre_skip -= skip
+        self.first = core.max(core.max(skip, trim_start), self.target - start)
+        self.end = count - trim_end
+        if self.first >= self.end {
+            return .ok(.again)
+        }
+        self.decoder.apply_gain()
+        pts = start + self.first
+        return .ok(.frame)
+    }
+}
+
+enum Codec {
+    case opus(OpusAudio)
+    case vorbis(matroska_vorbis.Audio)
+}
+public struct Stream {
+    public var cursor: matroska.Cursor
+    private var codec: Codec
+    public let rate: Int
+    public let layout: channel_layout.Layout
+    public var pts: Int = 0
+    private let resilient: Bool
+    private var began: Bool = false
+    private var attempts: Int = 0
+    private var fault: i32 = 0
+    public func channels() -> Int {
+        return self.layout.channels()
+    }
+    public func pcm() -> ReadSpan<f32> from self {
+        switch borrow self.codec {
+            case .opus(let a):
+                return a.pointee.pcm()
+            case .vorbis(let a):
+                return a.pointee.pcm()
+        }
+    }
+    public mutating func seek(_ seconds: f64) -> Result<(), i32> {
+        self.fault = 0
+        switch inout self.codec {
+            case .opus(let a):
+                return a.pointee.seek(&self.cursor, seconds)
+            case .vorbis(let a):
+                return a.pointee.seek(&self.cursor, seconds)
+        }
+    }
+    public mutating func step() -> Result<Step, i32> {
+        switch self.advance() {
+            case .ok(let step):
+                if case .end = step {
+                    if !self.began && self.fault != 0 {
+                        return .err(self.fault)
+                    }
+                }
+                if case .frame = step {
+                    self.began = true
+                    self.attempts = 0
+                }
+                return .ok(step)
+            case .err(let e):
+                if !self.resilient || !media_error.passable(e, self.attempts, limit: media_error.sound_attempts) {
+                    return .err(e)
+                }
+                switch inout self.codec {
+                    case .opus(let a):
+                        if !a.pointee.taken {
+                            return .err(e)
+                        }
+                        a.pointee.skip()
+                    case .vorbis(let a):
+                        if !a.pointee.taken {
+                            return .err(e)
+                        }
+                        a.pointee.skip()
+                }
+                self.attempts += 1
+                if self.fault == 0 {
+                    self.fault = e
+                }
+                return .ok(.again)
+        }
+    }
+    mutating func advance() -> Result<Step, i32> {
+        switch inout self.codec {
+            case .opus(let a):
+                return a.pointee.step(&self.cursor, &self.pts)
+            case .vorbis(let a):
+                return a.pointee.step(&self.cursor, &self.pts)
+        }
+    }
+}
+public safe func eligible(_ cursor: inout matroska.Cursor, _ index: Int) -> Result<Bool, i32> {
+    if index < 0 || index >= cursor.tracks.count() {
+        return .err(media_error.invalid_input)
+    }
+    if cursor.tracks.at(index).pointee.is_codec("vorbis") {
+        switch matroska_vorbis.decoder(&cursor, index) {
+            case .ok(_):
+                return .ok(true)
+            case .err(let e):
+                if e == media_error.invalid_input || e == media_error.unsupported || e ==
+                    media_error.too_large {
+                    return .ok(false)
+                }
+                return .err(e)
+        }
+    }
+    let coding = matroska_feed.coding(cursor.tracks.at(index).pointee)
+    if coding != 0 {
+        let t = cursor.tracks.at(index).pointee
+        if t.kind != 2 || !t.enabled || t.encoded() {
+            return .ok(false)
+        }
+        if t.is_codec("mp3") {
+            return .ok(t.channels <= 2)
+        }
+        let config = matroska_feed.private_data(&cursor, index)?
+        return .ok(packet_audio.playable(coding, config.span()))
+    }
+    if let _ = matroska_opus.header(&cursor, index)? {
+        return .ok(true)
+    }
+    return .ok(false)
+}
+public func select(_ cursor: inout matroska.Cursor, _ requested: Int) -> Result<Int, i32> {
+    var first = -1
+    for i in 0..<cursor.tracks.count() {
+        if requested >= 0 && i != requested {
+            continue
+        }
+        if eligible(&cursor, i)? {
+            if requested == i {
+                return .ok(i)
+            }
+            if requested < 0 {
+                if first < 0 {
+                    first = i
+                }
+                if cursor.tracks.at(i).pointee.default_track {
+                    return .ok(i)
+                }
+            }
+        }
+    }
+    return .ok(first)
+}
+
+public func open(_ input: matroska.Cursor, _ index: Int, resilient: Bool = false) -> Result<Stream, i32> {
+    var cursor = consume input
+    if index < 0 || index >= cursor.tracks.count() {
+        return .err(media_error.unsupported)
+    }
+    if cursor.tracks.at(index).pointee.is_codec("vorbis") {
+        let d = matroska_vorbis.decoder(&cursor, index)?
+        let rate = d.rate
+        let layout = d.layout
+        cursor.select_track(index)?
+        let audio = matroska_vorbis.open(consume d, cursor)?
+        return .ok(
+            Stream(
+                cursor: consume cursor,
+                codec: .vorbis(consume audio),
+                rate: rate,
+                layout: layout,
+                resilient: resilient
+            )
+        )
+    }
+    guard let header = matroska_opus.header(&cursor, index)? else {
+        return .err(media_error.unsupported)
+    }
+    cursor.select_track(index, clock: .some(matroska_opus.packet_duration))?
+    let origin = matroska_opus.samples(cursor.track_origin_ns()?)
+    let decoder = opus_streams.create(header)?
+    let layout = decoder.layout
+    let audio = OpusAudio(
+        header: header,
+        decoder: consume decoder,
+        origin: origin,
+        pre_skip: header.pre_skip
+    )
+    return .ok(
+        Stream(
+            cursor: consume cursor,
+            codec: .opus(consume audio),
+            rate: 48000,
+            layout: layout,
+            resilient: resilient
+        )
+    )
+}

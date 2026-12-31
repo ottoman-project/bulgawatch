@@ -1,0 +1,379 @@
+import core
+import media
+import platform
+import raw
+import sync
+import system
+import media_error
+
+public struct StorageStats {
+    public var allocations: Int
+    public var frees: Int
+    public var reuses: Int
+    public var evictions: Int
+    public var waits: Int
+    public var buffers: Int
+    public var bytes: Int
+    public var peak_bytes: Int
+    public var cached_buffers: Int
+    public var cached_bytes: Int
+    public var allocation_seconds: f64
+    public var allocation_max: f64
+    public var copies: Int
+    public var copied_bytes: Int
+    public var bulk_planes: Int
+    public var rows: Int
+    public var copy_seconds: f64
+    public var copy_max: f64
+}
+
+public func empty_stats() -> StorageStats {
+    return StorageStats(
+        allocations: 0,
+        frees: 0,
+        reuses: 0,
+        evictions: 0,
+        waits: 0,
+        buffers: 0,
+        bytes: 0,
+        peak_bytes: 0,
+        cached_buffers: 0,
+        cached_bytes: 0,
+        allocation_seconds: 0.0,
+        allocation_max: 0.0,
+        copies: 0,
+        copied_bytes: 0,
+        bulk_planes: 0,
+        rows: 0,
+        copy_seconds: 0.0,
+        copy_max: 0.0
+    )
+}
+
+struct PoolState {
+    var free: core.Deque<core.Buffer<u8>>
+    var stats: StorageStats
+    let limit: Int
+    let cache: Bool
+    var closed: Bool
+}
+
+public struct Pool {
+    private let shared_: sync.Shared<Mutex<PoolState>>
+    public func snapshot() -> StorageStats {
+        return core.lock_mutex(self.shared_.pointee).pointee.stats
+    }
+    public func close() {
+        let state = core.lock_mutex(self.shared_.pointee)
+        state.pointee.closed = true
+        evict(&state.pointee)
+    }
+    private unsafe func acquire(_ count: Int, timing: Bool = false) -> Result<core.Buffer<u8>,
+        i32> {
+        {
+            let state = core.lock_mutex(self.shared_.pointee)
+            if state.pointee.closed {
+                return .err(media_error.cancelled)
+            }
+            if count <= 0 || count > state.pointee.limit {
+                return .err(media_error.too_large)
+            }
+            let candidates = state.pointee.free.count()
+            for _ in 0..<candidates {
+                switch state.pointee.free.pop_front() {
+                    case .none:
+                        core.panic("missing cached buffer")
+                    case .some(let pixels):
+                        if pixels.capacity() == count {
+                            state.pointee.stats.cached_bytes -= count
+                            state.pointee.stats.cached_buffers -= 1
+                            state.pointee.stats.reuses += 1
+                            return .ok(consume pixels)
+                        }
+                        state.pointee.free.push_back(consume pixels)
+                }
+            }
+            // Exact-size reuse avoids retaining oversized storage after a format
+            // change. Discard incompatible free buffers before reserving bytes.
+            evict(&state.pointee)
+            if state.pointee.stats.bytes + count > state.pointee.limit {
+                state.pointee.stats.waits += 1
+                return .err(media_error.would_block)
+            }
+            state.pointee.stats.bytes += count
+            state.pointee.stats.buffers += 1
+            state.pointee.stats.peak_bytes = core.max(
+                state.pointee.stats.peak_bytes,
+                state.pointee.stats.bytes
+            )
+        }
+        // The reservation counts toward the limit while allocation is in flight.
+        // Do not hold a mutex during allocation or any pixel copy.
+        let clock = system.os_clock()
+        let before = if timing { seconds(clock) } else { 0.0 }
+        let result = core.try_buffer<u8>(capacity: count, allocator: core.allocator())
+        let elapsed = if timing { core.max(0.0, seconds(clock) - before) } else { 0.0 }
+        let state = core.lock_mutex(self.shared_.pointee)
+        switch consume result {
+            case .none:
+                state.pointee.stats.bytes -= count
+                state.pointee.stats.buffers -= 1
+                return .err(media_error.out_of_memory)
+            case .some(let pixels):
+                assert(pixels.capacity() == count)
+                state.pointee.stats.allocations += 1
+                state.pointee.stats.allocation_seconds += elapsed
+                state.pointee.stats.allocation_max = core.max(
+                    state.pointee.stats.allocation_max,
+                    elapsed
+                )
+                return .ok(consume pixels)
+        }
+    }
+    private func release(_ pixels: core.Buffer<u8>) {
+        var owned = consume pixels
+        let count = owned.capacity()
+        owned.clear()
+        let state = core.lock_mutex(self.shared_.pointee)
+        if state.pointee.closed || !state.pointee.cache || state.pointee.free.count() >= 10 {
+            discard(consume owned)
+            state.pointee.stats.bytes -= count
+            state.pointee.stats.buffers -= 1
+            state.pointee.stats.frees += 1
+            return
+        }
+        state.pointee.stats.cached_bytes += count
+        state.pointee.stats.cached_buffers += 1
+        state.pointee.free.push_back(consume owned)
+    }
+    private func copied(_ bytes: Int, _ bulk: Int, _ rows: Int, _ elapsed: f64) {
+        let state = core.lock_mutex(self.shared_.pointee)
+        state.pointee.stats.copies += 1
+        state.pointee.stats.copied_bytes += bytes
+        state.pointee.stats.bulk_planes += bulk
+        state.pointee.stats.rows += rows
+        state.pointee.stats.copy_seconds += elapsed
+        state.pointee.stats.copy_max = core.max(state.pointee.stats.copy_max, elapsed)
+    }
+}
+
+func discard(_ pixels: core.Buffer<u8>) {
+}
+
+func evict(_ state: inout PoolState) {
+    while let pixels = state.free.pop_front() {
+        state.stats.bytes -= pixels.capacity()
+        state.stats.buffers -= 1
+        state.stats.evictions += 1
+        state.stats.frees += 1
+    }
+    state.stats.cached_bytes = 0
+    state.stats.cached_buffers = 0
+}
+
+public func pool(limit: Int, cache: Bool = true) -> Pool {
+    return Pool(
+        shared_: sync.shared(
+            core.mutex(
+                PoolState(
+                    free: core.deque<core.Buffer<u8>>(capacity: 10),
+                    stats: empty_stats(),
+                    limit: limit,
+                    cache: cache,
+                    closed: false
+                )
+            )
+        )
+    )
+}
+
+func seconds(_ clock: borrowing system.OsClock) -> f64 {
+    switch clock.monotonic() {
+        case .ok(let time):
+            return f64(time.seconds) + f64(time.nanoseconds) / 1000000000.0
+        case .err(_):
+            return 0.0
+    }
+}
+
+struct Surface {
+    let keeper: *mut Void
+    deinit {
+        unsafe {
+            media.bw_hardware_drop(self.keeper)
+        }
+    }
+}
+unsafe extension Surface: Send {}
+
+public struct Frame {
+    private var pixels_: core.Buffer<u8>
+    private let surface_: Optional<Surface>
+    private let place_: UInt
+    private let left_: i32
+    private let top_: i32
+    private let size_: Int
+    private let pool_: Pool
+    public let color: platform.video_Main_ColorParameters
+    public let hdr: platform.BWHdrMetadata
+    public let aspect: f64
+    public let pts: f64
+    public let generation: Int
+    public func size() -> Int {
+        return self.size_
+    }
+    public func pixels() -> ReadSpan<u8> from self {
+        return self.pixels_.span()
+    }
+    deinit {
+        if self.pixels_.capacity() == 0 {
+            return
+        }
+        self.pool_.release(core.replace(&self.pixels_, core.buffer<u8>(capacity: 0)))
+    }
+    // This pointer view is only valid while self is borrowed. Presentation copies
+    // the planes synchronously; callers must not retain it.
+    public unsafe func view() -> platform.BWVideoFrame {
+        if self.place_ != 0 {
+            return platform.BWVideoFrame(
+                planes: [nil, nil, nil],
+                strides: [0, 0, 0],
+                color: self.color,
+                display_aspect: self.aspect,
+                hdr: self.hdr,
+                surface: raw.erase(raw.with_address<u8>(nil, self.place_)),
+                left: self.left_,
+                top: self.top_
+            )
+        }
+        let bytes = self.pixels_.span()
+        let y = self.color.width * self.color.height * Int(self.color.sample_bytes)
+        let c = self.color.chroma_width * self.color.chroma_height * Int(self.color.sample_bytes)
+        return platform.BWVideoFrame(
+            planes: [&bytes[0], &bytes[y], &bytes[y + c]],
+            strides: [
+                i32(self.color.width *
+                        Int(self.color.sample_bytes)),
+                i32(self.color.chroma_width *
+                        Int(self.color.sample_bytes)),
+                i32(self.color.chroma_width *
+                        Int(self.color.sample_bytes))
+            ],
+            color: self.color,
+            display_aspect: self.aspect,
+            hdr: self.hdr,
+            surface: nil,
+            left: 0,
+            top: 0
+        )
+    }
+}
+
+public func size(_ frame: platform.BWVideoFrame) -> Result<Int, i32> {
+    let c = frame.color
+    if c.width <= 0 || c.height <= 0 || c.width > 16384 || c.height > 16384 || c.chroma_width <=
+        0 || c.chroma_height <= 0 || c.chroma_width > 16384 || c.chroma_height > 16384 ||
+        (c.sample_bytes != 1 && c.sample_bytes != 2) {
+        return .err(media_error.invalid_input)
+    }
+    return .ok(
+        (c.width * c.height + 2 * c.chroma_width * c.chroma_height) * Int(c.sample_bytes)
+    )
+}
+
+public unsafe func copy(_ frame: platform.BWVideoFrame, pts: f64, generation: Int, limit: Int)
+    -> Result<Frame, i32> {
+    let storage = pool(limit: limit, cache: false)
+    return copy_pooled(frame, pts: pts, generation: generation, limit: limit, storage: storage)
+}
+
+public unsafe func copy_pooled(
+    _ frame: platform.BWVideoFrame,
+    pts: f64,
+    generation: Int,
+    limit: Int,
+    storage: Pool,
+    timing: Bool = false,
+    bulk: Bool = true
+) -> Result<Frame, i32> {
+    let count = size(frame)?
+    if count > limit {
+        return .err(media_error.too_large)
+    }
+    if frame.surface != nil {
+        let keeper = media.bw_hardware_keep(frame.surface)
+        if keeper == nil {
+            return .err(media_error.out_of_memory)
+        }
+        return .ok(
+            Frame(
+                pixels_: core.buffer<u8>(capacity: 0),
+                surface_: .some(Surface(keeper: keeper)),
+                place_: raw.address(raw.as_const(raw.from_void<u8>(frame.surface))),
+                left_: frame.left,
+                top_: frame.top,
+                size_: count,
+                pool_: storage,
+                color: frame.color,
+                hdr: frame.hdr,
+                aspect: frame.display_aspect,
+                pts: pts,
+                generation: generation
+            )
+        )
+    }
+    // Validate all planes before checking out storage. Widen before negation,
+    // including INT32_MIN; copying never reads padding after the final row.
+    for plane in 0..<3 {
+        let width = if plane == 0 { frame.color.width } else { frame.color.chroma_width }
+        let stride = Int(frame.strides[plane])
+        let magnitude = if stride < 0 { -stride } else { stride }
+        if frame.planes[plane] == nil || magnitude < width * Int(frame.color.sample_bytes) {
+            return .err(media_error.invalid_input)
+        }
+    }
+    var pixels = storage.acquire(count, timing: timing)?
+    let clock = system.os_clock()
+    let before = if timing { seconds(clock) } else { 0.0 }
+    var planes = 0
+    var rows = 0
+    for plane in 0..<3 {
+        let width = if plane == 0 { frame.color.width } else { frame.color.chroma_width }
+        let height = if plane == 0 { frame.color.height } else { frame.color.chroma_height }
+        let row = width * Int(frame.color.sample_bytes)
+        let stride = Int(frame.strides[plane])
+        if bulk && stride == row {
+            assert(
+                core.try_append_bytes(
+                    &pixels,
+                    raw.read_span(frame.planes[plane], count: row * height)
+                )
+            )
+            planes += 1
+        } else {
+            for line in 0..<height {
+                let source = raw.offset_const(frame.planes[plane], by: line * stride)
+                assert(core.try_append_bytes(&pixels, raw.read_span(source, count: row)))
+                rows += 1
+            }
+        }
+    }
+    let elapsed = if timing { core.max(0.0, seconds(clock) - before) } else { 0.0 }
+    storage.copied(count, planes, rows, elapsed)
+    return .ok(
+        Frame(
+            pixels_: consume pixels,
+            surface_: .none,
+            place_: 0,
+            left_: 0,
+            top_: 0,
+            size_: count,
+            pool_: storage,
+            color: frame.color,
+            hdr: frame.hdr,
+            aspect: frame.display_aspect,
+            pts: pts,
+            generation: generation
+        )
+    )
+}

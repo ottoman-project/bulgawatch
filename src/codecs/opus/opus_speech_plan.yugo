@@ -1,0 +1,20 @@
+public struct Level { public var gain: i32 = 0; public var reciprocal: i64 = 0 }
+
+const func levels() -> [Level;64] {
+    var result = [Level();64]
+    for index in 0..<64 {
+        let log = (1907825*index>>16)+2090
+        let power = 1<<(log>>7)
+        let frac = log&127
+        let gain = power+(((-174*frac*(128-frac))>>16)+frac)*(power>>7)
+        var width = 1
+        while (gain>>width) != 0 { width += 1 }
+        let mantissa = i64(gain)<<(31-width)
+        let estimate = 536870911/(mantissa>>16)
+        let error = 536870912-((mantissa*estimate)>>16)
+        let refined = (estimate<<16)+((error*estimate)>>13)
+        result[index] = Level(gain: i32(gain),reciprocal: refined>>(width-17))
+    }
+    return result
+}
+public let gain_levels: [Level;64] = levels()

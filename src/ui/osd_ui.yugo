@@ -1,0 +1,150 @@
+unsafe module
+import core
+import osd
+import osd_scene
+import osd_notice
+import osd_text
+import platform
+
+public struct Interface {
+    public var policy: osd.State
+    public var metrics: platform.BWWindowMetrics
+    public var stage: Int
+    private var previous: osd.View
+    private var revision: Int
+    private var next_update: f64
+    private var opacity: f32
+    private var labels: osd_text.Renderer
+    private var labels_started: Bool
+    private var notice: osd_notice.State
+    private var text: osd_text.Renderer
+    private var text_started: Bool
+    private var notice_revision: Int
+    private var notice_opacity: f32
+    private var next_notice_update: f64
+    public func layout(_ v: osd.View) -> osd.Layout {
+        return osd.layout(self.metrics.width, self.metrics.height, v)
+    }
+    public mutating func notify(_ value: ReadSpan<u8>, _ time: f64) {
+        if self.policy.enabled {
+            self.notice.show(value, time)
+        }
+    }
+    private mutating func update_notice(
+        _ time: f64,
+        _ resized: Bool,
+        _ window: *mut platform.BWWindow
+    ) -> Result<Bool, i32> {
+        var alpha = self.notice.opacity(time)
+        let revised = self.notice_revision != self.notice.revision
+        if time < self.next_notice_update && !resized && !revised && (alpha > 0.0) ==
+            (self.notice_opacity > 0.0) {
+            return .ok(false)
+        }
+        self.next_notice_update = time + 1.0 / 30.0
+        if alpha > 0.0 && !self.text_started {
+            self.text = osd_text.create(enabled: true)
+            self.text_started = true
+        }
+        if !self.text.available() {
+            alpha = 0.0
+        }
+        var changed = false
+        if alpha > 0.0 && (revised || resized) {
+            let packets = self.notice.packets(self.metrics)
+            changed = self.text.update(packets.span(), self.metrics, window)?
+            if changed {
+                let bounds = osd_notice.panel(self.metrics, self.text.ink_right)
+                let background = osd_scene.backdrop(self.metrics, bounds)
+                let result = background.upload(window, notice: true)
+                if result < 0 {
+                    return .err(result)
+                }
+            }
+        }
+        if alpha != self.notice_opacity {
+            platform.bw_window_osd_text_opacity(window, alpha)
+            changed = true
+        }
+        self.notice_opacity = alpha
+        self.notice_revision = self.notice.revision
+        return .ok(changed)
+    }
+    public mutating func update(_ v: osd.View, _ time: f64, _ window: *mut platform.BWWindow)
+        -> Result<Bool, i32> {
+        let metrics = platform.bw_window_metrics(window)
+        let resized = metrics.width != self.metrics.width || metrics.height !=
+            self.metrics.height || metrics.pixel_width != self.metrics.pixel_width ||
+            metrics.pixel_height != self.metrics.pixel_height
+        if resized {
+            self.policy.cancel()
+            self.metrics = metrics
+        }
+        if !self.policy.enabled {
+            return .ok(resized)
+        }
+        if metrics.width <= 0.0 || metrics.height <= 0.0 || metrics.pixel_width <= 0 ||
+            metrics.pixel_height <= 0 {
+            return .ok(false)
+        }
+        let notice_changed = self.update_notice(time, resized, window)?
+        let alpha = self.policy.opacity(time)
+        if time < self.next_update && !resized && (alpha > 0.0) == (self.opacity > 0.0) {
+            return .ok(notice_changed)
+        }
+        self.next_update = time + 1.0 / 30.0
+        let faded = alpha != self.opacity
+        self.opacity = alpha
+        if faded {
+            platform.bw_window_osd_opacity(window, alpha)
+        }
+        if alpha <= 0.0 {
+            return .ok(faded || resized || notice_changed)
+        }
+        let changed = resized || self.revision != self.policy.revision ||
+            !same_view(self.previous, v)
+        if changed {
+            if !self.labels_started {
+                self.labels = osd_text.create(enabled: true, controls: true)
+                self.labels_started = true
+            }
+            let scene = osd_scene.build(self.policy, v, metrics, labels: self.labels.available())
+            let _ = self.labels.update(scene.labels.span(), metrics, window)?
+            let result = scene.upload(window, notice: false)
+            if result < 0 {
+                return .err(result)
+            }
+            self.previous = v
+            self.revision = self.policy.revision
+        }
+        return .ok(changed || faded || notice_changed)
+    }
+}
+
+func same_view(_ a: osd.View, _ b: osd.View) -> Bool {
+    return Int(core.floor(a.position * 10.0)) == Int(core.floor(b.position * 10.0)) && a.duration ==
+        b.duration && a.paused == b.paused && a.ended == b.ended && a.loading == b.loading &&
+        a.ready == b.ready && a.speed == b.speed && a.audio == b.audio && a.muted == b.muted &&
+        a.tracks == b.tracks && a.subtitles == b.subtitles && a.subtitles_visible ==
+        b.subtitles_visible && a.loop_start == b.loop_start && a.loop_end == b.loop_end
+}
+
+public func create(enabled: Bool, time: f64, window: *mut platform.BWWindow) -> Interface {
+    return Interface(
+        policy: osd.state(enabled: enabled, time: time),
+        metrics: platform.bw_window_metrics(window),
+        stage: 1,
+        previous: osd.view(),
+        revision: -1,
+        next_update: 0.0,
+        opacity: -1.0,
+        labels: osd_text.create(enabled: false, controls: true),
+        labels_started: false,
+        notice: osd_notice.state(),
+        text: osd_text.create(enabled: false),
+        text_started: false,
+        notice_revision: 0,
+        notice_opacity: 0.0,
+        next_notice_update: 0.0
+    )
+}

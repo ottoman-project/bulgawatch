@@ -1,0 +1,132 @@
+import core
+import vp8_bits
+import vp8_header
+import vp8_tables
+
+public struct MV {
+    public var x: Int = 0; public var y: Int = 0
+    func same(_ other: MV) -> Bool { return self.x == other.x && self.y == other.y }
+}
+public struct Mode {
+    public var reference: Int = 0; public var y: Int = 0; public var uv: Int = 0
+    public var sub: [u8;16] = [0;16]; public var mv: MV = MV(); public var vectors: [MV;16] = [MV();16]
+    public var skip: Bool = false
+}
+
+public struct NeighborMode {
+    public var reference: Int = 0; public var y: Int = 0; public var mv: MV = MV()
+}
+public struct Edge {
+    public var mode: NeighborMode = NeighborMode()
+    public var sub: [u8;4] = [0;4]; public var vectors: [MV;4] = [MV();4]
+}
+public func save_edges(_ m: borrowing Mode, _ key: Bool, _ bottom: inout Edge, _ right: inout Edge) {
+    bottom.mode = NeighborMode(reference: m.reference,y: m.y,mv: m.mv)
+    right.mode = bottom.mode
+    if key { for i in 0..<4 { bottom.sub[i] = m.sub[12+i]; right.sub[i] = m.sub[4*i+3] } }
+    if m.y == 9 { for i in 0..<4 { bottom.vectors[i] = m.vectors[12+i]; right.vectors[i] = m.vectors[4*i+3] } }
+}
+let key_modes: [i8;8] = [-4,2,4,6,0,-1,-2,-3]
+let inter_modes: [i8;8] = [0,2,4,6,-1,-2,-3,-4]
+let uv_tree: [i8;6] = [0,2,-1,4,-2,-3]
+let sub_tree: [i8;18] = [0,2,-1,4,-2,6,8,12,-3,10,-5,-6,-4,14,-7,16,-8,-9]
+let key_y: [u8;4] = [145,156,163,128]
+let key_uv: [u8;3] = [142,114,183]
+let default_sub: [u8;9] = [120,90,79,133,87,85,80,111,151]
+let small_mv: [i8;14] = [2,8,4,6,0,-1,-2,-3,10,12,-4,-5,-6,-7]
+
+func component(_ r: inout vp8_bits.Reader, _ b: ReadSpan<u8>, _ p: ReadSpan<u8>) -> Int {
+    var n = 0
+    if r.bit(b,p[0]) != 0 {
+        for i in 0..<3 { n |= r.bit(b,p[9+i])<<i }
+        for j in 0..<6 { let i = 9-j; n |= r.bit(b,p[9+i])<<i }
+        if n < 16 || r.bit(b,p[12]) != 0 { n |= 8 }
+    } else { n = r.tree(b,small_mv[0..<14],p[2..<9]) }
+    return if n != 0 && r.bit(b,p[1]) != 0 { -2*n } else { 2*n }
+}
+func new_mv(_ r: inout vp8_bits.Reader, _ b: ReadSpan<u8>, _ p: borrowing vp8_header.Entropy, _ base: MV) -> MV {
+    let dy = component(&r,b,p.mv[0..<19]); let dx = component(&r,b,p.mv[19..<38])
+    return MV(x: Int(i16(truncating: base.x+dx)),y: Int(i16(truncating: base.y+dy)))
+}
+func split(_ r: inout vp8_bits.Reader, _ b: ReadSpan<u8>, _ p: borrowing vp8_header.Entropy, _ m: inout Mode,
+    _ top: borrowing Edge, _ left: borrowing Edge, _ base: MV) {
+    var shape = 3
+    if r.bit(b,110) != 0 {
+        shape = 2
+        if r.bit(b,111) != 0 { shape = r.bit(b,150) }
+    }
+    let groups = [2,2,4,16][shape]
+    let ids = vp8_tables.mv_partitions[(shape*16)..<(shape*16+16)]
+    for g in 0..<groups {
+        var k = 0
+        while Int(ids[k]) != g { k += 1 }
+        var a = top.mode.mv; var l = left.mode.mv
+        if k >= 4 { a = m.vectors[k-4] } else if top.mode.y == 9 { a = top.vectors[k] }
+        if (k&3) != 0 { l = m.vectors[k-1] } else if left.mode.y == 9 { l = left.vectors[k>>2] }
+        var ctx = 0
+        if l.same(a) { ctx = if l.same(MV()) { 4 } else { 3 } }
+        else if a.same(MV()) { ctx = 2 } else if l.same(MV()) { ctx = 1 }
+        let at = ctx*3; var v = l
+        if r.bit(b,vp8_tables.submv_ref_probs2[at]) != 0 {
+            v = a
+            if r.bit(b,vp8_tables.submv_ref_probs2[at+1]) != 0 {
+                v = if r.bit(b,vp8_tables.submv_ref_probs2[at+2]) != 0 { new_mv(&r,b,p,base) } else { MV() }
+            }
+        }
+        for i in k..<16 { if Int(ids[i]) == g { m.vectors[i] = v } }
+    }
+    m.mv = m.vectors[15]
+}
+func consider(_ m: borrowing NeighborMode, _ weight: Int, _ bias: borrowing [Int;4], _ ref_id: Int,
+    _ vectors: inout [MV;4], _ counts: inout [Int;4], _ last: inout Int) {
+    if m.reference == 0 { return }
+    var v = m.mv
+    if v.same(MV()) { counts[0] += weight; return }
+    if bias[m.reference] != bias[ref_id] { v.x = -v.x; v.y = -v.y }
+    if !v.same(vectors[last]) { last += 1; vectors[last] = v }
+    counts[last] += weight
+}
+public func read(_ r: inout vp8_bits.Reader, _ b: ReadSpan<u8>, _ h: borrowing vp8_header.Header,
+    _ p: borrowing vp8_header.Entropy, _ key: Bool, _ top: borrowing Edge, _ left: borrowing Edge,
+    _ corner: borrowing NeighborMode, _ x: Int, _ y: Int, _ cols: Int, _ rows: Int, _ m: inout Mode) {
+    // Only split prediction reads the vector array. split() fills every entry
+    // before this mode becomes a neighbor, so ordinary blocks can reuse it.
+    m.reference = 0; m.mv = MV()
+    m.skip = h.has_skip && r.bit(b,h.skip) != 0
+    if key || r.bit(b,h.inter) == 0 {
+        m.y = if key { r.tree(b,key_modes[0..<8],key_y[0..<4]) } else { r.tree(b,inter_modes[0..<8],p.y[0..<4]) }
+        if m.y == 4 {
+            for i in 0..<16 {
+                if key {
+                    let a = if i < 4 { top.sub[i] } else { m.sub[i-4] }
+                    let l = if (i&3) == 0 { left.sub[i>>2] } else { m.sub[i-1] }
+                    let start = (10*Int(a)+Int(l))*9
+                    m.sub[i] = u8(r.tree(b,sub_tree[0..<18],vp8_tables.kf_b_mode_probs[start..<(start+9)]))
+                } else { m.sub[i] = u8(r.tree(b,sub_tree[0..<18],default_sub[0..<9])) }
+            }
+        } else { m.sub = [u8([0,2,3,1][m.y]);16] }
+        m.uv = if key { r.tree(b,uv_tree[0..<6],key_uv[0..<3]) } else { r.tree(b,uv_tree[0..<6],p.uv[0..<3]) }
+        return
+    }
+    m.reference = if r.bit(b,h.p_last) == 0 { 1 } else { 2+r.bit(b,h.p_golden) }
+    var vectors = [MV();4]; var counts = [0;4]; var last = 0
+    consider(top.mode,2,h.bias,m.reference,&vectors,&counts,&last)
+    consider(left.mode,2,h.bias,m.reference,&vectors,&counts,&last)
+    consider(corner,1,h.bias,m.reference,&vectors,&counts,&last)
+    if last == 3 && vectors[3].same(vectors[1]) { counts[1] += 1 }
+    counts[3] = (if top.mode.y == 9 { 2 } else { 0 })+(if left.mode.y == 9 { 2 } else { 0 })+(if corner.y == 9 { 1 } else { 0 })
+    if counts[2] > counts[1] {
+        let n = counts[2]; counts[2] = counts[1]; counts[1] = n
+        let v = vectors[2]; vectors[2] = vectors[1]; vectors[1] = v
+    }
+    var mode = 0
+    while mode < 4 && r.bit(b,vp8_tables.mv_counts_to_probs[4*counts[mode]+mode]) != 0 { mode += 1 }
+    m.y = 5+mode
+    if mode != 0 {
+        let index = if mode < 3 { mode } else { if counts[1] >= counts[0] { 1 } else { 0 } }
+        let base = MV(x: core.clamp(vectors[index].x,lower: -128*(x+1),upper: 128*(cols-x)),
+            y: core.clamp(vectors[index].y,lower: -128*(y+1),upper: 128*(rows-y)))
+        if mode == 4 { split(&r,b,p,&m,top,left,base) }
+        else { m.mv = if mode == 3 { new_mv(&r,b,p,base) } else { base } }
+    }
+}

@@ -1,0 +1,281 @@
+import core
+import io
+import media_file
+import media_error
+import mpeg2
+
+func signature(_ f: inout media_file.File) -> Result<Int,i32> {
+    var i = 0
+    while i < core.min(f.size-1,4096) && f.byte(i)? == 0 { i += 1 }
+    if i < 2 || i >= f.size-1 || f.byte(i)? != 1 { return .ok(-1) }
+    return .ok(f.byte(i+1)?)
+}
+public unsafe func matches(_ path: ReadSpan<u8>) -> Result<Bool,i32> {
+    var f = media_file.open(path)?
+    let code = signature(&f)?
+    return .ok(code == 0xba || code == 0xb3)
+}
+let wrap: Int = 1 << 33
+func timestamp(_ f: inout media_file.File, _ p: Int, _ prefix: Int) -> Result<Int,i32> {
+    let a = f.byte(p)?; let c = f.byte(p+2)?; let e = f.byte(p+4)?
+    if a >> 4 != prefix || (a & c & e & 1) == 0 { return .err(media_error.invalid_input) }
+    return .ok(((a & 14) << 29) | (f.byte(p+1)? << 22) | ((c & 254) << 14) |
+        (f.byte(p+3)? << 7) | (e >> 1))
+}
+package struct Position {
+    package var pos: Int = 0
+    package var end: Int = 0
+    package var stamp: Int = -1
+    package var clock: Int = -1
+}
+package func pes(_ f: inout media_file.File, _ start: Int, _ end: Int, _ clock: Int) -> Result<Position,i32> {
+    var p = start
+    if p >= end { return .err(media_error.invalid_input) }
+    var flags = 0
+    var limit = end
+    var payload = p
+    let first = f.byte(p)?
+    if first >> 6 == 2 {
+        if (first & 48) != 0 { return .err(media_error.unsupported) }
+        if end-p < 3 { return .err(media_error.invalid_input) }
+        flags = f.byte(p+1)? >> 6
+        limit = p+3+f.byte(p+2)?
+        if flags == 1 || limit > end { return .err(media_error.invalid_input) }
+        payload = limit
+        p += 3
+    } else {
+        while p < end && f.byte(p)? == 255 { p += 1 }
+        if p < end && f.byte(p)? >> 6 == 1 { p += 2 }
+        if p >= end { return .err(media_error.invalid_input) }
+        flags = f.byte(p)? >> 4
+        if flags == 0 && f.byte(p)? == 15 { payload = p+1 }
+        else if flags == 2 || flags == 3 { payload = p+5*(flags-1) }
+        else { return .err(media_error.invalid_input) }
+    }
+    var out = Position(pos: payload,end: end,clock: clock)
+    if flags != 0 {
+        if p+5*(flags-1) > limit { return .err(media_error.invalid_input) }
+        var ticks = timestamp(&f,p,flags)?
+        if flags == 3 { _ = timestamp(&f,p+5,1)? }
+        if clock >= 0 {
+            let delta = ((ticks-clock+wrap/2) & (wrap-1))-wrap/2
+            ticks = clock+delta
+        }
+        out.clock = ticks
+        out.stamp = ticks
+    }
+    return .ok(out)
+}
+
+package struct Packet {
+    package var id: Int
+    package var point: Position
+}
+package struct Reader {
+    package var file: media_file.File
+    package let program: Bool
+    package var next: Position = Position()
+    package var selected: Int = -1
+    package var origin: Int = -1
+    package mutating func packet() -> Result<Optional<Packet>,i32> {
+        let n = self.file.size
+        let at = self.next.pos
+        if at >= n { return .ok(.none) }
+        if at < self.next.end || !self.program {
+            var point = self.next
+            if !self.program { point.end = core.min(at+32768,n) }
+            self.next = Position(pos: point.end,clock: point.clock)
+            return .ok(.some(Packet(id: if self.program { self.selected } else { 0xe0 },point: point)))
+        }
+        var p = at
+        while p < n && self.file.byte(p)? == 0 { p += 1 }
+        if p == n { return .ok(.none) }
+        if p-at < 2 || self.file.byte(p)? != 1 { return .err(media_error.invalid_input) }
+        let id = self.file.byte(p+1)?
+        p += 2
+        if id == 0xb9 { return .ok(.none) }
+        if id == 0xba {
+            let version = self.file.byte(p)?
+            if (version >> 6) == 1 { p += 10+(self.file.byte(p+9)? & 7) }
+            else if (version >> 4) == 2 { p += 8 }
+            else { return .err(media_error.invalid_input) }
+            if p > n { return .err(media_error.invalid_input) }
+            self.next.pos = p
+            return .ok(.some(Packet(id: id,point: Position())))
+        }
+        if id < 0xbb { return .err(media_error.invalid_input) }
+        let size = self.file.byte(p)?*256+self.file.byte(p+1)?
+        p += 2
+        let end = p+size
+        if end > n { return .err(media_error.invalid_input) }
+        var point = Position(pos: p,end: end)
+        if id >= 0xe0 && id <= 0xef {
+            if self.selected < 0 { self.selected = id }
+            if self.selected == id {
+                point = pes(&self.file,p,end,self.next.clock)?
+                self.next.clock = point.clock
+            }
+        }
+        self.next.pos = end
+        return .ok(.some(Packet(id: id,point: point)))
+    }
+}
+
+struct Segment {
+    var offset: Int
+    var point: Position
+}
+package enum Step {
+    case again
+    case picture
+    case end
+}
+package struct Cursor {
+    private var reader: Reader
+    private var segments: core.Buffer<Segment>
+    private var buffer: core.Buffer<u8>
+    private var begin: Int = 0
+    private var scan: Int = 0
+    private var picture: Int = -1
+    private var eof: Bool = false
+    private var delivered: Int = 0
+    package var pts: Int = -1
+    package var saved: Position = Position()
+    package func bytes() -> ReadSpan<u8> from self {
+        let bytes = self.buffer.span()
+        return bytes[self.begin..<self.delivered]
+    }
+    package mutating func restore(_ point: Position) {
+        self.reader.next = point
+        self.buffer.clear()
+        self.segments.clear()
+        self.begin = 0; self.scan = 0; self.picture = -1; self.delivered = 0
+        self.eof = false
+    }
+    // Keep only the unconsumed suffix. A saved position may be inside a PES
+    // packet, so a seek can restart even on split start-code prefixes.
+    private mutating func compact() {
+        if self.begin == 0 { return }
+        let n = self.buffer.count()-self.begin
+        let data = self.buffer.mutable_span()
+        for i in 0..<n { data[i] = data[i+self.begin] }
+        self.buffer.truncate(count: n)
+        let list = self.segments.mutable_span()
+        var kept = 0
+        for i in 0..<list.count {
+            var item = list[i]
+            let skip = core.max(self.begin-item.offset,0)
+            if item.point.end-item.point.pos <= skip { continue }
+            item.point.pos += skip
+            item.offset += skip-self.begin
+            list[kept] = item; kept += 1
+        }
+        self.segments.truncate(count: kept)
+        if self.picture >= 0 { self.picture -= self.begin }
+        self.scan -= self.begin
+        self.begin = 0; self.delivered = 0
+    }
+    private mutating func deliver(_ end: Int) -> Result<Step,i32> {
+        self.pts = -1
+        let list = self.segments.mutable_span()
+        for i in 0..<list.count {
+            let start = list[i].offset
+            let stop = start+list[i].point.end-list[i].point.pos
+            if start <= self.begin && self.begin < stop {
+                self.saved = list[i].point
+                self.saved.pos += self.begin-start
+            }
+            if start <= self.picture && self.picture < stop {
+                if list[i].point.stamp >= 0 {
+                    let ticks = list[i].point.stamp-self.reader.origin
+                    self.pts = (ticks/9)*100000+(ticks%9)*100000/9
+                    list[i].point.stamp = -1
+                }
+                break
+            }
+        }
+        self.delivered = end
+        self.scan = end
+        self.picture = -1
+        return .ok(.picture)
+    }
+    package mutating func step() -> Result<Step,i32> {
+        self.begin = self.delivered
+        let data = self.buffer.span()
+        while self.scan <= data.count-4 {
+            let at = mpeg2.start_code(data,self.scan)
+            if at == data.count { self.scan = data.count-3; break }
+            let code = data[at+3]
+            if self.picture >= 0 && (code == 0 || code == 0xb3 || code == 0xb8) {
+                return self.deliver(at)
+            }
+            if code == 0 { self.picture = at }
+            self.scan = at+4
+        }
+        if self.eof {
+            if self.picture >= 0 { return self.deliver(data.count) }
+            if self.begin != data.count { return .err(media_error.invalid_input) }
+            return .ok(.end)
+        }
+        self.compact()
+        guard let packet = self.reader.packet()? else { self.eof = true; return .ok(.again) }
+        if self.reader.program && packet.id != self.reader.selected { return .ok(.again) }
+        let segment = packet.point
+        let size = segment.end-segment.pos
+        if size == 0 { return .ok(.again) }
+        let n = self.buffer.count()
+        if n+size > 67108864 || self.segments.count() >= 262144 { return .err(media_error.too_large) }
+        if case .err(_) = self.segments.try_append(Segment(offset: n,point: segment)) { return .err(media_error.out_of_memory) }
+        if !core.try_resize_buffer(&self.buffer,count: n+size,fill: u8(0)) { return .err(media_error.out_of_memory) }
+        let dst = self.buffer.mutable_span()
+        self.reader.file.read(segment.pos,inout dst[n..<(n+size)])?
+        return .ok(.again)
+    }
+}
+
+package unsafe func reader(_ path: ReadSpan<u8>) -> Result<Reader,i32> {
+    var file = media_file.open(path)?
+    let code = signature(&file)?
+    if code != 0xba && code != 0xb3 { return .err(media_error.unsupported) }
+    return .ok(Reader(file: consume file,program: code == 0xba))
+}
+package unsafe func open(_ path: ReadSpan<u8>) -> Result<Cursor,i32> {
+    var input = reader(path)?
+    if input.program { _ = survey(&input)? }
+    return .ok(Cursor(reader: consume input,segments: core.buffer<Segment>(capacity: 0),buffer: core.buffer<u8>(capacity: 0)))
+}
+
+package func identify(_ f: inout media_file.File, _ p: Packet) -> Result<Int,i32> {
+    if p.id != 0xbd { return .ok(if p.id >= 0xc0 && p.id < 0xf0 { p.id } else { -1 }) }
+    let sub = pes(&f,p.point.pos,p.point.end,-1)?
+    if sub.pos == sub.end { return .ok(-1) }
+    let id = f.byte(sub.pos)?
+    return .ok(if id < 0x80 || id > 0xaf { -1 } else { id+256 })
+}
+package func audio_name(_ f: inout media_file.File, _ start: Int, _ end: Int, _ id: Int) -> Result<StaticString,i32> {
+    let stream = id & 255
+    if id >= 256 { return .ok(if stream < 0x88 { "ac3" } else { if stream < 0x90 { "dts" } else { "lpcm" } }) }
+    let layer2 = end-start >= 2 && f.byte(start)? == 255 && ((f.byte(start+1)? >> 1)&3) == 2
+    return .ok(if layer2 { "mp2" } else { "mpeg-audio" })
+}
+
+package struct Found { package let id: Int; package let name: StaticString }
+let survey_bytes: Int = 4194304
+package func survey(_ r: inout Reader) -> Result<core.Buffer<Found>,i32> {
+    var out = core.buffer<Found>(capacity: 4); var seen = [false;512]; var timed = [false;512]; var least = -1
+    while r.next.pos < survey_bytes {
+        guard case .ok(let packet) = r.packet() else { break }
+        guard let p = packet else { break }
+        guard case .ok(let id) = identify(&r.file,p) else { continue }
+        if id < 0 || (seen[id] && timed[id]) { continue }
+        var point = p.point
+        if id != r.selected { guard case .ok(let other) = pes(&r.file,p.point.pos,p.point.end,r.next.clock) else { continue }; point = other }
+        if !seen[id] {
+            seen[id] = true; let video = id >= 0xe0 && id <= 0xef
+            if case .err(_) = out.try_append(Found(id: id,name: if video { "mpeg2video" } else { audio_name(&r.file,point.pos,point.end,id)? })) { return .err(media_error.out_of_memory) }
+        }
+        if point.stamp >= 0 { timed[id] = true; least = if least < 0 { point.stamp } else { core.min(least,point.stamp) } }
+    }
+    r.origin = core.max(0,least); r.next = Position()
+    return .ok(consume out)
+}

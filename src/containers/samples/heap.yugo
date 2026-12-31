@@ -1,0 +1,9 @@
+// Decoders are large, and enums that hold them have room for the largest one.
+// Keep them off the small stacks of the playback workers.
+import core
+import media_error
+
+public func boxed<T>(_ value: T) -> Result<Unique<T>,i32> {
+    guard case .ok(let out) = core.try_unique(consume value,allocator: core.allocator()) else { return .err(media_error.out_of_memory) }
+    return .ok(consume out)
+}

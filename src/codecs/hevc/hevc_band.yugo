@@ -1,0 +1,587 @@
+import core
+import raw
+import cabac
+import codec_bits
+import hevc_lists
+import hevc_tiles
+import hevc_row_reference
+import sync
+import hevc_params
+import hevc_residual
+import hevc_tables
+import hevc_intra
+import hevc_filter
+import hevc_motion
+import hevc_reference
+import hevc_samples
+import hevc_slice
+import media_error
+
+public struct Slice {
+    public var first: Int; public var qp: Int; public var chroma: [Int;2]; public var sao_y: Bool; public var sao_c: Bool
+    public var init_type: Int = 0; public var pred: hevc_motion.Prediction = hevc_motion.Prediction()
+    public var across: Bool; public var disabled: Bool; public var beta: Int; public var tc: Int
+}
+
+package struct Part { package var bytes: core.Buffer<u8>; package var streams: core.Buffer<hevc_slice.Stream>; package var slice: Slice }
+
+struct Cursor { var run: Int = 0; var pos: Int = 0; var engine: cabac.Engine; var states: hevc_tables.States; var qp: Int = 0 }
+
+package struct Layout {
+    package var regions: core.Buffer<hevc_slice.Region>; package var owners: core.Buffer<Int>
+    package var filter: Bool = false; package var sao: Bool = false
+    package mutating func record(_ slice: borrowing Slice, _ end: Int) -> Result<(),i32> {
+        let index = self.regions.count(); self.append(slice,slice.first,end,0)?
+        if self.owners.count() > 0 {
+            for i in slice.first..<end { self.owners.at_mut(i).pointee = index }
+        }
+        return .ok(())
+    }
+    mutating func append(_ slice: borrowing Slice, _ first: Int, _ end: Int, _ tile: Int) -> Result<(),i32> {
+        let region = hevc_slice.Region(start: first,end: end,disabled: slice.disabled,beta: slice.beta,tc: slice.tc,across: slice.across,tile: tile,lists: slice.pred.lists)
+        self.filter = self.filter || !slice.disabled; self.sao = self.sao || slice.sao_y || slice.sao_c
+        switch self.regions.try_append(region) { case .ok(_): return .ok(()); case .err(_): return .err(media_error.out_of_memory) }
+    }
+    package mutating func arrange(_ parts: ReadSpan<Part>, _ tiles: inout hevc_tiles.Plan, _ across: Bool) -> Result<(),i32> {
+        let g = tiles.grid; let cols = g.x[g.columns]; let total = cols*g.y[g.rows]
+        if !core.try_resize_buffer(&self.owners,count: total,fill: 0) { return .err(media_error.out_of_memory) }
+        tiles.runs.clear()
+        for i in 0..<parts.count {
+            tiles.add(i,parts[i].streams.span(),if i+1 < parts.count { parts[i+1].slice.first } else { total })?
+        }
+        for run in tiles.runs.span() {
+            if run.stream == 0 || (run.fresh && !across) { self.append(parts[run.slice].slice,run.first,run.end,if across { 0 } else { run.tile })? }
+            let column = run.tile%g.columns; let w = g.x[column+1]-g.x[column]; let first = g.first(run.tile)
+            for at in run.first..<run.end {
+                self.owners.at_mut((g.y[run.tile/g.columns]+(at-first)/w)*cols+g.x[column]+(at-first)%w).pointee = self.regions.count()-1
+            }
+        }
+        return .ok(())
+    }
+}
+package func layout() -> Layout { return Layout(regions: core.buffer<hevc_slice.Region>(capacity: 0),owners: core.buffer<Int>(capacity: 0)) }
+
+public struct Band {
+    var border: hevc_samples.Pixels
+    var inputs: hevc_row_reference.Inputs
+    var available: [Int;16] = [0;16]
+
+    package var pixels: hevc_samples.Pixels; package var grid: core.Buffer<hevc_filter.Cell>
+    package var offsets: core.Buffer<hevc_filter.Sao>; var blend: core.Buffer<i32>
+    package var s: hevc_params.Sequence = hevc_params.Sequence(); package var p: hevc_params.Parameters = hevc_params.Parameters()
+    var origin: Int = 0; var ref_height: Int = 0
+    var start: hevc_slice.Start = hevc_slice.Start(); var pred: hevc_motion.Prediction = hevc_motion.Prediction()
+    var chroma: [Int;2] = [0;2]; var qp: Int = 0; var need_delta: Bool = false
+    package mutating func prepare(_ s: borrowing hevc_params.Sequence, _ p: borrowing hevc_params.Parameters, _ origin: Int, _ height: Int) -> Bool {
+        self.s = s; self.p = p; self.origin = origin; self.ref_height = s.format.coded_height
+        self.s.format.coded_height = height
+        let w = s.format.coded_width; let n = 1<<s.ctb
+        return self.pixels.resize(w*height*3/2*s.format.sample_bytes()) &&
+            core.try_resize_buffer(&self.grid,count: w*height/16,fill: hevc_filter.Cell()) &&
+            core.try_resize_buffer(&self.offsets,count: ((w+n-1)/n)*((height+n-1)/n),fill: hevc_filter.Sao())
+    }
+    func cell(_ x: Int, _ y: Int) -> Int { return (y/4)*(self.s.format.coded_width/4)+x/4 }
+    func mode(_ x: Int, _ y: Int) -> Int { return Int(self.grid.at(self.cell(x,y)).pointee.mode) }
+    mutating func block<T: core.UnsignedInteger, const Depth: Int>(_ r: inout hevc_residual.Reader, _ plane: Int, _ x: Int, _ y: Int, _ log: Int,
+        _ mode: Int, _ coded: Bool, _ bypass: Bool) -> Result<(),i32> {
+        let w = self.s.format.coded_width; let h = self.s.format.coded_height
+        let half = if plane == 0 { 0 } else { 1 }; let base = if plane == 0 { 0 } else { (3+plane)*(w*h/4) }
+        let stride = w>>half; let height = h>>half; let px = x>>half; let py = y>>half
+        let view = self.pixels.mutable_span<T>(); let pixels = inout view[base..<(base+stride*height)]
+        if mode >= 0 { hevc_intra.predict<T,Depth>(inout pixels[0..<pixels.count],stride,height,px,py,log,mode,(1<<self.s.ctb)>>half,plane == 0,self.s.smoothing,self.p.constrained && self.pred.lists[0].count > 0,self.grid.span(),self.start) }
+        if coded {
+            let offset = 6*(Depth-8)
+            let qp = if plane == 0 { self.qp } else { hevc_residual.chroma_qp(core.clamp(self.qp+self.chroma[plane-1],lower: -offset,upper: 57)) }
+            let lists: Optional<Ref<hevc_lists.Lists>> = if !self.s.scaled { .none } else if self.p.listed { .some(borrow self.p.lists) } else { .some(borrow self.s.lists) }
+            hevc_residual.add<T,Depth>(&r,inout pixels[0..<pixels.count],py*stride+px,stride,log,mode,plane != 0,qp+offset,self.p.hiding,self.p.transform_skip,bypass,
+                lists,plane+(if mode >= 0 { 0 } else { 3 }))?
+        }
+        return .ok(())
+    }
+    mutating func tree<T: core.UnsignedInteger, const Depth: Int>(_ r: inout hevc_residual.Reader, _ x: Int, _ y: Int, _ log: Int, _ depth: Int,
+        _ part: Int, _ split_pu: Bool, _ cb: Bool, _ cr: Bool, _ cm: Int, _ bypass: Bool) -> Result<(),i32> {
+        let intra = cm >= 0
+        let max_depth = if intra { self.s.depth+(if split_pu { 1 } else { 0 }) } else { self.s.inter_depth }
+        let split = if log > self.s.max_tb || (depth == 0 && split_pu && (intra || max_depth == 0)) { true }
+            else if log > self.s.min_tb && depth < max_depth {
+                r.bin(hevc_tables.split_tu+5-log)? != 0
+            } else { false }
+        var u = cb; var v = cr
+        if log > 2 {
+            if cb { u = r.bin(hevc_tables.cbf_c+depth)? != 0 }
+            if cr { v = r.bin(hevc_tables.cbf_c+depth)? != 0 }
+        }
+        if split {
+            let half = 1<<(log-1)
+            for i in 0..<4 { self.tree<T,Depth>(&r,x+(i&1)*half,y+(i>>1)*half,log-1,depth+1,i,split_pu,u,v,cm,bypass)? }
+            return .ok(())
+        }
+        let coded = (!intra && depth == 0 && !u && !v) || r.bin(hevc_tables.cbf_y+(if depth == 0 { 1 } else { 0 }))? != 0
+        if self.need_delta && (u || v || coded) {
+            let offset = 6*(Depth-8)
+            self.qp = (self.qp+r.delta(offset)?+52+2*offset)%(52+offset)-offset; self.need_delta = false
+        }
+        let n = 1<<log
+        for d in 0..<(n/4) {
+            self.grid.at_mut(self.cell(x,y+d*4)).pointee.edges |= 1
+            self.grid.at_mut(self.cell(x+d*4,y)).pointee.edges |= 2
+        }
+        if !intra && coded { for j in 0..<(n/4) { for i in 0..<(n/4) {
+            self.grid.at_mut(self.cell(x+4*i,y+4*j)).pointee.nonzero = true
+        } } }
+        self.block<T,Depth>(&r,0,x,y,log,if intra { self.mode(x,y) } else { -1 },coded,bypass)?
+        if log > 2 || part == 3 {
+            let cx = if log == 2 { x-4 } else { x }; let cy = if log == 2 { y-4 } else { y }
+            self.block<T,Depth>(&r,1,cx,cy,core.max(2,log-1),cm,u,bypass)?
+            self.block<T,Depth>(&r,2,cx,cy,core.max(2,log-1),cm,v,bypass)?
+        }
+        return .ok(())
+    }
+    mutating func update_qp(_ x: Int, _ y: Int, _ size: Int, _ initial: Int) {
+        if self.qp == initial { return }
+        let at = self.cell(x,y); let stride = self.s.format.coded_width/4; let count = size/4
+        let qp = i8(self.qp); let cells = self.grid.mutable_span()
+        for j in 0..<count {
+            let start = at+j*stride; let row = inout cells[start..<(start+count)]
+            for i in 0..<count { row[i].qp = qp }
+        }
+    }
+    mutating func inter<T: core.UnsignedInteger, const Depth: Int>(_ r: inout hevc_residual.Reader, _ x: Int, _ y: Int, _ log: Int, _ depth: Int,
+        _ skip: Bool, _ bypass: Bool, _ refs: borrowing hevc_reference.Buffer) -> Result<(),i32> {
+        let n = 1<<log; let w = self.s.format.coded_width; let h = self.ref_height
+        let per = ((w+15)/16)*self.pred.col_stride; let base = (self.origin/16)*per
+        let collocated = if self.pred.temporal { self.inputs.map[self.pred.col_slot] } else { -1 }
+        if collocated >= 0 {
+            let need = core.min(h,(((self.origin+y)>>self.s.ctb)+1)<<self.s.ctb)
+            if self.available[collocated] < need { self.available[collocated] = self.inputs.channel(collocated).pointee.read(need) }
+            if self.available[collocated] < need { return .err(media_error.invalid_input) }
+        }
+        let history = refs.frames.at(self.pred.col_slot).pointee.motion.span()
+        let previous = if collocated >= 0 { self.inputs.channel(collocated).pointee.history(base,((self.available[collocated]+15)/16)*per) }
+            else { history[(if self.pred.temporal && history.count > 0 { base } else { 0 })...] }
+        let part = if skip { 0 } else { hevc_motion.partition(&r,log,self.s)? }
+        let count = if part == 0 { 1 } else if part == 3 { 4 } else { 2 }
+        let cu = hevc_motion.Block(x: x,y: y,w: n,h: n)
+        var merge = false
+        let initial_qp = self.qp
+        // A single prediction unit reads all its neighbours outside this CU.
+        // For multiple units, invalidate old motion before the first search.
+        if count > 1 {
+            hevc_motion.fill_cells(self.grid.mutable_span(),w/4,cu,hevc_filter.Cell(),0,0)
+        }
+        for i in 0..<count {
+            let b = hevc_motion.block(x,y,n,part,i)
+            merge = skip || r.bin(hevc_tables.merge)? != 0
+            var mv = [hevc_filter.Motion();2]
+            if merge {
+                var choice = 0
+                if self.pred.merge_count > 1 && r.bin(hevc_tables.merge_idx)? != 0 {
+                    choice = 1; while choice+1 < self.pred.merge_count && r.bits(1)? != 0 { choice += 1 }
+                }
+                mv = hevc_motion.merge_prediction(self.grid.span(),previous,self.s,self.pred,cu,b,part,i,self.p.merge_level,self.start,choice)
+                if b.w+b.h == 12 && mv[0].ref_idx >= 0 { mv[1] = hevc_filter.Motion() }
+            } else {
+                let neighbours = hevc_motion.neighbours(self.grid.span(),self.s,cu,b,part,i,self.p.merge_level,false,self.start)
+                var mask = 1
+                if self.pred.lists[1].count > 0 {
+                    mask = if b.w+b.h != 12 && r.bin(hevc_tables.inter_pred+depth)? != 0 { 3 }
+                        else { 1<<r.bin(hevc_tables.inter_pred+4)? }
+                }
+                for dir in 0..<2 {
+                    if (mask&(1<<dir)) == 0 { continue }
+                    let index = hevc_motion.reference_index(&r,self.pred.lists[dir].count)?
+                    let delta = if dir == 1 && mask == 3 && self.pred.zero_l1 { hevc_filter.Motion() } else { hevc_motion.difference(&r)? }
+                    let choice = r.bin(hevc_tables.mvp)?
+                    let m = hevc_motion.predictor(neighbours,previous,self.s,b,self.pred,dir,index,choice)
+                    mv[dir] = hevc_filter.Motion(x: m.x &+ delta.x,y: m.y &+ delta.y,ref_idx: i8(index))
+                }
+            }
+            let cell = hevc_filter.Cell(depth: u8(depth),qp: i8(initial_qp),skip: skip,mv: mv,bypass: bypass)
+            hevc_motion.fill_cells(self.grid.mutable_span(),w/4,b,cell,if skip { 10 } else { 8 },if skip { 5 } else { 4 })
+            let a = Int(mv[0].ref_idx); let d = Int(mv[1].ref_idx)
+            if self.inputs.active {
+                let slot0 = if a >= 0 { self.pred.lists[0].slot[a] } else { 0 }
+                let slot1 = if d >= 0 { self.pred.lists[1].slot[d] } else { 0 }
+                let i0 = if a >= 0 { self.inputs.map[slot0] } else { -1 }
+                let i1 = if d >= 0 { self.inputs.map[slot1] } else { -1 }
+                if i0 >= 0 || i1 >= 0 {
+                    let bottom = self.origin+b.y+b.h
+                    for dir in 0..<2 {
+                        let j = if dir == 0 { i0 } else { i1 }
+                        if j >= 0 {
+                            let need = hevc_row_reference.needed(bottom,Int(mv[dir].y),h)
+                            if self.available[j] < need { self.available[j] = self.inputs.channel(j).pointee.read(need) }
+                            if self.available[j] < need { return .err(media_error.invalid_input) }
+                        }
+                    }
+                    if a >= 0 && d >= 0 {
+                        let p0 = if i0 >= 0 { self.inputs.channel(i0).pointee.planes<T>(self.available[i0]) } else { hevc_samples.planes(refs.frames.at(slot0).pointee.pixels.span<T>(),w*h) }
+                        let p1 = if i1 >= 0 { self.inputs.channel(i1).pointee.planes<T>(self.available[i1]) } else { hevc_samples.planes(refs.frames.at(slot1).pointee.pixels.span<T>(),w*h) }
+                        hevc_motion.bipredict_rows<T,Depth>(self.pixels.mutable_span<T>(),p0,p1,w,h,b,mv,self.pred.weights[0][a],self.pred.weights[1][d],self.blend.mutable_span(),self.origin)
+                    } else {
+                        let dir = if a >= 0 { 0 } else { 1 }; let j = if a >= 0 { i0 } else { i1 }; let index = Int(mv[dir].ref_idx)
+                        let fresh = self.inputs.channel(j).pointee.planes<T>(self.available[j])
+                        hevc_motion.compensate_rows<T,Depth>(self.pixels.mutable_span<T>(),fresh,w,h,b,mv[dir],self.pred.weights[dir][index],self.origin)
+                    }
+                    continue
+                }
+            }
+            if a >= 0 && d >= 0 {
+                let pic0 = refs.frames.at(self.pred.lists[0].slot[a]); let pic1 = refs.frames.at(self.pred.lists[1].slot[d])
+                hevc_motion.bipredict<T,Depth>(self.pixels.mutable_span<T>(),pic0.pointee.pixels.span<T>(),pic1.pointee.pixels.span<T>(),w,h,b,mv,
+                    self.pred.weights[0][a],self.pred.weights[1][d],self.blend.mutable_span(),self.origin)
+            } else {
+                let dir = if a >= 0 { 0 } else { 1 }; let index = Int(mv[dir].ref_idx)
+                let pic = refs.frames.at(self.pred.lists[dir].slot[index])
+                hevc_motion.compensate<T,Depth>(self.pixels.mutable_span<T>(),pic.pointee.pixels.span<T>(),w,h,b,mv[dir],self.pred.weights[dir][index],self.origin)
+            }
+        }
+        if skip { return .ok(()) }
+        if (part == 0 && merge) || r.bin(hevc_tables.root_cbf)? != 0 {
+            self.tree<T,Depth>(&r,x,y,log,0,0,part != 0,true,true,-1,bypass)?
+        } else { self.outline(x,y,n) }
+        self.update_qp(x,y,n,initial_qp)
+        return .ok(())
+    }
+    mutating func coding<T: core.UnsignedInteger, const Depth: Int>(_ r: inout hevc_residual.Reader, _ x: Int, _ y: Int, _ log: Int, _ depth: Int, _ refs: borrowing hevc_reference.Buffer) -> Result<(),i32> {
+        let n = 1<<log; let w = self.s.format.coded_width; let h = self.s.format.coded_height
+        var split = x+n > w || y+n > h
+        if !split && log > self.s.min_cb {
+            let left = x > 0 && self.start.allows(x-1,y) && Int(self.grid.at(self.cell(x-1,y)).pointee.depth) > depth
+            let top = y > 0 && self.start.allows(x,y-1) && Int(self.grid.at(self.cell(x,y-1)).pointee.depth) > depth
+            split = r.bin(hevc_tables.split_cu+(if left { 1 } else { 0 })+(if top { 1 } else { 0 }))? != 0
+        }
+        if split {
+            if log <= self.s.min_cb { return .err(media_error.invalid_input) }
+            let half = n/2
+            for i in 0..<4 {
+                let xx = x+(i&1)*half; let yy = y+(i>>1)*half
+                if xx < w && yy < h { self.coding<T,Depth>(&r,xx,yy,log-1,depth+1,refs)? }
+            }
+            return .ok(())
+        }
+        let group = 1<<(self.s.ctb-core.max(self.p.qp_depth,0))
+        if self.p.qp_depth >= 0 && ((x|y)&(group-1)) == 0 {
+            let ctb = 1<<self.s.ctb
+            let a = if (x&(ctb-1)) != 0 { Int(self.grid.at(self.cell(x-1,y)).pointee.qp) } else { self.qp }
+            let b = if (y&(ctb-1)) != 0 { Int(self.grid.at(self.cell(x,y-1)).pointee.qp) } else { self.qp }
+            self.qp = (a+b+1)>>1; self.need_delta = true
+        }
+        let bypass = self.p.bypass && r.bin(hevc_tables.bypass_cu)? != 0
+        if self.pred.lists[0].count > 0 {
+            let left = x > 0 && self.start.allows(x-1,y) && self.grid.at(self.cell(x-1,y)).pointee.skip
+            let top = y > 0 && self.start.allows(x,y-1) && self.grid.at(self.cell(x,y-1)).pointee.skip
+            let skip = r.bin(hevc_tables.skip_cu+(if left { 1 } else { 0 })+(if top { 1 } else { 0 }))? != 0
+            if skip || r.bin(hevc_tables.pred_mode)? == 0 { return self.inter<T,Depth>(&r,x,y,log,depth,skip,bypass,refs) }
+        }
+        let initial_qp = self.qp
+        let four = log == self.s.min_cb && r.bin(hevc_tables.part)? == 0
+        if !four && log >= self.s.pcm_min && log <= self.s.pcm_max && r.engine.terminate(r.bytes,&r.pos)? {
+            return self.uncoded<T,Depth>(&r,x,y,n,depth,bypass)
+        }
+        let units = if four { 4 } else { 1 }; let size = if four { n/2 } else { n }
+        var prev = [false;4]
+        for i in 0..<units { prev[i] = r.bin(hevc_tables.prev_mode)? != 0 }
+        for i in 0..<units {
+            let px = x+(i&1)*size; let py = y+(i>>1)*size
+            let a = if px > 0 && self.start.allows(px-1,py) { self.mode(px-1,py) } else { 1 }
+            let b = if (py&((1<<self.s.ctb)-1)) != 0 { self.mode(px,py-1) } else { 1 }
+            var list = hevc_intra.candidates(a,b); var mode = 0
+            if prev[i] {
+                var index = r.bits(1)?; if index == 1 { index += r.bits(1)? }; mode = list[index]
+            } else {
+                mode = r.bits(5)?
+                for j in 0..<2 { for k in (j+1)..<3 { if list[j] > list[k] { let old = list[j]; list[j] = list[k]; list[k] = old } } }
+                for m in list { if mode >= m { mode += 1 } }
+            }
+            let cell = hevc_filter.Cell(depth: u8(depth),mode: u8(mode),qp: i8(initial_qp),bypass: bypass)
+            hevc_motion.fill_cells(self.grid.mutable_span(),w/4,hevc_motion.Block(x: px,y: py,w: size,h: size),cell,0,0)
+        }
+        let luma = self.mode(x,y); var cm = luma
+        if r.bin(hevc_tables.chroma_mode)? != 0 {
+            cm = [0,26,10,1][r.bits(2)?]; if cm == luma { cm = 34 }
+        }
+        self.tree<T,Depth>(&r,x,y,log,0,0,four,true,true,cm,bypass)?
+        self.update_qp(x,y,n,initial_qp)
+        return .ok(())
+    }
+    mutating func uncoded<T: core.UnsignedInteger, const Depth: Int>(_ r: inout hevc_residual.Reader, _ x: Int, _ y: Int, _ n: Int, _ depth: Int, _ bypass: Bool) -> Result<(),i32> {
+        let w = self.s.format.coded_width; let h = self.s.format.coded_height
+        let cell = hevc_filter.Cell(depth: u8(depth),mode: 1,qp: i8(self.qp),bypass: bypass || self.s.pcm_kept)
+        hevc_motion.fill_cells(self.grid.mutable_span(),w/4,hevc_motion.Block(x: x,y: y,w: n,h: n),cell,0,0)
+        self.outline(x,y,n)
+        r.pos = (r.pos+7)&(-8)
+        let pixels = self.pixels.mutable_span<T>()
+        for k in 0..<3 {
+            let half = if k == 0 { 0 } else { 1 }; let stride = w>>half; let size = n>>half
+            let base = (if k == 0 { 0 } else { (3+k)*(w*h/4) })+(y>>half)*stride+(x>>half)
+            let bits = if k == 0 { self.s.pcm_luma } else { self.s.pcm_chroma }
+            for j in 0..<size {
+                let line = inout pixels[(base+j*stride)..<(base+j*stride+size)]
+                for i in 0..<size { line[i] = T(codec_bits.read(r.bytes,&r.pos,bits)?<<(Depth-bits)) }
+            }
+        }
+        return r.engine.start(r.bytes,&r.pos)
+    }
+    mutating func outline(_ x: Int, _ y: Int, _ n: Int) {
+        for i in 0..<(n/4) {
+            self.grid.at_mut(self.cell(x+4*i,y)).pointee.edges |= 2
+            self.grid.at_mut(self.cell(x,y+4*i)).pointee.edges |= 1
+        }
+    }
+    package mutating func begin_slice(_ slice: borrowing Slice, _ first: Int) -> Bool {
+        let n = 1<<self.s.ctb; let cols = (self.s.format.coded_width+n-1)/n
+        self.start = hevc_slice.Start(x: (first%cols)*n,y: (first/cols)*n,next_row: if first == 0 { 0 } else { (first/cols+1)*n })
+        return self.follow(slice)
+    }
+    mutating func follow(_ slice: borrowing Slice) -> Bool {
+        self.pred = slice.pred; self.qp = slice.qp; self.need_delta = false; self.chroma = slice.chroma
+        let n = 1<<self.s.ctb
+        if slice.pred.lists[1].count > 0 && self.blend.count() < n*n &&
+            !core.try_resize_buffer(&self.blend,count: n*n,fill: i32(0)) { return false }
+        return true
+    }
+    package mutating func ctu<T: core.UnsignedInteger, const Depth: Int>(_ r: inout hevc_residual.Reader, _ i: Int, _ cols: Int,
+        _ slice: borrowing Slice, _ refs: borrowing hevc_reference.Buffer) -> Result<(),i32> {
+        let n = 1<<self.s.ctb; let x = (i%cols)*n; let y = (i/cols)*n
+        hevc_filter.read_sao(&r,self.offsets.mutable_span(),i,cols,slice.sao_y,slice.sao_c,Depth,
+            x > 0 && self.start.allows(x-1,y),y > 0 && self.start.allows(x,y-1))?
+        return self.coding<T,Depth>(&r,x,y,self.s.ctb,0,refs)
+    }
+    package mutating func decode(_ bytes: ReadSpan<u8>, _ streams: ReadSpan<hevc_slice.Stream>, _ first: Int, _ limit: Int,
+        _ slice: borrowing Slice, _ refs: borrowing hevc_reference.Buffer) -> Result<Int,i32> {
+        if !self.begin_slice(slice,first) { return .err(media_error.out_of_memory) }
+        let n = 1<<self.s.ctb; let cols = (self.s.format.coded_width+n-1)/n
+        if self.s.format.depth == 10 { return self.reconstruct<u16,10>(bytes,streams,slice,first,cols,limit,refs) }
+        if self.s.format.depth == 9 { return self.reconstruct<u16,9>(bytes,streams,slice,first,cols,limit,refs) }
+        return self.reconstruct<u8,8>(bytes,streams,slice,first,cols,limit,refs)
+    }
+    mutating func reconstruct<T: core.UnsignedInteger, const Depth: Int>(_ bytes: ReadSpan<u8>, _ streams: ReadSpan<hevc_slice.Stream>,
+        _ slice: borrowing Slice, _ first: Int, _ cols: Int, _ total: Int, _ refs: borrowing hevc_reference.Buffer) -> Result<Int,i32> {
+        return self.run<T,Depth>(bytes,streams,slice,first,cols,total,0,refs,layout(),.none)
+    }
+    package mutating func stream<T: core.UnsignedInteger, const Depth: Int>(_ bytes: ReadSpan<u8>, _ streams: ReadSpan<hevc_slice.Stream>, _ slice: borrowing Slice,
+        _ cols: Int, _ end: Int, _ total: Int, _ refs: borrowing hevc_reference.Buffer, _ layout: borrowing Layout,
+        _ gate: borrowing sync.Shared<hevc_row_reference.Gate>) -> Result<(),i32> {
+        let size = self.s.format.coded_width*self.s.format.sample_bytes()*4
+        let top = (self.origin>>self.s.ctb)*cols
+        if slice.first == 0 && !self.border.resize((size+31)&(-32)) { return .err(media_error.out_of_memory) }
+        if !self.begin_slice(slice,slice.first-top) { return .err(media_error.out_of_memory) }
+        return if self.run<T,Depth>(bytes,streams,slice,slice.first,cols,end,total,refs,layout,.some(gate))? == end { .ok(()) } else { .err(media_error.invalid_input) }
+    }
+    mutating func run<T: core.UnsignedInteger, const Depth: Int>(_ bytes: ReadSpan<u8>, _ streams: ReadSpan<hevc_slice.Stream>,
+        _ slice: borrowing Slice, _ first: Int, _ cols: Int, _ total: Int, _ whole: Int, _ refs: borrowing hevc_reference.Buffer,
+        _ layout: borrowing Layout, _ output: Optional<sync.Shared<hevc_row_reference.Gate>>) -> Result<Int,i32> {
+        var above = hevc_tables.empty_states; var kept = above; var i = first; var top = 0; let shift = slice.first-first
+        if case .some(_) = borrow output { top = (self.origin>>self.s.ctb)*cols }
+        for j in 0..<(streams.count-1) {
+            let next = streams[j+1]; let last = j == streams.count-2
+            if streams[j].first-shift != i { return .err(media_error.invalid_input) }
+            let data = bytes[streams[j].at..<next.at]
+            var r = hevc_residual.reader(data,0); let line = self.p.wpp && i%cols == 0
+            if j == 0 || (line && cols == 1) { r.start(slice.qp,slice.init_type)?; self.qp = slice.qp }
+            else {
+                // With wavefronts a CTB row inherits the contexts after the second CTB above it, which is
+                // in the same slice. Any other dependent slice segment goes on with those of the last CTB.
+                if line {
+                    if i-cols < first { return .err(media_error.invalid_input) }
+                    r.states = above; self.qp = slice.qp
+                } else { r.states = kept }
+                r.engine.start(data,&r.pos)?
+            }
+            var limit = if last { total } else { core.min(total,next.first-shift) }; var terminated = false
+            if self.p.wpp { limit = core.min(limit,(i/cols+1)*cols) }
+            while i < limit {
+                self.ctu<T,Depth>(&r,i-top,cols,slice,refs)?
+                if self.p.wpp && i%cols == 1 { above = r.states }
+                i += 1
+                if case .some(let gate) = borrow output {
+                    if i%cols == 0 { self.finish_row<T,Depth>(layout,gate.pointee.pointee,&top,i,cols,whole)? }
+                }
+                terminated = r.engine.terminate(data,&r.pos)?
+                if terminated { break }
+            }
+            finish_stream(&r,terminated,last || next.continues)?; kept = r.states
+        }
+        if case .some(let gate) = borrow output {
+            if i == whole { self.complete_row<T,Depth>(layout,gate.pointee.pointee,top,(i-top)/cols) }
+        }
+        return .ok(i)
+    }
+    mutating func finish_row<T: core.UnsignedInteger, const Depth: Int>(_ layout: borrowing Layout, _ gate: borrowing hevc_row_reference.Gate,
+        _ top: inout Int, _ i: Int, _ cols: Int, _ whole: Int) -> Result<(),i32> {
+        let row = (i-top)/cols-1; let n = 1<<self.s.ctb
+        // Leave the raw bottom line for intra prediction in the next CTB row.
+        // Restore its filtered version before deblocking across that seam.
+        if row > 0 { self.border_line<T>(row*n-1,1,false) }
+        if i < whole { self.border_line<T>((row+1)*n-1,0,true) }
+        self.complete_row<T,Depth>(layout,gate,top,row)
+        if i < whole {
+            self.border_line<T>((row+1)*n-1,1,true)
+            self.border_line<T>((row+1)*n-1,0,false)
+            if i-top == self.offsets.count() {
+                if !self.slide<T>(cols) { return .err(media_error.out_of_memory) }
+                top = self.origin/n*cols
+            }
+        }
+        return .ok(())
+    }
+    package mutating func tiled(_ parts: ReadSpan<Part>, _ tiles: borrowing hevc_tiles.Plan, _ refs: borrowing hevc_reference.Buffer,
+        _ layout: borrowing Layout, _ output: Optional<sync.Shared<hevc_row_reference.Gate>>) -> Result<(),i32> {
+        if self.s.format.depth == 10 { return self.cross<u16,10>(parts,tiles,refs,layout,output) }
+        if self.s.format.depth == 9 { return self.cross<u16,9>(parts,tiles,refs,layout,output) }
+        return self.cross<u8,8>(parts,tiles,refs,layout,output)
+    }
+    mutating func cross<T: core.UnsignedInteger, const Depth: Int>(_ parts: ReadSpan<Part>, _ tiles: borrowing hevc_tiles.Plan, _ refs: borrowing hevc_reference.Buffer,
+        _ layout: borrowing Layout, _ output: Optional<sync.Shared<hevc_row_reference.Gate>>) -> Result<(),i32> {
+        let g = borrow tiles.grid; let cols = g.pointee.x[g.pointee.columns]; let whole = cols*g.pointee.y[g.pointee.rows]
+        var cursors = [Cursor(engine: cabac.engine(),states: hevc_tables.empty_states);20]; var next = 0; var top = 0
+        if case .some(_) = borrow output {
+            let size = self.s.format.coded_width*self.s.format.sample_bytes()*4
+            if !self.border.resize((size+31)&(-32)) { return .err(media_error.out_of_memory) }
+        }
+        for band in 0..<g.pointee.rows { for row in g.pointee.y[band]..<g.pointee.y[band+1] {
+            for column in 0..<g.pointee.columns {
+                if row == g.pointee.y[band] {
+                    cursors[column].run = next
+                    while next < tiles.runs.count() && tiles.runs.at(next).pointee.tile == band*g.pointee.columns+column { next += 1 }
+                }
+                self.tile_row<T,Depth>(parts,tiles,&cursors[column],band,column,row,top,refs)?
+            }
+            if case .some(let gate) = borrow output { self.finish_row<T,Depth>(layout,gate.pointee.pointee,&top,(row+1)*cols,cols,whole)? }
+        } }
+        if case .some(let gate) = borrow output { self.complete_row<T,Depth>(layout,gate.pointee.pointee,top,(whole-top)/cols) }
+        return .ok(())
+    }
+    mutating func tile_row<T: core.UnsignedInteger, const Depth: Int>(_ parts: ReadSpan<Part>, _ tiles: borrowing hevc_tiles.Plan, _ c: inout Cursor,
+        _ band: Int, _ column: Int, _ row: Int, _ top: Int, _ refs: borrowing hevc_reference.Buffer) -> Result<(),i32> {
+        let g = borrow tiles.grid; let n = 1<<self.s.ctb; let cols = g.pointee.x[g.pointee.columns]
+        let left = g.pointee.x[column]; let w = g.pointee.x[column+1]-left; let tile = band*g.pointee.columns+column
+        let begin = g.pointee.first(tile); var at = begin+(row-g.pointee.y[band])*w; let end = at+w
+        while at < end {
+            if c.run == tiles.runs.count() { return .err(media_error.invalid_input) }
+            let run = tiles.runs.at(c.run).pointee; let part = borrow parts[run.slice]; let streams = part.pointee.streams.span(); let bytes = part.pointee.bytes.span()
+            if run.tile != tile || at < run.first || at >= run.end { return .err(media_error.invalid_input) }
+            let data = bytes[streams[run.stream].at..<streams[run.stream+1].at]
+            if !self.follow(part.pointee.slice) { return .err(media_error.out_of_memory) }
+            let from = run.from-begin; let y = (g.pointee.y[band]+from/w-top/cols)*n
+            self.start = hevc_slice.Start(x: (left+from%w)*n,y: y,next_row: if from%w == 0 { y } else { y+n },left: left*n,right: (left+w)*n)
+            var r = hevc_residual.reader(data,c.pos)
+            if at == run.first { r.pos = 0 }
+            if at == run.first && run.fresh { r.start(part.pointee.slice.qp,part.pointee.slice.init_type)? }
+            else {
+                r.states = c.states; self.qp = c.qp
+                if at == run.first { r.engine.start(data,&r.pos)? } else { r.engine = c.engine }
+            }
+            let stop = core.min(end,run.end); var terminated = false
+            while at < stop {
+                if terminated { return .err(media_error.invalid_input) }
+                self.ctu<T,Depth>(&r,(row-top/cols)*cols+left+w-(end-at),cols,part.pointee.slice,refs)?
+                terminated = r.engine.terminate(data,&r.pos)?; at += 1
+            }
+            if at == run.end { finish_stream(&r,terminated,run.closes)?; c.run += 1 }
+            else if terminated { return .err(media_error.invalid_input) }
+            c.pos = r.pos; c.engine = r.engine; c.states = r.states; c.qp = self.qp
+        }
+        return .ok(())
+    }
+    package mutating func set_inputs(_ inputs: borrowing hevc_row_reference.Inputs) {
+        self.inputs = inputs; self.available = [0;16]
+    }
+    mutating func border_line<T: core.UnsignedInteger>(_ y: Int, _ slot: Int, _ save: Bool) {
+        let w = self.s.format.coded_width; let h = self.s.format.coded_height
+        let picture = self.pixels.mutable_span<T>(); let saved = self.border.mutable_span<T>()
+        for k in 0..<3 {
+            let sub = if k == 0 { 1 } else { 2 }; let width = w/sub
+            let at = (if k == 0 { 0 } else { (3+k)*w*h/4 })+(y/sub)*width
+            let offset = slot*2*w+(if k == 0 { 0 } else { w+(k-1)*(w/2) })
+            if save { hevc_samples.copy_row(inout saved[offset..<(offset+width)],core.read_only(inout picture[at..<(at+width)])) }
+            else { hevc_samples.copy_row(inout picture[at..<(at+width)],core.read_only(inout saved[offset..<(offset+width)])) }
+        }
+    }
+    // Move the band down the picture. Its last two CTB rows become the first ones. The lower one still
+    // needs SAO, which also reads the line above it. Nothing else of the upper one is read again.
+    mutating func slide<T: core.UnsignedInteger>(_ cols: Int) -> Bool {
+        let w = self.s.format.coded_width; let h = self.s.format.coded_height; let n = 1<<self.s.ctb
+        let from = h-2*n; let origin = self.origin+from; let height = core.min(h,self.ref_height-origin)
+        assert(h%n == 0 && from > 0 && height > 2*n)
+        // Every part moves towards the start, so that none overwrites a later one. Two lines
+        // of luma are one of chroma.
+        let pixels = self.pixels.mutable_span<T>(); let first = n-2
+        for k in 0..<3 {
+            let sub = if k == 0 { 1 } else { 4 }; let base = if k == 0 { 0 } else { (3+k)*w }
+            move_down(inout pixels[0..<pixels.count],base*height/4+first*w/sub,base*h/4+(from+first)*w/sub,(n+2)*w/sub)
+        }
+        move_down(self.grid.mutable_span(),n*w/16,(h-n)*w/16,n*w/16)
+        move_down(self.offsets.mutable_span(),cols,(h/n-1)*cols,cols)
+        self.origin = origin; self.s.format.coded_height = height; self.start.y -= from; self.start.next_row -= from
+        return self.pixels.shrink(w*height*3/2*self.s.format.sample_bytes()) &&
+            core.try_resize_buffer(&self.grid,count: w*height/16,fill: hevc_filter.Cell()) &&
+            core.try_resize_buffer(&self.offsets,count: cols*((height+n-1)/n),fill: hevc_filter.Sao())
+    }
+    mutating func complete_row<T: core.UnsignedInteger, const Depth: Int>(_ layout: borrowing Layout, _ gate: borrowing hevc_row_reference.Gate, _ top: Int, _ row: Int) {
+        if layout.regions.count() == 1 { self.filter_row<T,Depth,0>(layout,layout.owners.span(),gate,row) }
+        else { let all = layout.owners.span(); self.filter_row<T,Depth,1>(layout,all[top..<(top+self.offsets.count())],gate,row) }
+    }
+    mutating func filter_row<T: core.UnsignedInteger, const Depth: Int, const Multiple: Int>(_ layout: borrowing Layout, _ owners: ReadSpan<Int>,
+        _ gate: borrowing hevc_row_reference.Gate, _ row: Int) {
+        hevc_filter.stream_row<T,Depth,Multiple>(self.pixels.mutable_span<T>(),self.grid.span(),self.s.format.coded_width,self.s.format.coded_height,
+            [self.p.cb,self.p.cr],self.s.ctb,layout.regions.span(),self.offsets.span(),owners,layout.filter,layout.sao,self.p.bypass || self.s.pcm_kept,gate,self.origin,row)
+    }
+}
+func move_down<T: BitwiseCopyable>(_ span: WriteSpan<T>, _ to: Int, _ from: Int, _ count: Int) {
+    assert(to >= 0 && to <= from && count > 0 && from+count <= span.count)
+    unsafe { let p = &span[0]; raw.move_bytes(raw.cast<T,u8>(raw.offset(p,by: to)),from: raw.as_const(raw.cast<T,u8>(raw.offset(p,by: from))),count: count*raw.size_of<T>()) }
+}
+
+package func finish_stream(_ r: inout hevc_residual.Reader, _ terminated: Bool, _ last: Bool) -> Result<(),i32> {
+    if terminated != last { return .err(media_error.invalid_input) }
+    let data = r.bytes; var end = data.count
+    if !last {
+        if !r.engine.terminate(data,&r.pos)? { return .err(media_error.invalid_input) }
+    } else {
+        while end >= 2 && data[end-1] == 0 && data[end-2] == 0 { end -= 2 }
+    }
+    if (r.pos+7)/8 != end || end == 0 { return .err(media_error.invalid_input) }
+    // Clause 9.3.4.3.5 assigns the last consumed bit to the stop/alignment one.
+    let stop = 1<<((-r.pos)&7)
+    return if (Int(data[end-1])&(2*stop-1)) == stop { .ok(()) } else { .err(media_error.invalid_input) }
+}
+package func storage() -> Band {
+    return Band(border: hevc_samples.pixels(),inputs: hevc_row_reference.inputs(),pixels: hevc_samples.pixels(),grid: core.buffer<hevc_filter.Cell>(capacity: 0),
+        offsets: core.buffer<hevc_filter.Sao>(capacity: 0),blend: core.buffer<i32>(capacity: 0))
+}
+
+func merge_plane<T: BitwiseCopyable>(_ dst: WriteSpan<T>, _ src: ReadSpan<T>, _ w: Int, _ h: Int,
+    _ cols: Int, _ unit_x: Int, _ unit_y: Int, _ first: Int, _ end: Int, _ origin: Int) {
+    let base = origin*w; var i = first
+    while i < end {
+        let row = i/cols; let y = row*unit_y
+        if i%cols == 0 && end-i >= cols {
+            let rows = (end-i)/cols; let stop = core.min(h,(row+rows)*unit_y)*w
+            hevc_samples.copy_row(inout dst[(y*w)..<stop],src[(y*w-base)..<(stop-base)])
+            i += rows*cols
+        } else {
+            let next = core.min(end,(row+1)*cols)
+            let left = (i%cols)*unit_x; let right = core.min(w,(next-row*cols)*unit_x)
+            for j in y..<core.min(h,y+unit_y) {
+                let a = j*w+left; let b = j*w+right
+                hevc_samples.copy_row(inout dst[a..<b],src[(a-base)..<(b-base)])
+            }
+            i = next
+        }
+    }
+}
+package func merge(_ frame: inout Band, _ band: borrowing Band, _ first: Int, _ end: Int) {
+    let w = frame.s.format.coded_width; let h = frame.s.format.coded_height
+    let n = 1<<frame.s.ctb; let cols = (w+n-1)/n; let bytes = frame.s.format.sample_bytes()
+    let dst = frame.pixels.mutable_span<u8>(); let src = band.pixels.span<u8>()
+    for k in 0..<3 {
+        let sub = if k == 0 { 1 } else { 2 }; let base = if k == 0 { 0 } else { 3+k }
+        merge_plane(inout dst[(base*(dst.count/6))..<((4+k)*(dst.count/6))],
+            src[(base*(src.count/6))..<((4+k)*(src.count/6))],w/sub*bytes,h/sub,cols,n/sub*bytes,n/sub,first,end,band.origin/sub)
+    }
+    merge_plane(frame.grid.mutable_span(),band.grid.span(),w/4,h/4,cols,n/4,n/4,first,end,band.origin/4)
+    let at = first-(band.origin/n)*cols; let offsets = frame.offsets.mutable_span(); let source = band.offsets.span()
+    hevc_samples.copy_row(inout offsets[first..<end],source[at..<(at+end-first)])
+}

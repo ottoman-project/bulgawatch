@@ -1,0 +1,15 @@
+// One fragment cannot serve XMM and YMM registers.
+asm func add8(a: ymm, b: ymm) { vpaddb a, a, b }
+@target_features(.avx2)
+unsafe func both(_ p: *mut u8) {
+    asm {
+        var a: ymm
+        var b: xmm
+        vmovdqu a, [p]
+        add8(a, a)
+        vmovdqu b, [p]
+        add8(b, b)
+        vmovdqu [p], b
+    }
+}
+func main() -> Int { var v = [u8(1);32]; unsafe { both(&v[0]) }; return Int(v[0]) }

@@ -1,0 +1,691 @@
+import core
+import codec_bits
+import codec_picture
+import media_error
+
+public const obu_sequence = 1
+public const obu_delimiter = 2
+public const obu_frame_header = 3
+public const obu_tile_group = 4
+public const obu_metadata = 5
+public const obu_frame = 6
+public const obu_redundant_header = 7
+public const key_frame = 0
+public const inter_frame = 1
+public const intra_only = 2
+public const switch_frame = 3
+public const seg_alt_q = 0
+public const seg_ref = 5
+public const seg_skip = 6
+public const seg_global = 7
+
+public struct Obu {
+    public let kind: Int; public let temporal: Int; public let spatial: Int; public let extended: Bool
+    public let start: Int; public let end: Int
+}
+func leb128(_ b: ReadSpan<u8>, _ at: inout Int) -> Result<Int,i32> {
+    var value = 0
+    for i in 0..<8 {
+        if at >= b.count { return .err(media_error.invalid_input) }
+        let byte = Int(b[at]); at += 1
+        value |= (byte&127)<<(7*i)
+        if byte < 128 { return if value < (1<<32) { .ok(value) } else { .err(media_error.invalid_input) } }
+    }
+    return .err(media_error.invalid_input)
+}
+struct Prefix { var kind: Int = 0; var ids: Int = 0; var extended: Bool = false; var sized: Bool = false; var size: Int = 0 }
+func obu_prefix(_ b: ReadSpan<u8>, _ at: inout Int) -> Result<Prefix,i32> {
+    if at >= b.count { return .err(media_error.invalid_input) }
+    let first = Int(b[at]); at += 1
+    if first >= 128 { return .err(media_error.invalid_input) }
+    var o = Prefix(kind: first>>3,extended: (first&4) != 0,sized: (first&2) != 0)
+    if o.extended {
+        if at >= b.count { return .err(media_error.invalid_input) }
+        o.ids = Int(b[at]); at += 1
+    }
+    if o.sized { o.size = leb128(b,&at)? }
+    return .ok(o)
+}
+public func next_obu(_ b: ReadSpan<u8>, _ at: inout Int) -> Result<Obu,i32> {
+    let o = obu_prefix(b,&at)?
+    let size = if o.sized { o.size } else { b.count-at }
+    if size > b.count-at { return .err(media_error.invalid_input) }
+    let start = at; at += size
+    return .ok(Obu(kind: o.kind,temporal: o.ids>>5,spatial: (o.ids>>3)&3,extended: o.extended,start: start,end: at))
+}
+
+// Mastering values use the units of the metadata OBU: 0.00002 for
+// chromaticity, 1/256 cd/m2 for the maximum and 1/16384 for the minimum.
+public struct Hdr {
+    public var max_cll: Int = 0; public var max_fall: Int = 0
+    public var mastering_max: Int = 0; public var mastering_min: Int = 0
+}
+public func metadata(_ b: ReadSpan<u8>, _ hdr: inout Hdr) -> Result<(),i32> {
+    var at = 0; let kind = leb128(b,&at)?; var p = 8*at
+    if kind == 1 { hdr.max_cll = codec_bits.read(b,&p,16)?; hdr.max_fall = codec_bits.read(b,&p,16)? }
+    if kind == 2 { p += 128; hdr.mastering_max = codec_bits.read(b,&p,32)?; hdr.mastering_min = codec_bits.read(b,&p,32)? }
+    return .ok(())
+}
+
+public struct Sequence {
+    public var valid: Bool = false; public var profile: Int = 0; public var still: Bool = false; public var reduced: Bool = false
+    public var level: Int = 0; public var tier: Int = 0; public var operating_point: Int = 0
+    package var decoder_model: Bool = false; package var equal_interval: Bool = false
+    package var removal_bits: Int = 0; package var presentation_bits: Int = 0
+    package var points: Int = 1; package var idc: [Int;32] = [0;32]; package var model_present: [Bool;32] = [false;32]
+    package var width_bits: Int = 0; package var height_bits: Int = 0
+    public var width: Int = 0; public var height: Int = 0
+    package var ids: Bool = false; package var delta_id_bits: Int = 0; package var id_bits: Int = 0
+    public var sb128: Bool = false; public var filter_intra: Bool = false; public var intra_edge: Bool = false
+    public var interintra: Bool = false; public var masked: Bool = false; public var warped: Bool = false; public var dual_filter: Bool = false
+    public var order_hint: Bool = false; public var jnt_comp: Bool = false; public var ref_mvs: Bool = false
+    package var screen_tools: Int = 2; package var integer_mv: Int = 2; public var hint_bits: Int = 0
+    package var superres: Bool = false; public var cdef: Bool = false; public var restoration: Bool = false
+    public var depth: Int = 8; public var mono: Bool = false; public var sub_x: Int = 1; public var sub_y: Int = 1
+    public var primaries: Int = 2; public var transfer: Int = 2; public var matrix: Int = 2
+    public var full: Bool = false; public var chroma: Int = 0
+    package var separate_uv: Bool = false; public var grain: Bool = false
+
+    public func planes() -> Int { return if self.mono { 1 } else { 3 } }
+    public func distance(_ a: Int, _ b: Int) -> Int {
+        if !self.order_hint { return 0 }
+        let diff = a-b; let m = 1<<(self.hint_bits-1)
+        return (diff&(m-1))-(diff&m)
+    }
+}
+func flag(_ b: ReadSpan<u8>, _ p: inout Int) -> Result<Bool,i32> { return .ok(codec_bits.read(b,&p,1)? != 0) }
+func skip(_ b: ReadSpan<u8>, _ p: inout Int, _ n: Int) -> Result<(),i32> {
+    if n > 8*b.count-p { return .err(media_error.invalid_input) }
+    p += n; return .ok(())
+}
+func signed(_ b: ReadSpan<u8>, _ p: inout Int, _ n: Int) -> Result<Int,i32> {
+    let v = codec_bits.read(b,&p,n)?
+    return .ok(if v >= (1<<(n-1)) { v-(1<<n) } else { v })
+}
+func nonuniform(_ b: ReadSpan<u8>, _ p: inout Int, _ n: Int) -> Result<Int,i32> {
+    var w = 0
+    while (n>>w) != 0 { w += 1 }
+    let m = (1<<w)-n; let v = codec_bits.read(b,&p,w-1)?
+    if v < m { return .ok(v) }
+    return .ok((v<<1)-m+codec_bits.read(b,&p,1)?)
+}
+func color(_ b: ReadSpan<u8>, _ p: inout Int, _ s: inout Sequence) -> Result<(),i32> {
+    let high = flag(b,&p)?
+    s.depth = if high { 10 } else { 8 }
+    if s.profile == 2 && high && flag(b,&p)? { s.depth = 12 }
+    s.mono = s.profile != 1 && flag(b,&p)?
+    if flag(b,&p)? {
+        s.primaries = codec_bits.read(b,&p,8)?; s.transfer = codec_bits.read(b,&p,8)?; s.matrix = codec_bits.read(b,&p,8)?
+    }
+    if s.mono { s.full = flag(b,&p)?; return .ok(()) }
+    if s.primaries == 1 && s.transfer == 13 && s.matrix == 0 {
+        s.full = true; s.sub_x = 0; s.sub_y = 0
+        if s.profile == 0 { return .err(media_error.invalid_input) }
+    } else {
+        s.full = flag(b,&p)?
+        if s.profile == 1 { s.sub_x = 0; s.sub_y = 0 }
+        if s.profile == 2 {
+            s.sub_y = 0
+            if s.depth == 12 {
+                s.sub_x = codec_bits.read(b,&p,1)?
+                if s.sub_x != 0 { s.sub_y = codec_bits.read(b,&p,1)? }
+            }
+        }
+        if s.matrix == 0 && s.sub_x != 0 { return .err(media_error.invalid_input) }
+        if s.sub_x != 0 && s.sub_y != 0 { s.chroma = codec_bits.read(b,&p,2)? }
+    }
+    s.separate_uv = flag(b,&p)?
+    return .ok(())
+}
+public func sequence(_ b: ReadSpan<u8>) -> Result<Sequence,i32> {
+    var s = Sequence(); var p = 0
+    s.profile = codec_bits.read(b,&p,3)?; s.still = flag(b,&p)?; s.reduced = flag(b,&p)?
+    if s.profile > 2 || (s.reduced && !s.still) { return .err(media_error.invalid_input) }
+    if s.reduced { s.level = codec_bits.read(b,&p,5)? }
+    else {
+        var delay_bits = 0
+        if flag(b,&p)? {
+            skip(b,&p,64)?
+            s.equal_interval = flag(b,&p)?
+            if s.equal_interval {
+                var zeros = 0
+                while !flag(b,&p)? { zeros += 1; if zeros > 31 { return .err(media_error.invalid_input) } }
+                skip(b,&p,zeros)?
+            }
+            s.decoder_model = flag(b,&p)?
+            if s.decoder_model {
+                delay_bits = 1+codec_bits.read(b,&p,5)?; skip(b,&p,32)?
+                s.removal_bits = 1+codec_bits.read(b,&p,5)?; s.presentation_bits = 1+codec_bits.read(b,&p,5)?
+            }
+        }
+        let display_delay = flag(b,&p)?
+        s.points = 1+codec_bits.read(b,&p,5)?
+        for i in 0..<s.points {
+            s.idc[i] = codec_bits.read(b,&p,12)?
+            let level = codec_bits.read(b,&p,5)?; let tier = if level > 7 { codec_bits.read(b,&p,1)? } else { 0 }
+            if i == 0 { s.level = level; s.tier = tier }
+            if s.decoder_model {
+                s.model_present[i] = flag(b,&p)?
+                if s.model_present[i] { skip(b,&p,2*delay_bits+1)? }
+            }
+            if display_delay && flag(b,&p)? { skip(b,&p,4)? }
+        }
+        s.operating_point = s.idc[0]
+    }
+    s.width_bits = 1+codec_bits.read(b,&p,4)?; s.height_bits = 1+codec_bits.read(b,&p,4)?
+    s.width = 1+codec_bits.read(b,&p,s.width_bits)?; s.height = 1+codec_bits.read(b,&p,s.height_bits)?
+    s.ids = !s.reduced && flag(b,&p)?
+    if s.ids {
+        s.delta_id_bits = 2+codec_bits.read(b,&p,4)?; s.id_bits = s.delta_id_bits+1+codec_bits.read(b,&p,3)?
+        if s.id_bits > 16 { return .err(media_error.invalid_input) }
+    }
+    s.sb128 = flag(b,&p)?; s.filter_intra = flag(b,&p)?; s.intra_edge = flag(b,&p)?
+    if !s.reduced {
+        s.interintra = flag(b,&p)?; s.masked = flag(b,&p)?; s.warped = flag(b,&p)?; s.dual_filter = flag(b,&p)?
+        s.order_hint = flag(b,&p)?
+        if s.order_hint { s.jnt_comp = flag(b,&p)?; s.ref_mvs = flag(b,&p)? }
+        s.screen_tools = if flag(b,&p)? { 2 } else { codec_bits.read(b,&p,1)? }
+        if s.screen_tools > 0 { s.integer_mv = if flag(b,&p)? { 2 } else { codec_bits.read(b,&p,1)? } }
+        if s.order_hint { s.hint_bits = 1+codec_bits.read(b,&p,3)? }
+    }
+    s.superres = flag(b,&p)?; s.cdef = flag(b,&p)?; s.restoration = flag(b,&p)?
+    color(b,&p,&s)?
+    s.grain = flag(b,&p)?
+    s.valid = true
+    return .ok(s)
+}
+
+public struct Segments {
+    public var enabled: [u8;8] = [0;8]; public var data: [[i16;8];8] = [[0;8];8]
+    public func active(_ id: Int, _ feature: Int) -> Bool { return (self.enabled[id]>>u8(feature))&1 != 0 }
+}
+public struct Deltas { public var ref: [i8;8] = [1,0,0,0,-1,0,-1,-1]; public var mode: [i8;2] = [0,0] }
+public typealias Warp = [i32;6]
+public const identity: Warp = [0,0,65536,0,0,65536]
+public struct Grain {
+    public var apply: Bool = false; public var seed: Int = 0
+    public var y_points: Int = 0; public var y_value: [u8;14] = [0;14]; public var y_scale: [u8;14] = [0;14]
+    public var from_luma: Bool = false
+    public var uv_points: [Int;2] = [0;2]; public var uv_value: [[u8;10];2] = [[0;10];2]; public var uv_scale: [[u8;10];2] = [[0;10];2]
+    public var scaling: Int = 8; public var lag: Int = 0
+    public var ar_y: [i8;24] = [0;24]; public var ar_uv: [[i8;25];2] = [[0;25];2]
+    public var ar_shift: Int = 6; public var scale_shift: Int = 0
+    public var mult: [Int;2] = [0;2]; public var luma_mult: [Int;2] = [0;2]; public var offset: [Int;2] = [0;2]
+    public var overlap: Bool = false; public var clip: Bool = false
+}
+
+public struct Reference {
+    public var valid: Bool = false; public var id: Int = 0; public var kind: Int = 0; public var showable: Bool = false
+    public var upscaled: Int = 0; public var width: Int = 0; public var height: Int = 0
+    public var render_width: Int = 0; public var render_height: Int = 0
+    public var depth: Int = 0; public var sub_x: Int = 0; public var sub_y: Int = 0; public var mono: Bool = false
+    public var hint: Int = 0; public var hints: [Int;8] = [0;8]
+    public var warps: [Warp;8] = [identity;8]; public var deltas: Deltas = Deltas()
+    public var segments: Segments = Segments(); public var grain: Grain = Grain()
+}
+public struct Frame {
+    public var existing: Int = -1; public var kind: Int = 0; public var intra: Bool = true
+    public var show: Bool = true; public var showable: Bool = false; public var resilient: Bool = true
+    public var update_cdf: Bool = true; public var save_cdf: Bool = true
+    public var screen: Bool = false; public var integer_mv: Bool = false; public var high_mv: Bool = false
+    public var id: Int = 0; public var hint: Int = 0; public var hints: [Int;8] = [0;8]; public var primary: Int = 7
+    public var refresh: Int = 255; public var refs: [Int;7] = [0;7]; public var bias: [Bool;8] = [false;8]
+    public var upscaled: Int = 0; public var width: Int = 0; public var height: Int = 0; public var superres: Int = 8
+    public var render_width: Int = 0; public var render_height: Int = 0; public var mi_cols: Int = 0; public var mi_rows: Int = 0
+    public var intrabc: Bool = false; public var filter: Int = 0; public var switchable_motion: Bool = false; public var ref_mvs: Bool = false
+    public var tile_cols: Int = 1; public var tile_rows: Int = 1; package var cols_log2: Int = 0; package var rows_log2: Int = 0
+    public var col_starts: [Int;65] = [0;65]; public var row_starts: [Int;65] = [0;65]
+    public var context_tile: Int = 0; public var size_bytes: Int = 4
+    public var quant: Int = 0; public var dc_delta: [Int;3] = [0;3]; public var ac_delta: [Int;3] = [0;3]
+    public var qmatrix: Bool = false; public var qm: [Int;3] = [15;3]
+    public var segmented: Bool = false; public var seg_map: Bool = false; public var seg_temporal: Bool = false
+    public var segments: Segments = Segments(); public var seg_preskip: Bool = false; public var seg_last: Int = 0
+    public var delta_q: Bool = false; public var delta_q_shift: Int = 0
+    public var delta_lf: Bool = false; public var delta_lf_shift: Int = 0; public var delta_lf_multi: Bool = false
+    public var lossless: [Bool;8] = [false;8]; public var coded_lossless: Bool = false; public var all_lossless: Bool = false
+    public var levels: [Int;4] = [0;4]; public var sharpness: Int = 0; public var delta_enabled: Bool = false; public var deltas: Deltas = Deltas()
+    public var cdef_damping: Int = 3; public var cdef_bits: Int = 0; public var cdef_y: [Int;8] = [0;8]; public var cdef_uv: [Int;8] = [0;8]
+    public var lr_type: [Int;3] = [0;3]; public var lr_size: [Int;3] = [64;3]
+    public var tx_select: Bool = false; public var compound: Bool = false
+    public var skip_mode: Bool = false; public var skip_refs: [Int;2] = [0;2]
+    public var warped: Bool = false; public var reduced_tx: Bool = false
+    public var warp_kind: [Int;8] = [0;8]; public var warps: [Warp;8] = [identity;8]
+    public var grain: Grain = Grain()
+    public var bits: Int = 0
+
+    public func qindex(_ segment: Int, _ base: Int) -> Int {
+        if self.segmented && self.segments.active(segment,seg_alt_q) { return core.clamp(base+Int(self.segments.data[segment][seg_alt_q]),lower: 0,upper: 255) }
+        return base
+    }
+    public func tile_bits() -> Int { return self.cols_log2+self.rows_log2 }
+    func image_size() -> (Int,Int) { return (2*((self.width+7)>>3),2*((self.height+7)>>3)) }
+}
+
+public struct Access { public var key: Bool = false; public var show: Bool = false; public var reduced: Bool = false }
+
+public func peek(_ b: ReadSpan<u8>, _ remaining: Int, _ a: inout Access) -> Result<Int,i32> {
+    var at = 0; let o = obu_prefix(b,&at)?
+    let size = if o.sized { o.size } else { remaining-at }
+    if size < 0 || size > remaining-at { return .err(media_error.invalid_input) }
+    if size > 0 && at < b.count {
+        let first = Int(b[at])
+        if o.kind == obu_sequence { a.reduced = (first>>3)&1 != 0 }
+        if o.kind == obu_frame_header || o.kind == obu_frame {
+            if a.reduced { a.key = true; a.show = true }
+            else if first >= 128 { a.show = true }
+            else if (first>>4)&1 != 0 { a.show = true; if (first>>5)&3 == key_frame { a.key = true } }
+        }
+    }
+    return .ok(at+size)
+}
+public func access(_ b: ReadSpan<u8>) -> Result<Access,i32> {
+    var a = Access(); var at = 0
+    while at < b.count { at += peek(b[at..<core.min(at+12,b.count)],b.count-at,&a)? }
+    return .ok(a)
+}
+func superres(_ b: ReadSpan<u8>, _ p: inout Int, _ s: borrowing Sequence, _ h: inout Frame) -> Result<(),i32> {
+    if s.superres && flag(b,&p)? { h.superres = 9+codec_bits.read(b,&p,3)? }
+    h.upscaled = h.width
+    // Super-resolution keeps at least 16 samples across unless the frame is already narrower.
+    h.width = core.max((8*h.upscaled+h.superres/2)/h.superres,core.min(16,h.upscaled))
+    if h.width == h.upscaled { h.superres = 8 }
+    let size = h.image_size(); h.mi_cols = size.0; h.mi_rows = size.1
+    return .ok(())
+}
+func frame_size(_ b: ReadSpan<u8>, _ p: inout Int, _ s: borrowing Sequence, _ h: inout Frame, _ explicit: Bool) -> Result<(),i32> {
+    h.width = s.width; h.height = s.height
+    if explicit {
+        h.width = 1+codec_bits.read(b,&p,s.width_bits)?; h.height = 1+codec_bits.read(b,&p,s.height_bits)?
+        // Some encoders exceed the sequence maximum by a few samples. The
+        // decoder's picture limit bounds the size instead.
+    }
+    superres(b,&p,s,&h)?
+    h.render_width = h.upscaled; h.render_height = h.height
+    if flag(b,&p)? { h.render_width = 1+codec_bits.read(b,&p,16)?; h.render_height = 1+codec_bits.read(b,&p,16)? }
+    return .ok(())
+}
+func frame_refs(_ s: borrowing Sequence, _ slots: ReadSpan<Reference>, _ h: inout Frame, _ last: Int, _ gold: Int) {
+    var used = [false;8]; var hints = [0;8]
+    for i in 0..<8 { hints[i] = s.distance(slots[i].hint,h.hint) }
+    h.refs = [-1;7]; h.refs[0] = last; h.refs[3] = gold
+    used[last] = true; used[gold] = true
+    for target in [6,4,5] {
+        var ref = -1
+        for i in 0..<8 {
+            if used[i] || hints[i] < 0 { continue }
+            if ref < 0 || (if target == 6 { hints[i] >= hints[ref] } else { hints[i] < hints[ref] }) { ref = i }
+        }
+        if ref >= 0 { h.refs[target] = ref; used[ref] = true }
+    }
+    for target in [1,2,4,5,6] {
+        if h.refs[target] >= 0 { continue }
+        var ref = -1
+        for i in 0..<8 { if !used[i] && hints[i] < 0 && (ref < 0 || hints[i] >= hints[ref]) { ref = i } }
+        if ref >= 0 { h.refs[target] = ref; used[ref] = true }
+    }
+    var oldest = 0
+    for i in 1..<8 { if hints[i] < hints[oldest] { oldest = i } }
+    for i in 0..<7 { if h.refs[i] < 0 { h.refs[i] = oldest } }
+}
+func log2_at_least(_ unit: Int, _ target: Int) -> Int {
+    var k = 0
+    while (unit<<k) < target { k += 1 }
+    return k
+}
+func tiles(_ b: ReadSpan<u8>, _ p: inout Int, _ s: borrowing Sequence, _ h: inout Frame) -> Result<(),i32> {
+    let shift = if s.sb128 { 5 } else { 4 }
+    let cols = (h.mi_cols+(1<<shift)-1)>>shift; let rows = (h.mi_rows+(1<<shift)-1)>>shift
+    let max_width = 4096>>(shift+2); var max_area = (4096*2304)>>(2*(shift+2))
+    let min_cols = log2_at_least(max_width,cols)
+    let min_tiles = core.max(min_cols,log2_at_least(max_area,rows*cols))
+    if flag(b,&p)? {
+        h.cols_log2 = min_cols
+        let most_cols = log2_at_least(1,core.min(cols,64))
+        while h.cols_log2 < most_cols && flag(b,&p)? { h.cols_log2 += 1 }
+        let width = (cols+(1<<h.cols_log2)-1)>>h.cols_log2
+        h.tile_cols = 0; var at = 0
+        while at < cols { if h.tile_cols >= 64 { return .err(media_error.invalid_input) }; h.col_starts[h.tile_cols] = at<<shift; h.tile_cols += 1; at += width }
+        h.rows_log2 = core.max(min_tiles-h.cols_log2,0)
+        let most_rows = log2_at_least(1,core.min(rows,64))
+        while h.rows_log2 < most_rows && flag(b,&p)? { h.rows_log2 += 1 }
+        let height = (rows+(1<<h.rows_log2)-1)>>h.rows_log2
+        h.tile_rows = 0; at = 0
+        while at < rows { if h.tile_rows >= 64 { return .err(media_error.invalid_input) }; h.row_starts[h.tile_rows] = at<<shift; h.tile_rows += 1; at += height }
+    } else {
+        var widest = 0; var at = 0; h.tile_cols = 0
+        while at < cols {
+            if h.tile_cols >= 64 { return .err(media_error.invalid_input) }
+            h.col_starts[h.tile_cols] = at<<shift; h.tile_cols += 1
+            let size = 1+nonuniform(b,&p,core.min(cols-at,max_width))?
+            widest = core.max(widest,size); at += size
+        }
+        h.cols_log2 = log2_at_least(1,h.tile_cols)
+        max_area = rows*cols
+        if min_tiles > 0 { max_area >>= min_tiles+1 }
+        let max_height = core.max(max_area/widest,1)
+        h.tile_rows = 0; at = 0
+        while at < rows {
+            if h.tile_rows >= 64 { return .err(media_error.invalid_input) }
+            h.row_starts[h.tile_rows] = at<<shift; h.tile_rows += 1
+            at += 1+nonuniform(b,&p,core.min(rows-at,max_height))?
+        }
+        h.rows_log2 = log2_at_least(1,h.tile_rows)
+    }
+    h.col_starts[h.tile_cols] = h.mi_cols; h.row_starts[h.tile_rows] = h.mi_rows
+    if h.cols_log2+h.rows_log2 > 0 {
+        h.context_tile = codec_bits.read(b,&p,h.cols_log2+h.rows_log2)?
+        h.size_bytes = 1+codec_bits.read(b,&p,2)?
+        if h.context_tile >= h.tile_cols*h.tile_rows { return .err(media_error.invalid_input) }
+    }
+    return .ok(())
+}
+func delta_q(_ b: ReadSpan<u8>, _ p: inout Int) -> Result<Int,i32> { return if flag(b,&p)? { signed(b,&p,7) } else { .ok(0) } }
+func quantization(_ b: ReadSpan<u8>, _ p: inout Int, _ s: borrowing Sequence, _ h: inout Frame) -> Result<(),i32> {
+    h.quant = codec_bits.read(b,&p,8)?; h.dc_delta[0] = delta_q(b,&p)?
+    if !s.mono {
+        let separate = s.separate_uv && flag(b,&p)?
+        h.dc_delta[1] = delta_q(b,&p)?; h.ac_delta[1] = delta_q(b,&p)?
+        h.dc_delta[2] = h.dc_delta[1]; h.ac_delta[2] = h.ac_delta[1]
+        if separate { h.dc_delta[2] = delta_q(b,&p)?; h.ac_delta[2] = delta_q(b,&p)? }
+    }
+    h.qmatrix = flag(b,&p)?
+    if h.qmatrix {
+        h.qm[0] = codec_bits.read(b,&p,4)?; h.qm[1] = codec_bits.read(b,&p,4)?
+        h.qm[2] = if s.separate_uv { codec_bits.read(b,&p,4)? } else { h.qm[1] }
+    }
+    return .ok(())
+}
+let feature_bits: [Int;8] = [8,6,6,6,6,3,0,0]
+let feature_max: [Int;8] = [255,63,63,63,63,7,0,0]
+func segmentation(_ b: ReadSpan<u8>, _ p: inout Int, _ h: inout Frame) -> Result<(),i32> {
+    h.segmented = flag(b,&p)?
+    if !h.segmented { h.segments = Segments(); return .ok(()) }
+    var update = true; h.seg_map = true
+    if h.primary != 7 {
+        h.seg_map = flag(b,&p)?
+        if h.seg_map { h.seg_temporal = flag(b,&p)? }
+        update = flag(b,&p)?
+    }
+    if update {
+        h.segments = Segments()
+        for i in 0..<8 { for j in 0..<8 {
+            if !flag(b,&p)? { continue }
+            h.segments.enabled[i] |= u8(1)<<u8(j)
+            let n = feature_bits[j]; let top = feature_max[j]
+            let v = if j < 5 { signed(b,&p,1+n)? } else { codec_bits.read(b,&p,n)? }
+            h.segments.data[i][j] = i16(core.clamp(v,lower: if j < 5 { -top } else { 0 },upper: top))
+        } }
+    }
+    for i in 0..<8 { if h.segments.enabled[i] != 0 { h.seg_last = i; if h.segments.enabled[i] >= 32 { h.seg_preskip = true } } }
+    return .ok(())
+}
+func filters(_ b: ReadSpan<u8>, _ p: inout Int, _ s: borrowing Sequence, _ h: inout Frame) -> Result<(),i32> {
+    if h.coded_lossless || h.intrabc { h.deltas = Deltas() }
+    else {
+        h.levels[0] = codec_bits.read(b,&p,6)?; h.levels[1] = codec_bits.read(b,&p,6)?
+        if !s.mono && (h.levels[0] | h.levels[1]) != 0 { h.levels[2] = codec_bits.read(b,&p,6)?; h.levels[3] = codec_bits.read(b,&p,6)? }
+        h.sharpness = codec_bits.read(b,&p,3)?; h.delta_enabled = flag(b,&p)?
+        if h.delta_enabled && flag(b,&p)? {
+            for i in 0..<8 { if flag(b,&p)? { h.deltas.ref[i] = i8(signed(b,&p,7)?) } }
+            for i in 0..<2 { if flag(b,&p)? { h.deltas.mode[i] = i8(signed(b,&p,7)?) } }
+        }
+    }
+    if !h.coded_lossless && !h.intrabc && s.cdef {
+        h.cdef_damping = 3+codec_bits.read(b,&p,2)?; h.cdef_bits = codec_bits.read(b,&p,2)?
+        for i in 0..<(1<<h.cdef_bits) {
+            h.cdef_y[i] = codec_bits.read(b,&p,6)?
+            if !s.mono { h.cdef_uv[i] = codec_bits.read(b,&p,6)? }
+        }
+    }
+    if h.all_lossless || h.intrabc || !s.restoration { return .ok(()) }
+    var used = false; var chroma = false
+    for i in 0..<s.planes() {
+        h.lr_type[i] = [0,3,1,2][codec_bits.read(b,&p,2)?]
+        if h.lr_type[i] != 0 { used = true; if i > 0 { chroma = true } }
+    }
+    if used {
+        var shift = codec_bits.read(b,&p,1)?
+        if s.sb128 { shift += 1 } else if shift != 0 { shift += codec_bits.read(b,&p,1)? }
+        h.lr_size[0] = 64<<shift
+        let uv = if s.sub_x != 0 && s.sub_y != 0 && chroma { codec_bits.read(b,&p,1)? } else { 0 }
+        h.lr_size[1] = h.lr_size[0]>>uv; h.lr_size[2] = h.lr_size[1]
+    }
+    return .ok(())
+}
+func skip_mode(_ s: borrowing Sequence, _ slots: ReadSpan<Reference>, _ h: inout Frame) -> Bool {
+    if h.intra || !h.compound || !s.order_hint { return false }
+    var forward = -1; var backward = -1; var forward_hint = 0; var backward_hint = 0
+    for i in 0..<7 {
+        let hint = slots[h.refs[i]].hint; let d = s.distance(hint,h.hint)
+        if d < 0 { if forward < 0 || s.distance(hint,forward_hint) > 0 { forward = i; forward_hint = hint } }
+        else if d > 0 && (backward < 0 || s.distance(hint,backward_hint) < 0) { backward = i; backward_hint = hint }
+    }
+    if forward < 0 { return false }
+    var other = backward
+    if other < 0 {
+        var second = 0
+        for i in 0..<7 {
+            let hint = slots[h.refs[i]].hint
+            if s.distance(hint,forward_hint) < 0 && (other < 0 || s.distance(hint,second) > 0) { other = i; second = hint }
+        }
+        if other < 0 { return false }
+    }
+    h.skip_refs = [1+core.min(forward,other),1+core.max(forward,other)]
+    return true
+}
+public func recenter(_ r: Int, _ v: Int) -> Int {
+    if v > 2*r { return v }
+    return if (v&1) != 0 { r-((v+1)>>1) } else { r+(v>>1) }
+}
+func subexp(_ b: ReadSpan<u8>, _ p: inout Int, _ low: Int, _ high: Int, _ ref: Int) -> Result<Int,i32> {
+    let mx = high-low; let r = ref-low; var i = 0; var mk = 0; var v = 0
+    while true {
+        let n = if i != 0 { 2+i } else { 3 }; let a = 1<<n
+        if mx <= mk+3*a { v = mk+nonuniform(b,&p,mx-mk)?; break }
+        if !flag(b,&p)? { v = mk+codec_bits.read(b,&p,n)?; break }
+        i += 1; mk += a
+    }
+    return .ok(low+(if 2*r <= mx { recenter(r,v) } else { mx-1-recenter(mx-1-r,v) }))
+}
+func global_param(_ b: ReadSpan<u8>, _ p: inout Int, _ h: inout Frame, _ previous: borrowing [Warp;8], _ ref: Int, _ i: Int) -> Result<(),i32> {
+    var magnitude = 12; var precision = 15
+    if i < 2 {
+        magnitude = 12; precision = 6
+        if h.warp_kind[ref] == 1 { let low = if h.high_mv { 0 } else { 1 }; magnitude = 9-low; precision = 3-low }
+    }
+    let shift = 16-precision; let diagonal = i%3 == 2
+    let round = if diagonal { 65536 } else { 0 }; let sub = if diagonal { 1<<precision } else { 0 }
+    let mx = 1<<magnitude
+    let v = subexp(b,&p,-mx,mx+1,(Int(previous[ref][i])>>shift)-sub)?
+    h.warps[ref][i] = i32((v<<shift)+round)
+    return .ok(())
+}
+func global_motion(_ b: ReadSpan<u8>, _ p: inout Int, _ h: inout Frame, _ previous: borrowing [Warp;8]) -> Result<(),i32> {
+    if h.intra { return .ok(()) }
+    for ref in 1..<8 {
+        if !flag(b,&p)? { continue }
+        h.warp_kind[ref] = if flag(b,&p)? { 2 } else { if flag(b,&p)? { 1 } else { 3 } }
+        let kind = h.warp_kind[ref]
+        if kind >= 2 {
+            global_param(b,&p,&h,previous,ref,2)?; global_param(b,&p,&h,previous,ref,3)?
+            if kind == 3 { global_param(b,&p,&h,previous,ref,4)?; global_param(b,&p,&h,previous,ref,5)? }
+            else { h.warps[ref][4] = -h.warps[ref][3]; h.warps[ref][5] = h.warps[ref][2] }
+        }
+        global_param(b,&p,&h,previous,ref,0)?; global_param(b,&p,&h,previous,ref,1)?
+    }
+    return .ok(())
+}
+func film_grain(_ b: ReadSpan<u8>, _ p: inout Int, _ s: borrowing Sequence, _ slots: ReadSpan<Reference>, _ h: borrowing Frame) -> Result<Grain,i32> {
+    var g = Grain()
+    if !s.grain || (!h.show && !h.showable) || !flag(b,&p)? { return .ok(g) }
+    g.apply = true; g.seed = codec_bits.read(b,&p,16)?
+    if h.kind == inter_frame && !flag(b,&p)? {
+        let slot = codec_bits.read(b,&p,3)?; var listed = false
+        for ref in h.refs { if ref == slot { listed = true } }
+        if !listed { return .err(media_error.invalid_input) }
+        let seed = g.seed
+        g = slots[slot].grain; g.seed = seed
+        return .ok(g)
+    }
+    g.y_points = codec_bits.read(b,&p,4)?
+    if g.y_points > 14 { return .err(media_error.invalid_input) }
+    for i in 0..<g.y_points {
+        g.y_value[i] = u8(codec_bits.read(b,&p,8)?); g.y_scale[i] = u8(codec_bits.read(b,&p,8)?)
+        if i > 0 && g.y_value[i] <= g.y_value[i-1] { return .err(media_error.invalid_input) }
+    }
+    g.from_luma = !s.mono && flag(b,&p)?
+    let subsampled = s.sub_x == 1 && s.sub_y == 1
+    if !s.mono && !g.from_luma && !(subsampled && g.y_points == 0) {
+        for c in 0..<2 {
+            let n = codec_bits.read(b,&p,4)?; g.uv_points[c] = n
+            if n > 10 { return .err(media_error.invalid_input) }
+            for i in 0..<n {
+                g.uv_value[c][i] = u8(codec_bits.read(b,&p,8)?); g.uv_scale[c][i] = u8(codec_bits.read(b,&p,8)?)
+                if i > 0 && g.uv_value[c][i] <= g.uv_value[c][i-1] { return .err(media_error.invalid_input) }
+            }
+        }
+        if subsampled && (g.uv_points[0] == 0) != (g.uv_points[1] == 0) { return .err(media_error.invalid_input) }
+    }
+    g.scaling = 8+codec_bits.read(b,&p,2)?; g.lag = codec_bits.read(b,&p,2)?
+    let n = 2*g.lag*(g.lag+1)
+    if g.y_points > 0 { for i in 0..<n { g.ar_y[i] = i8(codec_bits.read(b,&p,8)?-128) } }
+    for c in 0..<2 { if g.from_luma || g.uv_points[c] > 0 {
+        for i in 0..<(n+(if g.y_points > 0 { 1 } else { 0 })) { g.ar_uv[c][i] = i8(codec_bits.read(b,&p,8)?-128) }
+    } }
+    g.ar_shift = 6+codec_bits.read(b,&p,2)?; g.scale_shift = codec_bits.read(b,&p,2)?
+    for c in 0..<2 { if g.uv_points[c] > 0 {
+        g.mult[c] = codec_bits.read(b,&p,8)?; g.luma_mult[c] = codec_bits.read(b,&p,8)?; g.offset[c] = codec_bits.read(b,&p,9)?
+    } }
+    g.overlap = flag(b,&p)?; g.clip = flag(b,&p)?
+    return .ok(g)
+}
+
+func inter_setup(_ b: ReadSpan<u8>, _ p: inout Int, _ s: borrowing Sequence, _ slots: ReadSpan<Reference>, _ h: inout Frame, _ explicit: Bool) -> Result<(),i32> {
+    let short = s.order_hint && flag(b,&p)?
+    if short { let last = codec_bits.read(b,&p,3)?; frame_refs(s,slots,&h,last,codec_bits.read(b,&p,3)?) }
+    for i in 0..<7 {
+        if !short { h.refs[i] = codec_bits.read(b,&p,3)? }
+        if s.ids { skip(b,&p,s.delta_id_bits)? }
+    }
+    var found = false
+    if explicit && !h.resilient {
+        for i in 0..<7 {
+            found = flag(b,&p)?
+            if found {
+                let r = borrow slots[h.refs[i]]
+                h.width = r.pointee.upscaled; h.height = r.pointee.height
+                h.render_width = r.pointee.render_width; h.render_height = r.pointee.render_height
+                break
+            }
+        }
+    }
+    if found { if h.width == 0 { return .err(media_error.invalid_input) }; superres(b,&p,s,&h)? }
+    else { frame_size(b,&p,s,&h,explicit)? }
+    for i in 0..<7 {
+        let r = borrow slots[h.refs[i]]
+        if !r.pointee.valid || r.pointee.depth != s.depth || r.pointee.sub_x != s.sub_x || r.pointee.sub_y != s.sub_y || r.pointee.mono != s.mono ||
+            2*h.width < r.pointee.upscaled || 2*h.height < r.pointee.height || h.width > 16*r.pointee.upscaled || h.height > 16*r.pointee.height {
+            return .err(media_error.invalid_input)
+        }
+    }
+    h.high_mv = !h.integer_mv && flag(b,&p)?
+    h.filter = if flag(b,&p)? { 4 } else { codec_bits.read(b,&p,2)? }
+    h.switchable_motion = flag(b,&p)?
+    h.ref_mvs = !h.resilient && s.ref_mvs && flag(b,&p)?
+    for i in 0..<7 {
+        let hint = slots[h.refs[i]].hint
+        h.hints[i+1] = hint; h.bias[i+1] = s.distance(hint,h.hint) > 0
+    }
+    return .ok(())
+}
+func opening(_ b: ReadSpan<u8>, _ p: inout Int, _ s: borrowing Sequence, _ slots: ReadSpan<Reference>, _ temporal: Int, _ spatial: Int) -> Result<Frame,i32> {
+    var h = Frame(); var explicit = false
+    if !s.reduced {
+        if flag(b,&p)? {
+            h.existing = codec_bits.read(b,&p,3)?
+            let r = borrow slots[h.existing]
+            if !r.pointee.valid || !r.pointee.showable { return .err(media_error.invalid_input) }
+            h.kind = r.pointee.kind; h.refresh = if h.kind == key_frame { 255 } else { 0 }
+            h.grain = r.pointee.grain
+            return .ok(h)
+        }
+        h.kind = codec_bits.read(b,&p,2)?; h.intra = h.kind == key_frame || h.kind == intra_only
+        h.show = flag(b,&p)?
+        if h.show && s.decoder_model && !s.equal_interval { skip(b,&p,s.presentation_bits)? }
+        h.showable = if h.show { h.kind != key_frame } else { flag(b,&p)? }
+        h.resilient = h.kind == switch_frame || (h.kind == key_frame && h.show) || flag(b,&p)?
+    }
+    h.update_cdf = !flag(b,&p)?
+    h.screen = if s.screen_tools == 2 { flag(b,&p)? } else { s.screen_tools != 0 }
+    if h.screen { h.integer_mv = if s.integer_mv == 2 { flag(b,&p)? } else { s.integer_mv != 0 } }
+    if h.intra { h.integer_mv = true }
+    if s.ids { h.id = codec_bits.read(b,&p,s.id_bits)? }
+    if h.kind == switch_frame { explicit = true } else if !s.reduced { explicit = flag(b,&p)? }
+    h.hint = codec_bits.read(b,&p,s.hint_bits)?
+    if !h.intra && !h.resilient { h.primary = codec_bits.read(b,&p,3)? }
+    if s.decoder_model && flag(b,&p)? {
+        for i in 0..<s.points {
+            let idc = s.idc[i]
+            if s.model_present[i] && (idc == 0 || (((idc>>temporal)&1) != 0 && ((idc>>(spatial+8))&1) != 0)) { skip(b,&p,s.removal_bits)? }
+        }
+    }
+    if h.kind != switch_frame && !(h.kind == key_frame && h.show) { h.refresh = codec_bits.read(b,&p,8)? }
+    if h.kind == intra_only && h.refresh == 255 { return .err(media_error.invalid_input) }
+    if (!h.intra || h.refresh != 255) && h.resilient && s.order_hint { skip(b,&p,8*s.hint_bits)? }
+    if h.intra {
+        frame_size(b,&p,s,&h,explicit)?
+        h.intrabc = h.screen && h.upscaled == h.width && flag(b,&p)?
+    } else { inter_setup(b,&p,s,slots,&h,explicit)? }
+    return .ok(h)
+}
+public func frame(_ b: ReadSpan<u8>, _ s: borrowing Sequence, _ slots: ReadSpan<Reference>, _ temporal: Int, _ spatial: Int) -> Result<Frame,i32> {
+    var p = 0; var h = opening(b,&p,s,slots,temporal,spatial)?
+    if h.existing >= 0 { h.bits = p; return .ok(h) }
+    h.save_cdf = !s.reduced && h.update_cdf && !flag(b,&p)?
+    var previous = [identity;8]
+    if h.primary != 7 {
+        let r = borrow slots[h.refs[h.primary]]
+        previous = r.pointee.warps; h.deltas = r.pointee.deltas; h.segments = r.pointee.segments
+    }
+    tiles(b,&p,s,&h)?
+    quantization(b,&p,s,&h)?
+    segmentation(b,&p,&h)?
+    h.delta_q = h.quant > 0 && flag(b,&p)?
+    if h.delta_q {
+        h.delta_q_shift = codec_bits.read(b,&p,2)?
+        h.delta_lf = !h.intrabc && flag(b,&p)?
+        if h.delta_lf { h.delta_lf_shift = codec_bits.read(b,&p,2)?; h.delta_lf_multi = flag(b,&p)? }
+    }
+    var exact = h.dc_delta[0] == 0
+    for i in 1..<3 { if h.dc_delta[i] != 0 || h.ac_delta[i] != 0 { exact = false } }
+    h.coded_lossless = true
+    for i in 0..<8 { h.lossless[i] = exact && h.qindex(i,h.quant) == 0; if !h.lossless[i] { h.coded_lossless = false } }
+    if h.coded_lossless && h.delta_q { return .err(media_error.invalid_input) }
+    h.all_lossless = h.coded_lossless && h.width == h.upscaled
+    filters(b,&p,s,&h)?
+    h.tx_select = !h.coded_lossless && flag(b,&p)?
+    h.compound = !h.intra && flag(b,&p)?
+    h.skip_mode = skip_mode(s,slots,&h) && flag(b,&p)?
+    h.warped = !h.intra && !h.resilient && s.warped && flag(b,&p)?
+    h.reduced_tx = flag(b,&p)?
+    global_motion(b,&p,&h,previous)?
+    h.grain = film_grain(b,&p,s,slots,h)?
+    h.bits = p
+    return .ok(h)
+}
+
+public func reference(_ s: borrowing Sequence, _ h: borrowing Frame) -> Reference {
+    return Reference(valid: true,id: h.id,kind: h.kind,showable: h.showable,upscaled: h.upscaled,width: h.width,height: h.height,
+        render_width: h.render_width,render_height: h.render_height,depth: s.depth,sub_x: s.sub_x,sub_y: s.sub_y,mono: s.mono,
+        hint: h.hint,hints: h.hints,warps: h.warps,deltas: h.deltas,segments: h.segments,grain: h.grain)
+}
+
+public func format(_ s: borrowing Sequence, _ h: borrowing Frame) -> codec_picture.Format {
+    var f = codec_picture.Format(width: h.upscaled,height: h.height)
+    f.coded_width = (h.upscaled+127)& ~127; f.coded_height = (h.height+127)& ~127
+    f.depth = s.depth; f.sub_x = 1+s.sub_x; f.sub_y = 1+s.sub_y; f.gbr = !s.mono && s.matrix == 0
+    f.full = s.full; f.primaries = s.primaries; f.transfer = s.transfer; f.matrix = s.matrix
+    f.chroma = if s.chroma == 2 { 3 } else { 1 }
+    f.aspect(h.render_width*h.height,h.render_height*h.upscaled)
+    return f
+}

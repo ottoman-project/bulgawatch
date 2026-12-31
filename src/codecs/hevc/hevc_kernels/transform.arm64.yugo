@@ -1,0 +1,266 @@
+import hevc_tables
+
+const func odd_weights(_ matrix: borrowing [i16;1024]) -> [i16;360] {
+    var out = [i16(0);360]
+    out[0] = 64; out[1] = 83; out[2] = 36
+    for x in 0..<16 { for k in 0..<16 {
+        if x < 4 && k < 4 { out[8+8*x+k] = matrix[32*x+4*(2*k+1)] }
+        if x < 8 && k < 8 { out[40+8*x+k] = matrix[32*x+2*(2*k+1)] }
+        out[104+16*x+k] = matrix[32*x+2*k+1]
+    } }
+    return out
+}
+let cosine_weights: [i16;360] = odd_weights(hevc_tables.inverse_cosine)
+
+asm func cosine_term(lo: v, hi: v, s: v, w: v, const lane: Int) {
+    const if lane == 0 {
+        smull lo.4s, s.4h, w.h[0]
+        smull2 hi.4s, s.8h, w.h[0]
+    } else {
+        smlal lo.4s, s.4h, w.h[lane]
+        smlal2 hi.4s, s.8h, w.h[lane]
+    }
+}
+
+asm func cosine_store(lo: v, hi: v, at: x, shift: v, const last: Bool) {
+    const if last {
+        srshl lo.4s, lo.4s, shift.4s
+        srshl hi.4s, hi.4s, shift.4s
+        sqxtn lo.4h, lo.4s
+        sqxtn2 lo.8h, hi.4s
+        str lo.q, [at]
+    } else { stp lo.q, hi.q, [at] }
+}
+
+asm func cosine_odd(src: x, dst: x, scratch: x, weights: x, shift: v, w0: v, w1: v,
+    const size: Int, const limit: Int, const points: Int) {
+    var row, sums, front, back, left: x
+    var lo, hi, s, a, b: v
+    const if points == 8 { add row, weights, #16 }
+    const if points == 16 { add row, weights, #80 }
+    const if points == 32 { add row, weights, #208 }
+    mov sums, scratch
+    const if points == size {
+        mov front, dst
+        add back, dst, #(2*size*(size-1))
+    } else {
+        mov front, scratch
+        add back, scratch, #(32*(points-1))
+    }
+    mov left, #(points/2)
+again:
+    ldr w0.q, [row], #16
+    const if points == 32 { ldr w1.q, [row], #16 }
+    const for k in 0..<(points/2) {
+        const if (2*k+1)*(size/points) < limit {
+            ldr s.q, [src, #(2*size*(2*k+1)*(size/points))]
+            const if k < 8 { cosine_term(lo, hi, s, w0, k) } else {
+                smlal lo.4s, s.4h, w1.h[k-8]
+                smlal2 hi.4s, s.8h, w1.h[k-8]
+            }
+        }
+    }
+    ldp a.q, b.q, [sums], #32
+    sub s.4s, a.4s, lo.4s
+    add lo.4s, a.4s, lo.4s
+    sub a.4s, b.4s, hi.4s
+    add hi.4s, b.4s, hi.4s
+    cosine_store(lo, hi, front, shift, points == size)
+    cosine_store(s, a, back, shift, points == size)
+    const if points == size {
+        add front, front, #(2*size)
+        sub back, back, #(2*size)
+    } else {
+        add front, front, #32
+        sub back, back, #32
+    }
+    subs left, left, #1
+    b.ne again
+}
+asm func cosine_four(src: x, scratch: x, w0: v, const size: Int, const limit: Int) {
+    var s, e0, f0, e1, f1, o0, p0, o1, p1, t, u: v
+    ldr s.q, [src]
+    sshll e0.4s, s.4h, #6
+    sshll2 f0.4s, s.8h, #6
+    mov e1.16b, e0.16b
+    mov f1.16b, f0.16b
+    const if size/2 < limit {
+        ldr s.q, [src, #(size*size)]
+        sshll t.4s, s.4h, #6
+        sshll2 u.4s, s.8h, #6
+        sub e1.4s, e0.4s, t.4s
+        sub f1.4s, f0.4s, u.4s
+        add e0.4s, e0.4s, t.4s
+        add f0.4s, f0.4s, u.4s
+    }
+    const if size/4 < limit {
+        ldr s.q, [src, #(size*size/2)]
+        smull o0.4s, s.4h, w0.h[1]
+        smull2 p0.4s, s.8h, w0.h[1]
+        smull o1.4s, s.4h, w0.h[2]
+        smull2 p1.4s, s.8h, w0.h[2]
+        const if 3*size/4 < limit {
+            ldr s.q, [src, #(3*size*size/2)]
+            smlal o0.4s, s.4h, w0.h[2]
+            smlal2 p0.4s, s.8h, w0.h[2]
+            smlsl o1.4s, s.4h, w0.h[1]
+            smlsl2 p1.4s, s.8h, w0.h[1]
+        }
+    } else {
+        movi o0.4s, #0
+        movi p0.4s, #0
+        movi o1.4s, #0
+        movi p1.4s, #0
+    }
+    add t.4s, e0.4s, o0.4s
+    add u.4s, f0.4s, p0.4s
+    stp t.q, u.q, [scratch]
+    add t.4s, e1.4s, o1.4s
+    add u.4s, f1.4s, p1.4s
+    stp t.q, u.q, [scratch, #32]
+    sub t.4s, e1.4s, o1.4s
+    sub u.4s, f1.4s, p1.4s
+    stp t.q, u.q, [scratch, #64]
+    sub t.4s, e0.4s, o0.4s
+    sub u.4s, f0.4s, p0.4s
+    stp t.q, u.q, [scratch, #96]
+}
+asm func cosine_strips(input: x, output: x, scratch: x, weights: x, count: x, down: x, const size: Int, const limit: Int) {
+    var w0, w1: v
+    var shift: v
+    var src, dst, left: x
+    dup shift.4s, down.w
+    mov src, input
+    mov dst, output
+    mov left, count
+strip:
+    ldr w0.q, [weights]
+    cosine_four(src, scratch, w0, size, limit)
+    cosine_odd(src, dst, scratch, weights, shift, w0, w1, size, limit, 8)
+    const if size >= 16 { cosine_odd(src, dst, scratch, weights, shift, w0, w1, size, limit, 16) }
+    const if size == 32 { cosine_odd(src, dst, scratch, weights, shift, w0, w1, size, limit, 32) }
+    add src, src, #16
+    add dst, dst, #16
+    subs left, left, #8
+    b.gt strip
+}
+
+package unsafe func cosine_pass<const Size: Int, const Limit: Int>(_ dst: *mut i16, _ src: *i16, _ scratch: *mut i32, _ count: Int, _ down: Int) {
+    let weights = &cosine_weights[0]
+    asm { cosine_strips(src,dst,scratch,weights,count,down,Size,Limit) }
+}
+
+package unsafe func pack_words(_ words: *mut i32, _ count: Int) {
+    asm {
+        var from, to, left: x
+        var a, b: v
+        mov from, words
+        mov to, words
+        mov left, count
+    again:
+        ldp a.q, b.q, [from], #32
+        uzp1 a.8h, a.8h, b.8h
+        str a.q, [to], #16
+        subs left, left, #8
+        b.gt again
+    }
+}
+asm func flip_8x8(a: v, b: v, c: v, d: v, e: v, f: v, g: v, h: v) {
+    var t0, t1, t2, t3, t4, t5, t6, t7: v
+    trn1 t0.8h, a.8h, b.8h
+    trn2 t1.8h, a.8h, b.8h
+    trn1 t2.8h, c.8h, d.8h
+    trn2 t3.8h, c.8h, d.8h
+    trn1 t4.8h, e.8h, f.8h
+    trn2 t5.8h, e.8h, f.8h
+    trn1 t6.8h, g.8h, h.8h
+    trn2 t7.8h, g.8h, h.8h
+    trn1 a.4s, t0.4s, t2.4s
+    trn2 c.4s, t0.4s, t2.4s
+    trn1 b.4s, t1.4s, t3.4s
+    trn2 d.4s, t1.4s, t3.4s
+    trn1 e.4s, t4.4s, t6.4s
+    trn2 g.4s, t4.4s, t6.4s
+    trn1 f.4s, t5.4s, t7.4s
+    trn2 h.4s, t5.4s, t7.4s
+    mov t0.16b, a.16b
+    mov t1.16b, b.16b
+    mov t2.16b, c.16b
+    mov t3.16b, d.16b
+    trn1 a.2d, t0.2d, e.2d
+    trn2 e.2d, t0.2d, e.2d
+    trn1 b.2d, t1.2d, f.2d
+    trn2 f.2d, t1.2d, f.2d
+    trn1 c.2d, t2.2d, g.2d
+    trn2 g.2d, t2.2d, g.2d
+    trn1 d.2d, t3.2d, h.2d
+    trn2 h.2d, t3.2d, h.2d
+}
+asm func load_8x8(at: x, step: x, a: v, b: v, c: v, d: v, e: v, f: v, g: v, h: v) {
+    ld1 {a.8h}, [at], step
+    ld1 {b.8h}, [at], step
+    ld1 {c.8h}, [at], step
+    ld1 {d.8h}, [at], step
+    ld1 {e.8h}, [at], step
+    ld1 {f.8h}, [at], step
+    ld1 {g.8h}, [at], step
+    ld1 {h.8h}, [at], step
+}
+
+package unsafe func flip_tile(_ dst: *mut i16, _ dst_step: Int, _ src: *i16, _ src_step: Int) {
+    asm {
+        var from, to: x
+        var a, b, c, d, e, f, g, h: v
+        mov from, src
+        mov to, dst
+        load_8x8(from, src_step, a, b, c, d, e, f, g, h)
+        flip_8x8(a, b, c, d, e, f, g, h)
+        st1 {a.8h}, [to], dst_step
+        st1 {b.8h}, [to], dst_step
+        st1 {c.8h}, [to], dst_step
+        st1 {d.8h}, [to], dst_step
+        st1 {e.8h}, [to], dst_step
+        st1 {f.8h}, [to], dst_step
+        st1 {g.8h}, [to], dst_step
+        st1 {h.8h}, [to], dst_step
+    }
+}
+asm func add_residual(s: v, at: x, step: x, top: v, zero: v, const bytes: Bool) {
+    var p: v
+    const if bytes {
+        ldr p.d, [at]
+        ushll p.8h, p.8b, #0
+        sqadd p.8h, p.8h, s.8h
+        sqxtun p.8b, p.8h
+        str p.d, [at]
+    } else {
+        ldr p.q, [at]
+        sqadd p.8h, p.8h, s.8h
+        smax p.8h, p.8h, zero.8h
+        smin p.8h, p.8h, top.8h
+        str p.q, [at]
+    }
+    add at, at, step
+}
+
+package unsafe func add_flipped<const Depth: Int>(_ dst: *mut u8, _ dst_step: Int, _ src: *i16, _ src_step: Int) {
+    let limit = (1<<Depth)-1
+    asm {
+        var from, to: x
+        var a, b, c, d, e, f, g, h, top, zero: v
+        mov from, src
+        mov to, dst
+        load_8x8(from, src_step, a, b, c, d, e, f, g, h)
+        flip_8x8(a, b, c, d, e, f, g, h)
+        dup top.8h, limit.w
+        movi zero.8h, #0
+        add_residual(a, to, dst_step, top, zero, Depth == 8)
+        add_residual(b, to, dst_step, top, zero, Depth == 8)
+        add_residual(c, to, dst_step, top, zero, Depth == 8)
+        add_residual(d, to, dst_step, top, zero, Depth == 8)
+        add_residual(e, to, dst_step, top, zero, Depth == 8)
+        add_residual(f, to, dst_step, top, zero, Depth == 8)
+        add_residual(g, to, dst_step, top, zero, Depth == 8)
+        add_residual(h, to, dst_step, top, zero, Depth == 8)
+    }
+}

@@ -1,0 +1,390 @@
+import audio_session
+import core
+import io
+import platform
+import video_session
+
+public struct Timing {
+    public var count: Int
+    public var total: f64
+    public var maximum: f64
+    public mutating func add(_ seconds: f64) {
+        if !core.is_finite(seconds) || seconds < 0.0 {
+            return
+        }
+        self.count += 1
+        self.total += seconds
+        if seconds > self.maximum {
+            self.maximum = seconds
+        }
+    }
+    public func average_ms() -> f64 {
+        return if self.count > 0 { self.total * 1000.0 / f64(self.count) } else { 0.0 }
+    }
+}
+
+func timing() -> Timing {
+    return Timing(count: 0, total: 0.0, maximum: 0.0)
+}
+
+func state_name(_ state: audio_session.State) -> StaticString {
+    switch state {
+        case .opening:
+            return "opening"
+        case .absent:
+            return "absent"
+        case .buffering:
+            return "buffering"
+        case .playing:
+            return "playing"
+        case .paused:
+            return "paused"
+        case .ended:
+            return "ended"
+        case .failed:
+            return "failed"
+    }
+}
+
+func stage_ms(_ stage: platform.BWStageTiming) -> f64 {
+    return if stage.samples > 0 { stage.seconds * 1000.0 / f64(stage.samples) } else { 0.0 }
+}
+
+func empty_stage() -> platform.BWStageTiming {
+    return platform.BWStageTiming(seconds: 0.0, max_seconds: 0.0, samples: 0)
+}
+
+func empty_display() -> platform.BWDisplayStats {
+    return platform.BWDisplayStats(
+        enabled: 0,
+        requests: 0,
+        presented: 0,
+        video_presented: 0,
+        skipped: 0,
+        invalid: 0,
+        pending: 0,
+        untracked: 0,
+        stale: 0,
+        reordered: 0,
+        jitter_over_8ms: 0,
+        latency: empty_stage(),
+        gpu_latency: empty_stage(),
+        interval: empty_stage(),
+        jitter: empty_stage()
+    )
+}
+
+public struct Stats {
+    public var enabled: Bool
+    public var started_at: f64
+    public var sampled_at: f64
+    public var next_report: f64
+    public var decoded: Int
+    public var present_deferred: Int
+    public var redraw_deferred: Int
+    public var presented: Int
+    public var late_dropped: Int
+    public var seek_discarded: Int
+    public var fallback_pts: Int
+    public var seeks: Int
+    public var rate_changes: Int
+    public var seek_failed: Int
+    public var rebuffer_events: Int
+    public var rebuffer_completed: Int
+    public var rebuffer_cancelled: Int
+    public var rebuffer_discarded: Int
+    public var rebuffer_active: Bool
+    public var rebuffer_time: Timing
+    public var redraws: Int
+    public var pending: Int
+    public var paused: Bool
+    public var video_ended: Bool
+    public var decode: Timing
+    public var render: platform.BWRenderStats
+    public var present: Timing
+    public var present_success: Timing
+    public var worker: video_session.Snapshot
+    public var audio: audio_session.Snapshot
+    public var queue_peak: f64
+    public var av_samples: Int
+    public var av_generation: Int
+    public var av_delta: f64
+    public var av_abs_max: f64
+    public var interval: Timing
+    public var jitter: Timing
+    public var jitter_over_8ms: Int
+    public var pacing_valid: Bool
+    public var pacing_generation: Int
+    public var last_completed: f64
+    public var last_pts: f64
+    public var last_speed: f64
+    public var completion_samples: Int
+    public var completion_delta_sum: f64
+    public var completion_abs_max: f64
+
+    public mutating func reset_pacing() {
+        self.pacing_valid = false
+    }
+    public mutating func completed(
+        _ time: f64,
+        _ pts: f64,
+        _ generation: Int,
+        _ speed: f64,
+        _ paused: Bool
+    ) {
+        if !self.enabled {
+            return
+        }
+        if paused || !core.is_finite(time) || !core.is_finite(pts) || !core.is_finite(speed) ||
+            speed <= 0.0 {
+            self.reset_pacing()
+            return
+        }
+        if self.pacing_valid && generation == self.pacing_generation && speed == self.last_speed &&
+            time > self.last_completed && pts > self.last_pts {
+            let interval = time - self.last_completed
+            let error = core.abs(interval - (pts - self.last_pts) / speed)
+            self.interval.add(interval)
+            self.jitter.add(error)
+            if error > 0.008 {
+                self.jitter_over_8ms += 1
+            }
+        }
+        self.pacing_valid = true
+        self.pacing_generation = generation
+        self.last_completed = time
+        self.last_pts = pts
+        self.last_speed = speed
+    }
+    public mutating func completed_av(_ time: f64, _ pts: f64, _ sound: audio_session.Snapshot) {
+        if !self.enabled || sound.state != .playing || !core.is_finite(time) ||
+            !core.is_finite(pts) || time < sound.measured_at {
+            return
+        }
+        let position = core.min(
+            sound.buffered_until,
+            sound.position + (time - sound.measured_at) * sound.speed
+        )
+        let delta = pts - position
+        if !core.is_finite(delta) {
+            return
+        }
+        self.completion_samples += 1
+        self.completion_delta_sum += delta
+        self.completion_abs_max = core.max(self.completion_abs_max, core.abs(delta))
+    }
+
+    public mutating func observe_render(_ stats: platform.BWRenderStats) {
+        self.render = stats
+    }
+    public mutating func observe_video(_ worker: video_session.Snapshot) {
+        if !self.enabled {
+            return
+        }
+        self.worker = worker
+        self.decode = Timing(
+            count: worker.decode_calls,
+            total: worker.decode_seconds,
+            maximum: worker.decode_max
+        )
+    }
+    public mutating func observe_audio(_ sound: audio_session.Snapshot) {
+        if !self.enabled {
+            return
+        }
+        self.audio = sound
+        if sound.queued_seconds > self.queue_peak {
+            self.queue_peak = sound.queued_seconds
+        }
+    }
+    public mutating func observe_av(_ delta: f64, _ generation: Int) {
+        if !self.enabled || !core.is_finite(delta) {
+            return
+        }
+        self.av_samples += 1
+        self.av_generation = generation
+        self.av_delta = delta
+        if core.abs(delta) > self.av_abs_max {
+            self.av_abs_max = core.abs(delta)
+        }
+    }
+    public mutating func seeked(_ pending: Bool) {
+        if !self.enabled {
+            return
+        }
+        self.reset_pacing()
+        self.seeks += 1
+        if pending {
+            self.seek_discarded += 1
+        }
+        self.av_generation = -1
+    }
+    public mutating func retimed() {
+        if !self.enabled {
+            return
+        }
+        self.reset_pacing()
+        self.rate_changes += 1
+        self.av_generation = -1
+    }
+    public mutating func due(_ time: f64) -> Bool {
+        if !self.enabled || !core.is_finite(time) {
+            return false
+        }
+        self.sampled_at = time
+        if time < self.next_report {
+            return false
+        }
+        self.next_report = time + 1.0
+        return true
+    }
+    public func report(final: Bool = false) {
+        if !self.enabled {
+            return
+        }
+        let kind: StaticString = if final { "final" } else { "periodic" }
+        self.report_video(kind)
+        self.report_timing(kind)
+        self.report_audio(kind)
+        self.report_sync(kind)
+        self.report_render(kind)
+    }
+    private func report_video(_ kind: StaticString) {
+        let elapsed = self.sampled_at - self.started_at
+        let p = self.worker.storage
+        let decoder: StaticString = if core.string_bytes(self.worker.device).count > 0 { self.worker.device } else { "software" }
+        io.eprint_line(
+            "[stats] kind=\(kind) section=video elapsed_s=\(elapsed) video_decoder=\(decoder) decoded=\(self.decoded) presented=\(self.presented) present_deferred=\(self.present_deferred) redraw_deferred=\(self.redraw_deferred) late_dropped=\(self.late_dropped) seek_discarded=\(self.seek_discarded) fallback_pts=\(self.fallback_pts) pending=\(self.pending) redraws=\(self.redraws) seeks=\(self.seeks) rate_changes=\(self.rate_changes) seek_failed=\(self.seek_failed) rebuffer_events=\(self.rebuffer_events) rebuffer_completed=\(self.rebuffer_completed) rebuffer_cancelled=\(self.rebuffer_cancelled) rebuffer_discarded=\(self.rebuffer_discarded) rebuffer_active=\(self.rebuffer_active) paused=\(self.paused) video_ended=\(self.video_ended) video_generation=\(self.worker.generation) worker_decoded=\(self.worker.decoded) worker_invalidated=\(self.worker.invalidated) worker_preroll=\(self.worker.preroll) decoded_until_s=\(self.worker.decoded_until) video_capacity_wait=\(self.worker.capacity_wait) video_queued=\(self.worker.queued) video_bytes=\(self.worker.bytes) video_peak_frames=\(self.worker.peak_frames) video_peak_bytes=\(self.worker.peak_bytes) producer_waits=\(self.worker.producer_waits) consumer_waits=\(self.worker.consumer_waits) frame_allocations=\(p.allocations) frame_reuses=\(p.reuses) frame_frees=\(p.frees) frame_pool_evictions=\(p.evictions) frame_pool_waits=\(p.waits) frame_storage_bytes=\(p.bytes) frame_storage_peak_bytes=\(p.peak_bytes) frame_storage_buffers=\(p.buffers) frame_cached_bytes=\(p.cached_bytes) frame_cached_buffers=\(p.cached_buffers) frame_copy_bytes=\(p.copied_bytes) frame_bulk_planes=\(p.bulk_planes) frame_copy_rows=\(p.rows)"
+        )
+    }
+    private func report_timing(_ kind: StaticString) {
+        let p = self.worker.storage
+        let allocation = if p.allocations > 0 {
+            p.allocation_seconds * 1000.0 / f64(p.allocations)
+        } else { 0.0 }
+        let copying = if p.copies > 0 { p.copy_seconds * 1000.0 / f64(p.copies) } else { 0.0 }
+        let upload = if self.render.upload_samples > 0 {
+            self.render.upload_seconds * 1000.0 / f64(self.render.upload_samples)
+        } else { 0.0 }
+        io.eprint_line(
+            "[stats] kind=\(kind) section=timing frame_alloc_avg_ms=\(allocation) frame_alloc_max_ms=\(p.allocation_max * 1000.0) frame_copy_calls=\(p.copies) frame_copy_avg_ms=\(copying) frame_copy_max_ms=\(p.copy_max * 1000.0) rebuffer_avg_ms=\(self.rebuffer_time.average_ms()) rebuffer_max_ms=\(self.rebuffer_time.maximum * 1000.0) decode_calls=\(self.decode.count) decode_avg_ms=\(self.decode.average_ms()) decode_max_ms=\(self.decode.maximum * 1000.0) present_calls=\(self.present.count) present_avg_ms=\(self.present.average_ms()) present_max_ms=\(self.present.maximum * 1000.0) present_success_avg_ms=\(self.present_success.average_ms()) present_success_max_ms=\(self.present_success.maximum * 1000.0) interval_samples=\(self.interval.count) interval_avg_ms=\(self.interval.average_ms()) interval_max_ms=\(self.interval.maximum * 1000.0) jitter_avg_ms=\(self.jitter.average_ms()) jitter_max_ms=\(self.jitter.maximum * 1000.0) jitter_over_8ms=\(self.jitter_over_8ms) upload_samples=\(self.render.upload_samples) upload_avg_ms=\(upload) upload_max_ms=\(self.render.upload_max_seconds * 1000.0) drawable_samples=\(self.render.drawable.samples) drawable_misses=\(self.render.drawable_misses) drawable_stale=\(self.render.drawable_stale) drawable_pending=\(self.render.drawable_pending) surface_skips=\(self.render.surface_skips) drawable_avg_ms=\(stage_ms(self.render.drawable)) drawable_max_ms=\(self.render.drawable.max_seconds * 1000.0) encode_samples=\(self.render.encode.samples) encode_avg_ms=\(stage_ms(self.render.encode)) encode_max_ms=\(self.render.encode.max_seconds * 1000.0) submit_samples=\(self.render.submit.samples) submit_avg_ms=\(stage_ms(self.render.submit)) submit_max_ms=\(self.render.submit.max_seconds * 1000.0) wait_samples=\(self.render.wait.samples) wait_avg_ms=\(stage_ms(self.render.wait)) wait_max_ms=\(self.render.wait.max_seconds * 1000.0) completion_samples=\(self.render.completion.samples) completion_avg_ms=\(stage_ms(self.render.completion)) completion_max_ms=\(self.render.completion.max_seconds * 1000.0) gpu_in_flight=\(self.render.in_flight) gpu_in_flight_peak=\(self.render.in_flight_peak) gpu_busy=\(self.render.gpu_busy) gpu_completed=\(self.render.completed) gpu_shown=\(self.render.shown) gpu_stale=\(self.render.stale) gpu_failed=\(self.render.failed) resource_bytes=\(self.render.resource_bytes)"
+        )
+    }
+    private func report_render(_ kind: StaticString) {
+        let r = self.render
+        let d = r.display
+        let display = "gpu_frame_limit=\(r.frame_limit) display_enabled=\(d.enabled) display_requests=\(d.requests) display_presented=\(d.presented) display_video=\(d.video_presented) display_skipped=\(d.skipped) display_invalid=\(d.invalid) display_pending=\(d.pending) display_untracked=\(d.untracked) display_stale=\(d.stale) display_reordered=\(d.reordered) display_latency_avg_ms=\(stage_ms(d.latency)) display_latency_max_ms=\(d.latency.max_seconds * 1000.0) display_gpu_avg_ms=\(stage_ms(d.gpu_latency)) display_gpu_max_ms=\(d.gpu_latency.max_seconds * 1000.0) display_interval_samples=\(d.interval.samples) display_interval_avg_ms=\(stage_ms(d.interval)) display_interval_max_ms=\(d.interval.max_seconds * 1000.0) display_jitter_avg_ms=\(stage_ms(d.jitter)) display_jitter_max_ms=\(d.jitter.max_seconds * 1000.0) display_jitter_over_8ms=\(d.jitter_over_8ms)"
+        if r.gpu_samples > 0 {
+            io.eprint_line(
+                "[stats] kind=\(kind) section=render \(display) gpu_samples=\(r.gpu_samples) gpu_avg_ms=\(r.gpu_seconds * 1000.0 / f64(r.gpu_samples)) gpu_max_ms=\(r.gpu_max_seconds * 1000.0) render_passes=\(r.passes) video_passes=\(r.video_passes) intermediate_bytes=\(r.intermediate_bytes) hdr=\(r.hdr) source_peak_nits=\(r.source_peak) peak_source=\(r.peak_source)"
+            )
+        } else {
+            io.eprint_line(
+                "[stats] kind=\(kind) section=render \(display) gpu_samples=0 gpu_avg_ms=unavailable gpu_max_ms=unavailable render_passes=\(r.passes) video_passes=\(r.video_passes) intermediate_bytes=\(r.intermediate_bytes) hdr=\(r.hdr) source_peak_nits=\(r.source_peak) peak_source=\(r.peak_source)"
+            )
+        }
+    }
+    private func report_audio(_ kind: StaticString) {
+        let state = state_name(self.audio.state)
+        io.eprint_line(
+            "[stats] kind=\(kind) section=audio state=\(state) stream=\(self.audio.stream) track_revision=\(self.audio.track_revision) track_error=\(self.audio.track_error) video_held=\(self.audio.video_held) generation=\(self.audio.generation) rate=\(self.audio.sample_rate) speed=\(self.audio.speed) position_s=\(self.audio.position) queued_ms=\(self.audio.queued_seconds * 1000.0) queue_peak_ms=\(self.queue_peak * 1000.0) latency_ms=\(self.audio.latency_seconds * 1000.0) underrun_frames=\(self.audio.underrun_total) underrun_callbacks=\(self.audio.underrun_callbacks) audio_error=\(self.audio.error)"
+        )
+    }
+    public func av_valid() -> Bool {
+        return self.enabled && !self.paused && self.audio.state == .playing &&
+            self.audio.generation == self.av_generation
+    }
+    private func report_sync(_ kind: StaticString) {
+        let valid = self.av_valid()
+        let average = if self.completion_samples > 0 {
+            self.completion_delta_sum * 1000.0 / f64(self.completion_samples)
+        } else { 0.0 }
+        io.eprint_line(
+            "[stats] kind=\(kind) section=sync av_valid=\(valid) av_samples=\(self.av_samples) av_delta_ms=\(self.av_delta * 1000.0) av_abs_max_ms=\(self.av_abs_max * 1000.0) completion_av_samples=\(self.completion_samples) completion_av_avg_ms=\(average) completion_av_abs_max_ms=\(self.completion_abs_max * 1000.0)"
+        )
+    }
+}
+
+public func start(enabled: Bool, time: f64) -> Stats {
+    return Stats(
+        enabled: enabled,
+        started_at: time,
+        sampled_at: time,
+        next_report: time +
+            1.0,
+        decoded: 0,
+        present_deferred: 0,
+        redraw_deferred: 0,
+        presented: 0,
+        late_dropped: 0,
+        seek_discarded: 0,
+        fallback_pts: 0,
+        seeks: 0,
+        rate_changes: 0,
+        seek_failed: 0,
+        rebuffer_events: 0,
+        rebuffer_completed: 0,
+        rebuffer_cancelled: 0,
+        rebuffer_discarded: 0,
+        rebuffer_active: false,
+        rebuffer_time: timing(),
+        redraws: 0,
+        pending: 0,
+        paused: false,
+        video_ended: false,
+        decode: timing(),
+        render: platform.BWRenderStats(
+            gpu_seconds: 0.0,
+            gpu_max_seconds: 0.0,
+            gpu_samples: 0,
+            passes: 0,
+            video_passes: 0,
+            intermediate_bytes: 0,
+            source_peak: 0.0,
+            peak_source: 0,
+            hdr: 0,
+            upload_seconds: 0.0,
+            upload_max_seconds: 0.0,
+            upload_samples: 0,
+            drawable: empty_stage(),
+            encode: empty_stage(),
+            submit: empty_stage(),
+            wait: empty_stage(),
+            drawable_misses: 0,
+            drawable_stale: 0,
+            drawable_pending: 0,
+            surface_skips: 0,
+            completion: empty_stage(),
+            in_flight: 0,
+            in_flight_peak: 0,
+            gpu_busy: 0,
+            completed: 0,
+            shown: 0,
+            stale: 0,
+            failed: 0,
+            resource_bytes: 0,
+            frame_limit: 0,
+            display: empty_display()
+        ),
+        present: timing(),
+        present_success: timing(),
+        worker: video_session.empty_snapshot(),
+        audio: audio_session.empty_snapshot(),
+        queue_peak: 0.0,
+        av_samples: 0,
+        av_generation: -1,
+        av_delta: 0.0,
+        av_abs_max: 0.0,
+        interval: timing(),
+        jitter: timing(),
+        jitter_over_8ms: 0,
+        pacing_valid: false,
+        pacing_generation: -1,
+        last_completed: 0.0,
+        last_pts: 0.0,
+        last_speed: 1.0,
+        completion_samples: 0,
+        completion_delta_sum: 0.0,
+        completion_abs_max: 0.0
+    )
+}

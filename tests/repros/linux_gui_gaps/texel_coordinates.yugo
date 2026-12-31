@@ -1,0 +1,19 @@
+// For a one-to-one copy, reading by integer coordinates costs 64-bit arithmetic and bounds checks.
+import gpu
+import simd
+
+struct Corner { @position var clip: simd.Vector<f32, 4>; var uv: simd.Vector<f32, 2> }
+
+@fragment
+func copy_read(_ info: gpu.FragmentInfo, _ vertex: Corner,
+               _ image: gpu.TextureRead<gpu.Rgba16Float>) -> simd.Vector<f32, 4> {
+    return image.read(Int(info.x), Int(info.y))
+}
+
+@fragment
+func copy_sample(_ info: gpu.FragmentInfo, _ vertex: Corner,
+                 _ image: gpu.TextureRead<gpu.Rgba16Float>) -> simd.Vector<f32, 4> {
+    return image.sample(gpu.LinearClampToEdge(), at: vertex.uv)
+}
+
+func main() -> Int { return 0 }

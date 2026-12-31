@@ -1,0 +1,189 @@
+import raw
+
+asm func product_add(lo: ymm, hi: ymm, a: ymm, b: ymm, c: ymm, t: ymm, const size: Int) {
+    vpunpcklwd t, a, b
+    vpmaddwd t, t, c
+    vpaddd lo, lo, t
+    const if size > 4 {
+        vpunpckhwd t, a, b
+        vpmaddwd t, t, c
+        vpaddd hi, hi, t
+    }
+}
+
+asm func product_store(lo: ymm, lo_x: xmm, hi: ymm, t: ymm, to: r, count: xmm, const size: Int) {
+    vpcmpeqd t, t, t
+    vpsrad lo, lo, count
+    vpsrad hi, hi, count
+    vpsubd lo, lo, t
+    vpsubd hi, hi, t
+    vpsrad lo, lo, #1
+    vpsrad hi, hi, #1
+    vpackssdw lo, lo, hi
+    store(lo,lo_x,to,size)
+}
+@target_features(.avx2) @inline(.never)
+unsafe func across_strip<const Size: Int>(_ dst: *mut i16, _ src: *i16, _ pitch: Int, _ height: Int, _ count: Int, _ m: *i16, _ next: Int, _ shift: Int) {
+    asm {
+        var lo: ymm("ymm15")
+        var lo_x: xmm("xmm15")
+        var a: ymm("ymm14")
+        var a_x: xmm("xmm14")
+        var b: ymm("ymm13")
+        var b_x: xmm("xmm13")
+        var c: ymm("ymm12")
+        var c_x: xmm("xmm12")
+        var hi, t: ymm
+        var by: xmm
+        var to: r = dst
+        var from: r = src
+        var rows: r = height
+        var at, line, left, spare: r
+        lea spare, [shift - 1]
+        vmovd by, spare.d
+    row:
+        mov at, from
+        mov line, m
+        mov left, count
+        vpxor lo, lo, lo
+        vpxor hi, hi, hi
+        sub left, #2
+        jl last
+    pair:
+        vpbroadcastd c, [at]
+        final_load(a,a_x,line,Size)
+        add line, next
+        final_load(b,b_x,line,Size)
+        add line, next
+        product_add(lo,hi,a,b,c,t,Size)
+        add at, #4
+        sub left, #2
+        jge pair
+    last:
+        cmp left, #-1
+        jne done
+        movzx spare.d, [at].w
+        vmovd c_x, spare.d
+        vpbroadcastd c, c_x
+        final_load(a,a_x,line,Size)
+        product_add(lo,hi,a,a,c,t,Size)
+    done:
+        product_store(lo,lo_x,hi,t,to,by,Size)
+        add from, pitch
+        add to, pitch
+        sub rows, #1
+        jne row
+        vzeroupper
+    }
+}
+
+package unsafe func across(_ dst: *mut i16, _ src: *i16, _ pitch: Int, _ height: Int, _ count: Int, _ m: *i16, _ n: Int, _ shift: Int) {
+    var x = 0
+    while x+16 <= n { across_strip<16>(raw.offset(dst,by: x),src,2*pitch,height,count,raw.offset_const(m,by: x),2*n,shift); x += 16 }
+    if n == 8 { across_strip<8>(dst,src,2*pitch,height,count,m,2*n,shift) } else if n < 8 { across_strip<4>(dst,src,2*pitch,height,count,m,2*n,shift) }
+}
+@target_features(.avx2) @inline(.never)
+unsafe func down_strip<const Size: Int>(_ dst: *mut i16, _ src: *i16, _ pitch: Int, _ count: Int, _ m: *i16, _ next: Int, _ n: Int, _ shift: Int) {
+    asm {
+        var lo: ymm("ymm15")
+        var lo_x: xmm("xmm15")
+        var a: ymm("ymm14")
+        var a_x: xmm("xmm14")
+        var b: ymm("ymm13")
+        var b_x: xmm("xmm13")
+        var hi, t, c, zero: ymm
+        var by: xmm
+        var to: r = dst
+        var weights: r = m
+        var rows: r = n
+        var at, line, left, spare: r
+        lea spare, [shift - 1]
+        vmovd by, spare.d
+        vpxor zero, zero, zero
+    row:
+        mov at, weights
+        mov line, src
+        mov left, count
+        vpxor lo, lo, lo
+        vpxor hi, hi, hi
+        sub left, #2
+        jl last
+    pair:
+        vpbroadcastw c, [at]
+        add at, next
+        vpbroadcastw t, [at]
+        add at, next
+        vpblendw c, c, t, #0xaa
+        final_load(a,a_x,line,Size)
+        add line, pitch
+        final_load(b,b_x,line,Size)
+        add line, pitch
+        product_add(lo,hi,a,b,c,t,Size)
+        sub left, #2
+        jge pair
+    last:
+        cmp left, #-1
+        jne done
+        vpbroadcastw c, [at]
+        final_load(a,a_x,line,Size)
+        product_add(lo,hi,a,zero,c,t,Size)
+    done:
+        product_store(lo,lo_x,hi,t,to,by,Size)
+        add weights, #2
+        add to, pitch
+        sub rows, #1
+        jne row
+        vzeroupper
+    }
+}
+
+package unsafe func down(_ dst: *mut i16, _ src: *i16, _ pitch: Int, _ columns: Int, _ count: Int, _ m: *i16, _ n: Int, _ shift: Int) {
+    var x = 0
+    while x+16 <= columns { down_strip<16>(raw.offset(dst,by: x),raw.offset_const(src,by: x),2*pitch,count,m,2*n,n,shift); x += 16 }
+    if columns&8 != 0 { down_strip<8>(raw.offset(dst,by: x),raw.offset_const(src,by: x),2*pitch,count,m,2*n,n,shift); x += 8 }
+    if columns&4 != 0 { down_strip<4>(raw.offset(dst,by: x),raw.offset_const(src,by: x),2*pitch,count,m,2*n,n,shift) }
+}
+
+@target_features(.avx2) @inline(.never)
+unsafe func add_strip<const Bytes: Bool, const Size: Int>(_ dst: *mut u8, _ stride: Int, _ residual: *i16, _ pitch: Int, _ height: Int, _ top: Int) {
+    asm {
+        var s: ymm("ymm15")
+        var s_x: xmm("xmm15")
+        var t: ymm("ymm14")
+        var t_x: xmm("xmm14")
+        var edge, zero: ymm
+        var to: r = dst
+        var from: r = residual
+        var rows: r = height
+        vmovd s_x, top.d
+        vpbroadcastw edge, s_x
+        vpxor zero, zero, zero
+    row:
+        load(s,s_x,to,Bytes,Size)
+        final_load(t,t_x,from,Size)
+        vpaddsw s, s, t
+        const if Bytes {
+            const if Size == 16 { vextracti128 t_x, s, #1 }
+            vpackuswb s_x, s_x, t_x
+            const if Size == 16 { vmovdqu [to], s_x }
+            const if Size == 8 { vmovq [to], s_x }
+            const if Size == 4 { vmovd [to], s_x }
+        } else {
+            vpmaxsw s, s, zero
+            vpminsw s, s, edge
+            store(s,s_x,to,Size)
+        }
+        add to, stride
+        add from, pitch
+        sub rows, #1
+        jne row
+        vzeroupper
+    }
+}
+
+package unsafe func add<const Bytes: Bool>(_ dst: *mut u8, _ stride: Int, _ residual: *i16, _ width: Int, _ height: Int, _ top: Int) {
+    let n = if Bytes { 1 } else { 2 }; var x = 0
+    while x+16 <= width { add_strip<Bytes,16>(raw.offset(dst,by: x*n),stride,raw.offset_const(residual,by: x),2*width,height,top); x += 16 }
+    if width == 8 { add_strip<Bytes,8>(dst,stride,residual,2*width,height,top) }
+    if width == 4 { add_strip<Bytes,4>(dst,stride,residual,2*width,height,top) }
+}

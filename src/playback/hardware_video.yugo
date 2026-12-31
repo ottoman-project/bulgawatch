@@ -1,0 +1,403 @@
+unsafe module
+import codec_bits
+import codec_picture
+import core
+import hardware_frame
+import hardware_headers
+import isobmff
+import media
+import media_engine
+import media_error
+import raw
+import sample_cursor
+import sample_video
+import vp9_header
+import vp9_plan
+
+let places: Int = 17
+struct Pending {
+    var sample: Int = -1
+    var pts: Int = 0
+    var duration: Int = 0
+}
+
+struct Units {
+    var kind: Int = -1
+    var no_prior: Bool = false
+    var ends: Bool = false
+}
+
+public struct Stream {
+    public var cursor: sample_cursor.Cursor
+    private var decoder_: *mut media.BWHardwareDecoder
+    private var headers_: hardware_headers.Reader
+    private var frames_: core.Buffer<*mut media.BWDecodedFrame>
+    private var formats_: core.Buffer<codec_picture.Format>
+    private var mapped_: *mut media.BWDecodedFrame
+    public var planes: hardware_frame.Planes
+    private var pixels_: core.Buffer<u8>
+    private var pending_: [Pending; 17]
+    private var shown_: Int = -1
+    private let config_: core.Buffer<u8>
+    private let length_: Int
+    private let codec_: hardware_headers.Codec
+    private let description_: Int
+    private var seek_sync_: Bool = false
+    private var starts_: Bool = true
+    private var suppress_: Bool = false
+    public var format: codec_picture.Format
+    public var pts: Int = 0
+    public var duration: Int = 0
+
+    public mutating func seek(_ tick: Int) {
+        self.cursor.seek(tick)
+        self.headers_.flush()
+        self.clear()
+        self.shown_ = -1
+        self.seek_sync_ = true
+        self.starts_ = true
+        self.suppress_ = false
+    }
+
+    private mutating func clear() {
+        for i in 0..<places {
+            self.pending_[i].sample = -1
+            media.bw_frame_clear(self.frames_[i])
+        }
+    }
+
+    public func picture() -> *media.BWDecodedFrame {
+        return raw.as_const(self.frames_[self.shown_])
+    }
+
+    public func origin() -> (Int, Int) {
+        let f = self.format
+        let all = self.picture()
+        if Int(all.pointee.width) == f.width && Int(all.pointee.height) == f.height {
+            return (0, 0)
+        }
+        return (f.left, f.top)
+    }
+
+    public mutating func unpack() -> Result<(), i32> {
+        let mapped = media.bw_hardware_decoder_map(self.mapped_, self.picture())
+        if mapped < 0 {
+            return .err(mapped)
+        }
+        let f = self.format
+        let (left, top) = self.origin()
+        let planes = hardware_frame.unpack(raw.as_const(self.mapped_), f.width, f.height, left, top, &self.pixels_)
+        media.bw_frame_clear(self.mapped_)
+        self.planes = planes?
+        return .ok(())
+    }
+    public func pixels() -> ReadSpan<u8> from self {
+        return self.pixels_.span()
+    }
+
+    func hevc() -> Bool {
+        return self.codec_ == .hevc
+    }
+
+    func known(_ nal: ReadSpan<u8>) -> Bool {
+        let config = self.config_.span()
+        for at in 0..<core.max(0, config.count - nal.count + 1) {
+            if core.bytes_equal(config[at..<(at + nal.count)], nal) {
+                return true
+            }
+        }
+        return false
+    }
+
+    func units() -> Result<Units, i32> {
+        let packet = self.cursor.packet.span()
+        var result = Units()
+        var pos = 0
+        while pos < packet.count {
+            let nal = codec_bits.next_nal(packet, &pos, self.length_)?
+            let kind = if self.hevc() { Int(nal[0] >> 1) & 63 } else { Int(nal[0]) & 31 }
+            let picture = if self.hevc() { kind < 32 } else { kind == 1 || kind == 5 }
+            let parameters = if self.hevc() { kind >= 32 && kind <= 34 } else { kind == 7 || kind == 8 }
+            if parameters && !self.known(nal) {
+                return .err(media_error.unsupported)
+            }
+            if picture && result.kind < 0 {
+                result.kind = kind
+                result.no_prior = self.hevc() && nal.count > 2 && nal[2] & 64 != 0
+            }
+            if self.hevc() && (kind == 36 || kind == 37) {
+                result.ends = true
+            }
+        }
+        return if result.kind < 0 { .err(media_error.unsupported) } else { .ok(result) }
+    }
+
+    func ready(_ pts: Int) -> Bool {
+        let next = self.cursor.samples.columns().pts
+        for i in self.cursor.position..<core.min(next.count, self.cursor.position + places) {
+            if next[i] < pts {
+                return false
+            }
+        }
+        return true
+    }
+
+    mutating func take_frames(_ sample: sample_cursor.Sample, _ index: Int) -> Result<sample_video.Step, i32> {
+        let packet = self.cursor.packet.span()
+        let parts = vp9_header.index(packet, packet.count)?
+        var key = false
+        var visible = 0
+        for i in 0..<parts.count {
+            let tag = vp9_header.prefix(packet[parts.start(i)..<parts.ends[i]])?
+            key = key || tag.key
+            if tag.show { visible += 1 }
+        }
+        if self.seek_sync_ && !key && self.cursor.back_up(index) {
+            return .ok(.again)
+        }
+        var shown = 0
+        for i in 0..<parts.count {
+            let frame = packet[parts.start(i)..<parts.ends[i]]
+            let tag = vp9_header.prefix(frame)?
+            if self.seek_sync_ && !tag.key {
+                if tag.show { shown += 1 }
+                continue
+            }
+            self.seek_sync_ = false
+            var free = 0
+            while free < places && self.pending_[free].sample >= 0 { free += 1 }
+            if free == places {
+                return .err(media_error.unsupported)
+            }
+            var format = self.headers_.read_frame(frame)?
+            let decoded = media.bw_hardware_decoder_decode(self.decoder_, &frame[0], frame.count, raw.as_const(&self.headers_.picture), self.frames_[free])
+            if decoded < 0 {
+                return .err(decoded)
+            }
+            if !tag.show { continue }
+            self.cursor.feed.pointee.adjust(&format)
+            self.formats_[free] = format
+            let from = sample.duration * shown / visible
+            shown += 1
+            self.pending_[free] = Pending(sample: index, pts: sample.pts + from, duration: sample.duration * shown / visible - from)
+        }
+        return .ok(.again)
+    }
+
+    public mutating func step() -> Result<sample_video.Step, i32> {
+        if self.shown_ >= 0 {
+            media.bw_frame_clear(self.frames_[self.shown_])
+            self.shown_ = -1
+        }
+        if self.cursor.fill()? == .pending {
+            return .ok(.again)
+        }
+        var first = -1
+        var free = -1
+        var waiting = 0
+        for i in 0..<places {
+            let p = self.pending_[i]
+            if p.sample < 0 {
+                free = i
+                continue
+            }
+            waiting += 1
+            if first < 0 || p.pts < self.pending_[first].pts ||
+                (p.pts == self.pending_[first].pts && p.sample < self.pending_[first].sample) {
+                first = i
+            }
+        }
+        let enough = waiting > Int(media.bw_hardware_decoder_lead()) || self.cursor.position >= self.cursor.samples.columns().pts.count
+        if first >= 0 && enough && self.ready(self.pending_[first].pts) {
+            let p = self.pending_[first]
+            let finished = media.bw_hardware_decoder_finish(self.decoder_, raw.as_const(self.frames_[first]))
+            if finished < 0 {
+                return .err(finished)
+            }
+            self.pending_[first].sample = -1
+            self.shown_ = first
+            self.pts = p.pts
+            self.duration = self.cursor.span(p.pts, p.duration)
+            self.format = self.formats_[first]
+            return .ok(.frame)
+        }
+        guard let sample = self.cursor.next()? else {
+            return .ok(.end)
+        }
+        let index = self.cursor.position - 1
+        if sample.size == 0 || sample.description != self.description_ || free < 0 {
+            return .err(media_error.unsupported)
+        }
+        if self.codec_ == .vp9 {
+            return self.take_frames(sample, index)
+        }
+        let units = self.units()?
+        if self.seek_sync_ {
+            let access = if self.hevc() { units.kind >= 16 && units.kind <= 23 } else { units.kind == 5 }
+            if !access && !self.cursor.feed.pointee.recovers(index) && self.cursor.back_up(index) {
+                return .ok(.again)
+            }
+            self.seek_sync_ = false
+        }
+        if self.hevc() {
+            if units.kind >= 16 && units.kind <= 23 {
+                let reset = self.starts_ || units.kind != 21
+                if reset && (units.kind == 21 || units.no_prior) {
+                    self.clear()
+                }
+                self.suppress_ = reset
+            }
+            self.starts_ = units.ends
+            if (units.kind == 8 || units.kind == 9) && self.suppress_ {
+                return .ok(.again)
+            }
+        }
+        let bytes = self.cursor.packet.span()
+        var about: *media.BWPicture = nil
+        if media.bw_hardware_decoder_needs_headers() != 0 {
+            self.headers_.read(bytes)?
+            about = raw.as_const(&self.headers_.picture)
+        }
+        let decoded = media.bw_hardware_decoder_decode(self.decoder_, &bytes[0], bytes.count, about, self.frames_[free])
+        if decoded < 0 {
+            return .err(decoded)
+        }
+        self.pending_[free] = Pending(sample: index, pts: sample.pts, duration: sample.duration)
+        return .ok(.again)
+    }
+
+    deinit {
+        unsafe {
+            for i in 0..<self.frames_.count() {
+                media.bw_frame_free(&self.frames_[i])
+            }
+            media.bw_frame_free(&self.mapped_)
+            media.bw_hardware_decoder_close(self.decoder_)
+        }
+    }
+}
+
+public func takes_vp9(_ hardware: media_engine.Hardware) -> Bool {
+    return hardware != .off && media.bw_hardware_decoder_needs_headers() != 0
+}
+
+func first_format(_ cursor: inout sample_cursor.Cursor) -> Optional<codec_picture.Format> {
+    var filled = cursor.fill()
+    while case .ok(.pending) = filled { filled = cursor.fill() }
+    if cursor.samples.count() == 0 || cursor.samples[0].size > 67108864 || !cursor.load(cursor.samples[0]) {
+        return .none
+    }
+    let packet = cursor.packet.span()
+    guard case .ok(let parts) = vp9_header.index(packet, packet.count) else {
+        return .none
+    }
+    var follower = vp9_plan.follower()
+    guard case .ok(let plan) = follower.read(packet[0..<parts.ends[0]]) else {
+        return .none
+    }
+    return .some(plan.header.format)
+}
+
+func codec_for(_ coding: Int) -> Optional<hardware_headers.Codec> {
+    if coding == isobmff.tag("hvc1") || coding == isobmff.tag("hev1") { return .some(.hevc) }
+    if coding == isobmff.tag("avc1") || coding == isobmff.tag("avc3") { return .some(.h264) }
+    if coding == isobmff.tag("vp09") { return .some(.vp9) }
+    return .none
+}
+
+func description(_ cursor: borrowing sample_cursor.Cursor) -> Int {
+    let descriptions = cursor.samples.columns().description
+    return if descriptions.count > 0 { descriptions[0] } else { 1 }
+}
+
+public func supported(_ cursor: borrowing sample_cursor.Cursor) -> Bool {
+    return codec_for(cursor.coding(description(cursor))) != .none
+}
+
+public func open(_ cursor: inout Optional<sample_cursor.Cursor>, _ hardware: media_engine.Hardware) -> Result<Optional<Stream>, i32> {
+    if hardware == .off {
+        return .ok(.none)
+    }
+    var index = 1
+    var codec: hardware_headers.Codec = .h264
+    var format = codec_picture.Format(width: 0, height: 0)
+    var decoder: *mut media.BWHardwareDecoder = nil
+    var headers: Optional<hardware_headers.Reader> = .none
+    var config = core.buffer<u8>(capacity: 0)
+    if case .some(let c) = inout cursor {
+        index = description(c.pointee)
+        guard let selected = codec_for(c.pointee.coding(index)) else { return .ok(.none) }
+        codec = selected
+        if codec == .vp9 && !takes_vp9(hardware) { return .ok(.none) }
+        guard case .ok(let reader) = hardware_headers.open(c.pointee.config(index), codec) else {
+            return .ok(.none)
+        }
+        guard let found = if codec == .vp9 { first_format(&c.pointee) } else { reader.format() } else {
+            return .ok(.none)
+        }
+        format = found
+        if format.sub_x != 2 || format.sub_y != 2 || format.gbr || (format.depth != 8 && format.depth != 10) ||
+            (hardware != .on && format.width * format.height < 640 * 360) {
+            return .ok(.none)
+        }
+        if codec == .vp9 {
+            format.coded_width = format.width
+            format.coded_height = format.height
+        } else {
+            c.pointee.feed.pointee.adjust(&format)
+        }
+        let bytes = c.pointee.config(index)
+        if !core.try_append_bytes(&config, bytes) {
+            return .err(media_error.out_of_memory)
+        }
+        decoder = media.bw_hardware_decoder_open(
+            codec.number(),
+            if bytes.count > 0 { &bytes[0] } else { nil },
+            bytes.count,
+            i32(format.coded_width),
+            i32(format.coded_height),
+            if format.depth > 8 { 1 } else { 0 },
+            if format.full { 1 } else { 0 },
+            i32(reader.references())
+        )
+        headers = .some(consume reader)
+    }
+    if decoder == nil {
+        return .ok(.none)
+    }
+    guard let reader = core.replace(&headers, .none) else {
+        core.panic("missing headers")
+    }
+    guard let taken = core.replace(&cursor, .none) else {
+        core.panic("missing cursor")
+    }
+    let length = switch codec { case .h264: Int(config[4] & 3) + 1; case .hevc: Int(config[21] & 3) + 1; case .vp9: 0 }
+    var stream = Stream(
+        cursor: consume taken,
+        decoder_: decoder,
+        headers_: consume reader,
+        frames_: core.buffer<*mut media.BWDecodedFrame>(capacity: places),
+        formats_: core.buffer<codec_picture.Format>(capacity: places),
+        mapped_: media.bw_frame_alloc(),
+        planes: hardware_frame.Planes(cb: 0, cr: 0, luma: 0, chroma: 0, deep: false),
+        pixels_: core.buffer<u8>(capacity: 0),
+        pending_: [Pending(); 17],
+        config_: consume config,
+        length_: length,
+        codec_: codec,
+        description_: index,
+        format: format
+    )
+    for _ in 0..<places {
+        let frame = media.bw_frame_alloc()
+        if frame == nil {
+            return .err(media_error.out_of_memory)
+        }
+        stream.frames_.append(frame)
+        stream.formats_.append(format)
+    }
+    if stream.mapped_ == nil {
+        return .err(media_error.out_of_memory)
+    }
+    return .ok(.some(consume stream))
+}

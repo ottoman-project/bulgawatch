@@ -1,0 +1,161 @@
+import core
+import media_error
+import scale_color
+import scale_curve
+import scale_filter
+import scale_format
+import scale_plan
+
+typealias Image = scale_format.Image
+typealias Color = scale_format.Color
+package struct Filter {
+    package var from: Int = -1
+    package var across: scale_filter.Axis; package var down: scale_filter.Axis
+    package var level: Bool = false; package var width: Int = 0; package var height: Int = 0
+    package var columns: Int = 0; package var rows: Int = 0; package var shift_y: Int = 0; package var kept: Int = 0
+}
+package enum Kind { case matrix; case curve; case gain; case compress }
+
+package struct Step { package let kind: Kind; package var weights: [f32;9] = [0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]; package var table: Int = 0 }
+package struct Stage { package var filters: core.Buffer<Filter>; package var steps: core.Buffer<Step>; package var group: Int = 1 }
+
+package struct Scale { package var scale: f32 = 1.0; package var offset: f32 = 0.0 }
+package struct Plan {
+    package let source: Image; package let target: Image
+    package var stages: core.Buffer<Stage>; package var tables: core.Buffer<core.Buffer<f32>>
+    package var input: [Scale;4] = [Scale(),Scale(),Scale(),Scale()]; package var output: [Scale;4] = [Scale(),Scale(),Scale(),Scale()]
+    package var fixed: [Bool;4] = [false,false,false,false]; package var constant: [f32;4] = [0.0,0.0,0.0,0.0]
+}
+package struct Request {
+    package let filter: scale_filter.Filter; package let linear: Bool; package let tone: scale_curve.Tone; package let peak: f64; package let compress: Bool
+}
+
+func unused() -> Filter { return Filter(across: scale_plan.empty(),down: scale_plan.empty()) }
+func stage() -> Stage {
+    var s = Stage(filters: core.buffer<Filter>(capacity: 4),steps: core.buffer<Step>(capacity: 8))
+    for _ in 0..<4 { s.filters.append(unused()) }
+    return consume s
+}
+func add(_ s: inout Stage, _ part: Int, _ from: Int, _ x: scale_filter.Geometry, _ y: scale_filter.Geometry, _ shift_y: Int, _ filter: scale_filter.Filter) -> Result<(),i32> {
+    var f = unused(); f.from = from
+    f.across = scale_filter.create(x,filter,float: true,gain: 1.0,group: 4,extra: 0)?; f.down = scale_filter.create(y,filter,float: true,gain: 1.0,group: 1,extra: 0)?
+    f.level = x.identity(); f.width = x.target; f.height = y.target; f.columns = x.source; f.rows = y.source; f.shift_y = shift_y; f.kept = f.down.taps
+    s.group = core.max(s.group,1<<shift_y)
+    core.swap(&s.filters.at_mut(part).pointee,&f)
+    return .ok(())
+}
+func matrix(_ m: [[f64;3];3]) -> Step {
+    var s = Step(kind: .matrix)
+    for i in 0..<9 { s.weights[i] = f32(m[i/3][i%3]) }
+    return s
+}
+func lit(_ kind: Kind, _ y: [f64;3], _ table: Int) -> Step {
+    var s = Step(kind: kind,table: table)
+    for i in 0..<3 { s.weights[i] = f32(y[i]) }
+    return s
+}
+func tabulate(_ plan: inout Plan, _ curves: inout scale_curve.Curves, _ f: scale_curve.Shape) -> Result<Int,i32> { plan.tables.append(scale_curve.recall(&curves,f)?); return .ok(plan.tables.count()-1) }
+
+func input_scale(_ f: scale_format.PixelFormat, _ part: Int, _ c: Color) -> Scale {
+    if f.float { return Scale() }
+    let k = scale_color.codes(f.parts[part].depth,if part == 3 || scale_color.rgb(f.model) { .full } else { c.range },scale_plan.chroma(part) && scale_color.yuv(f.model))
+    return Scale(scale: f32(1.0/f64(k.span)),offset: f32(-f64(k.offset)/f64(k.span)))
+}
+func output_scale(_ f: scale_format.PixelFormat, _ part: Int, _ c: Color) -> Scale {
+    if f.float { return Scale() }
+    let k = scale_color.codes(f.parts[part].depth,if part == 3 || scale_color.rgb(f.model) { .full } else { c.range },scale_plan.chroma(part) && scale_color.yuv(f.model))
+    return Scale(scale: f32(k.span),offset: f32(k.offset))
+}
+
+package func create(_ source: Image, _ target: Image, _ from: Color, _ to: Color, _ r: Request, _ curves: inout scale_curve.Curves) -> Result<Plan,i32> {
+    var plan = Plan(source: source,target: target,stages: core.buffer<Stage>(capacity: 3),tables: core.buffer<core.Buffer<f32>>(capacity: 4))
+    let a = source.format; let b = target.format; let in_yuv = scale_color.yuv(a.model); let out_yuv = scale_color.yuv(b.model)
+    let in_gray = a.colors() == 1; let out_rgb = scale_color.rgb(b.model)
+    if !(r.peak == 0.0 || (r.peak >= 100.0 && r.peak <= 10000.0)) { return .err(media_error.invalid_input) }
+    let bend = !scale_color.same_transfer(from.transfer,to.transfer); let turn = !scale_color.same_primaries(from.primaries,to.primaries)
+    let light = r.linear || bend || turn
+    for i in 0..<4 { plan.input[i] = input_scale(a,i,from); plan.output[i] = output_scale(b,i,to) }
+    let alpha = a.alpha && b.alpha
+    for i in 0..<4 { if i == 3 && !alpha { plan.fixed[i] = true; plan.constant[i] = 1.0 } }
+    let recode = in_yuv && out_yuv && !scale_color.same_matrix(from.matrix,to.matrix)
+    let plain = !light && !recode && ((in_yuv && !out_rgb) || in_gray || (!in_yuv && out_rgb))
+    let sub_x = if out_yuv { 1<<b.shift_x } else { 1 }; let sub_y = if out_yuv { 1<<b.shift_y } else { 1 }
+    var first = stage()
+    let early = plain || (in_yuv && !light); let width = if early { target.width } else { source.width }; let height = if early { target.height } else { source.height }
+    for part in 0..<4 {
+        if part == 3 && !alpha { continue }
+        if plain && part < 3 && part >= b.colors() { continue }
+        if plain && in_gray && out_yuv && scale_plan.chroma(part) { plan.fixed[part] = true; continue }
+        let own = if in_gray && part < 3 { 0 } else { part }
+        let sx = if plain && scale_plan.chroma(part) { sub_x } else { 1 }; let sy = if plain && scale_plan.chroma(part) { sub_y } else { 1 }
+        add(&first,part,own,scale_plan.geometry(source.width,width,scale_plan.subsampling(a,own,false),sx,from.chroma,to.chroma,vertical: false),
+            scale_plan.geometry(source.height,height,scale_plan.subsampling(a,own,true),sy,from.chroma,to.chroma,vertical: true),if sy == 1 { 0 } else { b.shift_y },r.filter)?
+    }
+    if plain { plan.stages.append(consume first); return .ok(consume plan) }
+
+    var color = [[1.0,0.0,0.0],[0.0,1.0,0.0],[0.0,0.0,1.0]]
+    if in_yuv { let w = scale_color.weights(from.matrix)?; color = scale_color.to_rgb(w.0,w.1) }
+    var resized = early
+    if light {
+        if !scale_curve.known(from.transfer) || !scale_curve.known(to.transfer) { return .err(media_error.unsupported) }
+        let high = scale_curve.hdr(from.transfer)
+        if scale_curve.hdr(to.transfer) && bend { return .err(media_error.unsupported) }
+        if in_yuv { first.steps.append(matrix(color)) }
+        let y = scale_curve.luminance(to.primaries)?
+        first.steps.append(Step(kind: .curve,table: tabulate(&plan,&curves,.decode(from.transfer))?))
+        if turn { first.steps.append(matrix(scale_curve.between(from.primaries,to.primaries)?)) }
+        if from.transfer == 18 && bend { first.steps.append(lit(.gain,y,tabulate(&plan,&curves,.system)?)) }
+        if source.width != target.width || source.height != target.height {
+            plan.stages.append(consume first); first = stage(); resized = true
+            for part in 0..<4 {
+                if part == 3 && !alpha { continue }
+                add(&first,part,part,scale_plan.geometry(source.width,target.width,1,1,1,1,vertical: false),scale_plan.geometry(source.height,target.height,1,1,1,1,vertical: true),0,r.filter)?
+            }
+        }
+        resized = true
+        if high && bend {
+            let peak = if r.peak > 0.0 { r.peak } else if from.max_cll > 0.0 { from.max_cll } else if from.mastering_max > 0.0 { from.mastering_max } else { 1000.0 }
+            first.steps.append(lit(.gain,y,tabulate(&plan,&curves,.tone(core.clamp(peak,lower: 100.0,upper: 10000.0),r.tone))?))
+        }
+        if r.compress && !scale_curve.hdr(to.transfer) { first.steps.append(lit(.compress,y,0)) }
+        first.steps.append(Step(kind: .curve,table: tabulate(&plan,&curves,.encode(to.transfer))?))
+        if !out_rgb { let w = scale_color.weights(to.matrix)?; first.steps.append(matrix(scale_color.to_yuv(w.0,w.1))) }
+    } else if out_rgb { first.steps.append(matrix(color)) } else {
+        let w = scale_color.weights(to.matrix)?; first.steps.append(matrix(scale_curve.times(scale_color.to_yuv(w.0,w.1),color)))
+    }
+    if resized && sub_x == 1 && sub_y == 1 { plan.stages.append(consume first); return .ok(consume plan) }
+    plan.stages.append(consume first); var last = stage(); let w = if resized { target.width } else { source.width }; let h = if resized { target.height } else { source.height }
+    for part in 0..<4 {
+        if (part == 3 && !alpha) || (part < 3 && part >= b.colors()) { continue }
+        let sx = if scale_plan.chroma(part) { sub_x } else { 1 }; let sy = if scale_plan.chroma(part) { sub_y } else { 1 }
+        add(&last,part,part,scale_plan.geometry(w,target.width,1,sx,1,to.chroma,vertical: false),scale_plan.geometry(h,target.height,1,sy,1,to.chroma,vertical: true),if sy == 1 { 0 } else { b.shift_y },r.filter)?
+    }
+    plan.stages.append(consume last)
+    return .ok(consume plan)
+}
+// Later stages take each row of the stage before at the same time for all
+// parts, so some keep rows longer than their filter needs.
+package func share_rows(_ plan: inout Plan) {
+    for i in 1..<core.max(1,plan.stages.count()) {
+        let s = plan.stages.at_mut(i); let group = s.pointee.group; var height = 0
+        for p in 0..<4 { let f = s.pointee.filters.at(p); if f.pointee.from >= 0 { height = core.max(height,f.pointee.height<<f.pointee.shift_y) } }
+        var y = 0
+        while y < height {
+            let last = last_row(s.pointee,y)
+            for p in 0..<4 {
+                let f = s.pointee.filters.at_mut(p)
+                if f.pointee.from >= 0 && (y>>f.pointee.shift_y) < f.pointee.height { f.pointee.kept = core.max(f.pointee.kept,last-Int(f.pointee.down.first[y>>f.pointee.shift_y])+1) }
+            }
+            y += group
+        }
+    }
+}
+
+package func last_row(_ s: borrowing Stage, _ y: Int) -> Int {
+    var last = 0
+    for p in 0..<4 {
+        let f = s.filters.at(p)
+        if f.pointee.from >= 0 { last = core.max(last,Int(f.pointee.down.first[core.min((y+s.group-1)>>f.pointee.shift_y,f.pointee.height-1)])+f.pointee.down.taps-1) }
+    }
+    return last
+}

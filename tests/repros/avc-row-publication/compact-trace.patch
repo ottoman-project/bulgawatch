@@ -1,0 +1,83 @@
+diff --git a/src/codecs/avc/avc.yugo b/src/codecs/avc/avc.yugo
+--- a/src/codecs/avc/avc.yugo
++++ b/src/codecs/avc/avc.yugo
+@@ -538,12 +538,16 @@
+             if bytes+self.pixels <= compact_budget { bytes += self.pixels }
+             else { self.spare = core.buffer<u8>(capacity: 0) }
+         }
++        let stamp = avc_row_trace.now()
++        avc_row_trace.event(avc_row_trace.compact_bytes,0,bytes,if bytes > compact_budget { 0 } else { 1 },stamp,stamp)
+         if bytes > compact_budget { self.tight = true; return false }
+         self.live = mask; return true
+     }
+     package mutating func supply(_ job: inout FrameJob) {
+         if !job.disposable() && self.spare.capacity() != 0 {
+             assert(job.row_pixels.capacity() == 0)
++            let stamp = avc_row_trace.now()
++            avc_row_trace.event(avc_row_trace.reference_spare,0,self.pixels,1,stamp,stamp)
+             core.swap(&job.row_pixels,&self.spare)
+         }
+     }
+@@ -579,6 +583,8 @@
+         // Keep at most one matching allocation within the remaining workspace.
+         if self.reuse && self.spare.capacity() == 0 && evicted.capacity() == self.pixels &&
+             self.estimate(self.live)+self.pixels <= compact_budget {
++            let stamp = avc_row_trace.now()
++            avc_row_trace.event(avc_row_trace.reference_spare,0,self.estimate(self.live)+self.pixels,0,stamp,stamp)
+             core.swap(&self.spare,&evicted)
+         }
+     }
+diff --git a/src/codecs/avc/avc_rolling.yugo b/src/codecs/avc/avc_rolling.yugo
+--- a/src/codecs/avc/avc_rolling.yugo
++++ b/src/codecs/avc/avc_rolling.yugo
+@@ -3,6 +3,7 @@
+ import core
+ import raw
+ import sync
++import avc_row_trace
+ import avc
+ import avc_band
+ import codec_workers
+@@ -26,7 +27,14 @@
+     let depth: Int; let queue: Mutex<Queue>; let work: sync.Condvar; let completed: sync.Condvar
+     func claim(_ pixels: inout core.Buffer<u8>) -> Int {
+         var empty = { [] mutating (q: borrowing Queue) -> Bool in return !q.stop && (q.next == q.end || q.free == 0) }
+-        let q = self.work.wait_while(core.lock_mutex(self.queue),self.queue,&empty)
++        let held = core.lock_mutex(self.queue)
++        let no_job = held.pointee.next == held.pointee.end
++        let idle = !held.pointee.stop && (no_job || held.pointee.free == 0)
++        let began = if idle { avc_row_trace.now() } else { u64(0) }
++        let q = self.work.wait_while(consume held,self.queue,&empty)
++        if idle {
++            avc_row_trace.event(avc_row_trace.queue_wait,avc_row_trace.worker(),if q.pointee.stop { 0 } else if no_job { 1 } else { 2 },0,began,avc_row_trace.now())
++        }
+         if q.pointee.stop { return -1 }
+         if q.pointee.free > 0 {
+             q.pointee.free -= 1; let top = q.pointee.free
+@@ -75,7 +83,7 @@
+ unsafe extension Workers: Sync {}
+ typealias Task = (Cache,avc.Frozen,sync.Shared<Control>,core.Buffer<avc_band.Band>)
+ func run(_ task: Task) -> Cache {
+-    let (owned,refs,control,work) = consume task
++    let began = avc_row_trace.now(); let (owned,refs,control,work) = consume task
+     var cache = consume owned; var bands = consume work
+     unsafe {
+         let workers = Workers(first: &cache.jobs.mutable_span()[0],control: control)
+@@ -91,6 +99,8 @@
+         if control.pointee.depth == capacity { cache.jobs.at_mut(i).pointee.exchange_work(&bands.at_mut(i).pointee) }
+         else { cache.jobs.at_mut(i).pointee.exchange_grids(&bands.at_mut(i).pointee) }
+     }
++    let q = core.lock_mutex(control.pointee.queue); let assigned = q.pointee.next; drop(q)
++    avc_row_trace.event(avc_row_trace.batch,control.pointee.depth,4,assigned,began,avc_row_trace.now())
+     return consume cache
+ }
+
+diff --git a/src/codecs/avc/avc_row_trace.yugo b/src/codecs/avc/avc_row_trace.yugo
+--- a/src/codecs/avc/avc_row_trace.yugo
++++ b/src/codecs/avc/avc_row_trace.yugo
+@@ -18,3 +18,5 @@
+ package func event(_ kind: Int, _ id: Int, _ value: Int, _ extra: Int, _ begin: u64, _ end: u64) {
+     unsafe { bw_row_event(kind,id,value,extra,begin,end) }
+ }
++package let compact_bytes: Int = 14; package let queue_wait: Int = 15
++package let reference_spare: Int = 16

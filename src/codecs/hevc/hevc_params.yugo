@@ -1,0 +1,274 @@
+import core
+import codec_bits
+import codec_picture
+import hevc_lists
+import media_error
+
+public scoped struct Bits {
+    public let bytes: ReadSpan<u8>; public var pos: Int = 0
+    public mutating func u(_ n: Int) -> Result<Int,i32> { return codec_bits.read(self.bytes,&self.pos,n) }
+    public mutating func flag() -> Result<Bool,i32> { return .ok(self.u(1)? != 0) }
+    public mutating func ue() -> Result<Int,i32> { return codec_bits.ue(self.bytes,&self.pos) }
+    public mutating func se() -> Result<Int,i32> { return codec_bits.se(self.bytes,&self.pos) }
+    public mutating func lists() -> Result<hevc_lists.Lists,i32> { return hevc_lists.read(self.bytes,&self.pos) }
+    public mutating func finish() -> Result<(),i32> { return codec_bits.trailing(self.bytes,&self.pos) }
+}
+public struct Sequence {
+    public var valid: Bool = false; public var vps: Int = 0; public var level: Int = 0
+    public var format: codec_picture.Format = codec_picture.Format(width: 0,height: 0)
+    public var min_cb: Int = 3; public var ctb: Int = 6; public var min_tb: Int = 2; public var max_tb: Int = 5
+    public var max_refs: [Int;7] = [0;7]
+    public var max_tid: Int = 0; public var poc_bits: Int = 0; public var set_count: Int = 0; public var long_term: Bool = false; public var long_count: Int = 0
+    public var long_lsb: [u16;32] = [u16(0);32]; public var long_used: Int = 0
+    public var temporal: Bool = false; public var amp: Bool = false; public var inter_depth: Int = 0
+    public var depth: Int = 0; public var sao: Bool = false; public var smoothing: Bool = false
+    public var scaled: Bool = false; public var lists: hevc_lists.Lists = hevc_lists.Lists()
+    public var pcm_min: Int = 0; public var pcm_max: Int = -1; public var pcm_luma: Int = 0; public var pcm_chroma: Int = 0; public var pcm_kept: Bool = false
+}
+public struct Parameters {
+    public var valid: Bool = false; public var sps: Int = 0
+    public var dependent: Bool = false; public var output: Bool = false; public var extra: Int = 0; public var hiding: Bool = false
+    public var l0: Int = 1; public var l1: Int = 1; public var cabac_init: Bool = false; public var weighted: Bool = false; public var weighted_bi: Bool = false
+    public var list_mod: Bool = false; public var merge_level: Int = 2; public var constrained: Bool = false
+    public var qp: Int = 26; public var transform_skip: Bool = false; public var qp_depth: Int = -1
+    public var cb: Int = 0; public var cr: Int = 0; public var slice_chroma: Bool = false
+    public var bypass: Bool = false; public var wpp: Bool = false; public var across: Bool = false
+    public var override_filter: Bool = false; public var disabled: Bool = false
+    public var beta: Int = 0; public var tc: Int = 0; public var header_extension: Bool = false
+    public var listed: Bool = false; public var lists: hevc_lists.Lists = hevc_lists.Lists()
+    public var columns: Int = 1; public var rows: Int = 1; public var uniform: Bool = true; public var across_tiles: Bool = true
+    public var widths: [u16;20] = [0;20]; public var heights: [u16;22] = [0;22]
+    public func tiled() -> Bool { return self.columns*self.rows > 1 }
+}
+
+func profile(_ b: inout Bits, _ layers: Int) -> Result<Int,i32> {
+    if layers > 6 { return .err(media_error.invalid_input) }
+    _ = b.u(32)?; _ = b.u(32)?; _ = b.u(24)?; let level = b.u(8)?
+    var profiles = [false;7]; var levels = [false;7]
+    for i in 0..<layers { profiles[i] = b.flag()?; levels[i] = b.flag()? }
+    if layers > 0 { for _ in layers..<8 { if b.u(2)? != 0 { return .err(media_error.invalid_input) } } }
+    for i in 0..<layers {
+        if profiles[i] { _ = b.u(32)?; _ = b.u(32)?; _ = b.u(24)? }
+        if levels[i] { _ = b.u(8)? }
+    }
+    return .ok(level)
+}
+func ordering(_ b: inout Bits, _ layers: Int) -> Result<[Int;7],i32> {
+    let start = if b.flag()? { 0 } else { layers }
+    var limits = [0;7]
+    for i in start..<(layers+1) {
+        let dpb = b.ue()?; let reorder = b.ue()?; _ = b.ue()?
+        if dpb > 15 || reorder > dpb { return .err(media_error.invalid_input) }; limits[i] = dpb
+    }
+    for i in 0..<start { limits[i] = limits[start] }; return .ok(limits)
+}
+
+func timing(_ b: inout Bits, _ layers: Int) -> Result<(),i32> {
+    let kinds = b.u(2)?; var units = false
+    if kinds != 0 {
+        units = b.flag()?; if units { _ = b.u(19)? }
+        _ = b.u(if units { 12 } else { 8 })?; _ = b.u(15)?
+    }
+    for _ in 0..<(layers+1) {
+        var low_delay = false; var count = 1
+        if b.flag()? || b.flag()? { _ = b.ue()? } else { low_delay = b.flag()? }
+        if !low_delay { count += b.ue()? }
+        if count > 32 { return .err(media_error.invalid_input) }
+        for _ in 0..<(count*((kinds>>1)+(kinds&1))) {
+            for _ in 0..<(if units { 4 } else { 2 }) { _ = b.ue()? }
+            _ = b.u(1)?
+        }
+    }
+    return .ok(())
+}
+public func video(_ bytes: ReadSpan<u8>) -> Result<Int,i32> {
+    var b = Bits(bytes: bytes); let id = b.u(4)?
+    _ = b.u(2)?; if b.u(6)? != 0 { return .err(media_error.unsupported) }
+    let layers = b.u(3)?; _ = b.u(1)?
+    if b.u(16)? != 65535 { return .err(media_error.invalid_input) }
+    _ = profile(&b,layers)?; _ = ordering(&b,layers)?
+    if b.u(6)? != 0 || b.ue()? != 0 { return .err(media_error.unsupported) }
+    if b.flag()? {
+        _ = b.u(32)?; _ = b.u(32)?; if b.flag()? { _ = b.ue()? }
+        let count = b.ue()?; if count > 1 { return .err(media_error.invalid_input) }
+        if count == 1 { _ = b.ue()?; timing(&b,layers)? }
+    }
+    if b.flag()? { return .err(media_error.unsupported) }
+    b.finish()?; return .ok(id)
+}
+func vui(_ b: inout Bits, _ f: inout codec_picture.Format, _ layers: Int) -> Result<(),i32> {
+    if b.flag()? {
+        let n = b.u(8)?
+        let widths = [0,1,12,10,16,40,24,20,32,80,18,15,64,160,4,3,2]
+        let heights = [1,1,11,11,11,33,11,11,11,33,11,11,33,99,3,2,1]
+        if n == 255 { f.sar_num = b.u(16)?; f.sar_den = b.u(16)? }
+        else if n > 0 && n <= 16 { f.sar_num = widths[n]; f.sar_den = heights[n] }
+    }
+    if b.flag()? { _ = b.u(1)? }
+    if b.flag()? {
+        _ = b.u(3)?; f.full = b.flag()?
+        if b.flag()? { f.primaries = b.u(8)?; f.transfer = b.u(8)?; f.matrix = b.u(8)? }
+    }
+    if b.flag()? { let loc = b.ue()?; _ = b.ue()?; if loc > 5 { return .err(media_error.invalid_input) }; f.chroma = loc+1 }
+    _ = b.u(1)?; if b.flag()? { return .err(media_error.unsupported) }; _ = b.u(1)?
+    if b.flag()? { for _ in 0..<4 { _ = b.ue()? } }
+    if b.flag()? {
+        _ = b.u(32)?; _ = b.u(32)?; if b.flag()? { _ = b.ue()? }
+        if b.flag()? { timing(&b,layers)? }
+    }
+    if b.flag()? { _ = b.u(3)?; for _ in 0..<5 { _ = b.ue()? } }
+    return .ok(())
+}
+
+public struct RefSet {
+    public var count: Int = 0; public var delta: [i32;16] = [i32(0);16]; public var used: Int = 0
+    mutating func insert(_ d: Int, _ active: Bool) -> Result<(),i32> {
+        if d == 0 { return .ok(()) }
+        if self.count == 16 { return .err(media_error.invalid_input) }
+        var i = self.count
+        while i > 0 {
+            let prev = Int(self.delta[i-1])
+            if (prev < 0 && (d > 0 || prev > d)) || (prev > 0 && d > 0 && prev < d) { break }
+            self.delta[i] = self.delta[i-1]; i -= 1
+        }
+        let mask = (1<<i)-1
+        self.used = (self.used&mask) | ((self.used & ~mask)<<1) | ((if active { 1 } else { 0 })<<i)
+        self.delta[i] = i32(d); self.count += 1; return .ok(())
+    }
+}
+public func ref_set(_ b: inout Bits, _ prior: ReadSpan<RefSet>, _ inline_set: Bool) -> Result<RefSet,i32> {
+    var set = RefSet()
+    if prior.count > 0 && b.flag()? {
+        let distance = if inline_set { 1+b.ue()? } else { 1 }
+        if distance > prior.count { return .err(media_error.invalid_input) }
+        let prev = prior[prior.count-distance]
+        let sign = b.flag()?; let magnitude = 1+b.ue()?
+        if magnitude > 32768 { return .err(media_error.invalid_input) }
+        let d = if sign { -magnitude } else { magnitude }
+        for j in 0..<(prev.count+1) {
+            let active = b.flag()?
+            if active || b.flag()? { set.insert(d+(if j == prev.count { 0 } else { Int(prev.delta[j]) }),active)? }
+        }
+    } else {
+        let neg = b.ue()?; let pos = b.ue()?; if neg+pos > 16 { return .err(media_error.invalid_input) }
+        for sign in [-1,1] {
+            var d = 0
+            for _ in 0..<(if sign < 0 { neg } else { pos }) {
+                let step = 1+b.ue()?; if step > 32768 { return .err(media_error.invalid_input) }; d += sign*step; set.insert(d,b.flag()?)?
+            }
+        }
+    }
+    return .ok(set)
+}
+
+public struct LongSet {
+    public var count: Int = 0; public var used: Int = 0; public var full: Int = 0
+    public var poc: [Int;16] = [0;16]
+}
+public func long_set(_ b: inout Bits, _ s: borrowing Sequence, _ poc: Int, _ limit: Int) -> Result<LongSet,i32> {
+    let from_sps = if s.long_count > 0 { b.ue()? } else { 0 }; let total = from_sps+b.ue()?
+    if from_sps > s.long_count || total > limit || total > 16 { return .err(media_error.invalid_input) }
+    var set = LongSet(count: total); var cycles = 0; let modulus = 1<<s.poc_bits
+    let bits = if s.long_count > 1 { 32-Int(core.leading_zeros(u32(s.long_count-1))) } else { 0 }
+    for i in 0..<total {
+        var lsb = 0; var used = false
+        if i < from_sps {
+            let index = b.u(bits)?; if index >= s.long_count { return .err(media_error.invalid_input) }
+            lsb = Int(s.long_lsb[index]); used = (s.long_used&(1<<index)) != 0
+        } else { lsb = b.u(s.poc_bits)?; used = b.flag()? }
+        if used { set.used |= 1<<i }; set.poc[i] = lsb
+        if i == from_sps { cycles = 0 }
+        if b.flag()? {
+            let delta = b.ue()?; if delta > (1<<(32-s.poc_bits)) { return .err(media_error.invalid_input) }
+            cycles += delta; set.full |= 1<<i
+            set.poc[i] += poc-(poc&(modulus-1))-cycles*modulus
+        }
+    }
+    return .ok(set)
+}
+
+func extensions(_ b: inout Bits) -> Result<(),i32> {
+    if !b.flag()? { return b.finish() }
+    if b.u(4)? != 0 { return .err(media_error.unsupported) }
+    return if b.u(4)? != 0 { .ok(()) } else { b.finish() }
+}
+public func sequence(_ bytes: ReadSpan<u8>, _ out: WriteSpan<Sequence>, _ store: inout core.Buffer<RefSet>) -> Result<(),i32> {
+    var b = Bits(bytes: bytes); var s = Sequence()
+    s.vps = b.u(4)?; let layers = b.u(3)?; s.max_tid = layers; _ = b.u(1)?; s.level = profile(&b,layers)?
+    let id = b.ue()?; if id >= out.count { return .err(media_error.invalid_input) }
+    if b.ue()? != 1 { return .err(media_error.unsupported) }
+    let w = b.ue()?; let h = b.ue()?
+    if w < 8 || h < 8 || w > 16384 || h > 16384 || w*h > 44739242 { return .err(media_error.too_large) }
+    var f = codec_picture.Format(width: w,height: h,coded_width: w,coded_height: h)
+    if b.flag()? {
+        f.left = 2*b.ue()?; f.width -= f.left + 2*b.ue()?
+        f.top = 2*b.ue()?; f.height -= f.top + 2*b.ue()?
+        if f.width <= 0 || f.height <= 0 { return .err(media_error.invalid_input) }
+    }
+    let luma_depth = b.ue()?; let chroma_depth = b.ue()?
+    if luma_depth != chroma_depth || luma_depth > 2 { return .err(media_error.unsupported) }
+    f.depth = 8+luma_depth
+    let poc = 4+b.ue()?; if poc > 16 { return .err(media_error.invalid_input) }
+    s.poc_bits = poc; s.max_refs = ordering(&b,layers)?
+    s.min_cb = 3+b.ue()?; s.ctb = s.min_cb+b.ue()?
+    s.min_tb = 2+b.ue()?; s.max_tb = s.min_tb+b.ue()?
+    s.inter_depth = b.ue()?; s.depth = b.ue()?
+    if s.ctb < 4 || s.ctb > 6 || s.min_tb >= s.min_cb || s.max_tb > core.min(5,s.ctb) ||
+        s.inter_depth > s.ctb-s.min_tb || s.depth > s.ctb-s.min_tb { return .err(media_error.invalid_input) }
+    if ((w|h)&((1<<s.min_cb)-1)) != 0 { return .err(media_error.invalid_input) }
+    if b.flag()? { s.scaled = true; s.lists = if b.flag()? { b.lists()? } else { hevc_lists.presets() } }
+    s.amp = b.flag()?; s.sao = b.flag()?
+    if b.flag()? {
+        s.pcm_luma = 1+b.u(4)?; s.pcm_chroma = 1+b.u(4)?; s.pcm_min = 3+b.ue()?; s.pcm_max = s.pcm_min+b.ue()?; s.pcm_kept = b.flag()?
+        if s.pcm_luma > f.depth || s.pcm_chroma > f.depth || s.pcm_max > core.min(5,s.ctb) { return .err(media_error.invalid_input) }
+    }
+    s.set_count = b.ue()?; if s.set_count > 64 { return .err(media_error.invalid_input) }
+    var sets = [RefSet();64]
+    for i in 0..<s.set_count { let prior = core.read_span(sets); let set = ref_set(&b,prior[0..<i],false)?; sets[i] = set }
+    s.long_term = b.flag()?
+    if s.long_term {
+        let n = b.ue()?; s.long_count = n; if n > 32 { return .err(media_error.invalid_input) }
+        for i in 0..<n {
+            s.long_lsb[i] = u16(b.u(poc)?); if b.flag()? { s.long_used |= 1<<i }
+        }
+    }
+    s.temporal = b.flag()?; s.smoothing = b.flag()?
+    if b.flag()? { vui(&b,&f,layers)? }
+    extensions(&b)?
+    if s.set_count > 0 {
+        let count = core.max(store.count(),id*64+s.set_count)
+        if !core.try_resize_buffer(&store,count: count,fill: RefSet()) { return .err(media_error.out_of_memory) }
+        for i in 0..<s.set_count { store.at_mut(id*64+i).pointee = sets[i] }
+    }
+    s.format = f; s.valid = true; out[id] = s; return .ok(())
+}
+public func parameters(_ bytes: ReadSpan<u8>, _ out: WriteSpan<Parameters>) -> Result<(),i32> {
+    var b = Bits(bytes: bytes); var v = Parameters()
+    let id = b.ue()?; v.sps = b.ue()?; if id >= out.count || v.sps > 15 { return .err(media_error.invalid_input) }
+    v.dependent = b.flag()?; v.output = b.flag()?; v.extra = b.u(3)?; v.hiding = b.flag()?; v.cabac_init = b.flag()?
+    v.l0 = 1+b.ue()?; v.l1 = 1+b.ue()?; if v.l0 > 15 || v.l1 > 15 { return .err(media_error.invalid_input) }
+    v.qp += b.se()?; v.constrained = b.flag()?; v.transform_skip = b.flag()?
+    if b.flag()? { v.qp_depth = b.ue()? }
+    v.cb = b.se()?; v.cr = b.se()?; v.slice_chroma = b.flag()?; v.weighted = b.flag()?; v.weighted_bi = b.flag()?
+    v.bypass = b.flag()?; let tiled = b.flag()?; v.wpp = b.flag()?
+    if tiled {
+        v.columns = 1+b.ue()?; v.rows = 1+b.ue()?
+        if v.columns > 20 || v.rows > 22 || (v.wpp && v.tiled()) { return .err(media_error.unsupported) }
+        v.uniform = b.flag()?
+        if !v.uniform {
+            for i in 0..<(v.columns-1) { let n = 1+b.ue()?; if n > 2048 { return .err(media_error.invalid_input) }; v.widths[i] = u16(n) }
+            for i in 0..<(v.rows-1) { let n = 1+b.ue()?; if n > 2048 { return .err(media_error.invalid_input) }; v.heights[i] = u16(n) }
+        }
+        v.across_tiles = b.flag()?
+    }
+    v.across = b.flag()?
+    if b.flag()? {
+        v.override_filter = b.flag()?; v.disabled = b.flag()?
+        if !v.disabled { v.beta = b.se()?; v.tc = b.se()? }
+    }
+    if b.flag()? { v.listed = true; v.lists = b.lists()? }; v.list_mod = b.flag()?; v.merge_level = 2+b.ue()?; v.header_extension = b.flag()?
+    extensions(&b)?
+    if v.qp < -12 || v.qp > 51 || core.max(v.cb,-v.cb) > 12 || core.max(v.cr,-v.cr) > 12 ||
+        core.max(v.beta,-v.beta) > 6 || core.max(v.tc,-v.tc) > 6 { return .err(media_error.invalid_input) }
+    v.valid = true; out[id] = v; return .ok(())
+}

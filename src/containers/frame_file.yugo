@@ -1,0 +1,148 @@
+import av1_header
+import core
+import media_file
+import obu_stream
+import packet_stream
+import vp8_header
+import vp9_header
+import vpx_file
+import media_error
+
+struct Point { let pts: Int; let pos: Int; let count: Int }
+struct Reader: packet_stream.Reader {
+    var file: media_file.File; let ivf: Bool; let start: Int
+    var pos: Int; var count: Int = 0
+    var points: core.Buffer<Point>; var through: Int = -1
+    var info: core.Buffer<packet_stream.StreamInfo>
+    var raw: core.Buffer<u8>; var data: core.Buffer<u8>; var length: f64 = 0
+    func streams() -> ReadSpan<packet_stream.StreamInfo> from self { return self.info.span() }
+    func bytes() -> ReadSpan<u8> from self { return self.data.span() }
+    func duration() -> f64 { return self.length }
+    mutating func frame() -> Result<Optional<Int>,i32> {
+        if self.ivf {
+            if self.pos > self.file.size-12 { return .ok(.none) }
+            var head = [u8(0);12]; self.file.read(self.pos,core.write_span(&head))?
+            let size = vpx_file.le(core.read_span(head),0,4)
+            if head[11] >= 64 { return .err(media_error.too_large) }
+            if size > self.file.size-self.pos-12 { return .ok(.none) }
+            if size == 0 { self.data.clear(); self.raw.clear() } else { self.file.packet(self.pos+12,size,&self.raw)? }
+            self.pos += 12+size
+            return .ok(.some(vpx_file.le(core.read_span(head),4,8)))
+        }
+        guard case .ok(let end) = unit_end(&self.file,self.pos) else {
+            if self.count == 0 { return .err(media_error.invalid_input) }
+            self.pos = self.file.size; return .ok(.none)
+        }
+        if end <= self.pos { return .ok(.none) }
+        self.file.packet(self.pos,end-self.pos,&self.raw)?
+        self.pos = end
+        return .ok(.some(self.count))
+    }
+    mutating func next() -> Result<Optional<packet_stream.Packet>,i32> {
+        let at = self.pos; let count = self.count
+        guard let pts = self.frame()? else { return .ok(.none) }
+        self.count += 1
+        let b = self.raw.span(); var key = false
+        if b.count > 0 {
+            switch self.info.at(0).pointee.codec {
+            case .av1: key = av1_header.access(b)?.key; obu_stream.pack(b,&self.data)?
+            case .vp9:
+                let parts = vp9_header.index(b,b.count)?
+                for i in 0..<parts.count { if vp9_header.prefix(b[parts.start(i)..<parts.ends[i]])?.key { key = true } }
+                self.data.clear(); packet_stream.append(&self.data,b)?
+            default: key = vp8_header.tag(b)?.key; self.data.clear(); packet_stream.append(&self.data,b)?
+            }
+        }
+        let n = self.points.count()
+        if key && (n == 0 || pts > self.points.at(n-1).pointee.pts) {
+            if case .err(_) = self.points.try_append(Point(pts: pts,pos: at,count: count)) { return .err(media_error.out_of_memory) }
+        }
+        self.through = core.max(self.through,pts)
+        return .ok(.some(packet_stream.Packet(pts: pts,duration: self.info.at(0).pointee.duration,key: key)))
+    }
+    mutating func resume(_ tick: Int) {
+        var lo = 0; var hi = self.points.count()
+        while lo < hi { let mid = (lo+hi)/2; if self.points.at(mid).pointee.pts <= tick { lo = mid+1 } else { hi = mid } }
+        if lo == 0 { self.pos = self.start; self.count = 0; return }
+        let p = self.points.at(lo-1).pointee
+        self.pos = p.pos; self.count = p.count
+    }
+    mutating func seek(_ seconds: f64) -> Result<(),i32> {
+        if !core.is_finite(seconds) || seconds < 0 || seconds >= 9e9 { return .err(media_error.invalid_input) }
+        let tick = Int(seconds*f64(self.info.at(0).pointee.den)/f64(self.info.at(0).pointee.num)+1e-6)
+        if self.through < tick {
+            self.resume(self.through)
+            while self.through <= tick { if case .none = self.next()? { break } }
+        }
+        self.resume(tick)
+        return .ok(())
+    }
+}
+struct Unit { let kind: Int; let end: Int }
+func unit(_ f: inout media_file.File, _ at: Int) -> Result<Unit,i32> {
+    let head = f.byte(at)?
+    if (head&0x81) != 0 || (head&2) == 0 { return .err(media_error.invalid_input) }
+    var p = at+(if (head&4) != 0 { 2 } else { 1 }); var size = 0
+    for i in 0..<5 {
+        let v = f.byte(p)?; p += 1; size |= (v&127)<<(7*i)
+        if v < 128 { break }
+        if i == 4 { return .err(media_error.invalid_input) }
+    }
+    if size > f.size-p { return .err(media_error.invalid_input) }
+    return .ok(Unit(kind: (head>>3)&15,end: p+size))
+}
+func unit_end(_ f: inout media_file.File, _ start: Int) -> Result<Int,i32> {
+    var at = start
+    while at < f.size {
+        let u = unit(&f,at)?
+        if u.kind == av1_header.obu_delimiter && at > start { return .ok(at) }
+        at = u.end
+    }
+    return .ok(at)
+}
+public func is_ivf(_ f: inout media_file.File) -> Result<Bool,i32> {
+    return .ok(f.size >= 32 && f.byte(0)? == 68 && f.byte(1)? == 75 && f.byte(2)? == 73 && f.byte(3)? == 70)
+}
+
+public func is_obu(_ f: inout media_file.File) -> Result<Bool,i32> {
+    if f.size < 4 || f.byte(0)? != 0x12 || f.byte(1)? != 0 { return .ok(false) }
+    guard case .ok(let u) = unit(&f,2) else { return .ok(false) }
+    return .ok(u.kind == av1_header.obu_sequence)
+}
+public func open(_ input: media_file.File) -> Result<Unique<any packet_stream.Reader & Send>,i32> {
+    var file = consume input
+    let ivf = is_ivf(&file)?
+    var codec: packet_stream.Codec = .av1; var num = 1; var den = 25; var start = 0; var frames = 0
+    if ivf {
+        var header = [u8(0);32]; file.read(0,core.write_span(&header))?; let b = core.read_span(header)
+        let name = b[8..<12]
+        codec = if core.bytes_equal(name,core.string_bytes("VP80")) { .vp8 } else if core.bytes_equal(name,core.string_bytes("VP90")) { .vp9 }
+            else if core.bytes_equal(name,core.string_bytes("AV01")) { .av1 } else { .unknown }
+        if codec == .unknown { return .err(media_error.unsupported) }
+        start = vpx_file.le(b,6,2); den = vpx_file.le(b,16,4); num = vpx_file.le(b,20,4); frames = vpx_file.le(b,24,4)
+        if start < 32 || den == 0 || num == 0 { return .err(media_error.invalid_input) }
+    }
+    var info = packet_stream.info(codec,num,den)
+    if !ivf { info.duration = 1 }
+    var streams = core.buffer<packet_stream.StreamInfo>(capacity: 1); streams.append(consume info)
+    var out = Reader(file: consume file,ivf: ivf,start: start,pos: start,points: core.buffer<Point>(capacity: 0),info: consume streams,
+        raw: core.buffer<u8>(capacity: 0),data: core.buffer<u8>(capacity: 0),length: f64(frames)*f64(num)/f64(den))
+    guard let _ = out.next()? else { return .err(media_error.invalid_input) }
+    let b = out.raw.span(); let s = out.info.at_mut(0)
+    switch codec {
+    case .av1:
+        let found = obu_stream.record(b,&s.pointee.config)?
+        if !found.found { return .err(media_error.invalid_input) }
+        obu_stream.describe(found.sequence,&s.pointee)
+    case .vp9:
+        let parts = vp9_header.index(b,b.count)?
+        var record = core.buffer<u8>(capacity: 0)
+        _ = obu_stream.vp9_record(b[parts.start(0)..<parts.ends[0]],&record,&s.pointee)?
+        s.pointee.config = consume record
+    default:
+        let t = vp8_header.tag(b)?
+        s.pointee.video.width = t.width; s.pointee.video.height = t.height; s.pointee.video.reorder = 0
+    }
+    out.pos = start; out.count = 0
+    return .ok(Unique<any packet_stream.Reader & Send>(core.unique(consume out)))
+}

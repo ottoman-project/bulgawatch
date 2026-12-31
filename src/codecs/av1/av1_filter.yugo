@@ -1,0 +1,204 @@
+// Post filters as two kinds of row tasks. deblock(n) needs deblock(n-1) and
+// reconstruction of rows n and n+1, which predict from unfiltered samples. stripe(n) needs deblock(n) and then runs CDEF,
+// super-resolution and restoration on 64 lines that start eight lines above
+// row n. Stripes are independent because deblock saves the lines around the
+// boundary below each stripe before CDEF changes them.
+unsafe module
+import core
+import raw
+import av1_header
+import av1_state
+import av1_deblock
+import av1_cdef
+import av1_restoration
+import av1_lanes
+import av1_kernels
+import codec_row_progress
+
+package struct Plan {
+    package var f: *av1_state.Frame; package var levels: av1_deblock.Levels = av1_deblock.Levels()
+    package var planes: [*mut u8;3]; package var out: [*mut u8;3]; package var strides: [Int;3] = [0;3]
+    package var saved: [*mut u8;3]
+    package var cdef: Bool = false; package var restoration: Bool = false; package var superres: Bool = false
+    package var rows: Int = 0; package var stripes: Int = 0
+}
+
+package struct Lane {
+    var restore: av1_restoration.Scratch
+    package var lines: *mut u16
+    var area: [[u16;6720];3]
+}
+
+const pitch = 96
+package func plan(_ f: *av1_state.Frame) -> Plan {
+    let h = (*f).h
+    var p = Plan(f: f,planes: [nil,nil,nil],out: [nil,nil,nil],saved: [nil,nil,nil])
+    p.levels = av1_deblock.levels(h,(*f).planes)
+    for i in 0..<8 { if (*h).cdef_y[i] != 0 || (*h).cdef_uv[i] != 0 { p.cdef = true } }
+    for i in 0..<(*f).planes { if (*h).lr_type[i] != 0 { p.restoration = true } }
+    p.superres = (*h).superres != 8
+    p.rows = ((*h).height+63)>>6; p.stripes = ((*h).height+71)>>6
+    return p
+}
+package func deblock<T: core.UnsignedInteger, const Depth: Int>(_ p: *Plan, _ n: Int, _ gates: *codec_row_progress.Rows) {
+    let f = (*p).f; let h = (*f).h
+    av1_deblock.row<T,Depth>(*f,&(*p).levels,(*p).planes,(*p).strides,n,gates)
+    if !(*p).cdef && !(*p).restoration { return }
+    for i in 0..<(*f).planes {
+        let sx = if i > 0 { (*f).sub_x } else { 0 }; let sy = if i > 0 { (*f).sub_y } else { 0 }; let stride = (*p).strides[i]
+        let first = ((64*n+56)>>sy)-2
+        for k in 0..<4 {
+            if ((first+k)<<sy) >= 4*(*h).mi_rows { break }
+            raw.copy_elements(raw.offset(raw.cast<u8,T>((*p).saved[i]),by: (4*n+k)*stride),from: raw.as_const(raw.offset(raw.cast<u8,T>((*p).planes[i]),by: (first+k)*stride)),count: (4*(*h).mi_cols)>>sx)
+        }
+    }
+}
+
+@inline(.never) func copy<T: core.UnsignedInteger, S: core.UnsignedInteger>(_ to: *mut S, _ from: *T, _ stride: Int, _ n: Int, _ h: Int) {
+    const if av1_kernels.has_widen { if av1_kernels.available() {
+        let source = raw.cast_const<T,u8>(from)
+        if raw.size_of<S>() == raw.size_of<T>() { let unit = raw.size_of<T>(); av1_kernels.copy_lines(raw.cast<S,u8>(to),unit*pitch,source,unit*stride,(unit*n+31)& ~31,h) }
+        else { av1_kernels.widen_lines(raw.cast<S,u16>(to),2*pitch,source,stride,(n+15)& ~15,h) }
+        return
+    } }
+    for y in 0..<h {
+        let out = raw.offset(to,by: y &* pitch); let line = raw.offset_const(from,by: y &* stride); var x = 0
+        while x < n { av1_lanes.store<S>(raw.offset(out,by: x),av1_lanes.load<T>(raw.offset_const(line,by: x))); x = x &+ 8 }
+    }
+}
+
+@inline(.always) func line<T: core.UnsignedInteger>(_ p: *Plan, _ i: Int, _ n: Int, _ y: Int, _ y0: Int, _ y1: Int) -> *T {
+    let stride = (*p).strides[i]; let saved = raw.cast<u8,T>((*p).saved[i])
+    if y < y0 { return raw.as_const(raw.offset(saved,by: (4*(n-1)+2+y-y0)*stride)) }
+    if y >= y1 { return raw.as_const(raw.offset(saved,by: (4*n+2+y-y1)*stride)) }
+    return raw.as_const(raw.offset(raw.cast<u8,T>((*p).planes[i]),by: y*stride))
+}
+@inline(.never) func directional<T: core.UnsignedInteger, const Depth: Int>(_ p: *Plan, _ l: *mut Lane, _ n: Int) {
+    let f = (*p).f; let h = (*f).h; let height = 4*(*h).mi_rows; let width = 4*(*h).mi_cols
+    let y0 = core.max(0,64*n-8); let y1 = core.min(64*n+56,height)
+    if y0 >= y1 { return }
+    let across = (width+63)>>6
+    var start = 0
+    while start < across {
+        if !filtered(p,y0,y1,start) { start += 1; continue }
+        var end = start+1
+        while end < across && filtered(p,y0,y1,end) { end += 1 }
+        run<T,Depth>(p,l,n,start,end); start = end+1
+    }
+}
+
+func filtered(_ p: *Plan, _ y0: Int, _ y1: Int, _ x64: Int) -> Bool {
+    if index(p,y0,x64) < 0 && index(p,y1-1,x64) < 0 { return false }
+    let f = (*p).f; let cols = core.min(8,((*(*f).h).mi_cols+1-16*x64)>>1)
+    if cols == 8 {
+        var any = u64(0)
+        for r in (y0>>3)..<((y1+7)>>3) { any |= raw.read_unaligned(raw.cast_const<u8,u64>(raw.as_const(raw.offset((*f).coded,by: r*((*f).stride>>1)+8*x64)))) }
+        return any != 0
+    }
+    for r in (y0>>3)..<((y1+7)>>3) { for c in 0..<cols { if *raw.offset((*f).coded,by: r*((*f).stride>>1)+8*x64+c) != 0 { return true } } }
+    return false
+}
+func run<T: core.UnsignedInteger, const Depth: Int>(_ p: *Plan, _ l: *mut Lane, _ n: Int, _ start: Int, _ end: Int) {
+    let f = (*p).f; let h = (*f).h; let height = 4*(*h).mi_rows; let width = 4*(*h).mi_cols
+    let y0 = core.max(0,64*n-8); let y1 = core.min(64*n+56,height)
+    for x64 in start..<end {
+        var target: [*mut T;3] = [nil,nil,nil]; var source: [*u16;3] = [nil,nil,nil]
+        for i in 0..<(*f).planes {
+            let sx = if i > 0 { (*f).sub_x } else { 0 }; let sy = if i > 0 { (*f).sub_y } else { 0 }; let stride = (*p).strides[i]
+            let x0 = (64*x64)>>sx; let w = width>>sx; let top = y0>>sy; let bottom = y1>>sy; let rows = bottom-top; let across = 64>>sx
+            let first: *mut u16 = &(*l).area[i][2*pitch+8]; let last = raw.offset(first,by: across-2)
+            target[i] = raw.offset(raw.cast<u8,T>((*p).planes[i]),by: top*stride+x0); source[i] = raw.as_const(first)
+            // The area on the left is filtered by now, but its copy is not.
+            var side = [u32(0);68]
+            if x64 > start { for y in 0..<(rows+4) { side[y] = raw.read_unaligned(raw.cast_const<u16,u32>(raw.as_const(raw.offset(last,by: (y-2)*pitch)))) } }
+            let before = if x0 > 0 { 8 } else { 0 }; let count = before+core.min(across+2,w-x0)
+            if top > 0 { copy<T,u16>(raw.offset(first,by: -2*pitch-before),raw.offset_const(line<T>(p,i,n,top-2,top,bottom),by: x0-before),stride,count,2) } else { clear(raw.offset(first,by: -2*pitch-2),across+4,2) }
+            copy<T,u16>(raw.offset(first,by: -before),raw.as_const(raw.offset(target[i],by: -before)),stride,count,rows)
+            let below = raw.offset(first,by: rows*pitch)
+            if bottom < height>>sy { copy<T,u16>(raw.offset(below,by: -before),raw.offset_const(line<T>(p,i,n,bottom,top,bottom),by: x0-before),stride,count,2) } else { clear(raw.offset(below,by: -2),across+4,2) }
+            let left = raw.offset(first,by: -2*pitch-2)
+            if x64 > start { for y in 0..<(rows+4) { raw.write_unaligned(raw.cast<u16,u32>(raw.offset(left,by: y*pitch)),value: side[y]) } }
+            if x0 == 0 { clear(left,2,rows+4) }
+            if x0+across >= w { clear(raw.offset(left,by: 2+w-x0),2,rows+4) }
+        }
+        av1_cdef.column<T,Depth>(*f,target,(*p).strides,source,pitch,x64,y0>>3,(y1+7)>>3)
+    }
+}
+func clear(_ to: *mut u16, _ w: Int, _ h: Int) { for y in 0..<h { for x in 0..<w { raw.write_unaligned(raw.offset(to,by: y &* pitch &+ x),value: av1_cdef.missing) } } }
+func index(_ p: *Plan, _ y: Int, _ x64: Int) -> i8 { let f = (*p).f; return *raw.offset((*f).cdef,by: (y>>6)*(*f).cdef_stride+x64) }
+@inline(.never) func widen_stripe<T: core.UnsignedInteger, const Depth: Int>(_ p: *Plan, _ n: Int) {
+    let f = (*p).f; let h = (*f).h
+    for i in 0..<(*f).planes {
+        let sx = if i > 0 { (*f).sub_x } else { 0 }; let sy = if i > 0 { (*f).sub_y } else { 0 }; let stride = (*p).strides[i]
+        let u = av1_restoration.upscale(((*h).width+sx)>>sx,((*h).upscaled+sx)>>sx,(4*(*h).mi_cols)>>sx)
+        let y1 = core.min((64*n+56)>>sy,((*h).height+sy)>>sy)
+        for y in (core.max(0,64*n-8)>>sy)..<y1 {
+            av1_restoration.upscale_line<T,Depth>(raw.offset(raw.cast<u8,T>((*p).out[i]),by: y*stride),raw.as_const(raw.offset(raw.cast<u8,T>((*p).planes[i]),by: y*stride)),u)
+        }
+    }
+}
+@inline(.never) func restore<T: core.UnsignedInteger, const Depth: Int>(_ p: *Plan, _ l: *mut Lane, _ n: Int) {
+    let f = (*p).f; let h = (*f).h
+    for i in 0..<(*f).planes {
+        if (*h).lr_type[i] == 0 { continue }
+        let sx = if i > 0 { (*f).sub_x } else { 0 }; let sy = if i > 0 { (*f).sub_y } else { 0 }; let stride = (*p).strides[i]
+        let width = ((*h).upscaled+sx)>>sx; let height = ((*h).height+sy)>>sy
+        let y0 = core.max(0,64*n-8)>>sy; let end = (64*n+56)>>sy; let y1 = core.min(end,height); let rows = y1-y0
+        if rows <= 0 { continue }
+        let size = (*h).lr_size[i]; let unit_row = core.min((*f).lr_rows[i]-1,((64*n)>>sy)/size); let out = raw.cast<u8,T>((*p).out[i])
+        var around: [*T;4] = [nil,nil,nil,nil]; let saved = raw.cast<u8,T>((*p).saved[i])
+        for k in 0..<4 {
+            if k < 2 {
+                if n == 0 { continue }
+                around[k] = raw.as_const(raw.offset(saved,by: (4*(n-1)+k)*stride))
+            } else {
+                if end >= height { continue }
+                around[k] = raw.as_const(raw.offset(saved,by: (4*n+core.min(k,1+height-end))*stride))
+            }
+            if (*p).superres {
+                let to = raw.cast<u16,T>(raw.offset((*l).lines,by: k*(*p).strides[0]))
+                av1_restoration.upscale_line<T,Depth>(to,around[k],av1_restoration.upscale(((*h).width+sx)>>sx,width,(4*(*h).mi_cols)>>sx))
+                around[k] = raw.as_const(to)
+            }
+        }
+        let cols = (*f).lr_cols[i]; let units = raw.as_const(raw.offset((*f).lr[i],by: unit_row*cols)); var any = false
+        for k in 0..<cols { if (*raw.offset_const(units,by: k)).kind != 0 { any = true } }
+        if !any { continue }
+        let step = core.min(64,size); var x = 0; var side = [u64(0);64]
+        while x < width {
+            let u = raw.offset_const(units,by: core.min(cols-1,x/size)); let place = Place<T>(at: raw.offset(out,by: y0*stride+x),stride: stride,x: x,w: core.min(step,width-x),width: width,rows: rows,around: around)
+            if (*u).kind != 0 { if av1_restoration.reads_bytes(u) { area<T,T,Depth>(place,l,u,&side) } else { area<T,u16,Depth>(place,l,u,&side) } }
+            else if x+step < width { for y in 0..<rows { side[y] = four<T>(raw.as_const(raw.offset(place.at,by: y*stride+place.w-4))) } }
+            x += step
+        }
+    }
+}
+
+struct Place<T> { let at: *mut T; let stride: Int; let x: Int; let w: Int; let width: Int; let rows: Int; let around: [*T;4] }
+
+@inline(.always) func four<T: core.UnsignedInteger>(_ p: *T) -> u64 { return if raw.size_of<T>() == 1 { u64(raw.read_unaligned(raw.cast_const<T,u32>(p))) } else { raw.read_unaligned(raw.cast_const<T,u64>(p)) } }
+
+func area<T: core.UnsignedInteger, S: core.UnsignedInteger, const Depth: Int>(_ a: borrowing Place<T>, _ l: *mut Lane, _ u: *av1_state.Restoration, _ side: inout [u64;64]) {
+    let first = raw.offset(raw.cast<u16,S>(&(*l).area[0][0]),by: 3*pitch+8); let before = if a.x > 0 { 8 } else { 0 }; let count = before+core.min(a.w+3,a.width-a.x)
+    copy<T,S>(raw.offset(first,by: -before),raw.as_const(raw.offset(a.at,by: -before)),a.stride,count,a.rows)
+    for y in 0..<a.rows {
+        let old = side[y]; if a.x+a.w < a.width { side[y] = four<T>(raw.as_const(raw.offset(a.at,by: y*a.stride+a.w-4))) }; let to = raw.offset(first,by: y*pitch-4)
+        if a.x == 0 { continue }
+        if raw.size_of<S>() == 1 { raw.write_unaligned(raw.cast<S,u32>(to),value: u32(truncating: old)) }
+        else if raw.size_of<T>() == 2 { raw.write_unaligned(raw.cast<S,u64>(to),value: old) }
+        else { for k in 0..<4 { raw.write_unaligned(raw.offset(to,by: k),value: S(truncating: old>>u64(8*k)&255)) } }
+    }
+    for k in 0..<6 {
+        let y = if k < 3 { k-3 } else { a.rows+k-3 }; let from = a.around[if k < 3 { core.max(k,1)-1 } else { core.min(k,4)-1 }]; let to = raw.offset(first,by: y*pitch-before)
+        if from != nil { copy<T,S>(to,raw.offset_const(from,by: a.x-before),0,count,1) } else { copy<S,S>(to,raw.as_const(raw.offset(first,by: (if k < 3 { 0 } else { a.rows-1 })*pitch-before)),0,count,1) }
+    }
+    if a.x == 0 { for y in -3..<(a.rows+3) { let to = raw.offset(first,by: y*pitch); for k in 1..<4 { *raw.offset(to,by: -k) = *to } } }
+    let known = a.width-a.x
+    if known < a.w+3 { for y in -3..<(a.rows+3) { let to = raw.offset(first,by: y*pitch); for k in known..<(a.w+3) { *raw.offset(to,by: k) = *raw.offset(to,by: known-1) } } }
+    av1_restoration.unit<T,S,Depth>(a.at,a.stride,raw.as_const(first),pitch,a.w,a.rows,u,&(*l).restore)
+}
+package func stripe<T: core.UnsignedInteger, const Depth: Int>(_ p: *Plan, _ l: *mut Lane, _ n: Int) {
+    if (*p).cdef { directional<T,Depth>(p,l,n) }
+    if (*p).superres { widen_stripe<T,Depth>(p,n) }
+    if (*p).restoration { restore<T,Depth>(p,l,n) }
+}

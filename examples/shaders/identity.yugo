@@ -1,0 +1,4 @@
+func hook(_ image: gpu.TextureRead<gpu.Rgba16Float>, _ uv: simd.Vector<f32, 2>,
+          _ p: HookParameters) -> simd.Vector<f32, 4> {
+    return image.sample(gpu.LinearClampToEdge(), at: uv)
+}

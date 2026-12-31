@@ -1,0 +1,143 @@
+unsafe module
+import core
+import raw
+import av1_storage
+import av1_header
+import av1_tables
+import media_error
+
+package const no_ref: i8 = -1
+package const uv_cfl = 13
+package const nearest_mv = 14
+package const near_mv = 15
+package const global_mv = 16
+package const new_mv = 17
+package const nearest_nearest = 18
+package const near_near = 19
+package const nearest_new = 20
+package const new_nearest = 21
+package const near_new = 22
+package const new_near = 23
+package const global_global = 24
+package const new_new = 25
+package const compound_wedge = 0
+package const compound_difference = 1
+package const compound_average = 2
+package const compound_intra = 3
+package const compound_distance = 4
+package const idtx = 9
+
+@inline(.always) package func abs(_ v: Int) -> Int { return if v < 0 { -v } else { v } }
+package struct Mv: ZeroValid {
+    package var row: i16 = 0; package var col: i16 = 0
+    @inline(.always) package func same(_ other: Mv) -> Bool { return self.row == other.row && self.col == other.col }
+}
+
+package struct Block: ZeroValid {
+    package var row: u16 = 0; package var col: u16 = 0
+    package var mv: [Mv;2] = [Mv();2]
+    package var ref: [i8;2] = [0,-1]
+    package var size: u8 = 0; package var mode: u8 = 0; package var uv_mode: u8 = 0; package var segment: u8 = 0
+    package var skip: Bool = false; package var inter: Bool = false; package var skip_mode: Bool = false; package var intrabc: Bool = false
+    package var chroma: Bool = false; package var lossless: Bool = false
+    package var group: Bool = false; package var averaged: Bool = false
+    package var filter: [u8;2] = [0,0]
+    package var tx: u8 = 0; package var uv_tx: u8 = 0
+    package var motion: u8 = 0; package var compound: u8 = 2; package var warp_valid: Bool = false
+    package var interintra: u8 = 0; package var wedge: u8 = 0; package var wedge_sign: u8 = 0; package var mask_type: u8 = 0
+    package var angle: i8 = 0; package var uv_angle: i8 = 0; package var cfl: [i8;2] = [0,0]
+    package var filter_intra: u8 = 0
+    package var palette: [u8;2] = [0,0]; package var delta_lf: [i8;4] = [0,0,0,0]
+    package var tokens: u32 = 0; package var transforms: u32 = 0
+}
+
+package const all_lines = 1<<30
+package const overlap = 4
+package const token_nonzero = 2047
+@inline(.always) package func token_header(_ count: Int, _ kind: Int, _ tx: Int, _ x: Int, _ y: Int, _ plane: Int) -> u32 {
+    return u32(truncating: count | (kind<<11) | (tx<<15) | (x<<20) | (y<<25) | (plane<<30))
+}
+package struct Restoration { package var kind: u8 = 0; package var set: u8 = 0; package var taps: [i8;6] = [0;6] }
+
+package struct Motion: ZeroValid { package var mv: Mv = Mv(); package var ref: i8 = 0; package var span: i8 = 0 }
+
+@inline(.always) package func block_width4(_ size: Int) -> Int { return 1<<Int(av1_tables.mi_width_log2[size]) }
+@inline(.always) package func block_height4(_ size: Int) -> Int { return 1<<Int(av1_tables.mi_height_log2[size]) }
+@inline(.always) package func tx_width4(_ tx: Int) -> Int { return 1<<(Int(av1_tables.tx_width_log2[tx])-2) }
+@inline(.always) package func tx_height4(_ tx: Int) -> Int { return 1<<(Int(av1_tables.tx_height_log2[tx])-2) }
+
+package struct Run: ZeroValid { package var first: u32 = 0; package var count: u32 = 0 }
+// Pointers into the storage of one frame. Tiles write disjoint regions while
+// parsing. Everything here is read-only once a superblock row is parsed.
+package struct Frame {
+    package var h: *av1_header.Frame; package var s: *av1_header.Sequence
+    package var blocks: *mut Block; package var grid: *mut u32; package var stride: Int = 0
+    package var tx: [*mut u8;2]; package var inter_tx: *mut u8
+    package var coded: *mut u8
+    package var cdef: *mut i8; package var cdef_stride: Int = 0
+    package var lr: [*mut Restoration;3]; package var lr_cols: [Int;3] = [0;3]; package var lr_rows: [Int;3] = [0;3]
+    package var segments: *u8
+    package var motion: *Motion
+    package var kept: *mut Motion; package var spans: [i8;8] = [0;8]
+    package var sub_x: Int = 1; package var sub_y: Int = 1; package var planes: Int = 3
+    package var scaled: Int = 0
+    package var late: Int = 0; package var behind: [u8;8] = [0;8]
+    @inline(.always) package func at(_ row: Int, _ col: Int) -> *mut Block {
+        return raw.offset(self.blocks,by: Int(*raw.offset(self.grid,by: row &* self.stride &+ col)))
+    }
+}
+package func frame() -> Frame {
+    return Frame(h: nil,s: nil,blocks: nil,grid: nil,tx: [nil,nil],inter_tx: nil,coded: nil,cdef: nil,lr: [nil,nil,nil],segments: nil,motion: nil,kept: nil)
+}
+
+package safe func stride(_ h: borrowing av1_header.Frame) -> Int { return ((h.mi_cols+31)& ~31)+32 }
+
+package struct Grids {
+    var blocks: core.Buffer<Block>; var grid: core.Buffer<u32>; var tx: core.Buffer<u8>
+    var cdef: core.Buffer<i8>; var lr: core.Buffer<Restoration>
+    package mutating func attach(_ f: inout Frame, _ h: borrowing av1_header.Frame, _ s: borrowing av1_header.Sequence) -> Result<(),i32> {
+        // One spare superblock on each axis keeps context writes in bounds.
+        let cols = stride(h); let rows = ((h.mi_rows+31)& ~31)+32; let count = cols*rows
+        if !av1_storage.renew_dense(&self.grid,count,u32(0)) || !av1_storage.renew(&self.blocks,count,Block()) ||
+            !av1_storage.renew_dense(&self.tx,3*count+count/4,u8(0)) { return .err(media_error.out_of_memory) }
+        self.blocks[0] = Block()
+        self.cdef.clear()
+        if !core.try_resize_buffer(&self.cdef,count: count/256,fill: i8(-1)) { return .err(media_error.out_of_memory) }
+        var units = 0; f.sub_x = s.sub_x; f.sub_y = s.sub_y; f.planes = s.planes()
+        for p in 0..<f.planes {
+            let sx = if p > 0 { s.sub_x } else { 0 }; let sy = if p > 0 { s.sub_y } else { 0 }; let size = h.lr_size[p]
+            f.lr_cols[p] = core.max((((h.upscaled+sx)>>sx)+size/2)/size,1); f.lr_rows[p] = core.max((((h.height+sy)>>sy)+size/2)/size,1)
+            units += f.lr_cols[p]*f.lr_rows[p]
+        }
+        self.lr.clear()
+        if !core.try_resize_buffer(&self.lr,count: units,fill: Restoration()) { return .err(media_error.out_of_memory) }
+        f.stride = cols; f.cdef_stride = cols/16
+        f.blocks = &self.blocks.mutable_span()[0]; f.grid = &self.grid.mutable_span()[0]
+        let tx: *mut u8 = &self.tx.mutable_span()[0]
+        f.tx = [tx,raw.offset(tx,by: count)]; f.inter_tx = raw.offset(tx,by: 2*count); f.coded = raw.offset(tx,by: 3*count)
+        f.cdef = &self.cdef.mutable_span()[0]
+        var lr: *mut Restoration = &self.lr.mutable_span()[0]
+        for p in 0..<f.planes { f.lr[p] = lr; lr = raw.offset(lr,by: f.lr_cols[p]*f.lr_rows[p]) }
+        return .ok(())
+    }
+}
+package func grids() -> Grids {
+    return Grids(blocks: core.buffer<Block>(capacity: 0),grid: core.buffer<u32>(capacity: 0),tx: core.buffer<u8>(capacity: 0),
+        cdef: core.buffer<i8>(capacity: 0),lr: core.buffer<Restoration>(capacity: 0))
+}
+
+@inline(.always) package func paint(_ p: *mut u8, _ n: Int, _ v: Int) {
+    let word = u64(truncating: v&255) &* 0x0101010101010101; var x = 0
+    while x &+ 8 <= n { raw.write_unaligned(raw.cast<u8,u64>(raw.offset(p,by: x)),value: word); x = x &+ 8 }
+    if (n&4) != 0 { raw.write_unaligned(raw.cast<u8,u32>(raw.offset(p,by: x)),value: u32(truncating: word)); x = x &+ 4 }
+    if (n&2) != 0 { raw.write_unaligned(raw.cast<u8,u16>(raw.offset(p,by: x)),value: u16(truncating: word)); x = x &+ 2 }
+    if (n&1) != 0 { *raw.offset(p,by: x) = u8(truncating: word) }
+}
+@inline(.always) package func move(_ p: *mut u8, _ q: *u8, _ n: Int) {
+    var x = 0
+    while x &+ 8 <= n { shift<u64>(p,q,x); x = x &+ 8 }
+    if (n&4) != 0 { shift<u32>(p,q,x); x = x &+ 4 }
+    if (n&2) != 0 { shift<u16>(p,q,x); x = x &+ 2 }
+    if (n&1) != 0 { shift<u8>(p,q,x) }
+}
+@inline(.always) func shift<U: BitwiseCopyable>(_ p: *mut u8, _ q: *u8, _ x: Int) { raw.write_unaligned(raw.cast<u8,U>(raw.offset(p,by: x)),value: raw.read_unaligned(raw.cast_const<u8,U>(raw.offset_const(q,by: x)))) }

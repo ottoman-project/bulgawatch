@@ -1,0 +1,87 @@
+import core
+import packet_stream
+import sync_frames
+import media_error
+
+struct Mark { let offset: Int; let pts: Int; let at: Int }
+
+public struct Unit { let start: Int; let end: Int; public let pts: Int; public let duration: Int; public let at: Int
+    public let config: Int
+}
+public struct Splitter {
+    public var codec: packet_stream.Codec; public var described: Bool = false
+    var config: Int = 0
+    var data: core.Buffer<u8>; var base: Int = 0; var used: Int = 0; var at: Int = 0
+    var marks: core.Deque<Mark>
+    var origin: Int = 0; public var timed: Bool = false; var frames: Int = 0; var rate: Int = 0; var samples: Int = 0
+    public mutating func reset() {
+        self.base += self.data.count(); self.data.clear(); self.used = 0; self.marks.clear(); self.timed = false
+    }
+    public mutating func mark(_ pts: Int, _ at: Int) -> Result<(),i32> {
+        if case .err(_) = self.marks.try_push_back(Mark(offset: self.base+self.data.count(),pts: pts,at: at)) { return .err(media_error.out_of_memory) }
+        return .ok(())
+    }
+    public mutating func push(_ b: ReadSpan<u8>) -> Result<(),i32> {
+        if self.used > 0 {
+            let n = self.data.count()-self.used
+            { let d = self.data.mutable_span(); for i in 0..<n { d[i] = d[i+self.used] } }
+            self.data.truncate(count: n); self.base += self.used; self.used = 0
+        }
+        return packet_stream.append(&self.data,b)
+    }
+    public mutating func next(_ last: Bool, _ info: inout packet_stream.StreamInfo) -> Result<Optional<Unit>,i32> {
+        while true {
+            let b = self.data.span(); let left = b.count-self.used
+            if left < 7 { return .ok(.none) }
+            var size = 0; var skip = 0; var rate = 0; var samples = 0; var short = false; var config = self.config
+            if self.codec == .mp3 && !self.described {
+                for layer in [packet_stream.Codec.mp2,.mp1] {
+                    guard case .ok(let f) = sync_frames.parse(layer,b[self.used..<b.count]) else { continue }
+                    let state = sync_frames.follows(layer,b,self.used+f.bytes)
+                    if state != 0 { if state > 0 || last { self.codec = layer } else { short = true } }
+                }
+            }
+            if short { return .ok(.none) }
+            if case .ok(let start) = sync_frames.parse(self.codec,b[self.used..<b.count]) {
+                var f = consume start
+                while f.open() {
+                    if self.used+f.bytes > b.count-sync_frames.head_bytes { short = !last; break }
+                    if !f.extend(b[(self.used+f.bytes)..<b.count]) { break }
+                }
+                if short { return .ok(.none) }
+                size = f.bytes; skip = f.skip; rate = f.rate; samples = f.samples
+                if f.config != self.config {
+                    if self.config != 0 && !last && size+7 > left { return .ok(.none) }
+                    if self.config == 0 || (size <= left && sync_frames.continues(f,b,self.used+size)) { config = f.config }
+                }
+                if !self.described && size <= left && sync_frames.follows(self.codec,b,self.used+size) != 0 {
+                    sync_frames.describe(f,b[self.used..<b.count],&info)?; self.described = true
+                }
+            }
+            let state = if size == 0 { 0 } else { sync_frames.follows(self.codec,b,self.used+size) }
+            if state == 0 && (size == 0 || !self.timed) { self.used += 1; continue }
+            if left < size || (state < 0 && !self.timed && !last) { return .ok(.none) }
+            let position = self.base+self.used
+            while let m = self.marks.front() {
+                if m.pointee.offset > position { break }
+                let gap = m.pointee.pts-self.origin-self.counted()
+                // Stated times are rounded to a tick. Keep counting unless
+                // there is a real gap.
+                if !self.timed || gap > 180 || gap < -180 { self.origin = m.pointee.pts; self.frames = 0; self.timed = true }
+                self.at = m.pointee.at; _ = self.marks.pop_front()
+            }
+            if !self.timed { self.used += size; continue }
+            if rate != self.rate || samples != self.samples {
+                self.origin += self.counted(); self.frames = 0; self.rate = rate; self.samples = samples
+            }
+            self.config = config
+            let pts = self.origin+self.counted(); let from = self.used; self.frames += 1; self.used += size
+            return .ok(.some(Unit(start: from+skip,end: from+size,pts: pts,duration: (samples*90000+rate/2)/rate,at: self.at,config: config)))
+        }
+    }
+    func counted() -> Int { return if self.rate == 0 { 0 } else { (self.frames*self.samples*90000+self.rate/2)/self.rate } }
+    public func bytes(_ u: Unit) -> ReadSpan<u8> from self { let all = self.data.span(); return all[u.start..<u.end] }
+}
+public func splitter(_ codec: packet_stream.Codec) -> Splitter {
+    return Splitter(codec: codec,data: core.buffer<u8>(capacity: 0),marks: core.deque<Mark>(capacity: 0))
+}

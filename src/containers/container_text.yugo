@@ -1,0 +1,32 @@
+import core
+import text
+import media_error
+
+public func printable(_ value: ReadSpan<u8>) -> Result<text.MutableString, i32> {
+    let alloc = core.allocator()
+    var bytes = [u8(0); 512]
+    var n = core.min(512, value.count)
+    for i in 0..<n {
+        bytes[i] = value[i]
+    }
+    for i in 0..<n {
+        if bytes[i] == 0 {
+            n = i
+            break
+        }
+        if bytes[i] < 32 || bytes[i] == 127 {
+            bytes[i] = 32
+        }
+    }
+    switch text.from_utf8(bytes[0..<n], allocator: alloc) {
+        case .ok(let rendered):
+            return .ok(consume rendered)
+        case .err(_):
+            switch text.copy(text.literal("[invalid or truncated UTF-8]"), allocator: alloc) {
+                case .ok(let fallback):
+                    return .ok(consume fallback)
+                case .err(_):
+                    return .err(media_error.out_of_memory)
+            }
+    }
+}

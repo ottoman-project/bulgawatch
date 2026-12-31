@@ -1,0 +1,5 @@
+func hook(_ t: gpu.ThreadInfo, _ image: ReadSpan<simd.Vector<f16, 4>>,
+          _ p: HookParameters) -> simd.Vector<f32, 4> {
+    let v = image[t.global_index.value]
+    return [f32(v[0]) * p.p0, f32(v[1]) * p.p0, f32(v[2]) * p.p0, 1.0]
+}

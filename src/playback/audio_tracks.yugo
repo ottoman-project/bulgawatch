@@ -1,0 +1,93 @@
+unsafe module
+import core
+import language
+import raw
+import text
+
+public struct Track {
+    public var index: Int
+    public var label: [u8; 192]
+    public var length: Int
+    public var language: [u8; 16] = [0; 16]
+}
+
+func literal(_ out: inout core.Buffer<u8>, _ value: StaticString) {
+    for c in core.string_bytes(value) {
+        out.append(c)
+    }
+}
+
+func append_label(_ out: inout core.Buffer<u8>, _ value: *i8, _ limit: Int) {
+    if value == nil {
+        return
+    }
+    var count = 0
+    while count < 512 && value[count] != 0 {
+        count += 1
+    }
+    let bytes = raw.read_span(raw.cast_const<i8, u8>(value), count: count)
+    let end = out.count() + limit
+    var i = 0
+    while i < count && out.count() < end {
+        switch text.decode_scalar(bytes, at: i) {
+            case .err(_):
+                out.append(63)
+                i += 1
+            case .ok(let step):
+                if out.count() + step.next - i > end {
+                    break
+                }
+                if bytes[i] < 32 || bytes[i] == 127 || bytes[i] == 92 || bytes[i] == 123 ||
+                    bytes[i] == 125 {
+                    out.append(32)
+                } else {
+                    for n in i..<step.next {
+                        out.append(bytes[n])
+                    }
+                }
+                i = step.next
+        }
+    }
+}
+
+public func preferred(_ tracks: ReadSpan<Track>, _ languages: ReadSpan<u8>, _ current: Int) -> Int {
+    var best = -1
+    var choice = current
+    for track in tracks {
+        let tag = track.language
+        let rank = language.rank(languages, core.read_span(tag))
+        if rank >= 0 && (best < 0 || rank < best || (rank == best && track.index == current)) {
+            best = rank
+            choice = track.index
+        }
+    }
+    return choice
+}
+
+public func named(_ index: Int, _ language: *i8, _ title: *i8, _ fallback: *i8) -> Track {
+    var label = core.buffer<u8>(capacity: 192)
+    append_label(&label, language, 32)
+    if title != nil && title[0] != 0 {
+        if label.count() > 0 {
+            literal(&label, " / ")
+        }
+        append_label(&label, title, 128)
+    }
+    if label.count() == 0 {
+        append_label(&label, fallback, 64)
+    }
+    var track = Track(index: index, label: [u8(0); 192], length: label.count())
+    let bytes = label.span()
+    for n in 0..<bytes.count {
+        track.label[n] = bytes[n]
+    }
+    if language != nil {
+        for n in 0..<15 {
+            if language[n] == 0 {
+                break
+            }
+            track.language[n] = raw.cast_const<i8, u8>(language)[n]
+        }
+    }
+    return track
+}

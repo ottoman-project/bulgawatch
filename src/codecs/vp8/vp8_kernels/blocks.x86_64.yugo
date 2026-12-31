@@ -1,0 +1,57 @@
+// VP8 six-tap prediction on x86-64. Taps 2 and 5, and 3 and 4, are multiplied in pairs, so
+// that no pair exceeds a halfword. The larger of the two sums is added last: the total then
+// saturates only where the result clips.
+@target_features(.avx2) @inline(.never)
+package unsafe func vp8_axis_avx2(_ src: ReadSpan<u8>, _ pitch: Int, _ step: Int,
+    _ dst: WriteSpan<u8>, _ out_pitch: Int, _ rows: Int, _ weights: u64) {
+    asm {
+        var packed, order, outer, middle, inner, round: xmm
+        var at, to, left, far, spare: r
+        cmp rows, #0
+        je done
+        vmovq packed, weights
+        vpshuflw outer, packed, #0
+        mov spare.d, #0x04030502
+        vmovd order, spare.d
+        vpshufb packed, packed, order
+        vpshuflw middle, packed, #0
+        vpshuflw inner, packed, #0x55
+        vpunpcklqdq outer, outer, outer
+        vpunpcklqdq middle, middle, middle
+        vpunpcklqdq inner, inner, inner
+        mov spare.d, #0x01000100
+        vmovd round, spare.d
+        vpbroadcastd round, round
+        mov at, src
+        mov to, dst
+        mov left, rows
+        lea far, [step + step*2]
+    row:
+        var a, b, c, t: xmm
+        vmovq a, [at]
+        vmovq t, [at + step]
+        vpunpcklbw a, a, t
+        vpmaddubsw a, a, outer
+        lea spare, [at + step*2]
+        vmovq b, [spare]
+        vmovq t, [spare + far]
+        vpunpcklbw b, b, t
+        vpmaddubsw b, b, middle
+        vmovq c, [spare + step]
+        vmovq t, [spare + step*2]
+        vpunpcklbw c, c, t
+        vpmaddubsw c, c, inner
+        vpminsw t, b, c
+        vpmaxsw b, b, c
+        vpaddsw a, a, t
+        vpaddsw a, a, b
+        vpmulhrsw a, a, round
+        vpackuswb a, a, a
+        vmovq [to], a
+        add at, pitch
+        add to, out_pitch
+        sub left, #1
+        jne row
+    done:
+    }
+}

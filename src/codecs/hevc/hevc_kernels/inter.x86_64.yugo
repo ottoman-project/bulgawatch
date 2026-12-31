@@ -1,0 +1,299 @@
+import raw
+
+let shuffles8: [u8;64] = [
+    0,1,1,2,2,3,3,4,4,5,5,6,6,7,7,9,
+    2,3,3,4,4,5,5,6,6,7,7,9,9,10,10,11,
+    4,5,5,6,6,7,7,9,9,10,10,11,11,12,12,13,
+    6,7,7,9,9,10,10,11,11,12,12,13,13,14,14,15]
+let shuffles4: [u8;32] = [
+    0,1,1,2,2,3,3,4,4,5,5,6,6,7,7,13,
+    2,3,3,4,4,5,5,6,6,7,7,13,13,14,14,15]
+// Four outputs of four taps read only seven samples, so their loads are shorter.
+let shuffles4_narrow: [u8;32] = [
+    0,1,1,2,2,3,3,5,5,6,6,7,7,8,8,9,
+    2,3,3,5,5,6,6,7,7,8,8,9,9,10,10,11]
+@repr("C") struct InterPlan {
+    var across: [u32;4]; var down: [u32;4]
+    var round: u32; var limit: u32; var pair: u32; var bias: u32; var shift: u32; var offset: u32
+    var excess: u32; var lack: u32; var second: u32
+}
+// Fragments stay small and flat, since every compile-time branch in them is copied for each of
+// the many kernels.
+asm func fetch(s: ymm, s_x: xmm, at: r, const offset: Int, const bytes: Bool, const size: Int) {
+    const if bytes && size == 16 || !bytes && size == 8 { vmovdqu s_x, [at + #(if bytes { offset } else { 2*offset })] }
+    const if !bytes && size == 16 { vmovdqu s, [at + #(2*offset)] }
+    const if bytes && size == 8 || !bytes && size == 4 { vmovq s_x, [at + #(if bytes { offset } else { 2*offset })] }
+    const if bytes && size == 4 { vmovd s_x, [at + #(offset)] }
+}
+
+asm func gather16(s: ymm, s_x: xmm, t_x: xmm, at: r, const lead: Int, const second: Int) {
+    vmovq s_x, [at - #(lead)]
+    vpinsrq s_x, s_x, [at + #(second)], #1
+    vmovq t_x, [at + #(8-lead)]
+    vpinsrq t_x, t_x, [at + #(8+second)], #1
+    vinserti128 s, s, t_x, #1
+}
+asm func gather8(s_x: xmm, at: r, const lead: Int, const second: Int) {
+    vmovq s_x, [at - #(lead)]
+    vpinsrq s_x, s_x, [at + #(second)], #1
+}
+asm func across_pair(sum: ymm, all: ymm, t: ymm, u: ymm, plan: r, shuffles: r, const pair: Int) {
+    vbroadcasti128 t, [shuffles + #(16*pair)]
+    vpshufb t, all, t
+    vpbroadcastd u, [plan + #(4*pair)]
+    vpmaddubsw t, t, u
+    vpaddw sum, sum, t
+}
+
+asm func word_low(sum: ymm, a: ymm, b: ymm, t: ymm, u: ymm, table: r, const at: Int) {
+    vpbroadcastd u, [table + #(at)]
+    vpunpcklwd t, a, b
+    vpmaddwd t, t, u
+    vpaddd sum, sum, t
+}
+asm func word_high(sum: ymm, a: ymm, b: ymm, t: ymm, u: ymm, table: r, const at: Int) {
+    vpbroadcastd u, [table + #(at)]
+    vpunpckhwd t, a, b
+    vpmaddwd t, t, u
+    vpaddd sum, sum, t
+}
+asm func byte_pair(sum: ymm, a: ymm, b: ymm, t: ymm, u: ymm, table: r, const at: Int) {
+    vpbroadcastd u, [table + #(at)]
+    vpunpcklbw t, a, b
+    vpmaddubsw t, t, u
+    vpaddw sum, sum, t
+}
+
+asm func across_words(a: ymm, a_x: xmm, b: ymm, b_x: xmm, lo: ymm, hi: ymm, t: ymm, u: ymm, at: r, plan: r, const taps: Int, const pair: Int, const size: Int) {
+    fetch(a,a_x,at,2*pair-taps/2+1,false,size)
+    fetch(b,b_x,at,2*pair-taps/2+2,false,size)
+    word_low(lo,a,b,t,u,plan,4*pair)
+    const if size > 4 { word_high(hi,a,b,t,u,plan,4*pair) }
+}
+asm func store_half(s_x: xmm, to: r, half: r, spare: r, const bytes: Bool) {
+    test half.b, half.b
+    jne two
+    const if bytes { vmovd [to], s_x } else { vmovq [to], s_x }
+    jmp stored
+two:
+    vmovd spare.d, s_x
+    const if bytes { mov [to], spare.w } else { mov [to], spare.d }
+stored:
+}
+asm func load_half(s_x: xmm, from: r, half: r) {
+    test half.b, half.b
+    jne two
+    vmovq s_x, [from]
+    jmp loaded
+two:
+    vmovd s_x, [from]
+loaded:
+}
+
+asm func strip_finish(s: ymm, s_x: xmm, old: ymm, old_x: xmm, lo: ymm, hi: ymm, t: ymm, t_x: xmm, to: r, prior: r, mode: r, plan: r, half: r, spare: r,
+    const bytes: Bool, const size: Int) {
+    cmp mode, #1
+    je keep
+    jb rounded
+    const if size == 16 { vmovdqu old, [prior] }
+    const if size == 8 { vmovdqu old_x, [prior] }
+    const if size == 4 { load_half(old_x,prior,half) }
+    cmp mode, #3
+    jae weighted
+    // A saturated sum rounds above the largest sample, so it still clips there.
+    vpaddsw s, s, old
+rounded:
+    vpbroadcastd t, [plan + 32]
+    vpmulhrsw s, s, t
+    const if !bytes {
+        vpxor t, t, t
+        vpmaxsw s, s, t
+        vpbroadcastd t, [plan + 36]
+        vpminsw s, s, t
+    }
+    jmp narrow
+weighted:
+    vpunpcklwd lo, s, old
+    vpunpckhwd hi, s, old
+    vpbroadcastd t, [plan + 40]
+    vpmaddwd lo, lo, t
+    vpmaddwd hi, hi, t
+    vpbroadcastd t, [plan + 44]
+    vpaddd lo, lo, t
+    vpaddd hi, hi, t
+    vmovd t_x, [plan + 48]
+    vpsrad lo, lo, t_x
+    vpsrad hi, hi, t_x
+    vpbroadcastd t, [plan + 52]
+    vpaddd lo, lo, t
+    vpaddd hi, hi, t
+    vpackusdw s, lo, hi
+    vpbroadcastd t, [plan + 36]
+    vpminuw s, s, t
+narrow:
+    const if bytes {
+        vextracti128 t_x, s, #1
+        vpackuswb s_x, s_x, t_x
+    }
+    const if bytes && size == 16 { vmovdqu [to], s_x }
+    const if bytes && size == 8 { vmovq [to], s_x }
+    const if bytes && size == 4 { store_half(s_x,to,half,spare,true) }
+    const if bytes { jmp done }
+keep:
+    const if size == 16 { vmovdqu [to], s }
+    const if size == 8 { vmovdqu [to], s_x }
+    const if size == 4 { store_half(s_x,to,half,spare,false) }
+done:
+}
+
+@target_features(.avx2) @inline(.never)
+unsafe func inter_strip<const Taps: Int, const Across: Bool, const Down: Bool, const Bytes: Bool, const Size: Int>(
+    _ dst: *mut u8, _ stride: Int, _ first: *u8, _ pitch: Int, _ height: Int, _ prior: *u8, _ prior_stride: Int,
+    _ plan: *InterPlan, _ shuffles: *u8, _ mode: Int, _ half: Bool) {
+    let src = if Down { raw.offset_const(first,by: -(Taps/2-1)*pitch) } else { first }
+    let above = if Down { Taps-1 } else { 0 }
+    asm {
+        var s: ymm("ymm15")
+        var s_x: xmm("xmm15")
+        var a: ymm("ymm14")
+        var a_x: xmm("xmm14")
+        var b: ymm("ymm13")
+        var b_x: xmm("xmm13")
+        var lo: ymm("ymm12")
+        var lo_x: xmm("xmm12")
+        var hi, t, u: ymm
+        var from: r = src
+        var to: r = dst
+        var old: r = prior
+        var rows: r = height
+        var spare: r
+        var r0, r1, r2, r3, r4, r5, r6: ymm
+        add rows, above
+    line:
+        const if Across && Bytes && Size == 16 { gather16(a,a_x,b_x,from,Taps/2-1,if Taps == 8 { 4 } else { 2 }) }
+        const if Across && Bytes && Taps == 8 && Size == 4 {
+            vmovq a_x, [from - 3]
+            vpinsrd a_x, a_x, [from + 4], #2
+        }
+        const if Across && Bytes && Size == 8 { gather8(a_x,from,Taps/2-1,if Taps == 8 { 4 } else { 2 }) }
+        const if Across && Bytes && Taps == 4 && Size == 4 {
+            vmovd a_x, [from - 1]
+            vpinsrd a_x, a_x, [from + 2], #1
+        }
+        const if Across && Bytes {
+            vpxor s, s, s
+            const for pair in 0..<(Taps/2) { across_pair(s,a,t,u,plan,shuffles,pair) }
+        }
+        const if Across && !Bytes {
+            vpxor lo, lo, lo
+            vpxor hi, hi, hi
+            const for pair in 0..<(Taps/2) { across_words(a,a_x,b,b_x,lo,hi,t,u,from,plan,Taps,pair,Size) }
+            vmovd a_x, [plan + 56]
+            vpsrad lo, lo, a_x
+            vpsrad hi, hi, a_x
+            vpackssdw s, lo, hi
+        }
+        const if !Across { fetch(s,s_x,from,0,Bytes,Size) }
+        const if !Across && !Down && Bytes { vpmovzxbw s, s_x }
+        const if !Across && !Down {
+            vmovd a_x, [plan + 60]
+            vpsllw s, s, a_x
+        }
+        // Unpacking works within lanes, so each needs half of the samples.
+        const if !Across && Down && Bytes && Size == 16 { vpermq s, s, #0xd8 }
+        add from, pitch
+        cmp rows, height
+        jg next
+        const if Down {
+            vpxor lo, lo, lo
+            vpxor hi, hi, hi
+        }
+        const if Down && Bytes && !Across && Taps == 8 {
+            byte_pair(lo,r0,r1,t,u,plan,16)
+            byte_pair(lo,r2,r3,t,u,plan,20)
+        }
+        const if Down && Bytes && !Across {
+            byte_pair(lo,r4,r5,t,u,plan,8+2*Taps)
+            byte_pair(lo,r6,s,t,u,plan,12+2*Taps)
+        }
+        const if Down && (Across || !Bytes) && Taps == 8 {
+            word_low(lo,r0,r1,t,u,plan,16)
+            word_low(lo,r2,r3,t,u,plan,20)
+        }
+        const if Down && (Across || !Bytes) {
+            word_low(lo,r4,r5,t,u,plan,8+2*Taps)
+            word_low(lo,r6,s,t,u,plan,12+2*Taps)
+        }
+        const if Down && (Across || !Bytes) && Size > 4 && Taps == 8 {
+            word_high(hi,r0,r1,t,u,plan,16)
+            word_high(hi,r2,r3,t,u,plan,20)
+        }
+        const if Down && (Across || !Bytes) && Size > 4 {
+            word_high(hi,r4,r5,t,u,plan,8+2*Taps)
+            word_high(hi,r6,s,t,u,plan,12+2*Taps)
+        }
+        const if Down && (Across || !Bytes) {
+            vmovd a_x, [plan + #(if Across { 64 } else { 56 })]
+            vpsrad lo, lo, a_x
+            vpsrad hi, hi, a_x
+            vpackssdw lo, lo, hi
+        }
+        const if Down {
+            strip_finish(lo,lo_x,a,a_x,hi,t,b,b_x,to,old,mode,plan,half,spare,Bytes,Size)
+        } else { strip_finish(s,s_x,a,a_x,lo,hi,b,b_x,to,old,mode,plan,half,spare,Bytes,Size) }
+        add to, stride
+        add old, prior_stride
+    next:
+        const if Down && Taps == 8 {
+            vmovdqu r0, r1
+            vmovdqu r1, r2
+            vmovdqu r2, r3
+            vmovdqu r3, r4
+        }
+        const if Down {
+            vmovdqu r4, r5
+            vmovdqu r5, r6
+            vmovdqu r6, s
+        }
+        sub rows, #1
+        jne line
+        vzeroupper
+    }
+}
+@inline(.always) unsafe func tap_pairs<const Taps: Int>(_ taps: *i16, _ bytes: Bool) -> [u32;4] {
+    var out = [u32(0);4]
+    for k in 0..<(Taps/2) {
+        let a = Int(*raw.offset_const(taps,by: 2*k)); let b = Int(*raw.offset_const(taps,by: 2*k+1))
+        out[k] = if bytes { u32((a&255)|((b&255)<<8))*0x10001 } else { u32((a&65535)|((b&65535)<<16)) }
+    }
+    return out
+}
+
+package unsafe func inter<const Taps: Int, const Across: Bool, const Down: Bool, const Depth: Int, const Wide: Bool>(
+    _ dst: *mut u8, _ stride: Int, _ src: *u8, _ pitch: Int, _ width: Int, _ height: Int, _ prior: *u8, _ prior_stride: Int,
+    _ across: *i16, _ down: *i16, _ weights: *InterWeights, _ mode: Int) {
+    let w = *weights
+    // Multiplying by 1<<(15-n) with rounding is a rounding shift by n.
+    let round = if mode == inter_average { 1<<Depth } else { 2<<Depth }
+    let plan = InterPlan(across: if Across { tap_pairs<Taps>(across,Depth == 8) } else { [0;4] },
+        down: if Down { tap_pairs<Taps>(down,Depth == 8 && !Across) } else { [0;4] },
+        round: u32(round*0x10001),limit: u32(Int(w.limit)*0x10001),
+        pair: u32((Int(w.current)&65535)|((if mode == inter_weighted { 0 } else { Int(w.previous) }&65535)<<16)),
+        bias: u32(truncating: w.bias),shift: u32(0-Int(w.negative_shift)),offset: u32(truncating: w.offset),
+        excess: u32(Depth-8),lack: u32(14-Depth),second: 6)
+    let shuffles: *u8 = if Taps == 8 { &shuffles8[0] } else if Wide { &shuffles4[0] } else { &shuffles4_narrow[0] }
+    let size = if Depth == 8 { 1 } else { 2 }; let kept = if mode == inter_keep { 2 } else { size }
+    const BYTES = Depth == 8; const TAPS = if Across || Down { Taps } else { 4 }
+    const if Wide {
+        var x = 0
+        while x+16 <= width {
+            inter_strip<TAPS,Across,Down,BYTES,16>(raw.offset(dst,by: kept*x),stride,raw.offset_const(src,by: size*x),pitch,height,
+                if prior_stride == 0 { prior } else { raw.offset_const(prior,by: 2*x) },prior_stride,&plan,shuffles,mode,false)
+            x += 16
+        }
+        if x < width {
+            inter_strip<TAPS,Across,Down,BYTES,8>(raw.offset(dst,by: kept*x),stride,raw.offset_const(src,by: size*x),pitch,height,
+                if prior_stride == 0 { prior } else { raw.offset_const(prior,by: 2*x) },prior_stride,&plan,shuffles,mode,false)
+        }
+    } else { inter_strip<TAPS,Across,Down,BYTES,4>(dst,stride,src,pitch,height,prior,prior_stride,&plan,shuffles,mode,width == 2) }
+}

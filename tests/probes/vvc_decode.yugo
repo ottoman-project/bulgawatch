@@ -1,0 +1,118 @@
+unsafe module
+import core
+import probe_status
+import vpx_output
+import io
+import system
+import codec_bits
+import nal_stream
+import vpx_file
+import media_error
+import vvc
+import vvc_hash
+
+struct Count { var good: Int = 0; var bad: Int = 0; var skipped: Int = 0; var last: Int = 0 }
+func units(_ d: borrowing vvc.Decoder, _ n: Int) {
+    if !d.decoding() { return }
+    print("N \(n) \(d.store.images.at(d.current).pointee.poc)")
+    for i in 0..<d.frames.at(d.slot).pointee.scenes.count() { let l = d.frames.at(d.slot).pointee.scenes.at(i).pointee.lists; print("L \(i) active \(l.active[0]) \(l.active[1]) orders \(l.poc[0][0]),\(l.poc[0][1]) \(l.poc[1][0]),\(l.poc[1][1]) temporal \(l.temporal) \(l.past_poc) from0 \(l.from_l0) forward \(l.forward)") }
+    for i in 0..<d.frames.at(d.slot).pointee.parts.count() {
+        let t = d.frames.at(d.slot).pointee.strips.at(i)
+        for k in 0..<t.pointee.units.count() {
+            let u = t.pointee.units.at(k).pointee; let tree = if u.tree == .single { 0 } else { if u.tree == .luma { 1 } else { 2 } }; let mode = if u.mode == .intra { 0 } else { if u.mode == .inter { 1 } else { 2 } }
+            print("U \(n) \(u.x) \(u.y) \(1<<Int(u.lw)) \(1<<Int(u.lh)) tree=\(tree) mode=\(mode) luma=\(u.luma) chroma=\(u.chroma) line=\(u.line) isp=\(u.isp) mip=\(u.mip) bdpcm=\(u.bdpcm),\(u.bdpcm_chroma) lfnst=\(u.lfnst) mts=\(u.mts) qp=\(u.qp) choice=\(u.choice)")
+            if u.motion >= 0 {
+                let m = t.pointee.motions.at(Int(u.motion)).pointee; print(" M merge=\(m.merge) sub=\(m.subblock) mmvd=\(m.mmvd) ciip=\(m.ciip) gpm=\(m.gpm) index=\(m.index),\(m.second) part=\(m.partition) lists=\(m.lists) affine=\(m.affine) smvd=\(m.symmetric) shift=\(m.shift) bcw=\(m.bcw) ref=\(m.reference[0]),\(m.reference[1])")
+                if i < d.frames.at(d.slot).pointee.moves.count() && Int(u.motion) < d.frames.at(d.slot).pointee.moves.at(i).pointee.count() {
+                    let v = d.frames.at(d.slot).pointee.moves.at(i).pointee.at(Int(u.motion)).pointee; print(" V \(v.field.mv[0].x),\(v.field.mv[0].y) \(v.field.mv[1].x),\(v.field.mv[1].y) ref=\(v.field.reference[0]),\(v.field.reference[1]) model=\(v.field.model) subblocks=\(v.subblocks) refine=\(v.refine) flow=\(v.flow)")
+                    if v.subblocks {
+                        for y in 0..<((1<<Int(u.lh))>>3) { for x in 0..<((1<<Int(u.lw))>>3) {
+                            let f = d.frames.at(d.slot).pointee.fields.at(((Int(u.y)>>2)+2*y)*d.frames.at(d.slot).pointee.stride+(Int(u.x)>>2)+2*x).pointee; print(" B \(Int(u.x)+8*x) \(Int(u.y)+8*y) \(f.mv[0].x),\(f.mv[0].y) \(f.mv[1].x),\(f.mv[1].y) ref=\(f.reference[0]),\(f.reference[1])")
+                        } }
+                    }
+                }
+            }
+            for j in Int(u.first)..<(Int(u.first)+Int(u.count)) { let p = t.pointee.pieces.at(j).pointee; print(" P \(p.x) \(p.y) \(1<<Int(p.lw)) \(1<<Int(p.lh)) c \(p.cx) \(p.cy) \(1<<Int(p.clw)) \(1<<Int(p.clh)) coded=\(p.coded) skipped=\(p.skipped) joint=\(p.joint)") }
+        }
+    }
+}
+
+func sei_value(_ bytes: ReadSpan<u8>, _ at: inout Int) -> Result<Int, i32> {
+    var value = 0
+    while at < bytes.count {
+        let part = Int(bytes[at])
+        at += 1
+        value += part
+        if part != 255 { return .ok(value) }
+    }
+    return .err(media_error.invalid_input)
+}
+
+func hash(_ d: inout vvc.Decoder, _ nal: ReadSpan<u8>, _ n: inout Count) -> Result<(),i32> {
+    if d.number == n.last { return .ok(()) }
+    var rbsp = core.buffer<u8>(capacity: 0); codec_bits.rbsp(nal[2..<nal.count],into: &rbsp)?; let bytes = rbsp.span()
+    var at = 0
+    let kind = sei_value(bytes, &at)?
+    let size = sei_value(bytes, &at)?
+    if kind != 132 { return .ok(()) }
+    n.last = d.number; if !d.decoding() { return .ok(()) }
+    d.complete()?; if size < 2 || size > bytes.count-at { return .err(media_error.invalid_input) }
+    let end = at+size; let sort = Int(bytes[at]); at += 2; var out = [u8(0);16]; var mark = 0
+    let m = d.store.images.at(d.current); let w = m.pointee.width; let h = m.pointee.height; let high = m.pointee.format.depth > 8; let k = if high { 2 } else { 1 }; let all = m.pointee.pixels.span()
+    for c in 0..<(if m.pointee.chroma { 3 } else { 1 }) {
+        let from = (if c == 0 { 0 } else { w*h+(c-1)*(w*h/4) })*k; let pw = if c > 0 { w/2 } else { w }; let ph = if c > 0 { h/2 } else { h }
+        let l = vvc_hash.plane(sort,all[from..<(from+pw*ph*k)],pw,ph,high,&out); if l == 0 || at+l > end { return .err(media_error.invalid_input) }
+        for i in 0..<l { if out[i] != bytes[at+i] { mark |= 1<<c } }
+        at += l
+    }
+    if d.hidden() { n.skipped += 1; return .ok(()) }
+    if mark == 0 { n.good += 1 } else { n.bad += 1; if n.bad < 4 { print("picture \(d.number) order \(m.pointee.poc) planes \(mark)") } }
+    return .ok(())
+}
+
+func show(_ d: inout vvc.Decoder, _ write: Bool, _ all: Bool) -> Result<(),i32> {
+    while all || !d.hungry() {
+        guard case .some(let slot) = d.next()? else { return .ok(()) }
+        if write {
+            let image = d.store.images.at(slot)
+            vpx_output.emit(image.pointee.pixels.span(), image.pointee.format, chroma: image.pointee.chroma)?
+        }
+        d.store.give_back(slot)
+    }
+    return .ok(())
+}
+func walk(_ path: ReadSpan<u8>, _ verify: Bool, _ list: Bool, _ quiet: Bool, _ threads: Int, _ window: Int) -> Result<(),i32> {
+    var f = vpx_file.open(path)?; var data = core.buffer<u8>(capacity: 0); f.packet(0,f.size,&data)?; let b = data.span()
+    var d = vvc.decoder(threads,window)?; var n = Count(); var at = 0; var listed = 0; let write = !verify && !list && !quiet
+    while let r = nal_stream.next_unit(b,&at) {
+        let nal = b[r.start..<r.end]; if nal.count < 3 || nal[0]&63 != 0 { d.unit(nal)?; continue }
+        let kind = Int(nal[1])>>3
+        if kind == 24 { if verify { hash(&d,nal,&n)? } }
+        else {
+            if list && kind <= 19 && d.number != listed && (kind == 19 || nal[2]&128 != 0) { d.complete()?; units(d,d.number); listed = d.number }
+            d.unit(nal)?
+        }
+        show(&d,write,false)?
+    }
+    if list && d.number != listed { d.complete()?; units(d,d.number) }
+    d.flush()?; show(&d,write,true)?
+    if verify { print("good \(n.good) bad \(n.bad) other \(d.dropped+n.skipped)") }
+    return .ok(())
+}
+func has(_ args: borrowing core.Array<core.Array<u8>>, _ name: StaticString) -> Bool {
+    for i in 1..<args.count() { if core.bytes_equal(args[i].span(),core.string_bytes(name)) { return true } }
+    return false
+}
+func number(_ args: borrowing core.Array<core.Array<u8>>, _ name: StaticString, _ other: Int) -> Int {
+    for i in 1..<args.count()-1 { if core.bytes_equal(args[i].span(),core.string_bytes(name)) { var n = 0; let t = args[i+1].span(); for j in 0..<t.count { n = n*10+Int(t[j])-48 }; return n } }
+    return other
+}
+func run() -> Result<Int, i32> uses system.Environment {
+    let args = probe_status.arguments()?
+    if args.count() < 2 { return .ok(probe_status.usage) }
+    walk(args[args.count()-1].span(), has(args, "--verify-hash"), has(args, "--units"),
+        has(args, "--benchmark"), number(args, "--threads", 1), number(args, "--window", 4))?
+    return .ok(probe_status.success)
+}
+
+func main() -> Int { return probe_status.exit_code(run()) }

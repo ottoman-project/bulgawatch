@@ -1,0 +1,113 @@
+import core
+import codec_bits
+import media_error
+import simd
+
+public const func scan_order(_ size: Int, _ dir: Int) -> [u8;64] {
+    var order = [u8(0);64]
+    if dir != 0 {
+        for i in 0..<(size*size) { order[i] = u8(if dir == 1 { i } else { (i%size)*size+i/size }) }
+    } else {
+        var i = 0
+        for d in 0..<(2*size-1) {
+            let first = if d < size { 0 } else { d-size+1 }; let last = if d < size { d } else { size-1 }
+            for x in first..<(last+1) { order[i] = u8((d-x)*size+x); i += 1 }
+        }
+    }
+    return order
+}
+let scan4: [u8;64] = scan_order(4,0)
+let scan8: [u8;64] = scan_order(8,0)
+let intra: [u8;64] = [16,16,16,16,16,16,16,16,16,16,17,16,17,16,17,18,17,18,18,17,18,21,19,20,21,20,19,21,24,22,22,24,
+    24,22,22,24,25,25,27,30,27,25,25,29,31,35,35,31,29,36,41,44,41,36,47,54,54,47,65,70,65,88,88,115]
+let inter: [u8;64] = [16,16,16,16,16,16,16,16,16,16,17,17,17,17,17,18,18,18,18,18,18,20,20,20,20,20,20,20,24,24,24,24,
+    24,24,24,24,25,25,25,25,25,25,25,28,28,28,28,28,28,33,33,33,33,33,41,41,41,41,54,54,54,71,71,91]
+
+public struct Lists {
+    public var factors: [u8;992] = [16;992]; public var dc: [u8;8] = [16;8]
+    mutating func preset(_ log: Int, _ matrix: Int) {
+        if log > 3 { self.dc[place(log,matrix)] = 16 }
+        let at = offset(log,matrix)
+        if log == 2 { for i in 0..<16 { self.factors[at+i] = 16 }; return }
+        for i in 0..<64 { self.factors[at+Int(scan8[i])] = if matrix < 3 { intra[i] } else { inter[i] } }
+    }
+    public func coded(_ log: Int, _ matrix: Int, _ i: Int) -> u8 {
+        return self.factors[offset(log,matrix)+Int(if log == 2 { scan4[i] } else { scan8[i] })]
+    }
+}
+
+@inline(.always) public func offset(_ log: Int, _ matrix: Int) -> Int {
+    return if log == 2 { 16*matrix } else if log == 5 { 864+64*(matrix/3) } else { 96+384*(log-3)+64*matrix }
+}
+@inline(.always) public func place(_ log: Int, _ matrix: Int) -> Int { return if log == 5 { 6+matrix/3 } else { matrix } }
+public func presets() -> Lists {
+    var v = Lists()
+    for log in 2..<6 { for m in 0..<6 { if log < 5 || m%3 == 0 { v.preset(log,m) } } }
+    return v
+}
+public func read(_ b: ReadSpan<u8>, _ p: inout Int) -> Result<Lists,i32> {
+    var v = Lists()
+    for log in 2..<6 {
+        let step = if log == 5 { 3 } else { 1 }; let count = if log == 2 { 16 } else { 64 }; var m = 0
+        while m < 6 {
+            let at = offset(log,m)
+            if codec_bits.read(b,&p,1)? == 0 {
+                let back = codec_bits.ue(b,&p)?*step
+                if back > m { return .err(media_error.invalid_input) }
+                if back == 0 { v.preset(log,m) }
+                else {
+                    let from = offset(log,m-back)
+                    for i in 0..<count { v.factors[at+i] = v.factors[from+i] }
+                    if log > 3 { v.dc[place(log,m)] = v.dc[place(log,m-back)] }
+                }
+            } else {
+                var next = 8
+                if log > 3 {
+                    next += codec_bits.se(b,&p)?; if next < 1 || next > 255 { return .err(media_error.invalid_input) }
+                    v.dc[place(log,m)] = u8(next)
+                }
+                for i in 0..<count {
+                    let delta = codec_bits.se(b,&p)?; if delta < -128 || delta > 127 { return .err(media_error.invalid_input) }
+                    next = (next+delta)&255; if next == 0 { return .err(media_error.invalid_input) }
+                    v.factors[at+Int(if log == 2 { scan4[i] } else { scan8[i] })] = u8(next)
+                }
+            }
+            m += step
+        }
+    }
+    return .ok(v)
+}
+// Scaling by a factor and a quantizer (8-309). A level and both factors fit in 31 bits if
+// the power of two in the quantizer is only applied after rounding.
+struct Quantizer { let base: i32; let round: i32; let down: i32; let up: i32
+    @inline(.always) func apply(_ level: i32, _ factor: i32) -> i32 {
+        let v = (level &* factor &* self.base &+ self.round)>>self.down
+        return core.clamp(core.clamp(v,lower: -32768,upper: 32767)<<self.up,lower: -32768,upper: 32767)
+    }
+}
+func quantizer(_ qp: Int, _ log: Int, _ depth: Int) -> Quantizer {
+    let shift = depth+log-5-qp/6
+    return Quantizer(base: i32([40,45,51,57,64,72][qp%6]),round: if shift > 0 { 1<<i32(shift-1) } else { 0 },down: i32(core.max(shift,0)),up: i32(core.max(-shift,0)))
+}
+
+public func scale(_ coeff: WriteSpan<i32>, _ log: Int, _ lists: borrowing Lists, _ matrix: Int, _ qp: Int, _ depth: Int, _ only_dc: Bool) {
+    let q = quantizer(qp,log,depth); let from = offset(log,matrix)
+    let dc = q.apply(coeff[0],i32(if log > 3 { lists.dc[place(log,matrix)] } else { lists.factors[from] }))
+    if !only_dc {
+        let n = 1<<log; let finer = core.max(0,log-3); let row = if log == 2 { 4 } else { 8 }
+        for gy in 0..<(n/4) { for gx in 0..<(n/4) {
+            let at = 4*(gy*n+gx); let view = core.read_only(inout coeff[0..<coeff.count])
+            var rows = [simd.load<i32,4>(view,at: at),simd.load<i32,4>(view,at: at+n),simd.load<i32,4>(view,at: at+2*n),simd.load<i32,4>(view,at: at+3*n)]
+            var any = i32(0)
+            for i in 0..<4 { any |= rows[0].lanes[i]|rows[1].lanes[i]|rows[2].lanes[i]|rows[3].lanes[i] }
+            if any == 0 { continue }
+            for y in 0..<4 {
+                let line = from+((4*gy+y)>>finer)*row; var m = [i32(0);4]
+                for x in 0..<4 { m[x] = i32(lists.factors[line+((4*gx+x)>>finer)]) }
+                for x in 0..<4 { rows[y].lanes[x] = q.apply(rows[y].lanes[x],m[x]) }
+                simd.store<i32,4>(rows[y],into: inout coeff[0..<coeff.count],at: at+y*n)
+            }
+        } }
+    }
+    coeff[0] = dc
+}

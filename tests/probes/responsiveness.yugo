@@ -1,0 +1,121 @@
+import audio_session
+import probe_status
+import core
+import io
+import raw
+import subtitle_session
+import system
+import video_session
+
+func nap() uses system.Clock {
+    switch system.Clock.sleep(seconds: 0, nanoseconds: 10000000) { case .ok(_): case .err(_): core.panic("sleep failed") }
+}
+func now() -> f64 uses system.Clock {
+    switch system.Clock.monotonic() {
+    case .ok(let t): return f64(t.seconds) + f64(t.nanoseconds) / 1000000000.0
+    case .err(_): core.panic("clock failed")
+    }
+}
+func video_check(_ path: ReadSpan<u8>, _ mode: u8) -> Int uses system.Clock {
+    var session = video_session.start(path)
+    for _ in 0..<30 { nap() }
+    if mode == 118 {
+        assert(session.snapshot().state == .opening)
+    } else if mode == 115 {
+        let generation = session.seek(0.5)
+        var seen = false
+        for _ in 0..<500 {
+            assert(session.snapshot().state != .failed)
+            switch session.take() {
+            case .none: nap()
+            case .some(let frame):
+                assert(frame.generation == generation)
+                if frame.pts >= 0.5 { seen = true; break }
+            }
+        }
+        assert(seen)
+    } else {
+        var frames = 0
+        var empty = 0
+        for _ in 0..<3000 {
+            if session.snapshot().state == .failed { print(session.snapshot().error) }
+            assert(session.snapshot().state != .failed && session.snapshot().state != .ended)
+            switch session.take() {
+            case .none: empty += 1; nap()
+            case .some(_): frames += 1; empty = 0
+            }
+            if frames > 100 && empty >= 30 { break }
+        }
+        assert(frames > 100 && empty >= 30)
+        if mode == 117 {
+            let generation = session.seek(0.5)
+            var seen = false
+            for _ in 0..<500 {
+                assert(session.snapshot().state != .failed)
+                switch session.take() {
+                case .none: nap()
+                case .some(let frame):
+                    assert(frame.generation == generation)
+                    if frame.pts >= 0.5 { seen = true; break }
+                }
+            }
+            assert(seen)
+        }
+    }
+    let before = now()
+    session.stop()
+    assert(now() - before < 2.0)
+    assert(session.snapshot().state != .failed)
+    return 0
+}
+func audio_check(_ path: ReadSpan<u8>, _ mode: u8) -> Int uses system.Clock {
+    var session = audio_session.start(path)
+    for _ in 0..<30 { nap() }
+    if mode == 103 {
+        var stalled = false
+        for _ in 0..<1200 {
+            let status = session.snapshot()
+            assert(status.state != .failed)
+            if status.position > 1.0 && now() - status.measured_at > 0.3 { stalled = true; break }
+            nap()
+        }
+        assert(stalled)
+    } else { assert(session.snapshot().state == .opening) }
+    if mode == 116 || mode == 103 {
+        let generation = session.seek(0.5)
+        var seen = false
+        for _ in 0..<500 {
+            let status = session.snapshot()
+            assert(status.state != .failed)
+            if status.generation == generation && status.state == .playing { seen = true; break }
+            nap()
+        }
+        assert(seen)
+    }
+    let before = now()
+    session.stop()
+    assert(now() - before < 2.0)
+    assert(session.snapshot().state != .failed)
+    return 0
+}
+func run() -> Result<Int, system.Error> uses system.Environment, system.Clock {
+    let args = system.Environment.arguments(allocator: core.system_allocator())?
+    assert(args.count() == 3)
+    let mode = args[1].span()[0]
+    let path = args[2].span()
+    var result = 0
+    if mode == 97 || mode == 116 || mode == 103 { result = audio_check(path, mode) }
+    else if mode == 99 {
+        var session = subtitle_session.start(path, stream: -1, origin: 0.0)
+        for _ in 0..<30 { nap() }
+        assert(session.snapshot().state == .loading)
+        let before = now()
+        session.stop()
+        assert(now() - before < 2.0 && session.snapshot().state == .cancelled)
+    } else { result = video_check(path, mode) }
+    print("responsive worker passed")
+    return .ok(result)
+}
+func main() -> Int {
+    switch run() { case .ok(let result): return result case .err(_): return probe_status.failure }
+}

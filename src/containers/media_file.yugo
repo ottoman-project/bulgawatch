@@ -1,0 +1,89 @@
+import core
+import system
+import media_error
+
+public struct File {
+    private var file_: system.File
+    public let size: Int
+    private var cache_: [u8; 4096] = [0; 4096]
+    private var start_: Int = -1
+    private var end_: Int = -1
+    public mutating func read(_ at: Int, _ dst: WriteSpan<u8>) -> Result<(), i32> {
+        if at < 0 || at > self.size - dst.count {
+            return .err(media_error.invalid_input)
+        }
+        var pos = 0
+        while pos < dst.count {
+            switch self.file_.read_at(inout dst[pos..<dst.count], offset: at + pos) {
+                case .err(let e):
+                    return .err(-i32(e.native_code))
+                case .ok(let n):
+                    if n <= 0 {
+                        return .err(media_error.invalid_input)
+                    }
+                    pos += n
+            }
+        }
+        return .ok(())
+    }
+    public mutating func byte(_ at: Int) -> Result<Int, i32> {
+        if at < self.start_ || at >= self.end_ {
+            if at < 0 || at >= self.size {
+                return .err(media_error.invalid_input)
+            }
+            let count = core.min(4096, self.size - at)
+            var done = 0
+            while done < count {
+                switch self.file_.read_at(inout self.cache_[done..<count], offset: at + done) {
+                    case .err(let e):
+                        return .err(-i32(e.native_code))
+                    case .ok(let n):
+                        if n <= 0 {
+                            return .err(media_error.invalid_input)
+                        }
+                        done += n
+                }
+            }
+            self.start_ = at
+            self.end_ = at + count
+        }
+        return .ok(Int(self.cache_[at - self.start_]))
+    }
+    public mutating func packet(_ at: Int, _ size: Int, _ out: inout core.Buffer<u8>) -> Result<(),
+        i32> {
+        if size <= 0 || at < 0 || at > self.size - size {
+            return .err(media_error.invalid_input)
+        }
+        if size > 67108864 {
+            return .err(media_error.too_large)
+        }
+        if !core.try_resize_buffer(&out, count: size, fill: u8(0)) {
+            return .err(media_error.out_of_memory)
+        }
+        return self.read(at, out.mutable_span())
+    }
+}
+
+public unsafe func open(_ path: ReadSpan<u8>) -> Result<File, i32> {
+    var fd = -1
+    switch system.open_with(
+        path,
+        options: system.OpenOptions(nonblocking: true),
+        allocator: core.allocator()
+    ) {
+        case .err(let e):
+            return .err(-i32(e.native_code))
+        case .ok(let n):
+            fd = n
+    }
+    let file = system.adopt_descriptor(fd)
+    switch file.info() {
+        case .err(let e):
+            return .err(-i32(e.native_code))
+        case .ok(let info):
+            if info.kind != .regular {
+                return .err(media_error.unsupported)
+            }
+            return .ok(File(file_: consume file, size: info.size))
+    }
+}

@@ -1,0 +1,2 @@
+import core
+func main() -> Int { let a = ["x","y","z"]; var n = 0; for s in ["x","y","z"][0..<2] { n += core.string_bytes(s).count }; return n-2 }

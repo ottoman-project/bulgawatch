@@ -1,0 +1,18 @@
+package asm func add_pairs(out: v, a: v, b: v) {
+    var even, odd: v
+    uzp1 even.4s, a.4s, b.4s
+    uzp2 odd.4s, a.4s, b.4s
+    add out.4s, even.4s, odd.4s
+}
+package asm func multiply_lane(lo: v, hi: v, s: v, w: v, const lane: Int) {
+    var f: v
+    dup f.8h, w.h[lane]
+    smull lo.4s, s.4h, f.4h
+    smull2 hi.4s, s.8h, f.8h
+}
+package asm func add_lane(lo: v, hi: v, s: v, w: v, const lane: Int) {
+    var f: v
+    dup f.8h, w.h[lane]
+    smlal lo.4s, s.4h, f.4h
+    smlal2 hi.4s, s.8h, f.8h
+}

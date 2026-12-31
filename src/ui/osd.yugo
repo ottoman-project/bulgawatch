@@ -1,0 +1,436 @@
+import core
+import platform
+
+public struct Rect {
+    public var x: f64
+    public var y: f64
+    public var width: f64
+    public var height: f64
+    public func contains(_ x: f64, _ y: f64) -> Bool {
+        return self.width > 0.0 && self.height > 0.0 && x >= self.x && y >= self.y && x < self.x +
+            self.width && y < self.y + self.height
+    }
+}
+
+public func rect(_ x: f64, _ y: f64, _ width: f64, _ height: f64) -> Rect {
+    return Rect(x: x, y: y, width: width, height: height)
+}
+
+public const play_slot: Int = 1
+public const seek_slot: Int = 2
+public const speed_slot: Int = 3
+public const audio_slot: Int = 4
+public const subtitle_slot: Int = 5
+public const mute_slot: Int = 6
+public const fullscreen_slot: Int = 7
+
+public struct Layout {
+    public var viewport: Rect
+    public var panel: Rect
+    public var time: Rect
+    public var compact: Bool
+    public var controls: [Rect; 8]
+    public func hit(_ x: f64, _ y: f64) -> Int {
+        for i in 1..<8 {
+            if self.controls[i].contains(x, y) {
+                return i
+            }
+        }
+        return 0
+    }
+}
+
+public func time_width(_ seconds: f64) -> f64 {
+    if !core.is_finite(seconds) || seconds < 3600.0 || seconds > 9000000000.0 {
+        return 40.0
+    }
+    var width = 54.0
+    var hours = Int(seconds / 3600.0)
+    while hours >= 10 {
+        width += 8.0
+        hours /= 10
+    }
+    return width
+}
+
+public func layout(_ width: f64, _ height: f64, _ v: View) -> Layout {
+    let empty = rect(0.0, 0.0, 0.0, 0.0)
+    var result = Layout(
+        viewport: rect(0.0, 0.0, width, height),
+        panel: empty,
+        time: empty,
+        compact: width < 320.0 || height < 200.0,
+        controls: [empty; 8]
+    )
+    if v.image || width < 160.0 || height < 80.0 {
+        return result
+    }
+    let compact = result.compact
+    let margin: f64 = if compact { 12.0 } else { 24.0 }
+    let size: f64 = if compact { 32.0 } else { 40.0 }
+    // Buttons overhang the margin so their icons line up with the ends of the track.
+    let edge = margin - (if compact { 8.0 } else { 12.0 })
+    let y = height - size - (if compact { 2.0 } else { 10.0 })
+    let track: f64 = if compact { 20.0 } else { 24.0 }
+    let fade = core.min(height, if compact { 96.0 } else { 168.0 })
+    result.panel = rect(0.0, height - fade, width, fade)
+    result.controls[play_slot] = rect(edge, y, size, size)
+    result.controls[seek_slot] = rect(margin, y - track, width - 2.0 * margin, track)
+
+    // Reserve the widest time so buttons do not move during playback.
+    let left = edge + size + 4.0
+    let wanted = 2.0 * time_width(core.max(v.position, v.duration)) + 16.0
+    result.time = rect(left, y, core.min(wanted, width - margin - left), size)
+
+    var right = width - edge
+    var slot = fullscreen_slot
+    while slot >= speed_slot {
+        if available(slot, v) {
+            let w = if slot == speed_slot { size + 12.0 } else { size }
+            if right - w < left + wanted + 8.0 {
+                break
+            }
+            right -= w
+            result.controls[slot] = rect(right, y, w, size)
+        }
+        slot -= 1
+    }
+    return result
+}
+
+public struct View {
+    public var position: f64
+    public var duration: f64
+    public var paused: Bool
+    public var ended: Bool
+    public var loading: Int
+    public var ready: Bool
+    public var speed: f64
+    public var audio: Bool
+    public var muted: Bool
+    public var tracks: Int
+    public var subtitles: Bool
+    public var subtitles_visible: Bool
+    public var image: Bool = false
+    public var loop_start: f64
+    public var loop_end: f64
+}
+
+public func view() -> View {
+    return View(
+        position: 0.0,
+        duration: 0.0,
+        paused: false,
+        ended: false,
+        loading: 1,
+        ready: false,
+        speed: 1.0,
+        audio: false,
+        muted: false,
+        tracks: 0,
+        subtitles: false,
+        subtitles_visible: false,
+        loop_start: -1.0,
+        loop_end: -1.0
+    )
+}
+
+func available(_ id: Int, _ v: View) -> Bool {
+    if id == fullscreen_slot {
+        return true
+    }
+    if !v.ready {
+        return false
+    }
+    if id == speed_slot {
+        return true
+    }
+    if id == audio_slot {
+        return v.audio && v.tracks > 1
+    }
+    if id == subtitle_slot {
+        return v.subtitles
+    }
+    return id == mute_slot && v.audio
+}
+
+public func next_speed(_ speed: f64) -> f64 {
+    for step in [1.0, 1.25, 1.5, 2.0] {
+        if speed < step - 0.001 {
+            return step
+        }
+    }
+    return 0.5
+}
+
+public enum Kind: core.Equatable {
+    case none
+    case event
+    case begin_scrub
+    case seek
+    case resume
+    case speed
+}
+
+public struct Action {
+    public var kind: Kind
+    public var event: i32
+    public var value: f64
+}
+
+public func action(_ kind: Kind = .none, _ event: i32 = 0, _ value: f64 = 0.0) -> Action {
+    return Action(kind: kind, event: event, value: value)
+}
+
+public func clamp_seek(_ target: f64, _ duration: f64) -> f64 {
+    if !core.is_finite(target) || !core.is_finite(duration) || duration <= 0.0 {
+        return 0.0
+    }
+    return core.max(0.0, core.min(target, duration - 0.1))
+}
+
+public func button_event(_ id: Int) -> i32 {
+    if id == play_slot {
+        return i32(platform.BW_EVENT_PAUSE)
+    }
+    if id == audio_slot {
+        return i32(platform.BW_EVENT_AUDIO_TRACK)
+    }
+    if id == subtitle_slot {
+        return i32(platform.BW_EVENT_SUBTITLES)
+    }
+    if id == mute_slot {
+        return i32(platform.BW_EVENT_MUTE)
+    }
+    return if id == fullscreen_slot { i32(platform.BW_EVENT_FULLSCREEN) } else { 0 }
+}
+
+public func usable(_ id: Int, _ v: View) -> Bool {
+    if id == play_slot {
+        return true
+    }
+    if id == seek_slot {
+        return v.loading == 0 && core.is_finite(v.duration) && v.duration > 0.0
+    }
+    return available(id, v)
+}
+
+public struct State {
+    public var enabled: Bool
+    public var until: f64
+    public var inside: Bool
+    public var hover: Int
+    public var pointer_x: f64
+    public var pressed: Int
+    public var dragging: Bool
+    public var releasing: Bool
+    public var resume: Bool
+    public var target: f64
+    public var submitted: f64
+    public var waiting: Bool
+    public var last_seek: f64
+    public var revision: Int
+    public func busy() -> Bool {
+        return self.dragging || self.releasing
+    }
+    public mutating func reveal(_ time: f64) {
+        self.until = time + 2.0
+        self.revision += 1
+    }
+    public mutating func feedback(_ event: i32, _ time: f64) {
+        if event != 0 && self.inside {
+            self.reveal(time)
+        }
+    }
+    public func opacity(_ time: f64) -> f32 {
+        if !self.enabled || !self.inside {
+            return 0.0
+        }
+        if self.pressed != 0 || self.busy() {
+            return 1.0
+        }
+        if time <= self.until {
+            return 1.0
+        }
+        return f32(core.max(0.0, 1.0 - (time - self.until) / 0.15))
+    }
+    public mutating func cancel() {
+        self.hover = 0
+        self.pressed = 0
+        self.inside = false
+        self.revision += 1
+        if self.dragging {
+            self.dragging = false
+            self.releasing = true
+            if self.submitted >= 0.0 {
+                self.target = self.submitted
+            } else {
+                self.target = 0.0
+                self.submitted = 0.0
+                self.waiting = false
+            }
+        }
+    }
+    public mutating func abort() -> Bool {
+        let resume = self.busy() && self.resume
+        self.dragging = false
+        self.releasing = false
+        self.waiting = false
+        self.pressed = 0
+        self.revision += 1
+        return resume
+    }
+    public mutating func input(_ e: platform.BWEvent, _ l: Layout, _ v: View, _ time: f64)
+        -> Action {
+        if !self.enabled {
+            return action()
+        }
+        if e.kind == i32(platform.BW_EVENT_POINTER_CANCEL) || e.kind ==
+            i32(platform.BW_EVENT_METRICS) {
+            self.cancel()
+            return action()
+        }
+        if e.kind == i32(platform.BW_EVENT_POINTER_LEAVE) {
+            self.cancel()
+            return action()
+        }
+        if e.kind < i32(platform.BW_EVENT_POINTER_MOVE) ||
+            e.kind > i32(platform.BW_EVENT_POINTER_UP) {
+            return action()
+        }
+        if !core.is_finite(e.x) || !core.is_finite(e.y) {
+            return action()
+        }
+        if !l.viewport.contains(e.x, e.y) {
+            self.cancel()
+            return action()
+        }
+        self.inside = true
+        self.pointer_x = e.x
+        let hit = l.hit(e.x, e.y)
+        self.hover = if usable(hit, v) { hit } else { 0 }
+        self.reveal(time)
+        if e.kind == i32(platform.BW_EVENT_POINTER_DOWN) {
+            if self.busy() {
+                return action()
+            }
+            self.pressed = self.hover
+            if self.pressed == seek_slot {
+                self.dragging = true
+                self.resume = !v.paused
+                self.waiting = false
+                self.submitted = -1.0
+                self.last_seek = time - 1.0
+                self.target = pointer_seek(e.x, l.controls[seek_slot], v.duration)
+                return action(.begin_scrub)
+            }
+        }
+        if self.dragging {
+            self.target = pointer_seek(e.x, l.controls[seek_slot], v.duration)
+            if e.kind == i32(platform.BW_EVENT_POINTER_UP) {
+                self.dragging = false
+                self.releasing = true
+                self.pressed = 0
+            }
+            return action()
+        }
+        if e.kind == i32(platform.BW_EVENT_POINTER_UP) {
+            let pressed = self.pressed
+            self.pressed = 0
+            if pressed != 0 && pressed == self.hover {
+                if pressed == speed_slot {
+                    return action(.speed, 0, next_speed(v.speed))
+                }
+                return action(.event, button_event(pressed))
+            }
+        }
+        return action()
+    }
+    public mutating func tick(_ time: f64, preview_ready: Bool) -> Action {
+        if !self.busy() {
+            return action()
+        }
+        if self.waiting && preview_ready {
+            self.waiting = false
+        }
+        if self.target != self.submitted && (
+            self.releasing || (!self.waiting && time - self.last_seek >= 0.1)
+        ) {
+            self.submitted = self.target
+            self.waiting = true
+            self.last_seek = time
+            self.revision += 1
+            return action(.seek, 0, self.target)
+        }
+        if self.releasing && !self.waiting {
+            self.releasing = false
+            self.revision += 1
+            if self.resume {
+                return action(.resume)
+            }
+        }
+        return action()
+    }
+}
+
+public struct Pointer {
+    private var until: f64
+    private var held: Bool
+    private var hidden: Bool
+    public mutating func input(_ event: i32, _ time: f64) {
+        if event == i32(platform.BW_EVENT_POINTER_DOWN) || event ==
+            i32(platform.BW_EVENT_POINTER_DRAG) {
+            self.held = true
+        } else if event == i32(platform.BW_EVENT_METRICS) || (
+            event >= i32(platform.BW_EVENT_POINTER_MOVE) && event <=
+                i32(platform.BW_EVENT_POINTER_CANCEL)
+        ) {
+            self.held = false
+        } else {
+            return
+        }
+        self.hidden = false
+        self.until = time + 2.15
+    }
+    public mutating func expired(_ time: f64) -> Bool {
+        if self.hidden || self.held || time < self.until {
+            return false
+        }
+        self.hidden = true
+        return true
+    }
+}
+
+public func pointer(_ time: f64) -> Pointer {
+    return Pointer(until: time + 2.15, held: false, hidden: false)
+}
+
+public func state(enabled: Bool, time: f64) -> State {
+    return State(
+        enabled: enabled,
+        until: time,
+        inside: false,
+        hover: 0,
+        pointer_x: 0.0,
+        pressed: 0,
+        dragging: false,
+        releasing: false,
+        resume: false,
+        target: 0.0,
+        submitted: -1.0,
+        waiting: false,
+        last_seek: 0.0,
+        revision: 0
+    )
+}
+
+func fraction(_ x: f64, _ rect: Rect) -> f64 {
+    if rect.width <= 0.0 {
+        return 0.0
+    }
+    return core.max(0.0, core.min(1.0, (x - rect.x) / rect.width))
+}
+
+public func pointer_seek(_ x: f64, _ rect: Rect, _ duration: f64) -> f64 {
+    return clamp_seek(fraction(x, rect) * duration, duration)
+}

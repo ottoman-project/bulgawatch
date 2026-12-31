@@ -1,0 +1,133 @@
+unsafe module
+import adts
+import core
+import interleave
+import io
+import media_file
+import media_error
+import nal_headers
+import nal_stream
+import obu_stream
+import packet_stream
+import probe_status
+import system
+import timestamps
+
+func same(_ r: Result<Int,i32>, _ expected: Int) -> Bool { return if case .ok(let v) = r { v == expected } else { false } }
+func clocks() -> Result<(),i32> {
+    assert(same(timestamps.rescale(1,1,2),1)); assert(same(timestamps.rescale(-1,1,2),-1))
+    assert(same(timestamps.rescale(1,1,3),0)); assert(same(timestamps.rescale(2,1,3),1)); assert(same(timestamps.rescale(-2,1,3),-1))
+    assert(same(timestamps.rescale(9000000000000,1000000000,90000),100000000000000000))
+    assert(core.is_err(timestamps.rescale(Int.max_value,3,2)))
+    let s = timestamps.scale(1,90000,1,1000000000)?
+    assert(s.num == 100000 && s.den == 9); assert(same(s.apply(3003),33366667))
+    var c = timestamps.Clock(); let top = (1<<33)-10
+    assert(c.extend(top) == top); assert(c.extend(20) == top+30); assert(c.extend(top-5) == top-5); assert(c.extend(20) == top+30)
+    let pts = [0,3,1,2,6,4,5]
+    assert(timestamps.reorder_depth(core.read_span(pts)) == 1)
+    let deep = [0,4,2,1,3,8,6,5,7]
+    let depth = timestamps.reorder_depth(core.read_span(deep)); assert(depth == 2)
+    var t = timestamps.decode_times(core.read_span(deep),depth,1); var last = -100
+    for p in deep { let d = t.next(p); assert(d <= p && d > last); last = d }
+    let leading = [15,7,3,1,0,2,5,4,6,11,9,8,10,13,12,14,23]
+    let late = timestamps.reorder_depth(core.read_span(leading)); assert(late == 4)
+    t = timestamps.decode_times(core.read_span(leading),late,1); last = -100
+    for p in leading { let d = t.next(p); assert(d <= p && d > last); last = d }
+    return .ok(())
+}
+func audio() -> Result<(),i32> {
+    var cfg = core.buffer<u8>(capacity: 0); var head = core.buffer<u8>(capacity: 0)
+    for index in 0..<13 {
+        for channels in 1..<8 {
+            let h = adts.Header(object: 2,index: index,channels: channels,bytes: 0,header: 7)
+            adts.config(h,&cfg)?; let c = adts.read_config(cfg.span())?
+            assert(c.object == 2 && c.rate == adts.rates[index] && c.channels == (if channels == 7 { 8 } else { channels }) && c.samples == 1024)
+            head.clear(); adts.write_header(c,777,&head)?; let back = adts.parse(head.span())?
+            assert(back.object == 2 && back.index == index && back.channels == channels && back.bytes == 784 && back.header == 7)
+        }
+    }
+    let he = [u8(0x2b),0x92,0x08,0x00]; let c = adts.read_config(core.read_span(he))?
+    assert(c.object == 2 && c.rate == 22050 && c.output_rate == 44100 && c.channels == 2)
+    assert(core.is_err(adts.write_header(c,8190,&head)))
+    return .ok(())
+}
+func units() -> Result<(),i32> {
+    let b = [u8(9),0,0,1,0x67,1,2,0,0,0,1,0x68,3,0,0,0,0,0,1,0x65,4,0,0,1]
+    let whole = core.read_span(b); var out = core.buffer<u8>(capacity: 0)
+    nal_stream.from_annex_b(whole,&out)?
+    let expected = [u8(0),0,0,3,0x67,1,2,0,0,0,2,0x68,3,0,0,0,2,0x65,4]
+    assert(core.bytes_equal(out.span(),core.read_span(expected)))
+    assert(nal_stream.is_key(out.span(),.h264)?)
+    var again = core.buffer<u8>(capacity: 0); nal_stream.to_annex_b(out.span(),4,&again)?
+    var round = core.buffer<u8>(capacity: 0); nal_stream.from_annex_b(again.span(),&round)?
+    assert(core.bytes_equal(round.span(),out.span()))
+    for n in 0..<whole.count { nal_stream.from_annex_b(whole[0..<n],&round)? }
+    let narrow = [u8(0),2,9,8,0,1,7]; nal_stream.widen(core.read_span(narrow),2,&round)?
+    let wide = [u8(0),0,0,2,9,8,0,0,0,1,7]; assert(core.bytes_equal(round.span(),core.read_span(wide)))
+    let td = [u8(0x12),0,0x32,1,0x55,0x30,0x66]; obu_stream.pack(core.read_span(td),&round)?
+    let sized = [u8(0x32),1,0x55,0x32,1,0x66]; assert(core.bytes_equal(round.span(),core.read_span(sized)))
+    return .ok(())
+}
+
+func order() -> Result<(),i32> {
+    var video = packet_stream.info(.h264,1,25); video.video.reorder = -1
+    let audio = packet_stream.info(.aac,1024,48000); let text = packet_stream.info(.unknown,1,1000)
+    var q = interleave.interleaver(); q.add(video)?; q.add(audio)?; q.add(text)?
+    let one = [u8(7)]; let data = core.read_span(one); let group = [0,4,2,1,3]
+    for i in 0..<200 {
+        let pts = if i == 0 { 0 } else { ((i-1)/4)*4+group[1+(i-1)%4] }
+        q.push(packet_stream.Packet(stream: 0,pts: pts,key: i == 0),data)?
+        if let _ = q.next()? { return .err(media_error.failed) }
+    }
+    var last = [-1000.0;2]; var count = [0;2]; var latest = -1000.0
+    for i in 0..<375 {
+        q.push(packet_stream.Packet(stream: 1,pts: i),data)?
+        if i == 374 { q.end()? }
+        while let p = q.next()? {
+            guard let dts = p.dts else { return .err(media_error.failed) }
+            let time = f64(dts)*(if p.stream == 0 { 0.04 } else { 1024.0/48000.0 })
+            if dts > p.pts || time < latest-1e-9 || (count[p.stream] > 0 && time <= last[p.stream]) { return .err(media_error.failed) }
+            last[p.stream] = time; latest = time; count[p.stream] += 1
+        }
+    }
+    return if count[0] == 200 && count[1] == 375 { .ok(()) } else { .err(media_error.failed) }
+}
+func show(_ i: borrowing packet_stream.StreamInfo, _ record: ReadSpan<u8>) {
+    print("video \(i.video.width) \(i.video.height) \(i.video.sar_num):\(i.video.sar_den) \(i.video.primaries) \(i.video.transfer) \(i.video.matrix) \(i.video.range) \(i.video.reorder)")
+    for v in record { print(Int(v)) }
+}
+func config(_ path: ReadSpan<u8>, _ mode: ReadSpan<u8>) -> Result<(),i32> {
+    var f = media_file.open(path)?; var data = core.buffer<u8>(capacity: 0); f.packet(0,core.min(f.size,1048576),&data)?
+    var record = core.buffer<u8>(capacity: 0)
+    var codec = packet_stream.Codec.unknown
+    if core.bytes_equal(mode,core.string_bytes("--h264")) { codec = .h264 }
+    if core.bytes_equal(mode,core.string_bytes("--hevc")) { codec = .hevc }
+    if core.bytes_equal(mode,core.string_bytes("--vvc")) { codec = .vvc }
+    if codec != .unknown {
+        var info = packet_stream.info(codec,1,1)
+        var sets = nal_stream.parameter_sets(codec)?; var at = 0; let b = data.span()
+        while let r = nal_stream.next_unit(b,&at) { if sets.ready() { break }; _ = sets.add(b[r.start..<r.end])? }
+        sets.record(&record)?; sets.describe(&info)
+        var loaded = nal_stream.parameter_sets(codec)?
+        assert(loaded.load(record.span())? == 4)
+        var again = core.buffer<u8>(capacity: 0); loaded.record(&again)?
+        assert(core.bytes_equal(again.span(),record.span()))
+        guard let s = sets.sequence() else { return .err(media_error.invalid_input) }
+        show(info,record.span()); print("fps \(s.fps_num) \(s.fps_den)"); return .ok(())
+    }
+    var info = packet_stream.info(.av1,1,1)
+    if core.bytes_equal(mode,core.string_bytes("--av1")) {
+        let s = obu_stream.record(data.span(),&record)?
+        if !s.found { return .err(media_error.invalid_input) }
+        obu_stream.describe(s.sequence,&info)
+    } else if !obu_stream.vp9_record(data.span(),&record,&info)? { return .err(media_error.invalid_input) }
+    show(info,record.span()); return .ok(())
+}
+func self_check() -> Result<(),i32> { clocks()?; audio()?; units()?; order()?; return .ok(()) }
+func run() -> Result<Int, i32> uses system.Environment {
+    let args = probe_status.arguments()?
+    let result = if args.count() == 3 { config(args[2].span(),args[1].span()) } else { self_check() }
+    switch result { case .ok(_): return .ok(probe_status.success); case .err(let e): print(e); return .ok(probe_status.failure) }
+}
+
+func main() -> Int { return probe_status.exit_code(run()) }

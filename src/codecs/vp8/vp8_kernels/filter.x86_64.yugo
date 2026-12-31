@@ -1,0 +1,173 @@
+import codec_kernels
+
+const kind_simple = 0
+const kind_normal = 1
+const kind_macro = 2
+
+asm func shift3(v: xmm, low: xmm, sign: xmm) {
+    vpsrlw v, v, #3
+    vpand v, v, low
+    vpxor v, v, sign
+    vpsubb v, v, sign
+}
+
+asm func wide_step(p: xmm, q: xmm, lo: xmm, hi: xmm, round: xmm, a: xmm, b: xmm) {
+    vpaddw a, lo, round
+    vpaddw b, hi, round
+    vpsraw a, a, #7
+    vpsraw b, b, #7
+    vpacksswb a, a, b
+    vpaddsb p, p, a
+    vpsubsb q, q, a
+}
+@target_features(.avx2) @inline(.never)
+unsafe func filter_tile<const Wide: Bool, const Vertical: Bool, const Kind: Int>(_ tile: WriteSpan<u8>, _ stride: Int,
+    _ limit: Int, _ interior: Int, _ hev: Int) {
+    asm {
+        var p3: xmm("xmm0")
+        var p2: xmm("xmm4")
+        var p1: xmm("xmm1")
+        var p0: xmm("xmm5")
+        var q0: xmm("xmm2")
+        var q1: xmm("xmm6")
+        var q2: xmm("xmm3")
+        var q3: xmm("xmm7")
+        var w0: ymm("ymm0")
+        var w1: ymm("ymm1")
+        var w2: ymm("ymm2")
+        var w3: ymm("ymm3")
+        var extra: xmm("xmm8")
+        var wide: ymm("ymm8")
+        var stride3, spare: r
+        lea stride3, [stride + stride*2]
+        const if Vertical {
+            const if Wide { codec_kernels.load_columns16(p3,p2,p1,p0,q0,q1,q2,q3,w0,w1,w2,w3,extra,wide,tile,stride,stride3) }
+            else { codec_kernels.load_columns8(p3,p2,p1,p0,q0,q1,q2,q3,tile,stride,stride3) }
+        } else { codec_kernels.load_rows(p3,p2,p1,p0,q0,q1,q2,q3,tile,stride,Wide) }
+        var mask, smooth, delta, a, b, t, zero: xmm
+        vpxor a, p0, q0
+        vpxor b, p1, q1
+        vpor a, a, b
+        const if !Wide { vpunpcklqdq a, a, a }
+        vptest a, a
+        je done
+        vpxor zero, zero, zero
+        // Saturation keeps the comparison: the largest limit is 193.
+        codec_kernels.difference(a,p1,q1,t)
+        vpsrlw a, a, #1
+        codec_kernels.splat(t,spare,0x7f7f7f7f)
+        vpand a, a, t
+        codec_kernels.difference(b,p0,q0,t)
+        vpaddusb b, b, b
+        vpaddusb a, a, b
+        codec_kernels.splat_byte(t,limit)
+        vpsubusb mask, a, t
+        vpcmpeqb mask, mask, zero
+        const if Kind != 0 {
+            codec_kernels.difference(a,p1,p0,t)
+            codec_kernels.difference(b,q1,q0,t)
+            vpmaxub a, a, b
+            codec_kernels.splat_byte(t,hev)
+            vpsubusb smooth, a, t
+            vpcmpeqb smooth, smooth, zero
+            codec_kernels.difference(b,p2,p1,t)
+            vpmaxub a, a, b
+            codec_kernels.difference(b,q2,q1,t)
+            vpmaxub a, a, b
+            codec_kernels.difference(b,p3,p2,t)
+            vpmaxub a, a, b
+            codec_kernels.difference(b,q3,q2,t)
+            vpmaxub a, a, b
+            codec_kernels.splat_byte(t,interior)
+            vpsubusb a, a, t
+            vpcmpeqb a, a, zero
+            vpand mask, mask, a
+        }
+        const if Wide { vptest mask, mask } else {
+            vpunpcklqdq a, mask, mask
+            vptest a, a
+        }
+        je done
+        // Saturating steps in one direction give clamp(p1-q1 + 3*(q0-p0)).
+        codec_kernels.splat(t,spare,0x80808080)
+        vpxor p1, p1, t
+        vpxor p0, p0, t
+        vpxor q0, q0, t
+        vpxor q1, q1, t
+        vpsubsb delta, p1, q1
+        const if Kind == 1 { vpandn delta, smooth, delta }
+        vpsubsb a, q0, p0
+        vpaddsb delta, delta, a
+        vpaddsb delta, delta, a
+        vpaddsb delta, delta, a
+        vpand delta, delta, mask
+        const if Kind == 2 {
+            vpxor p2, p2, t
+            vpxor q2, q2, t
+            vpand a, delta, smooth
+            vpandn delta, smooth, delta
+            vpunpcklbw mask, zero, a
+            vpunpckhbw smooth, zero, a
+            codec_kernels.splat(t,spare,0x09000900)
+            vpmulhw mask, mask, t
+            vpmulhw smooth, smooth, t
+            codec_kernels.splat(zero,spare,0x003f003f)
+            wide_step(p2,q2,mask,smooth,zero,b,extra)
+            vpaddw t, mask, mask
+            vpaddw a, smooth, smooth
+            wide_step(p1,q1,t,a,zero,b,extra)
+            vpaddw t, t, mask
+            vpaddw a, a, smooth
+            wide_step(p0,q0,t,a,zero,b,extra)
+        }
+        codec_kernels.splat(mask,spare,0x1f1f1f1f)
+        codec_kernels.splat(zero,spare,0x10101010)
+        codec_kernels.splat(a,spare,0x04040404)
+        vpaddsb a, delta, a
+        shift3(a,mask,zero)
+        codec_kernels.splat(b,spare,0x03030303)
+        vpaddsb b, delta, b
+        shift3(b,mask,zero)
+        vpsubsb q0, q0, a
+        vpaddsb p0, p0, b
+        codec_kernels.splat(t,spare,0x80808080)
+        const if Kind == 1 {
+            vpxor a, a, t
+            vpavgb a, a, t
+            vpxor a, a, t
+            vpand a, a, smooth
+            vpaddsb p1, p1, a
+            vpsubsb q1, q1, a
+        }
+        const if Kind == 2 {
+            vpxor p2, p2, t
+            vpxor q2, q2, t
+        }
+        vpxor p1, p1, t
+        vpxor p0, p0, t
+        vpxor q0, q0, t
+        vpxor q1, q1, t
+        const if Vertical {
+            const if Wide { codec_kernels.store_columns16(p3,p2,p1,p0,q0,q1,q2,q3,w0,w1,w2,w3,extra,wide,tile,stride,stride3) }
+            else { codec_kernels.store_columns8(p3,p2,p1,p0,q0,q1,q2,q3,tile,stride,stride3) }
+        } else { codec_kernels.store_rows(p2,p1,p0,q0,q1,q2,tile,stride,Wide) }
+    done:
+        vzeroupper
+    }
+}
+@inline(.always) unsafe func filter_kind<const Wide: Bool, const Vertical: Bool>(_ tile: WriteSpan<u8>, _ stride: Int,
+    _ limit: Int, _ interior: Int, _ hev: Int, _ macro: Bool, _ simple: Bool) {
+    if simple { filter_tile<Wide,Vertical,kind_simple>(consume tile,stride,limit,interior,hev) }
+    else if macro { filter_tile<Wide,Vertical,kind_macro>(consume tile,stride,limit,interior,hev) }
+    else { filter_tile<Wide,Vertical,kind_normal>(consume tile,stride,limit,interior,hev) }
+}
+package unsafe func vp8_edge8_avx2(_ tile: WriteSpan<u8>, _ stride: Int, _ vertical: Bool,
+    _ limit: Int, _ interior: Int, _ hev: Int, _ macro: Bool, _ simple: Bool) {
+    if vertical { filter_kind<false,true>(consume tile,stride,limit,interior,hev,macro,simple) }
+    else { filter_kind<false,false>(consume tile,stride,limit,interior,hev,macro,simple) }
+}
+package unsafe func vp8_edge16_avx2(_ tile: WriteSpan<u8>, _ stride: Int, _ vertical: Bool,
+    _ limit: Int, _ interior: Int, _ hev: Int, _ macro: Bool, _ simple: Bool) {
+    if vertical { filter_kind<true,true>(consume tile,stride,limit,interior,hev,macro,simple) }
+    else { filter_kind<true,false>(consume tile,stride,limit,interior,hev,macro,simple) }
+}

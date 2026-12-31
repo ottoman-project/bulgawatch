@@ -1,0 +1,89 @@
+import core
+import bits
+import raw
+import bits
+import raw
+import media_error
+import vvc_tables
+
+public typealias Models = [u32;366]
+
+public func models(_ kind: Int, _ qp: Int, _ out: inout Models) {
+    let scale = core.min(63,core.max(0,qp))-16
+    for i in 0..<vvc_tables.contexts {
+        let at = kind*vvc_tables.contexts+i; let v = Int(vvc_tables.init_values[at]); let shift = Int(vvc_tables.init_shifts[at])
+        let p = core.min(127,core.max(1,((((v>>3)-4)*scale)>>1)+(v&7)*18+1))
+        let fast = (shift>>2)+2; let slow = (shift&3)+3+fast
+        out[i] = u32((slow<<28)|(fast<<24)|(p<<17)|(p<<7))
+    }
+}
+
+// The input ends where the entry point ends. Reading past it supplies zeros,
+// and `finished` or `overrun` report damage, so single bins need no checks.
+public scoped struct Decoder {
+    let bytes: ReadSpan<u8>
+    var range: u32 = 510; var window: u64 = 0
+    var spare: Int = 0; var at: Int = 0
+    public mutating func start() -> Result<(),i32> {
+        self.range = 510; self.window = 0; self.at = 0; self.spare = -9; self.fill()
+        return if self.bytes.count < 2 || (self.window>>47) >= 510 { .err(media_error.invalid_input) } else { .ok(()) }
+    }
+    @inline(.always) mutating func fill() {
+        if self.spare > 24 { return }
+        self.refill()
+    }
+    mutating func refill() {
+        if self.at+8 <= self.bytes.count {
+            let n = (47 &- self.spare)>>3; let word = bits.from_big(raw.read_value<u64>(self.bytes,at: self.at))
+            self.window |= (word&(~((~u64(0))>>u64(truncating: 8 &* n))))>>u64(truncating: 17 &+ self.spare); self.at = self.at &+ n; self.spare = self.spare &+ 8 &* n
+            return
+        }
+        while self.spare <= 39 {
+            let v = if self.at < self.bytes.count { u64(self.bytes[self.at]) } else { u64(0) }
+            self.at &+= 1; self.window |= v<<u64(39-self.spare); self.spare &+= 8
+        }
+    }
+    @inline(.always) public mutating func bin(_ m: inout u32) -> Int {
+        let state = m; let slow = state&0x3fff; let fast = (state>>14)&0x3ff
+        let p = slow &+ (fast<<4); let mps = p>>14
+        let less = if mps != 0 { 32767 &- p } else { p }
+        let lps = (((self.range>>5) &* (less>>9))>>1) &+ 4
+        let rest = self.range &- lps; let bound = u64(rest)<<47
+        var bit = mps
+        if self.window < bound { self.range = rest } else { self.window &-= bound; self.range = lps; bit = 1 &- mps }
+        let n = core.leading_zeros(self.range) &- 23
+        self.range <<= u32(truncating: n); self.window <<= u64(truncating: n); self.spare &-= n
+        let s0 = (state>>24)&15; let s1 = state>>28
+        let f = fast &- (fast>>s0) &+ ((if bit != 0 { u32(1023) } else { 0 })>>s0)
+        let s = slow &- (slow>>s1) &+ ((if bit != 0 { u32(16383) } else { 0 })>>s1)
+        m = (state&0xff000000)|(f<<14)|s
+        self.fill()
+        return Int(bit)
+    }
+    @inline(.always) public mutating func flag(_ m: inout u32) -> Bool { return self.bin(&m) != 0 }
+    @inline(.always) public mutating func bypass() -> Int {
+        self.window <<= 1; self.spare &-= 1; let bound = u64(self.range)<<47; self.fill()
+        if self.window < bound { return 0 }
+        self.window &-= bound; return 1
+    }
+    public mutating func bypass_bits(_ n: Int) -> Int {
+        var v = 0
+        for _ in 0..<n { v = (v<<1)|self.bypass() }
+        return v
+    }
+    public mutating func terminate() -> Bool {
+        self.range &-= 2; let bound = u64(self.range)<<47
+        if self.window >= bound { return true }
+        if self.range < 256 { self.range <<= 1; self.window <<= 1; self.spare &-= 1; self.fill() }
+        return false
+    }
+    public func overrun() -> Bool { return self.at*8-self.spare > self.bytes.count*8 }
+}
+
+public struct Spot { var range: u32 = 510; var window: u64 = 0; var spare: Int = 0; var at: Int = 0 }
+extension Decoder {
+    public func spot() -> Spot { return Spot(range: self.range,window: self.window,spare: self.spare,at: self.at) }
+    public mutating func resume(_ s: Spot) { self.range = s.range; self.window = s.window; self.spare = s.spare; self.at = s.at }
+}
+public func spot() -> Spot { return Spot() }
+public func decoder(_ bytes: ReadSpan<u8>) -> Decoder from bytes { return Decoder(bytes: bytes) }

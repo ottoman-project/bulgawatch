@@ -1,0 +1,87 @@
+import core
+import media_error
+
+public func rescale(_ value: Int, _ num: Int, _ den: Int) -> Result<Int,i32> {
+    if num <= 0 || den <= 0 { return .err(media_error.invalid_input) }
+    if num == den { return .ok(value) }
+    let whole = value/den; let rest = value%den
+    guard let part = core.checked_multiply(rest,num) else { return .err(media_error.too_large) }
+    guard let base = core.checked_multiply(whole,num) else { return .err(media_error.too_large) }
+    // Division truncates, so inspect the remainder instead of adding a bias.
+    var tail = part/den; let left = part%den
+    if left >= den-left && left > 0 { tail += 1 }
+    if left < 0 && -left >= den+left { tail -= 1 }
+    guard let sum = core.checked_add(base,tail) else { return .err(media_error.too_large) }
+    return .ok(sum)
+}
+public func divisor(_ a: Int, _ b: Int) -> Int {
+    var x = a; var y = b
+    while y != 0 { let r = x%y; x = y; y = r }
+    return x
+}
+
+public struct Scale { public let num: Int; public let den: Int
+    public func apply(_ value: Int) -> Result<Int,i32> { return rescale(value,self.num,self.den) }
+}
+public func scale(_ a: Int, _ b: Int, _ c: Int, _ d: Int) -> Result<Scale,i32> {
+    if a <= 0 || b <= 0 || c <= 0 || d <= 0 { return .err(media_error.invalid_input) }
+    let x = divisor(a,c); let y = divisor(b,d)
+    guard let num = core.checked_multiply(a/x,d/y) else { return .err(media_error.too_large) }
+    guard let den = core.checked_multiply(b/y,c/x) else { return .err(media_error.too_large) }
+    return .ok(Scale(num: num,den: den))
+}
+
+let period: Int = 1<<33
+public struct Clock {
+    public var last: Optional<Int> = .none
+    public mutating func extend(_ ticks: Int) -> Int {
+        guard let last = self.last else { self.last = .some(ticks); return ticks }
+        let delta = ((ticks-last+period/2)&(period-1))-period/2
+        self.last = .some(last+delta)
+        return last+delta
+    }
+}
+
+// Derive decode times from presentation times in decode order. With a reorder
+// depth of d, a packet decodes no later than the smallest of its own and the d
+// preceding unassigned presentation times.
+public struct DecodeTimes {
+    // The earliest presentation time of the first d+1 packets. It need not be
+    // the first packet's: a stream can start with pictures shown before it.
+    let start: Int; let depth: Int; let step: Int
+    var held: [Int;17] = [0;17]; var count: Int = 0; var last: Optional<Int> = .none
+    mutating func insert(_ pts: Int) {
+        var i = self.count
+        while i > 0 && self.held[i-1] > pts { self.held[i] = self.held[i-1]; i -= 1 }
+        self.held[i] = pts; self.count += 1
+    }
+    mutating func issue(_ value: Int) -> Int {
+        var dts = value
+        if let last = self.last { if dts <= last { dts = last+1 } }
+        self.last = .some(dts); return dts
+    }
+    public mutating func next(_ pts: Int) -> Int {
+        self.insert(pts)
+        if self.count <= self.depth { return self.issue(self.start-(self.depth-self.count+1)*self.step) }
+        let first = self.held[0]
+        for i in 1..<self.count { self.held[i-1] = self.held[i] }
+        self.count -= 1
+        return self.issue(first)
+    }
+}
+
+public func decode_times(_ pts: ReadSpan<Int>, _ depth: Int, _ step: Int) -> DecodeTimes {
+    let d = core.min(16,core.max(0,depth)); var start = if pts.count > 0 { pts[0] } else { 0 }
+    for i in 0..<core.min(pts.count,d+1) { start = core.min(start,pts[i]) }
+    return DecodeTimes(start: start,depth: d,step: core.max(1,step))
+}
+
+public func reorder_depth(_ pts: ReadSpan<Int>) -> Int {
+    var depth = 0
+    for i in 1..<pts.count {
+        var later = 0
+        for j in 0..<i { if pts[j] > pts[i] { later += 1 } }
+        depth = core.max(depth,later)
+    }
+    return core.min(depth,16)
+}

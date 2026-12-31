@@ -1,0 +1,174 @@
+import raw
+
+@repr("C") struct Pass {
+    var stride: Int; var pitch: Int; var step: Int; var rows: Int
+    var round: Int; var shift: Int; var least: Int; var most: Int
+    var two: Int
+}
+asm func subpel_load(v: ymm, v_x: xmm, at: r, const bytes: Bool, const size: Int) {
+    const if bytes && size == 16 { vpmovzxbw v, [at] }
+    const if bytes && size == 8 { vpmovzxbw v_x, [at] }
+    const if bytes && size == 4 {
+        vmovd v_x, [at]
+        vpmovzxbw v_x, v_x
+    }
+    const if !bytes && size == 16 { vmovdqu v, [at] }
+    const if !bytes && size == 8 { vmovdqu v_x, [at] }
+    const if !bytes && size == 4 { vmovq v_x, [at] }
+}
+asm func subpel_store(v: ymm, v_x: xmm, to: r, two: r, const bytes: Bool, const size: Int) {
+    const if bytes {
+        vpackuswb v, v, v
+        const if size == 16 {
+            vpermq v, v, #0x08
+            vmovdqu [to], v_x
+        }
+        const if size == 8 { vmovq [to], v_x }
+        const if size == 4 {
+            test two, two
+            jne narrow
+            vmovd [to], v_x
+            jmp stored
+        narrow:
+            vpextrw [to], v_x, #0
+        stored:
+        }
+    } else {
+        const if size == 16 { vmovdqu [to], v }
+        const if size == 8 { vmovdqu [to], v_x }
+        const if size == 4 {
+            test two, two
+            jne narrow
+            vmovq [to], v_x
+            jmp stored
+        narrow:
+            vmovd [to], v_x
+        stored:
+        }
+    }
+}
+asm func subpel_pair(lo: ymm, hi: ymm, a: ymm, a_x: xmm, b: ymm, b_x: xmm, t: ymm, taps: ymm, at: r, step: r, const first: Bool, const bytes: Bool, const size: Int) {
+    subpel_load(a,a_x,at,bytes,size)
+    add at, step
+    subpel_load(b,b_x,at,bytes,size)
+    add at, step
+    const if bytes {
+        vpsllw b, b, #8
+        vpor a, a, b
+        const if first { vpmaddubsw lo, a, taps } else {
+            vpmaddubsw a, a, taps
+            vpaddw lo, lo, a
+        }
+    } else {
+        const if first {
+            const if size > 4 {
+                vpunpckhwd hi, a, b
+                vpmaddwd hi, hi, taps
+            }
+            vpunpcklwd lo, a, b
+            vpmaddwd lo, lo, taps
+        } else {
+            const if size > 4 {
+                vpunpckhwd t, a, b
+                vpmaddwd t, t, taps
+                vpaddd hi, hi, t
+            }
+            vpunpcklwd t, a, b
+            vpmaddwd t, t, taps
+            vpaddd lo, lo, t
+        }
+    }
+}
+@target_features(.avx2) @inline(.never)
+unsafe func subpel_strip<const Reach: Int, const From8: Bool, const To8: Bool, const Size: Int>(_ first: *mut u8, _ source: *u8, _ taps: *i16, _ work: *Pass) {
+    asm {
+        var lo: ymm("ymm15")
+        var lo_x: xmm("xmm15")
+        var a: ymm("ymm14")
+        var a_x: xmm("xmm14")
+        var b: ymm("ymm13")
+        var b_x: xmm("xmm13")
+        var c0: ymm("ymm12")
+        var c0_x: xmm("xmm12")
+        var hi, t, c1, c2, c3, round, least, most: ymm
+        var shift: xmm
+        var to: r = first
+        var from: r = source
+        var at: r = taps
+        var stride, pitch, step, rows, two: r
+        vmovdqu c0_x, [at]
+        const if Reach == 3 { vpsrldq c0_x, c0_x, #2 }
+        const if Reach == 2 { vpsrldq c0_x, c0_x, #4 }
+        vmovd shift, [work + 40]
+        vpbroadcastw least, [work + 48]
+        vpbroadcastw most, [work + 56]
+        const if From8 {
+            vpsraw c0_x, c0_x, #1
+            vpacksswb c0_x, c0_x, c0_x
+            vpbroadcastw round, [work + 32]
+            vpermq c0, c0, #0
+            vpshuflw c1, c0, #0x55
+            vpunpcklqdq c1, c1, c1
+            const if Reach > 2 {
+                vpshuflw c2, c0, #0xaa
+                vpunpcklqdq c2, c2, c2
+            }
+            const if Reach > 3 {
+                vpshuflw c3, c0, #0xff
+                vpunpcklqdq c3, c3, c3
+            }
+            vpshuflw c0, c0, #0
+            vpunpcklqdq c0, c0, c0
+        } else {
+            vpbroadcastd round, [work + 32]
+            vpermq c0, c0, #0x44
+            vpshufd c1, c0, #0x55
+            const if Reach > 2 { vpshufd c2, c0, #0xaa }
+            const if Reach > 3 { vpshufd c3, c0, #0xff }
+            vpshufd c0, c0, #0
+        }
+        mov stride, [work]
+        mov pitch, [work + 8]
+        mov step, [work + 16]
+        mov rows, [work + 24]
+        mov two, [work + 64]
+    row:
+        mov at, from
+        subpel_pair(lo,hi,a,a_x,b,b_x,t,c0,at,step,true,From8,Size)
+        subpel_pair(lo,hi,a,a_x,b,b_x,t,c1,at,step,false,From8,Size)
+        const if Reach > 2 { subpel_pair(lo,hi,a,a_x,b,b_x,t,c2,at,step,false,From8,Size) }
+        const if Reach > 3 { subpel_pair(lo,hi,a,a_x,b,b_x,t,c3,at,step,false,From8,Size) }
+        const if From8 {
+            vpaddw lo, lo, round
+            vpsraw lo, lo, shift
+        } else {
+            vpaddd lo, lo, round
+            vpsrad lo, lo, shift
+            const if Size > 4 {
+                vpaddd hi, hi, round
+                vpsrad hi, hi, shift
+                vpackssdw lo, lo, hi
+            } else { vpackssdw lo, lo, lo }
+        }
+        const if !To8 {
+            vpmaxsw lo, lo, least
+            vpminsw lo, lo, most
+        }
+        subpel_store(lo,lo_x,to,two,To8,Size)
+        add to, stride
+        add from, pitch
+        sub rows, #1
+        jne row
+        vzeroupper
+    }
+}
+
+package unsafe func subpel<const Reach: Int, const From8: Bool, const To8: Bool>(
+    _ dst: *mut u8, _ stride: Int, _ src: *u8, _ pitch: Int, _ step: Int, _ w: Int, _ h: Int, _ taps: *i16, _ shift: Int, _ round: Int, _ most: Int) {
+    let less = if From8 { 1 } else { 0 }; let from = raw.offset_const(src,by: (1-Reach)*step); let near = if From8 { 1 } else { 2 }; let far = if To8 { 1 } else { 2 }
+    let work = Pass(stride: stride,pitch: pitch,step: step,rows: h,round: round>>less,shift: shift-less,least: if most == 0 { -32768 } else { 0 },most: if most == 0 { 32767 } else { most },two: if w == 2 { 1 } else { 0 })
+    if w < 8 { subpel_strip<Reach,From8,To8,4>(dst,from,taps,&work); return }
+    var x = 0
+    while x+16 <= w { subpel_strip<Reach,From8,To8,16>(raw.offset(dst,by: x*far),raw.offset_const(from,by: x*near),taps,&work); x += 16 }
+    if x < w { subpel_strip<Reach,From8,To8,8>(raw.offset(dst,by: x*far),raw.offset_const(from,by: x*near),taps,&work) }
+}

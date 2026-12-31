@@ -1,0 +1,89 @@
+import codec_kernels
+
+asm func decode_position(range: x, gap: x, used: x, mask: x, index: x, bit: x,
+    sig_model: x, last_model: x, sig: x, last: x, picked: x, finished: label) {
+    codec_kernels.decode_bin(range, gap, used, index, sig_model, sig, picked)
+    tbz picked.w, #16, next
+    orr mask, mask, bit
+    codec_kernels.decode_bin(range, gap, used, index, last_model, last, picked)
+    tbnz picked.w, #16, finished
+next:
+    lsr bit, bit, #1
+    add index, index, #1
+}
+
+asm func load_pair(sig: x, last: x, table: x, index: x, sig0: x, last0: x, sig1: x, last1: x,
+    picked: x, invalid: label) {
+    var a, b, c, d: x
+    ldrh a.w, [sig, index]
+    ldrh b.w, [last, index]
+    orr picked.w, a.w, b.w
+    orr picked.w, picked.w, picked.w, lsr #8
+    tbnz picked.w, #7, invalid
+    lsr c.w, a.w, #8
+    lsr d.w, b.w, #8
+    and a.w, a.w, #255
+    and b.w, b.w, #255
+    ldr sig1, [table, c.w, uxtw #3]
+    ldr last1, [table, d.w, uxtw #3]
+    ldr sig0, [table, a.w, uxtw #3]
+    ldr last0, [table, b.w, uxtw #3]
+}
+asm func load_single(sig: x, last: x, table: x, index: x, sig0: x, last0: x, picked: x, invalid: label) {
+    var a, b: x
+    ldrb a.w, [sig, index]
+    ldrb b.w, [last, index]
+    orr picked.w, a.w, b.w
+    tbnz picked.w, #7, invalid
+    ldr sig0, [table, a.w, uxtw #3]
+    ldr last0, [table, b.w, uxtw #3]
+}
+
+package asm func scan_positions(range: x, gap: x, used: x, cursor: x, mask: x, count: x,
+    input: x, sigs: x, lasts: x, models: x) {
+    var index, bit, left, sig0, last0, sig1, last1, picked: x
+    mov used, #0
+    mov mask, #0
+    mov index, #0
+    mov bit, #0x8000000000000000
+pairs:
+    sub left, count, index
+    cmp left, #2
+    b.lo tail
+    // Four flags can consume at most 28 of the 55 lookahead bits.
+    codec_kernels.reserve_bits(gap, used, cursor, input, 27)
+    load_pair(sigs, lasts, models, index, sig0, last0, sig1, last1, picked, invalid)
+    decode_position(range, gap, used, mask, index, bit, sig0, last0, sigs, lasts, picked, finished)
+    decode_position(range, gap, used, mask, index, bit, sig1, last1, sigs, lasts, picked, finished)
+    b pairs
+tail:
+    cbz left, implicit
+    codec_kernels.reserve_bits(gap, used, cursor, input, 41)
+    load_single(sigs, lasts, models, index, sig0, last0, picked, invalid)
+    decode_position(range, gap, used, mask, index, bit, sig0, last0, sigs, lasts, picked, finished)
+implicit:
+    // At the end of an unterminated scan the final coefficient is implicit.
+    orr mask, mask, bit
+    b finished
+invalid:
+    // Zero is outside the normalized range and signals an invalid context.
+    mov range, #0
+finished:
+}
+
+@inline(.always) package unsafe func linear_scan(_ initial_range: u32, _ initial_gap: u64, _ bit_offset: Int,
+    _ bytes: ReadSpan<u8>, _ sig: WriteSpan<u8>, _ last: WriteSpan<u8>, _ table: ReadSpan<u64>) -> ScanResult {
+    let count = sig.count; let aligned = u64(initial_range)<<55
+    let (range,gap,used,cursor,mask) = asm -> (range: u64, gap: u64, used: Int, cursor: Int, mask: u64) {
+        let input: x = bytes
+        let sigs: x = sig
+        let lasts: x = last
+        let models: x = table
+        mov range, aligned
+        mov gap, initial_gap
+        mov cursor, bit_offset
+        scan_positions(range, gap, used, cursor, mask, count, input, sigs, lasts, models)
+    }
+    assert(range != 0)
+    return ScanResult(range: u32(truncating: range>>55),gap: gap,used: used,cursor: cursor,mask: mask)
+}

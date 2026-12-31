@@ -1,0 +1,179 @@
+// Inverse transforms in 16-bit lanes, sixteen rows or columns at a time. Each
+// input has a weight of at most one in every step of a cosine or sine
+// transform, and an identity transform scales by at most four. No value can
+// then exceed the sum of the magnitudes of all coefficients, times four with
+// an identity, apart from rounding. When that stays below the limits here,
+// nothing needs clamping and the results equal those of av1_transform.
+unsafe module
+import core
+import raw
+import av1_tables
+import av1_kernels
+
+struct Writer {
+    var next: *mut u64; var head: *mut u64; var kind: Int = -1
+    var place: [Int;64] = [0;64]; var live: [Bool;64] = [false;64]
+    mutating func begin(_ kind: Int) {
+        if kind != self.kind { self.kind = kind; self.head = self.next; *self.head = u64(kind); self.next = raw.offset(self.next,by: 1) }
+        *self.head += 2
+    }
+    mutating func pair(_ a: Int, _ b: Int) {
+        *self.next = u64(32*self.place[a]) | (u64(32*self.place[b])<<32); self.next = raw.offset(self.next,by: 1); self.live[a] = true; self.live[b] = true
+    }
+    mutating func factors(_ a: i32, _ b: i32, _ c: i32, _ d: i32) {
+        let p = raw.cast<u64,i16>(self.next); *p = i16(a); *raw.offset(p,by: 1) = i16(b); *raw.offset(p,by: 2) = i16(c); *raw.offset(p,by: 3) = i16(d); self.next = raw.offset(self.next,by: 1)
+    }
+    mutating func rotate(_ a: Int, _ b: Int, _ angle: Int, _ flip: Bool) {
+        if !self.live[a] && !self.live[b] { return }
+        let c = cosine[angle&255]; let s = cosine[(angle-64)&255]
+        self.begin(0); self.pair(a,b)
+        if flip { self.factors(s,c,c,-s) } else { self.factors(c,-s,s,c) }
+    }
+    mutating func negate(_ a: Int, _ b: Int) { self.begin(0); self.pair(a,b); self.factors(-4096,0,0,-4096) }
+    mutating func butterfly(_ i: Int, _ j: Int, _ flip: Bool) {
+        if !self.live[i] && !self.live[j] { return }
+        self.begin(1); if flip { self.pair(j,i) } else { self.pair(i,j) }
+    }
+    mutating func end() { *self.next = 0; self.next = raw.offset(self.next,by: 1); self.kind = -1 }
+    mutating func cosine_steps(_ n: Int, _ live: Int) {
+        for i in 0..<(1<<n) { self.place[i] = reversed(n,i); self.live[i] = reversed(n,i) < live }
+        if n == 6 { for i in 0..<16 { self.rotate(32+i,63-i,63-4*reversed(4,i),false) } }
+        if n >= 5 { for i in 0..<8 { self.rotate(16+i,31-i,6+(reversed(3,7-i)<<3),false) } }
+        if n == 6 { for i in 0..<16 { self.butterfly(32+2*i,33+2*i,(i&1) != 0) } }
+        if n >= 4 { for i in 0..<4 { self.rotate(8+i,15-i,12+(reversed(2,3-i)<<4),false) } }
+        if n >= 5 { for i in 0..<8 { self.butterfly(16+2*i,17+2*i,(i&1) != 0) } }
+        if n == 6 { for i in 0..<4 { for j in 0..<2 { self.rotate(62-4*i-j,33+4*i+j,60-16*reversed(2,i)+64*j,true) } } }
+        if n >= 3 { for i in 0..<2 { self.rotate(4+i,7-i,56-32*i,false) } }
+        if n >= 4 { for i in 0..<4 { self.butterfly(8+2*i,9+2*i,(i&1) != 0) } }
+        if n >= 5 { for i in 0..<2 { for j in 0..<2 { self.rotate(30-4*i-j,17+4*i+j,24+(j<<6)+((1-i)<<5),true) } } }
+        if n == 6 { for i in 0..<8 { for j in 0..<2 { self.butterfly(32+4*i+j,35+4*i-j,(i&1) != 0) } } }
+        for i in 0..<2 { self.rotate(2*i,2*i+1,32+16*i,i == 0) }
+        if n >= 3 { for i in 0..<2 { self.butterfly(4+2*i,5+2*i,i != 0) } }
+        if n >= 4 { for i in 0..<2 { self.rotate(14-i,9+i,48+64*i,true) } }
+        if n >= 5 { for i in 0..<4 { for j in 0..<2 { self.butterfly(16+4*i+j,19+4*i-j,(i&1) != 0) } } }
+        if n == 6 { for i in 0..<2 { for j in 0..<4 { self.rotate(61-8*i-j,34+8*i+j,56-32*i+(j>>1)*64,true) } } }
+        for i in 0..<2 { self.butterfly(i,3-i,false) }
+        if n >= 3 { self.rotate(6,5,32,true) }
+        if n >= 4 { for i in 0..<2 { for j in 0..<2 { self.butterfly(8+4*i+j,11+4*i-j,i != 0) } } }
+        if n >= 5 { for i in 0..<4 { self.rotate(29-i,18+i,48+(i>>1)*64,true) } }
+        if n == 6 { for i in 0..<4 { for j in 0..<4 { self.butterfly(32+8*i+j,39+8*i-j,(i&1) != 0) } } }
+        if n >= 3 { for i in 0..<4 { self.butterfly(i,7-i,false) } }
+        if n >= 4 { for i in 0..<2 { self.rotate(13-i,10+i,32,true) } }
+        if n >= 5 { for i in 0..<2 { for j in 0..<4 { self.butterfly(16+8*i+j,23+8*i-j,i != 0) } } }
+        if n == 6 { for i in 0..<8 { self.rotate(59-i,36+i,if i < 4 { 48 } else { 112 },true) } }
+        if n >= 4 { for i in 0..<8 { self.butterfly(i,15-i,false) } }
+        if n >= 5 { for i in 0..<4 { self.rotate(27-i,20+i,32,true) } }
+        if n == 6 { for i in 0..<8 { self.butterfly(32+i,47-i,false); self.butterfly(48+i,63-i,true) } }
+        if n >= 5 { for i in 0..<16 { self.butterfly(i,31-i,false) } }
+        if n == 6 { for i in 0..<8 { self.rotate(55-i,40+i,32,true) }; for i in 0..<32 { self.butterfly(i,63-i,false) } }
+        self.end()
+    }
+    mutating func sine_steps(_ n: Int) {
+        let count = 1<<n
+        for i in 0..<count { self.place[i] = if (i&1) != 0 { i-1 } else { count-i-1 }; self.live[i] = true }
+        if n == 3 {
+            for i in 0..<4 { self.rotate(2*i,2*i+1,60-16*i,true) }
+            for i in 0..<4 { self.butterfly(i,4+i,false) }
+            for i in 0..<2 { self.rotate(4+3*i,5+i,48-32*i,true) }
+            for i in 0..<2 { for j in 0..<2 { self.butterfly(4*j+i,2+4*j+i,false) } }
+            for i in 0..<2 { self.rotate(2+4*i,3+4*i,32,true) }
+        } else {
+            for i in 0..<8 { self.rotate(2*i,2*i+1,62-8*i,true) }
+            for i in 0..<8 { self.butterfly(i,8+i,false) }
+            for i in 0..<2 { self.rotate(8+2*i,9+2*i,56-32*i,true); self.rotate(13+2*i,12+2*i,8+32*i,true) }
+            for i in 0..<4 { for j in 0..<2 { self.butterfly(8*j+i,4+8*j+i,false) } }
+            for i in 0..<2 { for j in 0..<2 { self.rotate(4+8*j+3*i,5+8*j+i,48-32*i,true) } }
+            for i in 0..<2 { for j in 0..<4 { self.butterfly(4*j+i,2+4*j+i,false) } }
+            for i in 0..<4 { self.rotate(2+4*i,3+4*i,32,true) }
+        }
+        for i in 0..<(count/4) { self.negate(sine_place(n,4*i+1),sine_place(n,4*i+3)) }
+        self.end()
+    }
+}
+func sine_place(_ n: Int, _ i: Int) -> Int { return if n < 3 || n > 4 { i } else { ((((i^(i>>1))&1)<<3) | ((((i>>1)^(i>>2))&1)<<2) | ((((i>>2)^(i>>3))&1)<<1) | ((i>>3)&1))>>(4-n) } }
+
+func order_index(_ kind: Int, _ n: Int, _ back: Bool) -> Int { return 64*(2*(5*kind+n-2)+(if back { 1 } else { 0 })) }
+func program_index(_ kind: Int, _ n: Int, _ live: Int) -> Int { return if kind == 1 { 15+n-3 } else { 3*(n-2)+(if live <= (if n >= 5 { 8 } else { 4 }) { 0 } else { if live <= (if n >= 5 { 16 } else { 8 }) { 1 } else { 2 } }) } }
+@inline(.never) func prepare(_ s: *mut Scratch) {
+    let start: *mut u64 = &(*s).plan.code[0]; var w = Writer(next: start,head: start)
+    for n in 2..<7 { for k in 0..<3 {
+        let live = (if n >= 5 { 8 } else { 4 })<<k
+        (*s).plan.start[3*(n-2)+k] = raw.distance(raw.as_const(w.next),from: raw.as_const(start)); if live <= 1<<n { w.cosine_steps(n,live) } else { w.end() }
+    } }
+    for n in 3..<5 { (*s).plan.start[12+n] = raw.distance(raw.as_const(w.next),from: raw.as_const(start)); w.sine_steps(n) }
+    for kind in 0..<3 { for n in 2..<7 {
+        let count = 1<<n; let ahead = order_index(kind,n,false); let back = order_index(kind,n,true)
+        for i in 0..<64 { (*s).plan.order[ahead+i] = u32(32*i); (*s).plan.order[back+i] = u32(32*i) }
+        for i in 0..<count {
+            let p = sine_place(n,i)
+            let from = if kind == 0 { reversed(n,i) } else { if kind == 1 && (n == 3 || n == 4) { if (p&1) != 0 { p-1 } else { count-p-1 } } else { i } }
+            (*s).plan.order[ahead+i] = u32(32*from); (*s).plan.order[back+count-1-i] = u32(32*from)
+        }
+    } }
+    (*s).plan.ready = 1
+}
+@inline(.always) func group(_ kind: Int) -> Int { return if kind == 0 { 0 } else { if kind == 3 { 2 } else { 1 } } }
+func line(_ s: *mut Scratch, _ kind: Int, _ n: Int, _ live: Int, _ data: *mut i16) {
+    if kind == 3 { av1_kernels.scale(data,1<<n,if n == 2 { 1 } else { if n == 5 { 4 } else { 2 } },if n == 2 { 13576 } else { if n == 4 { 27152 } else { 0 } }) }
+    else if kind != 0 && n == 2 { av1_kernels.sine4(data) }
+    else { let _ = av1_kernels.steps<false>(raw.as_const(&(*s).plan.code[(*s).plan.start[program_index(group(kind),n,live)]]),data) }
+}
+
+func watched(_ s: *mut Scratch, _ kind: Int, _ n: Int, _ live: Int, _ data: *mut i16) -> Bool {
+    if kind == 3 || (kind != 0 && n == 2) { return false }
+    let old = raw.cast<i16,u8>(lines(&(*s).work[0])); let now = raw.cast<i16,u8>(data)
+    av1_kernels.copy_lines(old,32,raw.as_const(now),32,32,1<<n)
+    if av1_kernels.steps<true>(raw.as_const(&(*s).plan.code[(*s).plan.start[program_index(group(kind),n,live)]]),data) < 32767 { return true }
+    av1_kernels.copy_lines(now,32,raw.as_const(old),32,32,1<<n)
+    return false
+}
+
+@inline(.always) func lines(_ v: *mut V) -> *mut i16 { let p = raw.cast<V,i16>(v); return raw.offset(p,by: ((32-(Int(raw.address(raw.as_const(p)))&31))&31)>>1) }
+
+package func finished(_ s: *mut Scratch, _ h: Int, _ c: Int, _ y: Int) -> *i16 { return raw.as_const(raw.offset(lines(&(*s).middle[0]),by: 16*((c>>2)*h+y)+4*(c&3))) }
+
+package func add<T: core.UnsignedInteger, const Depth: Int>(_ dst: *mut T, _ stride: Int, _ tx: Int, _ kind: Int, _ tokens: *u32, _ count: Int, _ used: Int, _ s: *mut Scratch, _ checked: Bool) -> Int {
+    if (*s).plan.ready == 0 { prepare(s) }
+    let lw = Int(av1_tables.tx_width_log2[tx]); let lh = Int(av1_tables.tx_height_log2[tx]); let w = 1<<lw; let h = 1<<lh
+    let bwl = core.min(lw,5); let tw = 1<<bwl; let shift = Int(av1_tables.transform_row_shift[tx])
+    let input = lines(&(*s).input[0]); let work = lines(&(*s).work[0]); let middle = lines(&(*s).middle[0])
+    let high = ~(16*tw-1)
+    for i in 0..<count {
+        let token = raw.read_unaligned(raw.offset_const(tokens,by: i)); let pos = Int(token&4095)
+        raw.write_unaligned(raw.offset(input,by: (pos&high) | ((pos&(tw-1))<<4) | ((pos>>bwl)&15)),value: i16(truncating: i32(truncating: token)>>12))
+    }
+    let rows = Int(row_kind[kind]); let columns = Int(column_kind[kind])
+    let live_rows = (used>>bwl)+1; let live_columns = (used&(tw-1))+1; let groups = (live_rows+15)>>4; let across = core.max(w>>4,1); let filled = core.min((live_rows+7)& ~7,h)
+    let scale = if lw-lh == 1 || lh-lw == 1 { 8*2896 } else { 0 }
+    if checked {
+        for g in 0..<groups {
+            if av1_kernels.magnitude<false>(raw.as_const(raw.offset(input,by: 16*(g<<bwl))),live_columns) >= Int(if rows == 3 { identity_limit } else { plain_limit }) {
+                av1_kernels.clear(input,groups<<bwl)
+                return 0
+            }
+        }
+    }
+    let row_order: *u32 = raw.as_const(&(*s).plan.order[order_index(group(rows),lw,rows == 2)])
+    for g in 0..<groups {
+        av1_kernels.take(raw.offset(input,by: 16*(g<<bwl)),work,live_columns,scale)
+        let wide = core.max(w,8); if live_columns < wide { av1_kernels.clear(raw.offset(work,by: 16*live_columns),wide-live_columns) }
+        line(s,rows,lw,live_columns,work)
+        for half in 0..<(if live_rows-16*g > 8 { 2 } else { 1 }) { for c in 0..<core.max(w>>3,1) {
+            av1_kernels.turn(raw.as_const(raw.offset(work,by: 8*half)),raw.offset_const(row_order,by: 8*c),raw.offset(middle,by: 16*((c>>1)*h+16*g+8*half)+8*(c&1)),shift)
+        } }
+    }
+    if filled < h { for c in 0..<across { av1_kernels.clear(raw.offset(middle,by: 16*(c*h+filled)),h-filled) } }
+    let column_order: *u32 = raw.as_const(&(*s).plan.order[order_index(group(columns),lh,columns == 2)]); let pitch = raw.size_of<T>() &* stride; let top = (1<<Depth)-1
+    for c in 0..<across {
+        let data = raw.offset(middle,by: 16*c*h); var plain = true
+        if checked {
+            let most = if w < 16 { av1_kernels.magnitude<true>(raw.as_const(data),filled) } else { av1_kernels.magnitude<false>(raw.as_const(data),filled) }
+            plain = most < Int(if columns == 3 { identity_limit } else { plain_limit })
+        }
+        if plain { line(s,columns,lh,live_rows,data) } else if !watched(s,columns,lh,live_rows,data) { return 1 | (c<<4) }
+        let to = raw.cast<T,u8>(raw.offset(dst,by: 16*c)); let from = raw.as_const(data)
+        const if Depth == 8 { if w >= 16 { av1_kernels.add_rows<16,true>(to,pitch,from,column_order,h,top) } else if w == 8 { av1_kernels.add_rows<8,true>(to,pitch,from,column_order,h,top) } else { av1_kernels.add_rows<4,true>(to,pitch,from,column_order,h,top) } }
+        else { if w >= 16 { av1_kernels.add_rows<16,false>(to,pitch,from,column_order,h,top) } else if w == 8 { av1_kernels.add_rows<8,false>(to,pitch,from,column_order,h,top) } else { av1_kernels.add_rows<4,false>(to,pitch,from,column_order,h,top) } }
+    }
+    return 2
+}

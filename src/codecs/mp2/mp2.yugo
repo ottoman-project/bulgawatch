@@ -1,0 +1,146 @@
+import bit_window
+import codec_bits
+import core
+import math
+import mp2_frame
+import mp3_synthesis
+import media_error
+
+const steps: [[u16;16];8] = [
+    [0,3,7,15,31,63,127,255,511,1023,2047,4095,8191,16383,32767,65535],
+    [0,3,5,7,9,15,31,63,127,255,511,1023,2047,4095,8191,65535],
+    [0,3,5,7,9,15,31,65535,0,0,0,0,0,0,0,0],
+    [0,3,5,65535,0,0,0,0,0,0,0,0,0,0,0,0],
+    [0,3,5,9,15,31,63,127,255,511,1023,2047,4095,8191,16383,32767],
+    [0,3,5,9,15,31,63,127,0,0,0,0,0,0,0,0],
+    [0,3,5,7,9,15,31,63,127,255,511,1023,2047,4095,8191,16383],
+    [0,3,5,9,0,0,0,0,0,0,0,0,0,0,0,0]
+]
+const widths: [Int;8] = [4,4,3,2,4,3,4,2]
+struct Table { let bands: Int; let ends: [Int;3]; let rows: [Int;4] }
+func table(_ h: mp2_frame.Header) -> Table {
+    if h.version != 1 { return Table(bands: 30,ends: [4,11,30],rows: [6,5,7,7]) }
+    let each = h.kilobits/h.channels
+    if each <= 48 { return Table(bands: if h.rate == 32000 { 12 } else { 8 },ends: [2,30,30],rows: [4,5,5,5]) }
+    return Table(bands: if h.rate == 48000 || each <= 80 { 27 } else { 30 },ends: [3,11,23],rows: [0,1,2,3])
+}
+const func scale_table() -> [f32;64] {
+    var a = [f32(0);64]
+    for i in 0..<63 { a[i] = f32(math.exp2(1-f64(i)/3)) }
+    return a
+}
+let scales: [f32;64] = scale_table()
+func update_crc(_ state: u32, _ bit: Int) -> u32 {
+    let high = (state>>15)&1
+    return ((state<<1)&0xffff)^(if high != u32(bit) { 0x8005 } else { 0 })
+}
+func check(_ b: ReadSpan<u8>, _ from: Int, _ to: Int) -> Bool {
+    var crc = u32(0xffff)
+    for p in 16..<32 { crc = update_crc(crc,Int(b[p>>3]>>u8(7-(p&7)))&1) }
+    for p in from..<to { crc = update_crc(crc,Int(b[p>>3]>>u8(7-(p&7)))&1) }
+    return crc == u32(b[4])<<8 | u32(b[5])
+}
+
+struct Band { var steps: Int = 0; var scale: [f32;3] = [0;3] }
+
+public struct Decoder {
+    var history: [mp3_synthesis.History;2] = [mp3_synthesis.history();2]
+    var slots: [[[f32;32];36];2] = [[[f32(0);32];36];2]
+    var output: [f32;2304] = [f32(0);2304]; var count: Int = 0
+    public func pcm() -> ReadSpan<f32> from self { return self.output[0..<self.count] }
+    public mutating func reset() { self.count = 0; self.history = [mp3_synthesis.history();2] }
+    public mutating func begin_second() { self.history[1] = mp3_synthesis.history() }
+    public mutating func decode(_ whole: ReadSpan<u8>) -> Result<Int,i32> {
+        self.count = 0; let h = mp2_frame.parse(whole)?
+        if whole.count < h.bytes { return .err(media_error.invalid_input) }
+        let b = whole[0..<h.bytes]; let start = if h.crc { 48 } else { 32 }; var p = start
+        var bands = [[Band();32];2]; let blocks = h.samples()/32
+        if h.layer == 1 { self.first(b,h,&p,&bands)? } else { self.second(b,h,&p,&bands)? }
+        for ch in 0..<h.channels { self.history[ch].subbands(self.slots[ch][0..<blocks],inout self.output[ch..<2304],h.channels) }
+        self.count = h.samples()*h.channels
+        return .ok(h.samples())
+    }
+    mutating func first(_ b: ReadSpan<u8>, _ h: mp2_frame.Header, _ p: inout Int, _ bands: inout [[Band;32];2]) -> Result<(),i32> {
+        let start = p
+        for sb in 0..<32 {
+            for ch in 0..<h.channels {
+                if ch == 1 && sb >= h.bound { bands[1][sb].steps = bands[0][sb].steps; continue }
+                let code = codec_bits.read(b,&p,4)?
+                if code == 15 { return .err(media_error.invalid_input) }
+                bands[ch][sb].steps = if code == 0 { 0 } else { (2<<code)-1 }
+            }
+        }
+        if h.crc && !check(b,start,p) { return .err(media_error.invalid_input) }
+        for sb in 0..<32 { for ch in 0..<h.channels { if bands[ch][sb].steps != 0 { bands[ch][sb].scale[0] = scales[codec_bits.read(b,&p,6)?] } } }
+        for t in 0..<12 {
+            for sb in 0..<32 {
+                let joint = sb >= h.bound
+                for ch in 0..<h.channels {
+                    let n = bands[ch][sb].steps
+                    if n == 0 { self.slots[ch][t][sb] = 0; continue }
+                    if ch == 1 && joint { continue }
+                    let v = f32(2*codec_bits.read(b,&p,64-core.leading_zeros(u64(n)))?-n+1)/f32(n)
+                    self.slots[ch][t][sb] = v*bands[ch][sb].scale[0]
+                    if joint && h.channels == 2 { self.slots[1][t][sb] = v*bands[1][sb].scale[0] }
+                }
+            }
+        }
+        return .ok(())
+    }
+    mutating func second(_ b: ReadSpan<u8>, _ h: mp2_frame.Header, _ p: inout Int, _ bands: inout [[Band;32];2]) -> Result<(),i32> {
+        let start = p; let t = table(h); var row = 0; var share = [[0;32];2]
+        for sb in 0..<t.bands {
+            while row < 3 && sb >= t.ends[row] { row += 1 }
+            let r = t.rows[row]
+            for ch in 0..<h.channels {
+                if ch == 1 && sb >= h.bound { bands[1][sb].steps = bands[0][sb].steps; continue }
+                bands[ch][sb].steps = Int(steps[r][codec_bits.read(b,&p,widths[r])?])
+            }
+        }
+        for sb in 0..<t.bands { for ch in 0..<h.channels { if bands[ch][sb].steps != 0 { share[ch][sb] = codec_bits.read(b,&p,2)? } } }
+        if h.crc && !check(b,start,p) { return .err(media_error.invalid_input) }
+        for sb in 0..<t.bands {
+            for ch in 0..<h.channels {
+                if bands[ch][sb].steps == 0 { continue }
+                let kind = share[ch][sb]; let one = scales[codec_bits.read(b,&p,6)?]; var two = one; var three = one
+                if kind == 0 { two = scales[codec_bits.read(b,&p,6)?]; three = scales[codec_bits.read(b,&p,6)?] }
+                else if kind == 1 { three = scales[codec_bits.read(b,&p,6)?] }
+                else if kind == 3 { two = scales[codec_bits.read(b,&p,6)?]; three = two }
+                bands[ch][sb].scale = [one,two,three]
+            }
+        }
+        for granule in 0..<12 {
+            let part = granule/4; let at = granule*3
+            for sb in 0..<t.bands {
+                for ch in 0..<h.channels {
+                    let n = bands[ch][sb].steps
+                    if n == 0 { for i in 0..<3 { self.slots[ch][at+i][sb] = 0 }; continue }
+                    if ch == 1 && sb >= h.bound { continue }
+                    let v = triple(b,&p,n)?; let scale = bands[ch][sb].scale[part]
+                    for i in 0..<3 { self.slots[ch][at+i][sb] = v[i]*scale }
+                    if sb >= h.bound && h.channels == 2 { let other = bands[1][sb].scale[part]; for i in 0..<3 { self.slots[1][at+i][sb] = v[i]*other } }
+                }
+            }
+            for ch in 0..<h.channels { for i in 0..<3 { for sb in t.bands..<32 { self.slots[ch][at+i][sb] = 0 } } }
+        }
+        return .ok(())
+    }
+}
+
+@inline(.always) func triple(_ b: ReadSpan<u8>, _ p: inout Int, _ n: Int) -> Result<[f32;3],i32> {
+    let one = 1/f32(n); var code = [0;3]
+    if n == 3 || n == 5 || n == 9 {
+        let bits = if n == 3 { 5 } else { if n == 5 { 7 } else { 10 } }
+        if p+bits > b.count*8 { return .err(media_error.invalid_input) }
+        let v = bit_window.top(bit_window.window(b,p),bits); p += bits
+        if v >= n*n*n { return .err(media_error.invalid_input) }
+        code = [v%n,v/n%n,v/(n*n)]
+    } else {
+        let bits = 64-core.leading_zeros(u64(n))
+        if p+3*bits > b.count*8 { return .err(media_error.invalid_input) }
+        let w = bit_window.window(b,p); p += 3*bits
+        code = [bit_window.top(w,bits),bit_window.top(w<<u64(bits),bits),bit_window.top(w<<u64(2*bits),bits)]
+    }
+    return .ok([f32(2*code[0]-n+1)*one,f32(2*code[1]-n+1)*one,f32(2*code[2]-n+1)*one])
+}
+public const func create() -> Decoder { return Decoder() }

@@ -1,0 +1,103 @@
+import math
+
+public const edges: [Int;22] = [0,1,2,3,4,5,6,7,8,10,12,14,16,20,24,28,34,40,48,60,78,100]
+
+const func band_map() -> [u8;100] {
+    var bands = [u8(0);100]
+    for k in 0..<21 { for i in edges[k]..<edges[k+1] { bands[i] = u8(k) } }
+    return bands
+}
+public let bin_band: [u8;100] = band_map()
+
+public struct Phase { public var c: f32 = 1; public var s: f32 = 0 }
+public struct TransformPlan<const F: Int> {
+    public var before: [Phase;F]
+    public var after: [Phase;F]
+    public var gather: [u16;F]
+    public var output: [u16;F]
+}
+
+const func plan<const F: Int>() -> TransformPlan<F> {
+    const P = F/15
+    var result = TransformPlan<F>(before: [Phase();F], after: [Phase();F],
+        gather: [u16(0);F], output: [u16(0);F])
+    let step = 3.14159265358979323846 / f64(2*F)
+    let dc = math.cos(step)
+    let ds = math.sin(step)
+    var c = 1.0
+    var s = 0.0
+    let ac = math.cos(step*0.25)
+    let asine = math.sin(step*0.25)
+    for k in 0..<F {
+        result.before[k] = Phase(c: f32(c), s: f32(s))
+        result.after[k] = Phase(c: f32(c*ac-s*asine), s: f32(s*ac+c*asine))
+        let next = c*dc-s*ds
+        s = s*dc+c*ds
+        c = next
+        result.output[((k%3)*5+k%5)*P+k%P] = u16(k)
+    }
+    for j in 0..<P {
+        var rev = 0
+        var bit = 1
+        while bit < P { rev = 2*rev + (if (j & bit) == 0 { 0 } else { 1 }); bit *= 2 }
+        for q in 0..<15 {
+            result.gather[q*P+j] = u16((15*rev+P*(3*(q%5)+5*(q/5)))%F)
+        }
+    }
+    let phases = result
+    for i in 0..<F {
+        result.before[i] = phases.before[Int(result.gather[i])]
+        result.after[i] = phases.after[Int(result.output[i])]
+    }
+    return result
+}
+
+public let short_plan: TransformPlan<60> = plan<60>()
+public let medium_plan: TransformPlan<120> = plan<120>()
+public let long_plan: TransformPlan<240> = plan<240>()
+public let full_plan: TransformPlan<480> = plan<480>()
+
+const func binary_phases() -> [Phase;32] {
+    var phases = [Phase();32]
+    for k in 0..<32 {
+        let angle = f64(k)*0.1963495408493620774
+        phases[k] = Phase(c: f32(math.cos(angle)), s: f32(math.sin(angle)))
+    }
+    return phases
+}
+public let binary_roots: [Phase;32] = binary_phases()
+
+const func overlap_window() -> [f32;120] {
+    var w = [f32(0);120]
+    for i in 0..<120 {
+        let inner = math.sin(3.141592653589793*(f64(i)+0.5)/240)
+        w[i] = f32(math.sin(1.5707963267948966*inner*inner))
+    }
+    return w
+}
+public let window: [f32;120] = overlap_window()
+
+// Fractional log2 as defined by the range coder's three Q15 squarings.
+// Each sixteenth of the normalized mantissa contains at most one transition.
+const func log_thresholds() -> [u32;8] {
+    var result = [u32(0);8]
+    for i in 0..<8 {
+        var lo = u32(32768+4096*i)
+        var hi = lo+4096
+        while hi-lo > 1 {
+            let mid = (hi+lo)/2
+            var m = mid
+            var bits: u32 = 0
+            for _ in 0..<3 {
+                m = (m*m)>>15
+                let carry = m>>16
+                bits = 2*bits+carry
+                m >>= carry
+            }
+            if bits <= u32(i) { lo = mid } else { hi = mid }
+        }
+        result[i] = lo
+    }
+    return result
+}
+public let log_cutoff: [u32;8] = log_thresholds()

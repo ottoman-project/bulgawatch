@@ -1,0 +1,665 @@
+import hevc_tables
+import raw
+
+const func pair_weights(_ matrix: borrowing [i16;1024]) -> [i16;360] {
+    var out = [i16(0);360]
+    out[0] = 64; out[1] = 64; out[2] = 64; out[3] = -64
+    out[4] = 83; out[5] = 36; out[6] = 36; out[7] = -83
+    for x in 0..<16 { for k in 0..<16 {
+        if x < 4 && k < 4 { out[8+8*x+k] = matrix[32*x+4*(2*k+1)] }
+        if x < 8 && k < 8 { out[40+8*x+k] = matrix[32*x+2*(2*k+1)] }
+        out[104+16*x+k] = matrix[32*x+2*k+1]
+    } }
+    return out
+}
+let pairs: [i16;360] = pair_weights(hevc_tables.inverse_cosine)
+let four_weights: [i16;32] = [64,64,83,36, 64,-64,36,-83, 64,-64,-36,83, 64,64,-83,-36,
+    29,84,74,55, 55,-29,74,-84, 74,-74,0,74, 84,55,-74,-29]
+let interleave: [u8;16] = [0,1,8,9,2,3,10,11,4,5,12,13,6,7,14,15]
+
+asm func spread(v: ymm, v_x: xmm, value: r) {
+    vmovd v_x, value.d
+    vpbroadcastd v, v_x
+}
+
+asm func merge_rows(out: xmm, t: xmm, at: r, const first: Int, const second: Int) {
+    vmovdqu t, [at + #(16*second)]
+    vpslld t, t, #16
+    vpblendw out, t, [at + #(16*first)], #0x55
+}
+asm func four_output(out: xmm, even: xmm, odd: xmm, t: xmm, round: xmm, weights: r, shift: xmm, const at: Int) {
+    vpbroadcastd out, [weights + #(8*at)]
+    vpmaddwd out, out, even
+    vpbroadcastd t, [weights + #(8*at+4)]
+    vpmaddwd t, t, odd
+    vpaddd out, out, round
+    vpaddd out, out, t
+    vpsrad out, out, shift
+}
+
+asm func four_pass(even: xmm, odd: xmm, a: xmm, b: xmm, c: xmm, d: xmm, t: xmm, round: xmm, weights: r, shift: xmm) {
+    four_output(a,even,odd,t,round,weights,shift,0)
+    four_output(b,even,odd,t,round,weights,shift,1)
+    four_output(c,even,odd,t,round,weights,shift,2)
+    four_output(d,even,odd,t,round,weights,shift,3)
+    vpackssdw a, a, b
+    vpackssdw c, c, d
+    vpunpcklwd b, a, c
+    vpunpckhwd d, a, c
+    vpunpcklwd even, b, d
+    vpunpckhwd odd, b, d
+}
+asm func add_lines4(s: xmm, p: xmm, q: xmm, top: xmm, to: r, step: r, const bytes: Bool) {
+    const if bytes {
+        vmovd p, [to]
+        vpinsrd p, p, [to + step], #1
+        vpmovzxbw p, p
+        vpaddsw p, p, s
+        vpackuswb p, p, p
+        vmovd [to], p
+        vpextrd [to + step], p, #1
+    } else {
+        vmovq p, [to]
+        vpinsrq p, p, [to + step], #1
+        vpaddsw p, p, s
+        vpxor q, q, q
+        vpmaxsw p, p, q
+        vpminsw p, p, top
+        vmovq [to], p
+        vpextrq [to + step], p, #1
+    }
+}
+
+@target_features(.avx2) @inline(.never)
+package unsafe func add_four<const Bytes: Bool>(_ dst: *mut u8, _ step: Int, _ coeff: *i32, _ sine: Bool, _ depth: Int) {
+    let round2 = 1<<(19-depth); let down = 20-depth; let limit = (1<<depth)-1
+    let weights = &four_weights[if sine { 16 } else { 0 }]
+    asm {
+        var even, odd, a, b, c, d, t, round, shift: xmm
+        var value: r
+        var to: r = dst
+        merge_rows(even,t,coeff,0,2)
+        merge_rows(odd,t,coeff,1,3)
+        mov value.d, #64
+        vmovd round, value.d
+        vpbroadcastd round, round
+        mov value.d, #7
+        vmovd shift, value.d
+        four_pass(even,odd,a,b,c,d,t,round,weights,shift)
+        vpunpcklwd a, even, odd
+        vpunpckhwd b, even, odd
+        vmovdqu even, a
+        vmovdqu odd, b
+        vmovd round, round2.d
+        vpbroadcastd round, round
+        vmovd shift, down.d
+        four_pass(even,odd,a,b,c,d,t,round,weights,shift)
+        vmovd c, limit.d
+        vpbroadcastw c, c
+        add_lines4(even,a,b,c,to,step,Bytes)
+        lea to, [to + step*2]
+        add_lines4(odd,a,b,c,to,step,Bytes)
+    }
+}
+
+asm func merge_wide(out: ymm, t: ymm, at: r, const first: Int, const second: Int) {
+    vmovdqu t, [at + #(32*second)]
+    vpslld t, t, #16
+    vpblendw out, t, [at + #(32*first)], #0x55
+}
+asm func eight_odd(sum: ymm, mirror: ymm, p2: ymm, p3: ymm, o: ymm, t: ymm, weights: r, shift: xmm, const row: Int) {
+    vpbroadcastd o, [weights + #(16+16*row)]
+    vpmaddwd o, o, p2
+    vpbroadcastd t, [weights + #(20+16*row)]
+    vpmaddwd t, t, p3
+    vpaddd o, o, t
+    vpsubd mirror, sum, o
+    vpaddd sum, sum, o
+    vpsrad mirror, mirror, shift
+    vpsrad sum, sum, shift
+}
+
+asm func eight_pass(p0: ymm, p1: ymm, p2: ymm, p3: ymm, e0: ymm, e1: ymm, e2: ymm, e3: ymm,
+    f0: ymm, f1: ymm, o: ymm, t: ymm, round: ymm, weights: r, shift: xmm) {
+    vpbroadcastd e0, [weights]
+    vpmaddwd e0, e0, p0
+    vpbroadcastd e1, [weights + 4]
+    vpmaddwd e1, e1, p0
+    vpaddd e0, e0, round
+    vpaddd e1, e1, round
+    vpbroadcastd o, [weights + 8]
+    vpmaddwd o, o, p1
+    vpbroadcastd t, [weights + 12]
+    vpmaddwd t, t, p1
+    vpsubd e3, e0, o
+    vpaddd e0, e0, o
+    vpsubd e2, e1, t
+    vpaddd e1, e1, t
+    eight_odd(e0,p0,p2,p3,o,t,weights,shift,0)
+    eight_odd(e1,p1,p2,p3,o,t,weights,shift,1)
+    eight_odd(e2,f0,p2,p3,o,t,weights,shift,2)
+    eight_odd(e3,f1,p2,p3,o,t,weights,shift,3)
+    vpackssdw e0, e0, e1
+    vpackssdw e2, e2, e3
+    vpackssdw f1, f1, f0
+    vpackssdw p1, p1, p0
+    vpunpcklwd e1, e0, e2
+    vpunpckhwd e3, e0, e2
+    vpunpcklwd f0, f1, p1
+    vpunpckhwd p0, f1, p1
+    vpunpcklwd e0, e1, e3
+    vpunpckhwd e2, e1, e3
+    vpunpcklwd f1, f0, p0
+    vpunpckhwd p1, f0, p0
+    vpunpcklqdq p0, e0, f1
+    vpunpckhqdq e1, e0, f1
+    vpunpcklqdq f0, e2, p1
+    vpunpckhqdq e3, e2, p1
+    vmovdqu e0, p0
+    vmovdqu e2, f0
+}
+
+asm func add_lines8(s: ymm, p: ymm, p_x: xmm, q: ymm, q_x: xmm, top: ymm, up: r, down: r, const bytes: Bool) {
+    const if bytes {
+        vmovq p_x, [up]
+        vpinsrq p_x, p_x, [down], #1
+        vpmovzxbw p, p_x
+        vpaddsw p, p, s
+        vextracti128 q_x, p, #1
+        vpackuswb p_x, p_x, q_x
+        vmovq [up], p_x
+        vpextrq [down], p_x, #1
+    } else {
+        vmovdqu p_x, [up]
+        vinserti128 p, p, [down], #1
+        vpaddsw p, p, s
+        vpxor q, q, q
+        vpmaxsw p, p, q
+        vpminsw p, p, top
+        vmovdqu [up], p_x
+        vextracti128 [down], p, #1
+    }
+}
+
+@target_features(.avx2) @inline(.never)
+package unsafe func add_eight<const Bytes: Bool>(_ dst: *mut u8, _ step: Int, _ coeff: *i32, _ depth: Int) {
+    let round2 = 1<<(19-depth); let by = 20-depth; let limit = (1<<depth)-1
+    let weights = &pairs[0]; let order = &interleave[0]
+    asm {
+        var p2, p3, e0, e1, e2, e3, f0, f1, t, round, shuffle: ymm
+        var p0: ymm("ymm15")
+        var p0_x: xmm("xmm15")
+        var p1: ymm("ymm14")
+        var p1_x: xmm("xmm14")
+        var o: ymm("ymm13")
+        var o_x: xmm("xmm13")
+        var shift: xmm
+        var value, down: r
+        var up: r = dst
+        vbroadcasti128 shuffle, [order]
+        merge_wide(p0,t,coeff,0,4)
+        merge_wide(p1,t,coeff,2,6)
+        merge_wide(p2,t,coeff,1,3)
+        merge_wide(p3,t,coeff,5,7)
+        mov value.d, #64
+        vmovd o_x, value.d
+        vpbroadcastd round, o_x
+        mov value.d, #7
+        vmovd shift, value.d
+        eight_pass(p0,p1,p2,p3,e0,e1,e2,e3,f0,f1,o,t,round,weights,shift)
+        vpermq p0, e0, #0xd8
+        vpermq p1, e2, #0xd8
+        vpshufb p0, p0, shuffle
+        vpshufb p1, p1, shuffle
+        vpunpcklwd o, e1, e3
+        vpunpckhwd t, e1, e3
+        vperm2i128 p2, o, t, #0x20
+        vperm2i128 p3, o, t, #0x31
+        vmovd o_x, round2.d
+        vpbroadcastd round, o_x
+        vmovd shift, by.d
+        eight_pass(p0,p1,p2,p3,e0,e1,e2,e3,f0,f1,o,t,round,weights,shift)
+        vmovd o_x, limit.d
+        vpbroadcastw o, o_x
+        lea down, [up + step*4]
+        add_lines8(e0,p0,p0_x,p1,p1_x,o,up,down,Bytes)
+        add up, step
+        add down, step
+        add_lines8(e1,p0,p0_x,p1,p1_x,o,up,down,Bytes)
+        add up, step
+        add down, step
+        add_lines8(e2,p0,p0_x,p1,p1_x,o,up,down,Bytes)
+        add up, step
+        add down, step
+        add_lines8(e3,p0,p0_x,p1,p1_x,o,up,down,Bytes)
+        vzeroupper
+    }
+}
+
+asm func cosine_pair(src: r, slots: r, limit: r, a: ymm, b: ymm, t: ymm, const size: Int, const slot: Int, const first: Int, const second: Int) {
+    const if first != 0 {
+        cmp limit, #first
+        jbe unused
+    }
+    vmovdqu a, [src + #(2*size*first)]
+    vpxor b, b, b
+    cmp limit, #second
+    jbe single
+    vmovdqu b, [src + #(2*size*second)]
+single:
+    vpunpcklwd t, a, b
+    vmovdqu [slots + #(64*slot)], t
+    vpunpckhwd t, a, b
+    vmovdqu [slots + #(64*slot+32)], t
+unused:
+}
+asm func cosine_term(lo: ymm, hi: ymm, w: ymm, t: ymm, slots: r, weights: r, const slot: Int, const at: Int, const first: Bool) {
+    vpbroadcastd w, [weights + #(at)]
+    const if first {
+        vpmaddwd lo, w, [slots + #(64*slot)]
+        vpmaddwd hi, w, [slots + #(64*slot+32)]
+    } else {
+        vpmaddwd t, w, [slots + #(64*slot)]
+        vpmaddwd w, w, [slots + #(64*slot+32)]
+        vpaddd lo, lo, t
+        vpaddd hi, hi, w
+    }
+}
+
+asm func cosine_odd(dst: r, slots: r, limit: r, weights: r, row: r, front: r, back: r, left: r, a: ymm, b: ymm, lo: ymm, hi: ymm, w: ymm, t: ymm,
+    shift: xmm, const size: Int, const points: Int) {
+    const if points == 8 { lea row, [weights + 16] }
+    const if points == 16 { lea row, [weights + 80] }
+    const if points == 32 { lea row, [weights + 208] }
+    const if points == size {
+        mov front, dst
+        lea back, [dst + #(2*size*(size-1))]
+    } else { lea back, [slots + #(32*size+64*(points-1))] }
+    mov left.d, #0
+again:
+    const for k in 0..<(points/4) {
+        const if (4*k+1)*(size/points) >= 8 {
+            cmp limit, #((4*k+1)*(size/points))
+            jbe summed
+        }
+        cosine_term(lo,hi,w,t,slots,row,points/4+k,4*k,k == 0)
+    }
+summed:
+    vmovdqu a, [slots + left + #(32*size)]
+    vmovdqu b, [slots + left + #(32*size+32)]
+    vpsubd w, a, lo
+    vpsubd t, b, hi
+    vpaddd a, a, lo
+    vpaddd b, b, hi
+    const if points == size {
+        vpsrad a, a, shift
+        vpsrad b, b, shift
+        vpsrad w, w, shift
+        vpsrad t, t, shift
+        vpackssdw a, a, b
+        vpackssdw w, w, t
+        vmovdqu [front], a
+        vmovdqu [back], w
+        add front, #(2*size)
+        sub back, #(2*size)
+    } else {
+        vmovdqu [slots + left + #(32*size)], a
+        vmovdqu [slots + left + #(32*size+32)], b
+        vmovdqu [back], w
+        vmovdqu [back + 32], t
+        sub back, #64
+    }
+    const if points == 32 { add row, #32 } else { add row, #16 }
+    add left, #64
+    cmp left, #(32*points)
+    jb again
+}
+
+@target_features(.avx2) @inline(.never)
+package unsafe func cosine_wide<const Size: Int>(_ dst: *mut i16, _ src: *i16, _ scratch: *mut i32, _ count: Int, _ limit: Int, _ down: Int) {
+    let weights = &pairs[0]; let round = 1<<(down-1); let end = raw.offset_const(src,by: count)
+    asm {
+        var a, b, lo, hi, t, bias, c, d: ymm
+        var w: ymm("ymm15")
+        var w_x: xmm("xmm15")
+        var shift: xmm
+        var row, front, back, at: r
+        var from: r = src
+        var to: r = dst
+        vmovd shift, down.d
+        spread(bias,w_x,round)
+    strip:
+        cosine_pair(from,scratch,limit,a,b,t,Size,0,0,Size/2)
+        cosine_pair(from,scratch,limit,a,b,t,Size,1,Size/4,3*Size/4)
+        const for k in 0..<2 { cosine_pair(from,scratch,limit,a,b,t,Size,2+k,(4*k+1)*(Size/8),(4*k+3)*(Size/8)) }
+        const for k in 0..<4 { cosine_pair(from,scratch,limit,a,b,t,Size,4+k,(4*k+1)*(Size/16),(4*k+3)*(Size/16)) }
+        const if Size == 32 { const for k in 0..<8 { cosine_pair(from,scratch,limit,a,b,t,Size,8+k,4*k+1,4*k+3) } }
+        cosine_term(lo,hi,w,t,scratch,weights,0,0,true)
+        cosine_term(c,d,w,t,scratch,weights,0,4,true)
+        vpaddd lo, lo, bias
+        vpaddd hi, hi, bias
+        vpaddd c, c, bias
+        vpaddd d, d, bias
+        cmp limit, #(Size/4)
+        jbe even
+        cosine_term(a,b,w,t,scratch,weights,1,8,true)
+        vpsubd w, lo, a
+        vpsubd t, hi, b
+        vmovdqu [scratch + #(32*Size+192)], w
+        vmovdqu [scratch + #(32*Size+224)], t
+        vpaddd lo, lo, a
+        vpaddd hi, hi, b
+        cosine_term(a,b,w,t,scratch,weights,1,12,true)
+        vpsubd w, c, a
+        vpsubd t, d, b
+        vmovdqu [scratch + #(32*Size+128)], w
+        vmovdqu [scratch + #(32*Size+160)], t
+        vpaddd c, c, a
+        vpaddd d, d, b
+        jmp four
+    even:
+        vmovdqu [scratch + #(32*Size+192)], lo
+        vmovdqu [scratch + #(32*Size+224)], hi
+        vmovdqu [scratch + #(32*Size+128)], c
+        vmovdqu [scratch + #(32*Size+160)], d
+    four:
+        vmovdqu [scratch + #(32*Size)], lo
+        vmovdqu [scratch + #(32*Size+32)], hi
+        vmovdqu [scratch + #(32*Size+64)], c
+        vmovdqu [scratch + #(32*Size+96)], d
+        cosine_odd(to,scratch,limit,weights,row,front,back,at,a,b,lo,hi,w,t,shift,Size,8)
+        cosine_odd(to,scratch,limit,weights,row,front,back,at,a,b,lo,hi,w,t,shift,Size,16)
+        const if Size == 32 { cosine_odd(to,scratch,limit,weights,row,front,back,at,a,b,lo,hi,w,t,shift,Size,32) }
+        add from, #32
+        add to, #32
+        cmp from, end
+        jb strip
+        vzeroupper
+    }
+}
+
+asm func flip_lanes(a: ymm, b: ymm, c: ymm, d: ymm, e: ymm, f: ymm, g: ymm, h: ymm, at: r, step: r, three: r) {
+    var t0, t1, t2, t3: ymm
+    var low: r
+    lea low, [at + step*4]
+    vmovdqu t0, [at]
+    vmovdqu t1, [at + step]
+    vmovdqu t2, [at + step*2]
+    vmovdqu t3, [at + three]
+    vpunpcklwd a, t0, t1
+    vpunpckhwd b, t0, t1
+    vpunpcklwd c, t2, t3
+    vpunpckhwd d, t2, t3
+    vmovdqu t0, [low]
+    vmovdqu t1, [low + step]
+    vmovdqu t2, [low + step*2]
+    vmovdqu t3, [low + three]
+    vpunpcklwd e, t0, t1
+    vpunpckhwd f, t0, t1
+    vpunpcklwd g, t2, t3
+    vpunpckhwd h, t2, t3
+    vpunpckldq t0, a, c
+    vpunpckhdq t1, a, c
+    vpunpckldq t2, b, d
+    vpunpckhdq t3, b, d
+    vpunpckldq a, e, g
+    vpunpckhdq c, e, g
+    vpunpckldq e, f, h
+    vpunpckhdq g, f, h
+    vpunpckhqdq b, t0, a
+    vpunpcklqdq a, t0, a
+    vpunpckhqdq d, t1, c
+    vpunpcklqdq c, t1, c
+    vpunpckhqdq f, t2, e
+    vpunpcklqdq e, t2, e
+    vpunpckhqdq h, t3, g
+    vpunpcklqdq g, t3, g
+}
+
+@target_features(.avx2) @inline(.never)
+package unsafe func flip_wide(_ dst: *mut i16, _ src: *i16, _ step: Int) {
+    asm {
+        var a, b, c, d, e, f, g, h: ymm
+        var three, down: r
+        lea three, [step + step*2]
+        flip_lanes(a,b,c,d,e,f,g,h,src,step,three)
+        lea down, [dst + step*8]
+        vextracti128 [down], a, #1
+        vextracti128 [down + step], b, #1
+        vextracti128 [down + step*2], c, #1
+        vextracti128 [down + three], d, #1
+        lea down, [down + step*4]
+        vextracti128 [down], e, #1
+        vextracti128 [down + step], f, #1
+        vextracti128 [down + step*2], g, #1
+        vextracti128 [down + three], h, #1
+        lea down, [dst + step*4]
+        vextracti128 [dst], a, #0
+        vextracti128 [dst + step], b, #0
+        vextracti128 [dst + step*2], c, #0
+        vextracti128 [dst + three], d, #0
+        vextracti128 [down], e, #0
+        vextracti128 [down + step], f, #0
+        vextracti128 [down + step*2], g, #0
+        vextracti128 [down + three], h, #0
+        vzeroupper
+    }
+}
+
+@target_features(.avx2) @inline(.never)
+package unsafe func add_wide<const Bytes: Bool>(_ dst: *mut u8, _ dst_step: Int, _ src: *i16, _ src_step: Int, _ limit: Int) {
+    asm {
+        var a, b, c, d, e, f, g, h, top: ymm
+        var p: ymm("ymm15")
+        var p_x: xmm("xmm15")
+        var q: ymm("ymm14")
+        var q_x: xmm("xmm14")
+        var up, down: r
+        lea down, [src_step + src_step*2]
+        flip_lanes(a,b,c,d,e,f,g,h,src,src_step,down)
+        vmovd p_x, limit.d
+        vpbroadcastw top, p_x
+        mov up, dst
+        lea down, [dst + dst_step*8]
+        add_lines8(a,p,p_x,q,q_x,top,up,down,Bytes)
+        add up, dst_step
+        add down, dst_step
+        add_lines8(b,p,p_x,q,q_x,top,up,down,Bytes)
+        add up, dst_step
+        add down, dst_step
+        add_lines8(c,p,p_x,q,q_x,top,up,down,Bytes)
+        add up, dst_step
+        add down, dst_step
+        add_lines8(d,p,p_x,q,q_x,top,up,down,Bytes)
+        add up, dst_step
+        add down, dst_step
+        add_lines8(e,p,p_x,q,q_x,top,up,down,Bytes)
+        add up, dst_step
+        add down, dst_step
+        add_lines8(f,p,p_x,q,q_x,top,up,down,Bytes)
+        add up, dst_step
+        add down, dst_step
+        add_lines8(g,p,p_x,q,q_x,top,up,down,Bytes)
+        add up, dst_step
+        add down, dst_step
+        add_lines8(h,p,p_x,q,q_x,top,up,down,Bytes)
+        vzeroupper
+    }
+}
+
+@target_features(.avx2) @inline(.never)
+package unsafe func scale_block(_ coeff: *mut i32, _ n: Int, _ multiplier: Int, _ shift: Int) -> Int {
+    let round = 1<<(shift-1); let step = 4*n
+    return asm -> (bounds: Int) {
+        var a, b, c, d, t, scale, bias: ymm
+        var by: xmm("xmm15")
+        var width, band, three, height, end: r
+        var row: r = coeff
+        spread(scale,by,multiplier)
+        spread(bias,by,round)
+        vmovd by, shift.d
+        lea three, [step + step*2]
+        mov width.d, #0
+        mov height.d, #0
+        mov band.d, #0
+    rows:
+        mov end.d, #0
+    columns:
+        vmovdqu a, [row]
+        vmovdqu b, [row + step]
+        vmovdqu c, [row + step*2]
+        vmovdqu d, [row + three]
+        vpor t, a, b
+        vpor t, t, c
+        vpor t, t, d
+        vptest t, t
+        je empty
+        scale_rows(a,b,c,d,t,scale,bias,by)
+        vmovdqu [row], a
+        vmovdqu [row + step], b
+        vmovdqu [row + step*2], c
+        vmovdqu [row + three], d
+        lea height, [band + 4]
+        lea bounds, [end + 32]
+        cmp width, bounds
+        cmovb width, bounds
+    empty:
+        add row, #32
+        add end, #32
+        cmp end, step
+        jb columns
+        add row, three
+        add band, #4
+        cmp band, n
+        jb rows
+        mov bounds, width
+        shl bounds, #6
+        add bounds, height
+        vzeroupper
+    }
+}
+asm func scale_row(a: ymm, scale: ymm, bias: ymm, by: xmm) {
+    vpmulld a, a, scale
+    vpaddd a, a, bias
+    vpsrad a, a, by
+}
+
+asm func scale_rows(a: ymm, b: ymm, c: ymm, d: ymm, t: ymm, scale: ymm, bias: ymm, by: xmm) {
+    scale_row(a,scale,bias,by)
+    scale_row(b,scale,bias,by)
+    scale_row(c,scale,bias,by)
+    scale_row(d,scale,bias,by)
+    vpackssdw t, a, b
+    vpunpckhwd b, t, t
+    vpunpcklwd a, t, t
+    vpsrad a, a, #16
+    vpsrad b, b, #16
+    vpackssdw t, c, d
+    vpunpckhwd d, t, t
+    vpunpcklwd c, t, t
+    vpsrad c, c, #16
+    vpsrad d, d, #16
+}
+@target_features(.avx2) @inline(.never)
+package unsafe func scale_four(_ coeff: *mut i32, _ multiplier: Int, _ shift: Int) {
+    let round = 1<<(shift-1)
+    asm {
+        var a, b, t, scale, bias: ymm
+        var by: xmm("xmm15")
+        spread(scale,by,multiplier)
+        spread(bias,by,round)
+        vmovd by, shift.d
+        vmovdqu a, [coeff]
+        vmovdqu b, [coeff + 32]
+        scale_row(a,scale,bias,by)
+        scale_row(b,scale,bias,by)
+        vpackssdw t, a, b
+        vpunpckhwd b, t, t
+        vpunpcklwd a, t, t
+        vpsrad a, a, #16
+        vpsrad b, b, #16
+        vmovdqu [coeff], a
+        vmovdqu [coeff + 32], b
+        vzeroupper
+    }
+}
+
+@target_features(.avx2) @inline(.never)
+package unsafe func pack_words(_ words: *mut i32, _ count: Int) {
+    asm {
+        var a: ymm
+        var from: r = words
+        var to: r = words
+        var left: r = count
+    again:
+        vmovdqu a, [from]
+        vpackssdw a, a, [from + 32]
+        vpermq a, a, #0xd8
+        vmovdqu [to], a
+        add from, #64
+        add to, #32
+        sub left, #16
+        jg again
+        vzeroupper
+    }
+}
+
+@inline(.never) package unsafe func add_level<const Bytes: Bool>(_ dst: *mut u8, _ step: Int, _ n: Int, _ delta: Int, _ limit: Int) {
+    let up = if !Bytes { delta } else if delta < 0 { 0 } else if delta > 255 { 255 } else { delta }
+    let down = if !Bytes { limit } else if delta > 0 { 0 } else if delta < -255 { 255 } else { 0-delta }
+    let bytes = if Bytes { n } else { 2*n }
+    asm {
+        var more, less, p, zero: xmm
+        var row: r = dst
+        var rows: r = n
+        var at: r
+        pxor zero, zero
+        movd more, up.d
+        movd less, down.d
+        const if Bytes {
+            punpcklbw more, more
+            punpcklbw less, less
+        }
+        pshuflw more, more, #0
+        pshuflw less, less, #0
+        punpcklqdq more, more
+        punpcklqdq less, less
+    line:
+        cmp bytes, #8
+        ja wide
+        je half
+        movd p, [row]
+        paddusb p, more
+        psubusb p, less
+        movd [row], p
+        jmp next
+    half:
+        movq p, [row]
+        level_step(p,more,less,zero,Bytes)
+        movq [row], p
+        jmp next
+    wide:
+        mov at.d, #0
+    again:
+        movdqu p, [row + at]
+        level_step(p,more,less,zero,Bytes)
+        movdqu [row + at], p
+        add at, #16
+        cmp at, bytes
+        jb again
+    next:
+        add row, step
+        sub rows, #1
+        jne line
+    }
+}
+asm func level_step(p: xmm, more: xmm, less: xmm, zero: xmm, const bytes: Bool) {
+    const if bytes {
+        paddusb p, more
+        psubusb p, less
+    } else {
+        paddsw p, more
+        pmaxsw p, zero
+        pminsw p, less
+    }
+}

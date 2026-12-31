@@ -1,0 +1,80 @@
+asm func repeat_value(v: xmm, from: r, value: r, const size: Int) {
+    const if size == 1 {
+        movzx value.d, [from].b
+        imul value.d, value.d, #0x01010101
+        movd v, value.d
+    } else {
+        movzx value.d, [from].w
+        movd v, value.d
+        pshuflw v, v, #0
+    }
+    pshufd v, v, #0
+}
+asm func repeat_rows(dst: r, step: r, rows: r, source: r, a: xmm, b: xmm, c: xmm, d: xmm, value: r, out: r, from: r, left: r,
+    const width: Int, const size: Int, const kind: Int, done: label) {
+    mov out, dst
+    mov from, source
+    mov left, rows
+    const if kind == 1 {
+        const if width == 4 { movd a, [from] }
+        const if width == 8 { movq a, [from] }
+        const if width >= 16 { movdqu a, [from] }
+        const if width >= 32 { movdqu b, [from + 16] }
+        const if width == 64 {
+            movdqu c, [from + 32]
+            movdqu d, [from + 48]
+        }
+    } else { repeat_value(a,from,value,size) }
+row:
+    const if kind == 2 {
+        repeat_value(a,from,value,size)
+        sub from, #size
+    }
+    const if width == 4 { movd [out], a }
+    const if width == 8 { movq [out], a }
+    const if width >= 16 { movdqu [out], a }
+    const if kind == 1 {
+        const if width >= 32 { movdqu [out + 16], b }
+        const if width == 64 {
+            movdqu [out + 32], c
+            movdqu [out + 48], d
+        }
+    } else {
+        const if width >= 32 { movdqu [out + 16], a }
+        const if width == 64 {
+            movdqu [out + 32], a
+            movdqu [out + 48], a
+        }
+    }
+    add out, step
+    sub left, #1
+    jne row
+    jmp done
+}
+package const repeat_sample = 0
+package const repeat_row = 1
+package const repeat_column = 2
+package unsafe func repeat_block<const Size: Int, const Kind: Int>(_ dst: *mut u8, _ step: Int, _ n: Int, _ source: *u8) {
+    let width = n*Size
+    asm {
+        var a, b, c, d: xmm
+        var value, out, from, left: r
+        cmp width, #16
+        je w16
+        ja large
+        cmp width, #8
+        je w8
+        repeat_rows(dst,step,n,source,a,b,c,d,value,out,from,left,4,Size,Kind,done)
+    w8:
+        repeat_rows(dst,step,n,source,a,b,c,d,value,out,from,left,8,Size,Kind,done)
+    w16:
+        repeat_rows(dst,step,n,source,a,b,c,d,value,out,from,left,16,Size,Kind,done)
+    large:
+        cmp width, #32
+        ja w64
+        repeat_rows(dst,step,n,source,a,b,c,d,value,out,from,left,32,Size,Kind,done)
+    w64:
+        repeat_rows(dst,step,n,source,a,b,c,d,value,out,from,left,64,Size,Kind,done)
+    done:
+    }
+}

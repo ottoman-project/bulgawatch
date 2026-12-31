@@ -1,0 +1,292 @@
+import vp9_rows
+import core
+import raw
+import bits
+@inline(.always) public func get(_ bytes: ReadSpan<u8>, _ offset: Int, _ depth: Int) -> Int {
+    return if depth == 8 { Int(bytes[offset]) } else { Int(bits.from_little(raw.read_value<u16>(bytes,at: offset))) }
+}
+@inline(.always) public func put(_ bytes: WriteSpan<u8>, _ offset: Int, _ depth: Int, _ value: Int) {
+    if depth == 8 { bytes[offset] = u8(value) }
+    else {
+        let sample = inout bytes[offset..<(offset+2)]
+        unsafe { raw.write_unaligned(raw.cast<u8,u16>(&sample[0]),value: bits.to_little(u16(value))) }
+    }
+}
+
+@inline(.always) func diagonal<const N: Int>(_ edge: borrowing [i16;3*N+1], _ d: Int) -> i16 {
+    return (edge[N-1+d] &+ (edge[N+d]<<1) &+ edge[N+1+d] &+ 2)>>2
+}
+
+@inline(.always) func top_edge<const N: Int>(_ pixels: borrowing vp9_rows.Rows<u8>, _ depth: Int, _ x: Int, _ y: Int, _ w: Int) -> [i16;N] {
+    let bytes = (depth+7)>>3; let row = pixels.read(y)
+    var samples = [i16(0);N]
+    if w-x >= N {
+        let src = row[(x*bytes)..<((x+N)*bytes)]
+        unsafe {
+            let first: *u8 = &src[0]
+            if depth == 8 {
+                let packed = raw.read_unaligned(raw.cast_const<u8,[u8;N]>(first))
+                for i in 0..<N { samples[i] = i16(packed[i]) }
+            } else {
+                let packed = raw.read_unaligned(raw.cast_const<u8,[u16;N]>(first))
+                for i in 0..<N { samples[i] = i16(truncating: bits.from_little(packed[i])) }
+            }
+        }
+    } else {
+        for i in 0..<N { samples[i] = i16(get(row,core.min(x+i,w-1)*bytes,depth)) }
+    }
+    return samples
+}
+@inline(.always) func left_edge<const N: Int>(_ pixels: borrowing vp9_rows.Rows<u8>, _ depth: Int, _ x: Int, _ y: Int, _ h: Int) -> [i16;N] {
+    let bytes = (depth+7)>>3; let count = core.min(h-y,N)
+    var samples = [i16(0);N]
+    unsafe {
+        let first = pixels.rectangle(x*bytes,y,bytes,count)
+        for i in 0..<count {
+            let sample = raw.as_const(raw.offset(first,by: i &* pixels.pitch))
+            samples[i] = if depth == 8 { i16(sample.pointee) } else {
+                i16(truncating: bits.from_little(raw.read_unaligned(raw.cast_const<u8,u16>(sample))))
+            }
+        }
+    }
+    for i in count..<N { samples[i] = samples[count-1] }
+    return samples
+}
+
+func dc_grid<const N: Int>(_ pixels: inout vp9_rows.Rows<u8>, _ depth: Int, _ x: Int, _ y: Int,
+    _ width: Int, _ height: Int, _ have_left: Bool) {
+    let bytes = (depth+7)>>3; let across = width/N
+    var above = [0;64/N]
+    if y > 0 { for j in 0..<across {
+        let samples = top_edge<N>(pixels,depth,x+j*N,y-1,x+width)
+        for k in 0..<N { above[j] &+= Int(samples[k]) }
+    } }
+    unsafe {
+        let first = pixels.rectangle(x*bytes,y,width*bytes,height)
+        for i in 0..<(height/N) {
+            var left = 0
+            if have_left {
+                let samples = left_edge<N>(pixels,depth,x-1,y+i*N,y+height)
+                for k in 0..<N { left &+= Int(samples[k]) }
+            }
+            let row = raw.offset(first,by: i*N &* pixels.pitch)
+            let has_top = y > 0 || i != 0
+            for j in 0..<across {
+                let has_left = have_left || j != 0
+                let dc = if has_top && has_left { (above[j]+left+N)/(2*N) }
+                    else { if has_top || has_left { (above[j]+left+N/2)/N } else { 1<<(depth-1) } }
+                above[j] = dc*N; left = above[j]
+                let dst = raw.offset(row,by: j*N*bytes)
+                if depth == 8 {
+                    let packed = [u8(truncating: dc);N]
+                    for k in 0..<N {
+                        raw.write_unaligned(raw.cast<u8,[u8;N]>(raw.offset(dst,by: k &* pixels.pitch)),value: packed)
+                    }
+                } else {
+                    let packed = [bits.to_little(u16(truncating: dc));N]
+                    for k in 0..<N {
+                        raw.write_unaligned(raw.cast<u8,[u16;N]>(raw.offset(dst,by: k &* pixels.pitch)),value: packed)
+                    }
+                }
+            }
+        }
+    }
+}
+package func skipped_dc(_ pixels: inout vp9_rows.Rows<u8>, _ depth: Int, _ x: Int, _ y: Int,
+    _ width: Int, _ height: Int, _ tx: Int, _ have_left: Bool) {
+    switch tx {
+    case 0: dc_grid<4>(&pixels,depth,x,y,width,height,have_left)
+    case 1: dc_grid<8>(&pixels,depth,x,y,width,height,have_left)
+    case 2: dc_grid<16>(&pixels,depth,x,y,width,height,have_left)
+    default: dc_grid<32>(&pixels,depth,x,y,width,height,have_left)
+    }
+}
+
+@inline(.always) unsafe func extend_axis<T: BitwiseCopyable, const WIDTH: Int>(_ first: *mut u8, _ edge: *u8,
+    _ pitch: Int, _ height: Int, _ vertical: Bool, _ available: Bool, _ missing: T) {
+    var row = [missing;WIDTH]
+    if vertical && available { row = raw.read_unaligned(raw.cast_const<u8,[T;WIDTH]>(edge)) }
+    for i in 0..<height {
+        let offset = i &* pitch
+        if !vertical && available {
+            let left = raw.cast_const<u8,T>(raw.offset_const(edge,by: offset))
+            row = [raw.read_unaligned(left);WIDTH]
+        }
+        raw.write_unaligned(raw.cast<u8,[T;WIDTH]>(raw.offset(first,by: offset)),value: row)
+    }
+}
+func axial_grid<const WIDTH: Int>(_ pixels: inout vp9_rows.Rows<u8>, _ depth: Int, _ x: Int, _ y: Int,
+    _ height: Int, _ vertical: Bool, _ have_left: Bool) {
+    let bytes = (depth+7)>>3; let available = if vertical { y > 0 } else { have_left }
+    let missing = (1<<(depth-1))+(if vertical { -1 } else { 1 })
+    unsafe {
+        let first = pixels.rectangle(x*bytes,y,WIDTH*bytes,height)
+        let edge = if !available { first } else { if vertical { pixels.rectangle(x*bytes,y-1,WIDTH*bytes,1) }
+            else { pixels.rectangle((x-1)*bytes,y,bytes,height) } }
+        if depth == 8 { extend_axis<u8,WIDTH>(first,raw.as_const(edge),pixels.pitch,height,vertical,available,u8(truncating: missing)) }
+        else { extend_axis<u16,WIDTH>(first,raw.as_const(edge),pixels.pitch,height,vertical,available,bits.to_little(u16(missing))) }
+    }
+}
+package func skipped_axial(_ pixels: inout vp9_rows.Rows<u8>, _ depth: Int, _ x: Int, _ y: Int,
+    _ width: Int, _ height: Int, _ vertical: Bool, _ have_left: Bool) {
+    switch width {
+    case 4: axial_grid<4>(&pixels,depth,x,y,height,vertical,have_left)
+    case 8: axial_grid<8>(&pixels,depth,x,y,height,vertical,have_left)
+    case 16: axial_grid<16>(&pixels,depth,x,y,height,vertical,have_left)
+    case 32: axial_grid<32>(&pixels,depth,x,y,height,vertical,have_left)
+    default: assert(width == 64); axial_grid<64>(&pixels,depth,x,y,height,vertical,have_left)
+    }
+}
+
+func predict_rows<const N: Int>(_ pixels: inout vp9_rows.Rows<u8>, _ depth: Int, _ x: Int, _ y: Int,
+    _ w: Int, _ h: Int, _ mode: Int, _ have_left: Bool) {
+    let bytes = (depth+7)>>3; let mid = 1<<(depth-1); let maximum = i16(2*mid-1)
+    var top = [i16(mid-1);N]; var left = [i16(mid+1);N]; var corner = i16(mid-1)
+    if y > 0 && mode != 2 {
+        top = top_edge<N>(pixels,depth,x,y-1,w)
+        if mode == 9 { corner = if have_left { i16(get(pixels.read(y-1),(x-1)*bytes,depth)) } else { i16(mid+1) } }
+    }
+    if have_left && mode != 1 {
+        left = left_edge<N>(pixels,depth,x-1,y,h)
+    }
+    if mode == 0 {
+        var sum: i32 = 0
+        if y > 0 { for j in 0..<N { sum &+= i32(top[j]) } }
+        if have_left { for i in 0..<N { sum &+= i32(left[i]) } }
+        let dc = if y > 0 && have_left { (sum+i32(N))/i32(2*N) }
+            else { if y > 0 || have_left { (sum+i32(N/2))/i32(N) } else { i32(mid) } }
+        top = [i16(dc);N]
+    }
+    unsafe {
+        let first = pixels.rectangle(x*bytes,y,N*bytes,N)
+        if mode != 9 {
+            if depth == 8 {
+                var packed = [u8(0);N]
+                for j in 0..<N { packed[j] = u8(truncating: top[j]) }
+                for i in 0..<N {
+                    if mode == 2 { packed = [u8(truncating: left[i]);N] }
+                    let row = raw.offset(first,by: i &* pixels.pitch)
+                    raw.write_unaligned(raw.cast<u8,[u8;N]>(row),value: packed)
+                }
+            } else {
+                var packed = [u16(0);N]
+                for j in 0..<N { packed[j] = bits.to_little(u16(truncating: top[j])) }
+                for i in 0..<N {
+                    if mode == 2 { packed = [bits.to_little(u16(truncating: left[i]));N] }
+                    let row = raw.offset(first,by: i &* pixels.pitch)
+                    raw.write_unaligned(raw.cast<u8,[u16;N]>(row),value: packed)
+                }
+            }
+            return
+        }
+        for i in 0..<N {
+            var samples = top; let delta = left[i] &- corner
+            for j in 0..<N { samples[j] = core.clamp(top[j] &+ delta,lower: i16(0),upper: maximum) }
+            let row = raw.offset(first,by: i &* pixels.pitch)
+            if depth == 8 {
+                var packed = [u8(0);N]
+                for j in 0..<N { packed[j] = u8(truncating: samples[j]) }
+                raw.write_unaligned(raw.cast<u8,[u8;N]>(row),value: packed)
+            } else {
+                var packed = [u16(0);N]
+                for j in 0..<N { packed[j] = bits.to_little(u16(truncating: samples[j])) }
+                raw.write_unaligned(raw.cast<u8,[u16;N]>(row),value: packed)
+            }
+        }
+    }
+}
+
+func directional<const N: Int>(_ pixels: inout vp9_rows.Rows<u8>, _ depth: Int, _ x: Int, _ y: Int,
+    _ w: Int, _ h: Int, _ mode: Int, _ have_left: Bool, _ right: Bool) {
+    let mid = i16(1<<(depth-1)); let bytes = (depth+7)>>3
+    var edge = [i16(0);3*N+1]
+    if mode != 7 {
+        let top = if y > 0 { top_edge<N>(pixels,depth,x,y-1,w) } else { [mid-1;N] }
+        for j in 0..<N { edge[N+1+j] = top[j] }
+        if mode == 3 || mode == 8 {
+            let extra = if N == 4 && y > 0 && right { top_edge<N>(pixels,depth,x+N,y-1,w) } else { [top[N-1];N] }
+            for j in 0..<N { edge[2*N+1+j] = extra[j] }
+        }
+    }
+    if mode != 3 && mode != 8 {
+        let left = if have_left { left_edge<N>(pixels,depth,x-1,y,h) } else { [mid+1;N] }
+        for i in 0..<N { edge[N-1-i] = left[i] }
+        if mode != 7 {
+            edge[N] = if y == 0 { mid-1 } else { if have_left { i16(get(pixels.read(y-1),(x-1)*bytes,depth)) } else { mid+1 } }
+        }
+    }
+    const PHASE_WIDTH = N+N/2
+    var line = [u16(0);3*N]
+    let first_offset: Int; let pair_stride: Int; let odd_offset: Int
+    switch mode {
+    case 3:
+        first_offset = 0; pair_stride = 2; odd_offset = 1
+        for k in 0..<(2*N-1) { line[k] = u16(if k+2 < 2*N { diagonal<N>(edge,k+2) } else { edge[N+2*N] }) }
+    case 4:
+        first_offset = N-1; pair_stride = -2; odd_offset = -1
+        for k in 0..<(2*N-1) { line[k] = u16(diagonal<N>(edge,k-first_offset)) }
+    case 5:
+        first_offset = N/2-1; pair_stride = -1; odd_offset = PHASE_WIDTH
+        for parity in 0..<2 { for k in 0..<(PHASE_WIDTH-1) {
+            let d = 2*(k-first_offset)-parity
+            line[parity*PHASE_WIDTH+k] = u16(if d >= 0 && parity == 0 { (edge[N+d/2]+edge[N+1+d/2]+1)>>1 }
+                else { diagonal<N>(edge,if d >= -1 { (d+1)>>1 } else { d+1 }) })
+        } }
+    case 6:
+        first_offset = 2*(N-1); pair_stride = -4; odd_offset = -2
+        for k in 0..<(3*N-2) {
+            let d = first_offset-k
+            line[k] = u16(if d >= 0 && (d&1) == 0 { (edge[N-d/2]+edge[N-1-d/2]+1)>>1 }
+                else { diagonal<N>(edge,if d >= -1 { -((d+1)>>1) } else { -d-1 }) })
+        }
+    case 7:
+        first_offset = 0; pair_stride = 4; odd_offset = 2
+        for k in 0..<(3*N-2) {
+            let j = k/2; let a = edge[N-1-core.min(j,N-1)]; let b = edge[N-1-core.min(j+1,N-1)]
+            line[k] = u16(if (k&1) == 0 { (a+b+1)>>1 } else { (a+2*b+edge[N-1-core.min(j+2,N-1)]+2)>>2 })
+        }
+    default:
+        first_offset = 0; pair_stride = 1; odd_offset = PHASE_WIDTH
+        for k in 0..<(PHASE_WIDTH-1) {
+            line[k] = u16((edge[N+1+k]+edge[N+2+k]+1)>>1)
+            line[PHASE_WIDTH+k] = u16(diagonal<N>(edge,k+2))
+        }
+    }
+    unsafe {
+        let out = pixels.rectangle(x*bytes,y,N*bytes,N)
+        var packed = [u8(0);3*N]
+        if depth == 8 { for k in 0..<(3*N) { packed[k] = u8(truncating: line[k]) } }
+        else { for k in 0..<(3*N) { line[k] = bits.to_little(line[k]) } }
+        for i in 0..<N {
+            let offset = first_offset+(i/2)*pair_stride+(i&1)*odd_offset
+            let dst = raw.offset(out,by: i &* pixels.pitch)
+            assert(offset >= 0 && offset+N <= 3*N)
+            if depth == 8 {
+                let src = raw.cast_const<u8,[u8;N]>(raw.as_const(&packed[offset]))
+                raw.write_unaligned(raw.cast<u8,[u8;N]>(dst),value: raw.read_unaligned(src))
+            } else {
+                let src = raw.cast_const<u16,[u16;N]>(raw.as_const(&line[offset]))
+                raw.write_unaligned(raw.cast<u8,[u16;N]>(dst),value: raw.read_unaligned(src))
+            }
+        }
+    }
+}
+public func intra(_ pixels: inout vp9_rows.Rows<u8>, _ depth: Int, _ x: Int, _ y: Int,
+    _ w: Int, _ h: Int, _ tx: Int, _ mode: Int, _ have_left: Bool, _ right: Bool) {
+    if mode <= 2 || mode >= 9 {
+        let predictor = if mode >= 0 && mode <= 9 { mode } else { 0 }
+        switch tx {
+        case 0: predict_rows<4>(&pixels,depth,x,y,w,h,predictor,have_left)
+        case 1: predict_rows<8>(&pixels,depth,x,y,w,h,predictor,have_left)
+        case 2: predict_rows<16>(&pixels,depth,x,y,w,h,predictor,have_left)
+        default: predict_rows<32>(&pixels,depth,x,y,w,h,predictor,have_left)
+        }
+        return
+    }
+    switch tx {
+    case 0: directional<4>(&pixels,depth,x,y,w,h,mode,have_left,right)
+    case 1: directional<8>(&pixels,depth,x,y,w,h,mode,have_left,right)
+    case 2: directional<16>(&pixels,depth,x,y,w,h,mode,have_left,right)
+    default: directional<32>(&pixels,depth,x,y,w,h,mode,have_left,right)
+    }
+}

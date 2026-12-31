@@ -1,0 +1,228 @@
+import core
+import probe_status
+import io
+import media
+import media_engine
+import media_cancel
+import target
+import video_input
+import raw
+import system
+import video_frame
+import video_session
+import media_error
+
+func nap() uses system.Clock {
+    switch system.Clock.sleep(seconds: 0, nanoseconds: 2000000) { case .ok(_): case .err(_): core.panic("clock failed") }
+}
+func hash(_ frame: borrowing video_frame.Frame, _ initial: u64) -> u64 {
+    var value = initial
+    for byte in frame.pixels() { value = (value * 31 + u64(byte)) % 1000000007 }
+    return value
+}
+func collect(_ session: borrowing video_session.Session, _ generation: Int, _ minimum: f64, report: Bool = true) uses system.Clock {
+    var count = 0
+    var value: u64 = 0
+    var previous = -1.0
+    var idle = 0
+    while true {
+        switch session.take() {
+        case .some(let frame):
+            assert(frame.generation == generation)
+            assert(frame.pts > previous); previous = frame.pts
+            assert(frame.pts >= minimum)
+            assert(frame.color.width == 48 && frame.color.height == 32)
+            count += 1; value = hash(frame, value)
+            idle = 0
+        case .none:
+            let status = session.snapshot()
+            assert(status.state != .failed)
+            assert(status.queued <= video_session.frame_limit && status.bytes <= video_session.byte_limit)
+            if status.state == .ended && status.queued == 0 && status.generation == generation { break }
+            idle += 1; assert(idle < 5000); nap()
+        }
+    }
+    if report { io.print_line("frames=\(count) hash=\(value)") }
+}
+func full(_ session: borrowing video_session.Session, _ generation: Int, bytes: Bool = false) uses system.Clock {
+    for _ in 0..<5000 {
+        let status = session.snapshot()
+        assert(status.state != .failed)
+        let filled = if bytes { status.queued == 1 && status.decoded >= 2 } else { status.queued == video_session.frame_limit }
+        if status.generation == generation && status.producer_waits > 0 && filled {
+            if bytes { assert(status.queued == 1 && status.bytes == 37748736 && status.storage.bytes == status.bytes) }
+            else { assert(status.queued == video_session.frame_limit) }
+            let decoded = status.decoded
+            for _ in 0..<20 { nap() }
+            assert(session.snapshot().decoded == decoded)
+            return
+        }
+        nap()
+    }
+    core.panic("queue never filled")
+}
+unsafe func start(_ path: StaticString, engine: media_engine.Engine = .auto, hdr: Bool = false) -> video_session.Session {
+    return video_session.start(raw.read_span(raw.string_bytes(path), count: raw.string_count(path)), timing: true, hdr: hdr, engine: engine, hardware: .off)
+}
+unsafe func pressure_check() uses system.Clock {
+    var session = start("big.media")
+    var held = core.buffer<video_frame.Frame>(capacity: 5)
+    for _ in 0..<5000 {
+        if held.count() == 5 { break }
+        switch session.take() { case .none: nap() case .some(let frame): held.append(consume frame) }
+        assert(session.snapshot().state != .failed)
+    }
+    assert(held.count() == 5)
+    for _ in 0..<5000 { if session.snapshot().storage.waits > 0 { break }; nap() }
+    let blocked = session.snapshot()
+    assert(blocked.storage.waits > 0 && blocked.capacity_wait && blocked.queued == 0)
+    assert(blocked.storage.bytes == 5 * 37748736 && blocked.storage.peak_bytes <= video_session.storage_limit)
+    held.truncate(count: 4)
+    for _ in 0..<5000 {
+        switch session.take() { case .none: nap() case .some(let frame): held.append(consume frame) }
+        if held.count() == 5 { break }
+    }
+    assert(held.count() == 5 && session.snapshot().storage.reuses > 0)
+    let generation = session.seek(0.0)
+    for _ in 0..<5000 {
+        let status = session.snapshot()
+        if status.generation == generation && status.capacity_wait { break }
+        nap()
+    }
+    assert(session.snapshot().generation == generation && session.snapshot().state != .failed)
+    session.stop()
+    assert(session.snapshot().storage.bytes == 5 * 37748736)
+    assert(held[0].pixels()[0] == held[4].pixels()[0])
+    held.clear()
+    assert(session.snapshot().storage.bytes == 0 && session.snapshot().storage.buffers == 0)
+}
+const missing_replayed_frame = 2
+
+unsafe func accelerated(_ engine: media_engine.Engine, _ hardware: media_engine.Hardware) -> Bool {
+    let name = "clip.media"
+    let path = raw.read_span(raw.c_string(name), count: raw.string_count(name) + 1)
+    guard case .ok(var input) = video_input.open(path, engine, media_cancel.token(), 0, hardware: hardware) else {
+        core.panic("hardware probe failed")
+    }
+    guard case .ok(true) = input.next() else { core.panic("missing first frame") }
+    let active = core.string_bytes(input.source.pointee.device()).count > 0
+    if engine == .auto && !active {
+        assert(input.engine == (if target.is_arm64 { media_engine.Engine.native } else { media_engine.Engine.provider }))
+    }
+    return active
+}
+
+unsafe func check_video(_ name: StaticString, _ engine: media_engine.Engine, _ expected: media_engine.Engine) {
+    let path = raw.read_span(raw.c_string(name), count: raw.string_count(name) + 1)
+    guard case .ok(var input) = video_input.open(path, engine, media_cancel.token(), 0, hardware: .off) else {
+        core.panic("video input failed")
+    }
+    assert(input.engine == expected)
+    var frames = 0
+    while case .ok(true) = input.next() {
+        assert(core.string_bytes(input.source.pointee.device()).count == 0)
+        frames += 1
+    }
+    assert(frames == 24)
+}
+
+unsafe func run() -> Int uses system.Clock {
+    var session = start("clip.media")
+    full(session, 0)
+    var held = core.buffer<video_frame.Frame>(capacity: 1)
+    switch session.take() { case .none: return probe_status.failure case .some(let frame): held.append(consume frame) }
+    let original = hash(held[0], 0)
+    let first = session.seek(0.0)
+    collect(session, first, 0.0)
+    assert(session.snapshot().state == .ended)
+    let storage = session.snapshot().storage
+    assert(storage.reuses > 0 && storage.allocations < storage.copies)
+    assert(storage.bytes <= storage.peak_bytes && storage.peak_bytes <= video_session.storage_limit)
+    assert(storage.copy_seconds > 0.0 && storage.allocation_seconds > 0.0)
+    let before_preroll = session.snapshot().preroll
+    let second = session.seek(0.52)
+    collect(session, second, 0.52)
+    assert(session.snapshot().preroll > before_preroll)
+    let beyond = session.seek(1.5)
+    collect(session, beyond, 1.5, report: false)
+    assert(session.snapshot().state == .ended && session.snapshot().queued == 0)
+    for _ in 0..<100 { let _ = session.seek(0.75); let _ = session.seek(0.0) }
+    let final_generation = session.seek(0.0)
+    full(session, final_generation)
+    session.stop()
+    session.stop()
+    assert(hash(held[0], 0) == original)
+    assert(session.snapshot().peak_frames == video_session.frame_limit)
+    assert(session.snapshot().invalidated > 0 && session.snapshot().decode_calls >= session.snapshot().decoded)
+    assert(session.snapshot().decode_seconds > 0.0)
+    assert(session.snapshot().storage.cached_bytes == 0 && session.snapshot().storage.cached_buffers == 0)
+    assert(session.snapshot().storage.bytes == session.snapshot().bytes + held[0].size())
+    switch session.take() { case .none: return missing_replayed_frame case .some(let frame): assert(hash(frame, 0) == original) }
+    var big = start("big.media")
+    full(big, 0, bytes: true)
+    assert(big.snapshot().peak_bytes <= video_session.byte_limit)
+    big.stop()
+    pressure_check()
+    var missing = start("does-not-exist.media")
+    for _ in 0..<5000 {
+        if missing.snapshot().state == .failed { break }
+        nap()
+    }
+    assert(missing.snapshot().state == .failed && missing.snapshot().error < 0)
+    missing.stop()
+    var unsupported = start("unsupported.media")
+    for _ in 0..<5000 {
+        if unsupported.snapshot().state == .failed { break }
+        nap()
+    }
+    assert(unsupported.snapshot().state == .failed && unsupported.snapshot().error == media_error.unsupported)
+    unsupported.stop()
+    var ended = start("clip.media")
+    collect(ended, 0, 0.0, report: false)
+    ended.stop()
+    for _ in 0..<20 { var early = start("clip.media"); early.stop() }
+    print("worker lifecycle passed")
+    return 0
+}
+func main() -> Int {
+    switch system.Environment.arguments(allocator: core.allocator()) {
+    case .err(_): return probe_status.failure
+    case .ok(let args):
+        if args.count() > 1 {
+            if core.bytes_equal(args[1].span(), core.static_bytes(b"--order")) {
+                unsafe {
+                    check_video("clip.media", .auto, if target.is_arm64 { .native } else { .provider })
+                    check_video("clip.media", .provider, .provider)
+                    check_video("clip.media", .native, .native)
+                    check_video("fallback.media", .auto, .provider)
+                    let available = accelerated(.native, .on) || accelerated(.provider, .on)
+                    assert(accelerated(.auto, .auto) == available)
+                }
+                return probe_status.success
+            }
+            let deep = core.bytes_equal(args[1].span(),core.static_bytes(b"--native-main10"))
+            if args.count() != 2 || (!deep && !core.bytes_equal(args[1].span(),core.static_bytes(b"--native"))) { return probe_status.usage }
+            unsafe {
+                var session = start("native.mp4",engine: .native,hdr: deep)
+                full(session,0)
+                var held = core.buffer<video_frame.Frame>(capacity: 1)
+                switch session.take() { case .none: return probe_status.failure; case .some(let frame): held.append(consume frame) }
+                let color = held[0].color
+                assert(color.sample_bytes == (if deep { 2 } else { 1 }) && color.big_endian == 0)
+                assert(color.sample_mask == (if deep { 1023 } else { 255 }))
+                if deep { assert(color.primaries == media.AVCOL_PRI_BT2020 && color.transfer == media.AVCOL_TRC_SMPTE2084) }
+                let original = hash(held[0],0)
+                let restart = session.seek(0.0)
+                collect(session,restart,0.0)
+                let mid = session.seek(0.52)
+                collect(session,mid,0.52)
+                let again = session.seek(0.0)
+                collect(session,again,0.0)
+                session.stop()
+                assert(hash(held[0],0) == original)
+            }
+            return 0
+        }
+    }
+    unsafe { return run() }
+}

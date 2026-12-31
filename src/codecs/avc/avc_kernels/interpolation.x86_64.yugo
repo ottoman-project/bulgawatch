@@ -1,0 +1,301 @@
+import codec_kernels
+import raw
+
+const luma_across = 0
+const luma_across_near = 1
+const luma_down = 2
+const luma_down_near = 3
+const luma_corner = 4
+const luma_centre = 5
+const luma_centre_upper = 6
+const luma_centre_lower = 7
+const luma_centre_side = 8
+
+asm func load(v: xmm, at: r, const size: Int) {
+    const if size == 16 { vmovdqu v, [at] }
+    const if size == 8 { vmovq v, [at] }
+    const if size == 4 { vmovd v, [at] }
+}
+asm func widen(v: ymm, spare: xmm, at: r, const offset: Int, const size: Int) {
+    const if size == 16 { vmovdqu spare, [at + #(offset)] }
+    const if size == 8 { vmovq spare, [at + #(offset)] }
+    const if size == 4 { vmovd spare, [at + #(offset)] }
+    vpmovzxbw v, spare
+}
+asm func widen_step(v: ymm, spare: xmm, at: r, step: r, const scale: Int, const size: Int) {
+    const if scale == 1 {
+        const if size == 16 { vmovdqu spare, [at + step] }
+        const if size == 8 { vmovq spare, [at + step] }
+        const if size == 4 { vmovd spare, [at + step] }
+    } else {
+        const if size == 16 { vmovdqu spare, [at + step*2] }
+        const if size == 8 { vmovq spare, [at + step*2] }
+        const if size == 4 { vmovd spare, [at + step*2] }
+    }
+    vpmovzxbw v, spare
+}
+
+asm func combine(out: ymm, mid: ymm, inner: ymm) {
+    vpsllw inner, inner, #2
+    vpsubw inner, inner, mid
+    vpaddw out, out, inner
+    vpsllw inner, inner, #2
+    vpaddw out, out, inner
+}
+asm func six_across(out: ymm, u: ymm, v: ymm, w: ymm, w_x: xmm, at: r, const size: Int) {
+    widen(out,w_x,at,-2,size)
+    widen(w,w_x,at,3,size)
+    vpaddw out, out, w
+    widen(u,w_x,at,-1,size)
+    widen(w,w_x,at,2,size)
+    vpaddw u, u, w
+    widen(v,w_x,at,0,size)
+    widen(w,w_x,at,1,size)
+    vpaddw v, v, w
+    combine(out,u,v)
+}
+
+asm func six_down(out: ymm, u: ymm, v: ymm, w: ymm, w_x: xmm, at: r, up: r, stride: r, stride3: r, const size: Int) {
+    widen(out,w_x,up,0,size)
+    widen_step(w,w_x,at,stride3,1,size)
+    vpaddw out, out, w
+    widen_step(u,w_x,up,stride,1,size)
+    widen_step(w,w_x,at,stride,2,size)
+    vpaddw u, u, w
+    widen(v,w_x,at,0,size)
+    widen_step(w,w_x,at,stride,1,size)
+    vpaddw v, v, w
+    combine(out,u,v)
+}
+asm func pack(v_x: xmm, v: ymm, spare: xmm, const size: Int) {
+    const if size == 16 {
+        vextracti128 spare, v, #1
+        vpackuswb v_x, v_x, spare
+    } else { vpackuswb v_x, v_x, v_x }
+}
+
+@target_features(.avx2) @inline(.never)
+unsafe func luma_strip<const Size: Int, const Mode: Int>(_ src: *u8, _ other: *u8, _ stride: Int, _ dst: *mut u8, _ pitch: Int,
+    _ height: Int, _ mix: Bool) {
+    asm {
+        var out: ymm("ymm15")
+        var out_x: xmm("xmm15")
+        var w: ymm("ymm14")
+        var w_x: xmm("xmm14")
+        var a: ymm("ymm13")
+        var a_x: xmm("xmm13")
+        var u, v, round: ymm
+        var round_x: xmm
+        var at, side, up, stride3, to, rows: r
+        mov rows.d, #0x04000400
+        vmovd round_x, rows.d
+        vpbroadcastd round, round_x
+        mov at, src
+        mov side, other
+        mov to, dst
+        const if Mode == 2 || Mode == 3 {
+            lea stride3, [stride + stride*2]
+            mov up, at
+            sub up, stride
+            sub up, stride
+        }
+        const if Mode == 4 || Mode == 8 {
+            lea stride3, [stride + stride*2]
+            mov up, side
+            sub up, stride
+            sub up, stride
+        }
+        const if Mode >= 5 {
+            var first, b, c, d, e, weights, last, ones: ymm
+            var spare: xmm
+            mov rows.d, #0xfffb0001
+            vmovd spare, rows.d
+            vpbroadcastd weights, spare
+            mov rows.d, #0x02000014
+            vmovd spare, rows.d
+            vpbroadcastd last, spare
+            mov rows.d, #0x00010001
+            vmovd spare, rows.d
+            vpbroadcastd ones, spare
+            sub at, stride
+            sub at, stride
+            six_across(first,u,v,w,w_x,at,Size)
+            add at, stride
+            six_across(b,u,v,w,w_x,at,Size)
+            add at, stride
+            six_across(c,u,v,w,w_x,at,Size)
+            add at, stride
+            six_across(d,u,v,w,w_x,at,Size)
+            add at, stride
+            six_across(e,u,v,w,w_x,at,Size)
+            add at, stride
+            mov rows, height
+        centre_row:
+            six_across(out,u,v,w,w_x,at,Size)
+            vpaddw a, first, out
+            vpaddw u, b, e
+            vpaddw v, c, d
+            vmovdqu first, b
+            vmovdqu b, c
+            vmovdqu c, d
+            vmovdqu d, e
+            vmovdqu e, out
+            vpunpcklwd w, a, u
+            vpunpckhwd a, a, u
+            vpmaddwd w, w, weights
+            vpmaddwd a, a, weights
+            vpunpcklwd u, v, ones
+            vpunpckhwd v, v, ones
+            vpmaddwd u, u, last
+            vpmaddwd v, v, last
+            vpaddd w, w, u
+            vpaddd a, a, v
+            vpsrad w, w, #10
+            vpsrad a, a, #10
+            vpackssdw a, w, a
+            pack(a_x,a,w_x,Size)
+            const if Mode == 6 { vpmulhrsw out, b, round }
+            const if Mode == 7 { vpmulhrsw out, c, round }
+            const if Mode == 8 {
+                six_down(out,u,v,w,w_x,side,up,stride,stride3,Size)
+                vpmulhrsw out, out, round
+                add side, stride
+                add up, stride
+            }
+            const if Mode != 5 {
+                pack(out_x,out,w_x,Size)
+                vpavgb a_x, a_x, out_x
+            }
+            cmp mix.b, #0
+            je centre_store
+            load(w_x,to,Size)
+            vpavgb a_x, a_x, w_x
+        centre_store:
+            const if Size == 16 { vmovdqu [to], a_x }
+            const if Size == 8 { vmovq [to], a_x }
+            const if Size == 4 { vmovd [to], a_x }
+            add at, stride
+            add to, pitch
+            sub rows, #1
+            jne centre_row
+        } else {
+            mov rows, height
+        row:
+            const if Mode == 0 || Mode == 1 || Mode == 4 { six_across(out,u,v,w,w_x,at,Size) }
+            else { six_down(out,u,v,w,w_x,at,up,stride,stride3,Size) }
+            vpmulhrsw out, out, round
+            pack(out_x,out,w_x,Size)
+            const if Mode == 1 || Mode == 3 {
+                load(w_x,side,Size)
+                vpavgb out_x, out_x, w_x
+                add side, stride
+            }
+            const if Mode == 4 {
+                six_down(a,u,v,w,w_x,side,up,stride,stride3,Size)
+                vpmulhrsw a, a, round
+                pack(a_x,a,w_x,Size)
+                vpavgb out_x, out_x, a_x
+                add side, stride
+            }
+            const if Mode >= 2 { add up, stride }
+            cmp mix.b, #0
+            je store
+            load(w_x,to,Size)
+            vpavgb out_x, out_x, w_x
+        store:
+            const if Size == 16 { vmovdqu [to], out_x }
+            const if Size == 8 { vmovq [to], out_x }
+            const if Size == 4 { vmovd [to], out_x }
+            add at, stride
+            add to, pitch
+            sub rows, #1
+            jne row
+        }
+        vzeroupper
+    }
+}
+@inline(.always) unsafe func luma_mode<const Mode: Int>(_ src: *u8, _ other: *u8, _ stride: Int, _ dst: *mut u8, _ pitch: Int,
+    _ width: Int, _ height: Int, _ mix: Bool) {
+    if width == 16 { luma_strip<16,Mode>(src,other,stride,dst,pitch,height,mix) }
+    else if width == 8 { luma_strip<8,Mode>(src,other,stride,dst,pitch,height,mix) }
+    else { luma_strip<4,Mode>(src,other,stride,dst,pitch,height,mix) }
+}
+
+package unsafe func luma_avx2(_ src: *u8, _ stride: Int, _ fx: Int, _ fy: Int, _ dst: *mut u8, _ pitch: Int,
+    _ width: Int, _ height: Int, _ mix: Bool) {
+    let across = raw.offset_const(src,by: fx>>1); let down = raw.offset_const(src,by: (fy>>1)*stride)
+    if fy == 0 {
+        if fx == 2 { luma_mode<luma_across>(src,src,stride,dst,pitch,width,height,mix) }
+        else { luma_mode<luma_across_near>(src,across,stride,dst,pitch,width,height,mix) }
+    } else if fx == 0 {
+        if fy == 2 { luma_mode<luma_down>(src,src,stride,dst,pitch,width,height,mix) }
+        else { luma_mode<luma_down_near>(src,down,stride,dst,pitch,width,height,mix) }
+    } else if fx != 2 && fy != 2 { luma_mode<luma_corner>(down,across,stride,dst,pitch,width,height,mix) }
+    else if fy == 1 { luma_mode<luma_centre_upper>(src,src,stride,dst,pitch,width,height,mix) }
+    else if fy == 3 { luma_mode<luma_centre_lower>(src,src,stride,dst,pitch,width,height,mix) }
+    else if fx == 2 { luma_mode<luma_centre>(src,src,stride,dst,pitch,width,height,mix) }
+    else { luma_mode<luma_centre_side>(src,across,stride,dst,pitch,width,height,mix) }
+}
+asm func chroma_load(v: xmm, at: r, const width: Int) {
+    const if width == 2 {
+        var word: r
+        movzx word.d, [at].w
+        vmovd v, word.d
+    } else { load(v,at,width) }
+}
+asm func chroma_load_right(v: xmm, at: r, right: r, const width: Int) {
+    const if width == 8 { vmovq v, [at + right] }
+    const if width == 4 { vmovd v, [at + right] }
+    const if width == 2 {
+        var word: r
+        movzx word.d, [at + right].w
+        vmovd v, word.d
+    }
+}
+// Bilinear chroma. A whole-sample axis reads the same samples twice, so no tap leaves the source.
+@target_features(.avx2) @inline(.never)
+package unsafe func chroma_avx2<const Width: Int>(_ src: *u8, _ stride: Int, _ right: Int, _ below: Int, _ dst: *mut u8, _ pitch: Int,
+    _ height: Int, _ mix: Bool, _ weights: Int) {
+    asm {
+        var a, b, c, wab, wcd, round: xmm
+        var at, next, to, rows: r
+        vmovd wcd, weights.d
+        vpbroadcastw wab, wcd
+        vpsrld wcd, wcd, #16
+        vpbroadcastw wcd, wcd
+        mov rows.d, #0x02000200
+        vmovd round, rows.d
+        vpbroadcastd round, round
+        mov at, src
+        mov to, dst
+        mov rows, height
+    row:
+        chroma_load(a,at,Width)
+        chroma_load_right(b,at,right,Width)
+        vpunpcklbw a, a, b
+        vpmaddubsw a, a, wab
+        lea next, [at + below]
+        chroma_load(b,next,Width)
+        chroma_load_right(c,next,right,Width)
+        vpunpcklbw b, b, c
+        vpmaddubsw b, b, wcd
+        vpaddw a, a, b
+        vpmulhrsw a, a, round
+        vpackuswb a, a, a
+        cmp mix.b, #0
+        je store
+        chroma_load(b,to,Width)
+        vpavgb a, a, b
+    store:
+        const if Width == 8 { vmovq [to], a }
+        const if Width == 4 { vmovd [to], a }
+        const if Width == 2 {
+            vmovd next.d, a
+            mov [to], next.w
+        }
+        add at, stride
+        add to, pitch
+        sub rows, #1
+        jne row
+    }
+}

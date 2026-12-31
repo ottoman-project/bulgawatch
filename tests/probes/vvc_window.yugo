@@ -1,0 +1,65 @@
+unsafe module
+import core
+import probe_status
+import io
+import codec_picture
+import container_file
+import container_probe
+import media_error
+import mp4
+import mp4_cursor
+import isobmff
+import matroska
+import matroska_feed
+import matroska_video
+import sample_cursor
+import sample_vvc
+import system
+import vvc_samples
+
+struct Count { var samples: Int = 0; var errors: Int = 0; var shown: Int = 0 }
+func open(_ path: ReadSpan<u8>) -> Result<sample_cursor.Cursor,i32> {
+    if matroska.matches(path)? {
+        var cursor = matroska.open(path)?; _ = matroska_video.select(&cursor)?; let index = cursor.selected()
+        return matroska_feed.select(consume cursor,index)
+    }
+    let container = container_probe.detect(path)?
+    if container_file.supports(container) { return container_file.select(path,container,.video) }
+    return mp4_cursor.select(mp4.open(path)?,isobmff.tag("vide"))
+}
+func compare(_ path: ReadSpan<u8>, _ skip: Int, _ n: inout Count) -> Result<Bool,i32> {
+    var ahead = open(path)?; var plain = open(path)?; var window = sample_vvc.window()
+    var fast = vvc_samples.create(ahead.config(1))?; var slow = vvc_samples.create(plain.config(1),threads: 1)?; var left = skip
+    while true {
+        let own = window.has(ahead.position)
+        if own { _ = window.next(&ahead) } else if case .none = ahead.next()? { break }
+        guard case .some(_) = plain.next()? else { return .ok(false) }
+        let a = window.decode(&fast,&ahead); let b = slow.decode(plain.packet.span()); n.samples += 1
+        if ahead.position != plain.position { print("position \(ahead.position) is not \(plain.position)"); return .ok(false) }
+        switch a {
+        case .err(let e):
+            guard case .err(let f) = b else { print("sample \(plain.position-1): only an error ahead"); return .ok(false) }
+            if e != f { print("sample \(plain.position-1): error \(e) is not \(f)"); return .ok(false) }; n.errors += 1
+        case .ok(let x):
+            guard case .ok(let y) = b else { print("sample \(plain.position-1): no error ahead"); return .ok(false) }
+            if x.show != y.show || x.discard_prior != y.discard_prior || (x.show && !core.bytes_equal(fast.pixels(),slow.pixels())) { print("sample \(plain.position-1) differs"); return .ok(false) }
+            if x.show { n.shown += 1 }
+        }
+        left -= 1; if left == 0 { window.reset(); fast.flush(); slow.flush(); ahead.position = 0; plain.position = 0 }
+    }
+    return .ok(true)
+}
+const mismatch = 3
+
+func run() -> Result<Int, i32> uses system.Environment {
+    let args = probe_status.arguments()?
+    if args.count() != 2 { return .ok(probe_status.usage) }
+    var n = Count()
+    for skip in [0,1,5,11] {
+        if !compare(args[1].span(), skip, &n)? { return .ok(mismatch) }
+    }
+    print("samples \(n.samples) shown \(n.shown) errors \(n.errors)")
+    return .ok(probe_status.success)
+}
+
+func main() -> Int { return probe_status.exit_code(run()) }

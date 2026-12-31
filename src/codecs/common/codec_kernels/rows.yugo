@@ -1,0 +1,92 @@
+import core
+
+public func copy_or_average(_ dst: WriteSpan<u8>, _ dst_stride: Int, _ src: ReadSpan<u8>, _ src_stride: Int,
+    _ width: Int, _ height: Int, _ average: Bool) {
+    assert(width == 8 || width == 16)
+    assert(height >= 1 && dst_stride >= width && src_stride >= width)
+    assert((height-1)*dst_stride+width <= dst.count && (height-1)*src_stride+width <= src.count)
+    unsafe { copy_rows(consume dst,dst_stride,src,src_stride,width,height,average) }
+}
+
+package unsafe func copy_rows_portable(_ dst: WriteSpan<u8>, _ dst_stride: Int, _ src: ReadSpan<u8>, _ src_stride: Int,
+    _ width: Int, _ height: Int, _ average: Bool) {
+    for y in 0..<height {
+        let d = y*dst_stride; let s = y*src_stride
+        if average {
+            for x in 0..<width { dst[d+x] = u8((Int(dst[d+x])+Int(src[s+x])+1)>>1) }
+        } else { _ = core.copy_bytes(inout dst[d..<(d+width)],from: src[s..<(s+width)]) }
+    }
+}
+asm func copy_row(from: x, to: x, from_step: x, to_step: x, const wide: Bool, const mix: Bool) {
+    var fresh, old: v
+    const if wide {
+        ld1 {fresh.16b}, [from], from_step
+        const if mix {
+            ldr old.q, [to]
+            urhadd fresh.16b, fresh.16b, old.16b
+        }
+        st1 {fresh.16b}, [to], to_step
+    } else {
+        ld1 {fresh.8b}, [from], from_step
+        const if mix {
+            ldr old.d, [to]
+            urhadd fresh.8b, fresh.8b, old.8b
+        }
+        st1 {fresh.8b}, [to], to_step
+    }
+}
+@verify @inline(.always) @reference(copy_rows_portable)
+package unsafe func copy_rows(_ dst: WriteSpan<u8>, _ dst_stride: Int, _ src: ReadSpan<u8>, _ src_stride: Int,
+    _ width: Int, _ height: Int, _ average: Bool)
+    requires (width == 8 || width == 16) && height >= 1
+    requires dst_stride >= width && src_stride >= width
+    requires MathInt(dst.count) >= (MathInt(height)-1)*MathInt(dst_stride)+MathInt(width) && MathInt(src.count) >= (MathInt(height)-1)*MathInt(src_stride)+MathInt(width)
+    modifies dst
+{
+    asm {
+        let from_step: x = src_stride
+        let to_step: x = dst_stride
+        var left: x = height
+        var from, to: x
+        mov from, src
+        mov to, dst
+        cbnz average, mixed
+        cmp width, #16
+        b.eq wide
+    narrow: invariant left > 0 && MathInt(left) <= MathInt(height)
+            invariant MathInt(from) == (MathInt(height)-MathInt(left))*MathInt(src_stride)
+            invariant MathInt(to) == (MathInt(height)-MathInt(left))*MathInt(dst_stride)
+            decreases MathInt(left)
+        copy_row(from, to, from_step, to_step, false, false)
+        subs left, left, #1
+        b.ne narrow
+        b done
+    wide: invariant left > 0 && MathInt(left) <= MathInt(height)
+            invariant MathInt(from) == (MathInt(height)-MathInt(left))*MathInt(src_stride)
+            invariant MathInt(to) == (MathInt(height)-MathInt(left))*MathInt(dst_stride)
+            decreases MathInt(left)
+        copy_row(from, to, from_step, to_step, true, false)
+        subs left, left, #1
+        b.ne wide
+        b done
+    mixed:
+        cmp width, #16
+        b.eq wide_mixed
+    narrow_mixed: invariant left > 0 && MathInt(left) <= MathInt(height)
+            invariant MathInt(from) == (MathInt(height)-MathInt(left))*MathInt(src_stride)
+            invariant MathInt(to) == (MathInt(height)-MathInt(left))*MathInt(dst_stride)
+            decreases MathInt(left)
+        copy_row(from, to, from_step, to_step, false, true)
+        subs left, left, #1
+        b.ne narrow_mixed
+        b done
+    wide_mixed: invariant left > 0 && MathInt(left) <= MathInt(height)
+            invariant MathInt(from) == (MathInt(height)-MathInt(left))*MathInt(src_stride)
+            invariant MathInt(to) == (MathInt(height)-MathInt(left))*MathInt(dst_stride)
+            decreases MathInt(left)
+        copy_row(from, to, from_step, to_step, true, true)
+        subs left, left, #1
+        b.ne wide_mixed
+    done:
+    }
+}

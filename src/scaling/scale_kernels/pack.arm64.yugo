@@ -1,0 +1,171 @@
+import core
+import raw
+
+asm func gather_two(out: v, a: v, b: v, const bytes: Bool, const odd: Bool) {
+    const if bytes {
+        const if odd { uzp2 out.16b, a.16b, b.16b } else { uzp1 out.16b, a.16b, b.16b }
+    } else {
+        const if odd { uzp2 out.8h, a.8h, b.8h } else { uzp1 out.8h, a.8h, b.8h }
+    }
+}
+asm func gather_block(dst: x, src: x, shift: x, count: x, const step: Int, const bytes: Bool, const low: Bool, const high: Bool) {
+    var a, b, c, d, by: v
+    neg shift, shift
+    dup by.8h, shift.w
+again:
+    ldp a.q, b.q, [src], #32
+    gather_two(a,a,b,bytes,low)
+    const if step == 4 {
+        ldp c.q, d.q, [src], #32
+        gather_two(c,c,d,bytes,low)
+        gather_two(a,a,c,bytes,high)
+    }
+    const if bytes {
+        str a.q, [dst], #16
+        subs count, count, #16
+    } else {
+        ushl a.8h, a.8h, by.8h
+        str a.q, [dst], #16
+        subs count, count, #8
+    }
+    b.gt again
+}
+
+package unsafe func gather<const Step: Int, const Bytes: Bool, const Low: Bool, const High: Bool>(_ dst: *mut u8, _ src: *u8, _ shift: Int, _ count: Int) {
+    asm {
+        var to, from, by, left: x
+        mov to, dst
+        mov from, src
+        mov by, shift
+        mov left, count
+        gather_block(to,from,by,left,Step,Bytes,Low,High)
+    }
+}
+asm func zip_two(lo: v, hi: v, a: v, b: v, const bytes: Bool) {
+    const if bytes {
+        zip1 lo.16b, a.16b, b.16b
+        zip2 hi.16b, a.16b, b.16b
+    } else {
+        zip1 lo.8h, a.8h, b.8h
+        zip2 hi.8h, a.8h, b.8h
+    }
+}
+asm func load_shifted(s: v, from: x, by: v, const bytes: Bool) {
+    ldr s.q, [from], #16
+    const if !bytes { ushl s.8h, s.8h, by.8h }
+}
+asm func weave_block(dst: x, a: x, b: x, c: x, d: x, shift: x, count: x, const step: Int, const bytes: Bool) {
+    var s, t, u, w, e, f, g, h, by: v
+    dup by.8h, shift.w
+again:
+    load_shifted(s,a,by,bytes)
+    const if step == 1 { str s.q, [dst], #16 }
+    const if step == 2 {
+        load_shifted(t,b,by,bytes)
+        zip_two(e,f,s,t,bytes)
+        stp e.q, f.q, [dst], #32
+    }
+    const if step == 4 {
+        load_shifted(t,b,by,bytes)
+        load_shifted(u,c,by,bytes)
+        load_shifted(w,d,by,bytes)
+        zip_two(e,f,s,u,bytes)
+        zip_two(g,h,t,w,bytes)
+        zip_two(s,t,e,g,bytes)
+        zip_two(u,w,f,h,bytes)
+        stp s.q, t.q, [dst], #32
+        stp u.q, w.q, [dst], #32
+    }
+    const if bytes { subs count, count, #16 } else { subs count, count, #8 }
+    b.gt again
+}
+
+package unsafe func weave<const Step: Int, const Bytes: Bool>(_ dst: *mut u8, _ a: *u8, _ b: *u8, _ c: *u8, _ d: *u8, _ shift: Int, _ count: Int) {
+    asm {
+        var to, p, q, r, s, left: x
+        mov to, dst
+        mov p, a
+        mov q, b
+        mov r, c
+        mov s, d
+        mov left, count
+        weave_block(to,p,q,r,s,shift,left,Step,Bytes)
+    }
+}
+
+const func spread() -> [u8;144] {
+    var t = [u8(255);144]
+    for i in 0..<48 { t[48*(i%3)+i] = u8(i/3) }
+    return t
+}
+const func collect() -> [u8;144] {
+    var t = [u8(255);144]
+    for c in 0..<3 { for j in 0..<16 { let p = 3*j+c; t[48*c+p/16*16+j] = u8(p%16) } }
+    return t
+}
+let spreading: [u8;144] = spread()
+let collecting: [u8;144] = collect()
+asm func gather3_block(dst: x, src: x, table: x, count: x) {
+    var a, b, c, i, j, k: v
+    ldp i.q, j.q, [table]
+    ldr k.q, [table, #32]
+again:
+    ldp a.q, b.q, [src], #32
+    ldr c.q, [src], #16
+    tbl a.16b, {a.16b}, i.16b
+    tbl b.16b, {b.16b}, j.16b
+    tbl c.16b, {c.16b}, k.16b
+    orr a.16b, a.16b, b.16b
+    orr a.16b, a.16b, c.16b
+    str a.q, [dst], #16
+    subs count, count, #16
+    b.gt again
+}
+package unsafe func gather3(_ dst: *mut u8, _ src: *u8, _ index: Int, _ count: Int) {
+    let table: *u8 = &collecting[48*index]
+    asm {
+        var to, from, left: x
+        mov to, dst
+        mov from, src
+        mov left, count
+        gather3_block(to,from,table,left)
+    }
+}
+asm func weave3_vector(out: v, t: v, a: v, b: v, c: v, i: v, j: v, k: v) {
+    tbl out.16b, {a.16b}, i.16b
+    tbl t.16b, {b.16b}, j.16b
+    orr out.16b, out.16b, t.16b
+    tbl t.16b, {c.16b}, k.16b
+    orr out.16b, out.16b, t.16b
+}
+asm func weave3_block(dst: x, a: x, b: x, c: x, table: x, count: x) {
+    var r, g, l, x0, x1, x2, t, i0, i1, i2, j0, j1, j2, k0, k1, k2: v
+    ldp i0.q, i1.q, [table]
+    ldp i2.q, j0.q, [table, #32]
+    ldp j1.q, j2.q, [table, #64]
+    ldp k0.q, k1.q, [table, #96]
+    ldr k2.q, [table, #128]
+again:
+    ldr r.q, [a], #16
+    ldr g.q, [b], #16
+    ldr l.q, [c], #16
+    weave3_vector(x0,t,r,g,l,i0,j0,k0)
+    weave3_vector(x1,t,r,g,l,i1,j1,k1)
+    weave3_vector(x2,t,r,g,l,i2,j2,k2)
+    stp x0.q, x1.q, [dst], #32
+    str x2.q, [dst], #16
+    subs count, count, #16
+    b.gt again
+}
+package unsafe func weave3(_ dst: *mut u8, _ a: *u8, _ b: *u8, _ c: *u8, _ count: Int) {
+    let table: *u8 = &spreading[0]
+    asm {
+        var to, p, q, r, left: x
+        mov to, dst
+        mov p, a
+        mov q, b
+        mov r, c
+        mov left, count
+        weave3_block(to,p,q,r,table,left)
+    }
+}

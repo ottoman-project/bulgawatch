@@ -1,0 +1,33 @@
+import core
+import target
+
+public enum Hardware: core.Equatable {
+    case auto
+    case on
+    case off
+}
+
+public enum Engine: core.Equatable {
+    case auto
+    case native
+    case provider
+
+    public func acceleration(_ hardware: Hardware) -> Hardware {
+        return if self == .auto && hardware == .auto { .on } else { hardware }
+    }
+
+    public func prefers_native() -> Bool {
+        return self == .native || (self == .auto && target.is_arm64)
+    }
+}
+
+@test
+func decoder_preference() {
+    assert(Engine.auto.prefers_native() == target.is_arm64)
+    assert(Engine.native.prefers_native())
+    assert(!Engine.provider.prefers_native())
+    assert(Engine.auto.acceleration(.auto) == .on)
+    assert(Engine.auto.acceleration(.off) == .off)
+    assert(Engine.provider.acceleration(.auto) == .auto)
+    assert(Engine.native.acceleration(.auto) == .auto)
+}

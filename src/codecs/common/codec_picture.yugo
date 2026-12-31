@@ -1,0 +1,85 @@
+import core
+import sync
+
+public struct Plane {
+    public let offset: Int; public let stride: Int
+    public let row_bytes: Int; public let rows: Int
+}
+public struct Format {
+    public var width: Int; public var height: Int
+    public var coded_width: Int = 0; public var coded_height: Int = 0
+    public var left: Int = 0; public var top: Int = 0; public var depth: Int = 8
+    public var sub_x: Int = 2; public var sub_y: Int = 2; public var gbr: Bool = false
+    public var sar_num: Int = 1; public var sar_den: Int = 1
+    public var full: Bool = false; public var primaries: Int = 2
+    public var transfer: Int = 2; public var matrix: Int = 2; public var chroma: Int = 1
+    public var max_cll: f64 = 0.0; public var max_fall: f64 = 0.0
+    public var mastering_min: f64 = 0.0; public var mastering_max: f64 = 0.0
+    public mutating func aspect(_ numerator: Int, _ denominator: Int) {
+        var a = numerator; var b = denominator
+        while b != 0 { let next = a%b; a = b; b = next }
+        self.sar_num = numerator/a; self.sar_den = denominator/a
+    }
+    public func sample_bytes() -> Int { return (self.depth+7)/8 }
+    public func plane(_ index: Int) -> Plane {
+        let sx = if index == 0 { 1 } else { self.sub_x }; let sy = if index == 0 { 1 } else { self.sub_y }
+        let bytes = self.sample_bytes()
+        let stride = ((self.coded_width+sx-1)/sx)*bytes
+        let y_size = self.coded_width*self.coded_height*bytes
+        let c_size = ((self.coded_width+self.sub_x-1)/self.sub_x)*((self.coded_height+self.sub_y-1)/self.sub_y)*bytes
+        let base = if index == 0 { 0 } else { y_size+(index-1)*c_size }
+        return Plane(offset: base+(self.top/sy)*stride+(self.left/sx)*bytes, stride: stride,
+            row_bytes: ((self.width+sx-1)/sx)*bytes, rows: (self.height+sy-1)/sy)
+    }
+}
+
+public struct Decoded {
+    public let format: Format; public let show: Bool = true; public let discard_prior: Bool = false
+}
+
+// A decoded reference normally owns a reusable allocation. A delayed output
+// can share that allocation until both the DPB and presentation are done.
+public struct PlaneBuffer {
+    package var bytes: core.Buffer<u8>
+    private var shared: Optional<sync.Shared<core.Buffer<u8>>> = .none
+    public func span() -> ReadSpan<u8> from self {
+        if case .some(let p) = borrow self.shared { return p.pointee.pointee.span() }
+        return self.bytes.span()
+    }
+    package func capacity() -> Int {
+        if case .some(let p) = borrow self.shared { return p.pointee.pointee.capacity() }
+        return self.bytes.capacity()
+    }
+    package mutating func release() {
+        if let p = core.replace(&self.shared,.none) {
+            if case .ok(var unique) = sync.take_unique(consume p) { core.swap(&self.bytes,&unique.pointee) }
+        }
+    }
+    package mutating func exchange(_ pixels: inout core.Buffer<u8>) {
+        self.release(); core.swap(&self.bytes,&pixels)
+    }
+    package mutating func install_shared(_ owner: sync.Shared<core.Buffer<u8>>, _ spare: inout core.Buffer<u8>) {
+        self.release()
+        core.swap(&spare,&self.bytes)
+        self.shared = .some(owner)
+    }
+    package mutating func share_to(_ dest: inout PlaneBuffer) -> Bool {
+        if !self.make_shared() { return false }
+        dest.bytes = core.buffer<u8>(capacity: 0); dest.shared = self.shared
+        return true
+    }
+    package mutating func take_shared() -> Optional<sync.Shared<core.Buffer<u8>>> {
+        return if self.make_shared() { core.replace(&self.shared,.none) } else { .none }
+    }
+    mutating func make_shared() -> Bool {
+        if case .none = self.shared {
+            let buffer = core.replace(&self.bytes,core.buffer<u8>(capacity: 0))
+            switch sync.try_shared(consume buffer,allocator: core.allocator()) {
+            case .err(let old): self.bytes = consume old; return false
+            case .ok(let owner): self.shared = .some(consume owner)
+            }
+        }
+        return true
+    }
+}
+package func storage() -> PlaneBuffer { return PlaneBuffer(bytes: core.buffer<u8>(capacity: 0)) }

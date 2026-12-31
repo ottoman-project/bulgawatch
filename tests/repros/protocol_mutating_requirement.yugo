@@ -1,0 +1,7 @@
+// A method that does not mutate cannot satisfy a mutating requirement (E0251).
+protocol Source { mutating func view() -> Int }
+struct Plain: Source {
+    let value: Int
+    func view() -> Int { return self.value }
+}
+func main() -> Int { var p = Plain(value: 0); return p.view() }

@@ -1,0 +1,39 @@
+import avc_rows
+import core
+import media_error
+import sync
+
+func read_row(_ request: (sync.Shared<avc_rows.Gate>, Int)) -> Int {
+    let (gate,end) = consume request; var cached = 0
+    switch gate.pointee.read(end,&cached) {
+    case .ok(let planes):
+        assert(planes.y.count == cached*16 && planes.cb.count == cached*4 && planes.cr.count == cached*4)
+        assert(planes.y[planes.y.count-1] == 23 && planes.cb[planes.cb.count-1] == 23 && planes.cr[planes.cr.count-1] == 23)
+        return cached
+    case .err(let e): return Int(e)
+    }
+}
+
+func main() {
+    let height = 1024*16; let size = height*16*3/2
+    var storage = core.buffer<u8>(capacity: size); var pixels = core.buffer<u8>(capacity: size)
+    var history = core.buffer<avc_rows.Colocated>(capacity: 0)
+    assert(core.try_resize_buffer(&pixels,count: size,fill: u8(23)))
+    guard let gate = avc_rows.gate(&storage,&history,16,height,0) else { core.panic("gate allocation failed") }
+    let first = core.spawn(read_row,(gate,1))
+    let near = core.spawn(read_row,(gate,1023))
+    let next = core.spawn(read_row,(gate,1025))
+    let last = core.spawn(read_row,(gate,height))
+    while !gate.pointee.requested(16) || !gate.pointee.requested(1024) ||
+          !gate.pointee.requested(1040) || !gate.pointee.requested(height) { sync.yield_thread() }
+    assert(!gate.pointee.requested(32) && !gate.pointee.requested(1056))
+    gate.pointee.write(pixels.span(),0,16)
+    assert(core.join(consume first) == 16)
+    gate.pointee.write(pixels.span(),16,1024)
+    assert(core.join(consume near) == 1024)
+    assert(read_row((gate,32)) == 1024 && !gate.pointee.requested(32))
+    gate.pointee.write(pixels.span(),1024,1040)
+    assert(core.join(consume next) == 1040)
+    gate.pointee.progress.signal(-1)
+    assert(core.join(consume last) == Int(media_error.invalid_input) && read_row((gate,height)) == Int(media_error.invalid_input))
+}

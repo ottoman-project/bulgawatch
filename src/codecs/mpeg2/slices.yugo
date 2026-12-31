@@ -1,0 +1,203 @@
+import core
+import sync
+import codec_bits
+import codec_workers
+import media_error
+
+func plane(_ dst: WriteSpan<u8>, _ past: ReadSpan<u8>, _ future: ReadSpan<u8>,
+    _ b: ReadSpan<u8>, _ p: inout Int, _ s: borrowing Sequence, _ h: borrowing Header,
+    _ m: borrowing Motion, _ x: Int, _ y: Int, _ first: Int, _ c: Int, _ intra: Bool,
+    _ field: Bool, _ pat: Int, _ dc: inout Int, _ q: Int) -> Result<(),i32> {
+    let cols = s.format.coded_width/16
+    if !intra {
+        compensate(inout dst[0..<dst.count],past,future,m,c,x,y,first,cols,s.format.coded_height/16,h.top)?
+    }
+    if pat == 0 { return .ok(()) }
+    let n = if c == 0 { 16 } else { 8 }
+    let stride = cols*n
+    let base = (y-first)*n*stride+x*n
+    let step = if field && c == 0 { 2 } else { 1 }
+    let count = if c == 0 { 4 } else { 1 }
+    for i in 0..<count {
+        let bit = if c == 0 { 5-i } else { 2-c }
+        if (pat & (1 << bit)) == 0 { continue }
+        let offset = base+(i&1)*8+(i>>1)*(if step == 1 { 8 } else { 1 })*stride
+        block(b,&p,s,h,&dc,c == 0,intra,q,inout dst[0..<dst.count],offset,step*stride)?
+    }
+    return .ok(())
+}
+
+func copy_skip(_ dst: WriteSpan<u8>, _ ref: ReadSpan<u8>, _ base: Int, _ row: Int,
+    _ first: Int, _ start: Int, _ end: Int, _ cols: Int, _ n: Int) {
+    let stride = cols*n
+    let count = (end-start)*n
+    let input = base + row*stride*n + start*n
+    let output = (row-first)*stride*n + start*n
+    for j in 0..<n {
+        let d = output+j*stride
+        let a = input+j*stride
+        _ = core.copy_bytes(inout dst[d..<(d+count)],from: ref[a..<(a+count)])
+    }
+}
+func slice(_ b: ReadSpan<u8>, _ s: borrowing Sequence, _ h: borrowing Header,
+    _ past: ReadSpan<u8>, _ future: ReadSpan<u8>, _ first: Int, _ row: Int, _ begin: Int,
+    _ luma: WriteSpan<u8>, _ cb: WriteSpan<u8>, _ cr: WriteSpan<u8>) -> Result<Int,i32> {
+    let cols = s.format.coded_width/16
+    var p = if s.format.height > 2800 { 3 } else { 0 }
+    var q = scale(b,&p,h.nonlinear)?
+    while take(b,&p,1)? != 0 { p += 8 }
+    let reset = 128 << h.precision
+    var dc = [reset;3]
+    var m = Motion()
+    var x = begin
+    var initial = true
+    while true {
+        var inc = 0
+        while true {
+            let v = symbol(b,&p,address_book)?
+            inc += if v == 0 { 33 } else { v }
+            if inc > cols { return .err(media_error.invalid_input) }
+            if v != 0 { break }
+        }
+        let last = if initial { inc-1 } else { x+inc-1 }
+        if last >= cols || (initial && last != x) { return .err(media_error.invalid_input) }
+        initial = false
+        if last-x >= 3 && h.kind != 1 {
+            if h.kind == 2 { m = Motion(mask: 8) }
+            let mv = m.vectors[if m.mask == 8 { 0 } else { 2 }]
+            if (m.mask == 8 || m.mask == 4) && mv.x == 0 && mv.y == 0 {
+                let ref = if m.mask == 8 { past } else { future }
+                let y_size = s.format.coded_width*s.format.coded_height
+                if ref.count < y_size+y_size/2 { return .err(media_error.invalid_input) }
+                m.kind = 2
+                copy_skip(inout luma[0..<luma.count],ref,0,row,first,x,last,cols,16)
+                copy_skip(inout cb[0..<cb.count],ref,y_size,row,first,x,last,cols,8)
+                copy_skip(inout cr[0..<cr.count],ref,y_size+y_size/4,row,first,x,last,cols,8)
+                x = last
+                dc = [reset;3]
+            }
+        }
+        while x <= last {
+            var pat = 0
+            var intra = false
+            var field = false
+            if x != last {
+                if h.kind == 1 { return .err(media_error.invalid_input) }
+                if h.kind == 2 { m = Motion(mask: 8) }
+                else if m.mask == 0 { return .err(media_error.invalid_input) }
+                // H.262 7.6.6.4 uses frame prediction for skipped B macroblocks
+                // even when their predictors came from field motion.
+                m.kind = 2
+            } else {
+                let flags = symbol(b,&p,i_book+h.kind-1)?
+                intra = (flags & 1) != 0
+                let motion = flags & 12
+                var kind = 2
+                if !h.frame_only {
+                    if motion != 0 { kind = take(b,&p,2)? }
+                    if (flags & 3) != 0 { field = take(b,&p,1)? != 0 }
+                }
+                if (flags & 16) != 0 { q = scale(b,&p,h.nonlinear)? }
+                if intra {
+                    if h.conceal {
+                        vectors(&m,b,&p,h,8,2)?
+                        if take(b,&p,1)? != 1 { return .err(media_error.invalid_input) }
+                        m.mask = 0
+                    } else { m = Motion() }
+                    pat = 63
+                } else if motion == 0 {
+                    m = Motion(mask: 8)
+                } else {
+                    vectors(&m,b,&p,h,motion,kind)?
+                }
+                if (flags & 2) != 0 {
+                    pat = symbol(b,&p,pattern_book)?
+                    if pat == 0 { return .err(media_error.invalid_input) }
+                }
+            }
+            if !intra { dc = [reset;3] }
+            plane(inout luma[0..<luma.count],past,future,b,&p,s,h,m,x,row,first,0,intra,field,pat,&dc[0],q)?
+            plane(inout cb[0..<cb.count],past,future,b,&p,s,h,m,x,row,first,1,intra,field,pat,&dc[1],q)?
+            plane(inout cr[0..<cr.count],past,future,b,&p,s,h,m,x,row,first,2,intra,field,pat,&dc[2],q)?
+            x += 1
+        }
+        var tail = p
+        let bits = b.count*8
+        if take(b,&tail,core.min(11,bits-p))? == 0 {
+            while tail < bits {
+                let chunk = core.min(32,bits-tail)
+                if codec_bits.read(b,&tail,chunk)? != 0 {
+                    return .err(media_error.invalid_input)
+                }
+            }
+            break
+        }
+        if x == cols { return .err(media_error.invalid_input) }
+    }
+    return .ok(x)
+}
+func band(_ data: ReadSpan<u8>, _ s: borrowing Sequence, _ h: borrowing Header,
+    _ indices: ReadSpan<Int>, _ past: ReadSpan<u8>, _ future: ReadSpan<u8>, _ first: Int,
+    _ y: WriteSpan<u8>, _ cb: WriteSpan<u8>, _ cr: WriteSpan<u8>) -> Result<(),i32> {
+    let w = s.format.coded_width
+    for row in first..<(first+y.count/(16*w)) {
+        let end = indices[row+1]
+        var at = indices[row]
+        var x = 0
+        while at < end {
+            let next = start_code(data[0..<end],at+4)
+            x = slice(data[at+4..<next],s,h,past,future,first,row,x,inout y[0..<y.count],
+                inout cb[0..<cb.count],inout cr[0..<cr.count])?
+            at = next
+        }
+        if x != w/16 { return .err(media_error.invalid_input) }
+    }
+    return .ok(())
+}
+func reconstruct(_ data: ReadSpan<u8>, _ s: borrowing Sequence, _ h: borrowing Header,
+    _ dst: inout core.Buffer<u8>, _ past: ReadSpan<u8>, _ future: ReadSpan<u8>,
+    _ workers: inout codec_workers.Team, _ parallel: Bool) -> Result<Bool,i32> {
+    let w = s.format.coded_width
+    let height = s.format.coded_height
+    let rows = height/16
+    var offsets = [0;1025]
+    var count = 0
+    var at = h.slices
+    var ended = false
+    while at < data.count {
+        let code = Int(data[at+3])
+        if code == 0xb7 {
+            for i in (at+4)..<data.count {
+                if data[i] != 0 { return .err(media_error.invalid_input) }
+            }
+            ended = true
+            break
+        }
+        if code < 1 || code > 0xaf || at+4 >= data.count { return .err(media_error.invalid_input) }
+        let row = code+(if s.format.height > 2800 { Int(data[at+4] >> 5)*128 } else { 0 })
+        if row > rows || row < count || row > count+1 { return .err(media_error.invalid_input) }
+        if row > count { offsets[count] = at; count += 1 }
+        at = start_code(data,at+4)
+    }
+    if count != rows { return .err(media_error.invalid_input) }
+    offsets[count] = at
+    if !core.try_resize_buffer(&dst,count: w*height*3/2,fill: u8(0)) { return .err(media_error.out_of_memory) }
+    let indices = offsets[0..<(rows+1)]
+    let (y,uv) = core.split_write(dst.mutable_span(),at: w*height)
+    let (cb,cr) = core.split_write(consume uv,at: w*height/4)
+    if !parallel || w*height < 131072 || workers.prepare(3) == 0 {
+        band(data,s,h,indices,past,future,0,consume y,consume cb,consume cr)?
+        return .ok(ended)
+    }
+    let status = sync.atomic<Int>(0)
+    let job = { [data,seq = borrow s,pic = borrow h,indices,past,future,w,error = borrow status]
+        (a: WriteSpan<u8>, b: WriteSpan<u8>, c: WriteSpan<u8>, start: Int) -> () in
+        if case .err(let e) = band(data,seq.pointee,pic.pointee,indices,past,future,start/(16*w),consume a,consume b,consume c) {
+            error.pointee.store(Int(e),ordering: .relaxed)
+        }
+    }
+    workers.for_420_rows(consume y,consume cb,consume cr,size: 16*w,job)
+    let result = status.load(ordering: .relaxed)
+    if result != 0 { return .err(i32(result)) }
+    return .ok(ended)
+}

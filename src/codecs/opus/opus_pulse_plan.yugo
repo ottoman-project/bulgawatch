@@ -1,0 +1,149 @@
+import math
+import core
+
+public struct Counts {
+    public var offsets: [u16;178] = [u16(0);178]
+    public var inverse: [[u8;256];15] = [[u8(0);256];15]
+    public var values: [u32;2301] = [u32(0);2301]
+}
+
+const func build_counts() -> Counts {
+    var result = Counts()
+    var row = [i64(0);130]
+    row[0] = 1
+    var size = 0
+    var active = 130
+    for n in 0...176 {
+        result.offsets[n] = u16(size)
+        for k in 0..<active {
+            result.values[size] = u32(row[k])
+            size += 1
+        }
+        if n >= 3 && n < 15 {
+            var k = 0
+            for bucket in 0..<256 {
+                let first = (i64(8+(bucket&7))<<(bucket>>3))>>3
+                while k+1 < active && row[k+1] <= first { k += 1 }
+                result.inverse[n][bucket] = u8(k)
+            }
+        }
+        var diagonal = row[0]
+        row[0] = 0
+        for k in 1..<active {
+            let above = row[k]
+            let paths = diagonal+above+row[k-1]
+            if paths >= 4294967296 { active = k; break }
+            row[k] = paths
+            diagonal = above
+        }
+    }
+    result.offsets[177] = u16(size)
+    return result
+}
+public let counts: Counts = build_counts()
+
+const func paths(_ counts: borrowing Counts, _ n: Int, _ k: Int) -> i64 {
+    let pos = Int(counts.offsets[n])+k
+    if pos >= Int(counts.offsets[n+1]) { return 4294967296 }
+    return i64(counts.values[pos])
+}
+
+public struct Codebook {
+    public var last: Int = 0
+    public var sizes: [u32;41] = [u32(0);41]
+    public var costs: [i16;41] = [i16(0);41]
+    public var nearest: [u8;258] = [u8(0);258]
+}
+public struct PulsePlan {
+    public var index: [u8;177] = [u8(0);177]
+    public var books: [Codebook;23] = [Codebook();23]
+}
+
+// The bit cost rounds upward to a 16-bit significand and
+// then upward to eighths of a bit. Integer cutoffs keep both ties exact.
+const func build_plan() -> PulsePlan {
+    let dimensions: [Int;23] = [1,2,3,4,6,8,9,11,12,16,18,22,24,32,36,44,48,64,72,88,96,144,176]
+    var cutoff = [i64(0);8]
+    for r in 0..<8 { cutoff[r] = i64(32768.0*math.exp2(f64(r)/8)) }
+    let paths_table = build_counts()
+    var result = PulsePlan()
+    for i in 0..<23 {
+        let n = dimensions[i]
+        result.index[n] = u8(i)
+        var book = Codebook()
+        for q in 1...40 {
+            let k = if q < 8 { q } else { (8+(q&7))<<((q>>3)-1) }
+            let size = paths(paths_table,n,k)+paths(paths_table,n,k+1)
+            if size >= 4294967296 { break }
+            var power = 0
+            while (size>>(power+1)) != 0 { power += 1 }
+            var scaled: i64 = 0
+            if power <= 15 { scaled = size<<(15-power) }
+            else { scaled = (size+(1<<(power-15))-1)>>(power-15) }
+            var cost = power*8
+            for r in 0..<8 { if scaled > cutoff[r] { cost += 1 } }
+            book.sizes[q] = u32(size)
+            book.last = q
+            book.costs[q] = i16(cost)
+        }
+        var upper = 1
+        for bits in 0..<258 {
+            while upper < book.last && Int(book.costs[upper]) < bits { upper += 1 }
+            let lower = upper-1
+            book.nearest[bits] = u8(if bits-Int(book.costs[lower]) <= Int(book.costs[upper])-bits { lower } else { upper })
+        }
+        result.books[i] = book
+    }
+    return result
+}
+public let plan: PulsePlan = build_plan()
+
+const func mul_q15(_ a: Int, _ b: Int) -> Int { return (a*b+16384)>>15 }
+const func angle_cos(_ theta: Int) -> Int {
+    let square = (theta*theta+4096)>>13
+    let correction = 8277+mul_q15(-626,square)
+    return 32768-square+mul_q15(square,-7651+mul_q15(square,correction))
+}
+const func angle_log(_ value: Int) -> Int {
+    let bits = 32-Int(core.leading_zeros(u32(value)))
+    let x = value<<(15-bits)
+    return bits*2048+mul_q15(x,7932+mul_q15(x,-2597))
+}
+
+public struct Angle {
+    public var phase: i16 = 0
+    public var mid: u16 = 32768
+    public var side: u16 = 0
+    public var log_ratio: i16 = 0
+}
+public struct AngleGrid {
+    public var steps: [u16;65] = [u16(0);65]
+    public var offset: [u16;65] = [u16(0);65]
+    public var points: [Angle;2983] = [Angle();2983]
+}
+
+const func angle_grid() -> AngleGrid {
+    let roots: [Int;8] = [16384,17866,19483,21247,23170,25267,27554,30048]
+    var grid = AngleGrid()
+    var offset = 0
+    var last = 0
+    for precision in 4...64 {
+        let steps = ((roots[precision&7]>>(14-(precision>>3)))+1)&(~1)
+        if steps != last {
+            if last != 0 { offset += last+1 }
+            for i in 1..<steps {
+                let phase = i*16384/steps
+                let mid = angle_cos(phase)
+                let side = angle_cos(16384-phase)
+                grid.points[offset+i] = Angle(phase: i16(phase),mid: u16(mid),side: u16(side),
+                    log_ratio: i16(angle_log(side)-angle_log(mid)))
+            }
+            grid.points[offset+steps] = Angle(phase: 16384,mid: 0,side: 32768,log_ratio: 0)
+            last = steps
+        }
+        grid.steps[precision] = u16(steps)
+        grid.offset[precision] = u16(offset)
+    }
+    return grid
+}
+public let split_grid: AngleGrid = angle_grid()

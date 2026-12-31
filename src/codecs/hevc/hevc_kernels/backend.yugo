@@ -1,0 +1,29 @@
+import codec_kernels
+import target
+
+package const has_lookup8 = codec_kernels.arm64_enabled
+package const has_inter = codec_kernels.arm64_enabled || codec_kernels.x64_enabled
+package const has_deblock = codec_kernels.arm64_enabled || codec_kernels.x64_enabled
+package const has_transform = codec_kernels.arm64_enabled || codec_kernels.x64_enabled
+package const has_intra = codec_kernels.arm64_enabled || codec_kernels.x64_enabled
+package const has_slope = codec_kernels.x64_enabled
+package const has_sao = codec_kernels.arm64_enabled || codec_kernels.x64_enabled
+
+@inline(.always) package func available() -> Bool {
+    const if target.is_x86_64 { return codec_kernels.has_avx2() } else { return true }
+}
+
+package const inter_put = 0
+package const inter_keep = 1
+package const inter_average = 2
+package const inter_weighted_pair = 3
+package const inter_weighted = 4
+package struct InterWeights {
+    package let current: i32; package let previous: i32; package let bias: i32
+    package let negative_shift: i32; package let offset: i32; package let limit: i32
+}
+
+package const has_window = codec_kernels.arm64_enabled || codec_kernels.x64_enabled
+package struct BinWindow {
+    package var range: u64; package var gap: u64; package var used: Int; package var cursor: Int
+}

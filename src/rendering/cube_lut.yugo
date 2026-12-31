@@ -1,0 +1,273 @@
+import core
+import system
+
+public struct Error {
+    public var line: Int
+    public var message: StaticString
+}
+
+public struct Table {
+    public var size: Int
+    public var minimum: [f32; 3]
+    public var maximum: [f32; 3]
+    public var rgba: core.Buffer<f32>
+    private var size_seen: Bool
+    private var min_seen: Bool
+    private var max_seen: Bool
+    private var title_seen: Bool
+    private var rows: Int
+}
+
+func reader() -> Table {
+    return Table(
+        size: 0,
+        minimum: [f32(0.0); 3],
+        maximum: [f32(1.0); 3],
+        rgba: core.buffer<f32>(capacity: 0),
+        size_seen: false,
+        min_seen: false,
+        max_seen: false,
+        title_seen: false,
+        rows: 0
+    )
+}
+
+func equal(_ bytes: ReadSpan<u8>, _ word: StaticString) -> Bool {
+    let other = core.string_bytes(word)
+    if bytes.count != other.count {
+        return false
+    }
+    for i in 0..<bytes.count {
+        if bytes[i] != other[i] {
+            return false
+        }
+    }
+    return true
+}
+
+func space(_ c: u8) -> Bool {
+    return c == 32 || c == 9
+}
+
+func part(_ bytes: ReadSpan<u8>, _ start: Int, _ end: Int) -> ReadSpan<u8> from bytes {
+    if let view = core.slice_read(bytes, start: start, count: end - start) {
+        return view
+    }
+    assert(false)
+    return bytes
+}
+
+func number(_ bytes: ReadSpan<u8>) -> Optional<f32> {
+    if let value = core.parse_float64(bytes) {
+        if core.is_finite(value) && core.abs(value) <= 1.0e37 {
+            return .some(f32(value))
+        }
+    }
+    return .none
+}
+
+func line(_ r: inout Table, _ bytes: ReadSpan<u8>) -> Result<(), StaticString> {
+    var start = 0
+    while start < bytes.count && space(bytes[start]) {
+        start += 1
+    }
+    if start == bytes.count || bytes[start] == 35 {
+        return .ok(())
+    }
+    var end = start
+    while end < bytes.count && !space(bytes[end]) && bytes[end] != 35 {
+        end += 1
+    }
+    let key = part(bytes, start, end)
+    if equal(key, "TITLE") {
+        if r.rows > 0 || r.title_seen {
+            return .err("Repeated or misplaced TITLE")
+        }
+        r.title_seen = true
+        while end < bytes.count && space(bytes[end]) {
+            end += 1
+        }
+        if end == bytes.count || bytes[end] != 34 {
+            return .err("TITLE requires quoted text")
+        }
+        end += 1
+        while end < bytes.count && bytes[end] != 34 {
+            end += 1
+        }
+        if end == bytes.count {
+            return .err("Unterminated TITLE")
+        }
+        end += 1
+        while end < bytes.count && space(bytes[end]) {
+            end += 1
+        }
+        return if end == bytes.count || bytes[end] ==
+            35 { .ok(()) } else { .err("Unexpected text after TITLE") }
+    }
+    let size = equal(key, "LUT_3D_SIZE")
+    let lower = equal(key, "DOMAIN_MIN")
+    let upper = equal(key, "DOMAIN_MAX")
+    let header = size || lower || upper
+    if equal(key, "LUT_1D_SIZE") {
+        return .err("1D and combined shaper LUTs are unsupported")
+    }
+    if header && r.rows > 0 {
+        return .err("LUT headers must precede table data")
+    }
+    var values = [f32(0.0); 3]
+    var count = 0
+    var cursor = if header { end } else { start }
+    while cursor < bytes.count {
+        while cursor < bytes.count && space(bytes[cursor]) {
+            cursor += 1
+        }
+        if cursor == bytes.count || bytes[cursor] == 35 {
+            break
+        }
+        let first = cursor
+        while cursor < bytes.count && !space(bytes[cursor]) && bytes[cursor] != 35 {
+            cursor += 1
+        }
+        if count >= 3 {
+            return .err("Too many values on LUT line")
+        }
+        let token = part(bytes, first, cursor)
+        if size {
+            for c in token {
+                if c < 48 || c > 57 {
+                    return .err("LUT_3D_SIZE requires an integer from 2 to 65")
+                }
+            }
+        }
+        if let value = number(token) {
+            values[count] = value
+        } else {
+            return .err("Unknown header or invalid finite decimal value")
+        }
+        count += 1
+    }
+    if size {
+        if r.size_seen || count != 1 || values[0] < 2.0 || values[0] > 65.0 {
+            return .err("Expected one LUT_3D_SIZE from 2 to 65")
+        }
+        r.size_seen = true
+        r.size = Int(values[0])
+        if !r.rgba.try_reserve(capacity: r.size * r.size * r.size * 4) {
+            return .err("LUT allocation failed")
+        }
+    } else if lower || upper {
+        if count != 3 || (lower && r.min_seen) || (upper && r.max_seen) {
+            return .err("Expected one domain header with three values")
+        }
+        if lower {
+            r.min_seen = true
+            r.minimum = values
+        } else {
+            r.max_seen = true
+            r.maximum = values
+        }
+    } else {
+        if !r.size_seen || count != 3 {
+            return .err("Expected LUT_3D_SIZE followed by RGB triples")
+        }
+        if r.rows >= r.size * r.size * r.size {
+            return .err("Too many LUT rows")
+        }
+        for c in values {
+            r.rgba.append(c)
+        }
+        r.rgba.append(1.0)
+        r.rows += 1
+    }
+    return .ok(())
+}
+
+public func parse(_ bytes: ReadSpan<u8>) -> Result<Table, Error> {
+    if bytes.count > 33554432 {
+        return .err(Error(line: 0, message: "LUT exceeds 32 MiB text limit"))
+    }
+    var r = reader()
+    var start = 0
+    var row = 1
+    if bytes.count >= 3 && bytes[0] == 239 && bytes[1] == 187 && bytes[2] == 191 {
+        start = 3
+    }
+    while start < bytes.count {
+        var end = start
+        while end < bytes.count && bytes[end] != 10 && bytes[end] != 13 {
+            if bytes[end] == 0 || end - start >= 1024 {
+                return .err(
+                    Error(line: row, message: "LUT line contains NUL or exceeds 1024 bytes")
+                )
+            }
+            end += 1
+        }
+        switch line(&r, part(bytes, start, end)) {
+            case .ok(_):
+            case .err(let message):
+                return .err(Error(line: row, message: message))
+        }
+        start = end + 1
+        if end < bytes.count && bytes[end] == 13 && start < bytes.count && bytes[start] == 10 {
+            start += 1
+        }
+        row += 1
+    }
+    if !r.size_seen || r.rows != r.size * r.size * r.size {
+        return .err(Error(line: row, message: "Missing LUT size or incomplete table"))
+    }
+    for c in 0..<3 {
+        let span = r.maximum[c] - r.minimum[c]
+        if span <= 0.0 || !core.is_finite(span) || !core.is_finite(f32(1.0) / span) {
+            return .err(
+                Error(
+                    line: row,
+                    message: "LUT domain must have a positive finite f32 span and reciprocal"
+                )
+            )
+        }
+    }
+    return .ok(consume r)
+}
+
+public unsafe func load(_ path: ReadSpan<u8>) -> Result<Table, Error> {
+    let allocator = core.system_allocator()
+    var descriptor = -1
+    switch system.open(path, mode: .read, allocator: allocator) {
+        case .ok(let fd):
+            descriptor = fd
+        case .err(_):
+            return .err(Error(line: 0, message: "Could not open LUT file"))
+    }
+    defer {
+        _ = system.close(descriptor)
+    }
+    switch system.file_info(descriptor) {
+        case .err(_):
+            return .err(Error(line: 0, message: "Could not inspect LUT file"))
+        case .ok(let info):
+            if info.kind != .regular || info.size > 33554432 {
+                return .err(
+                    Error(line: 0, message: "LUT must be a regular file of at most 32 MiB")
+                )
+            }
+    }
+    var bytes = core.buffer<u8>(capacity: 65536)
+    var chunk = [u8(0); 16384]
+    while true {
+        switch system.read(descriptor, core.write_span(&chunk)) {
+            case .err(_):
+                return .err(Error(line: 0, message: "Could not read LUT file"))
+            case .ok(let count):
+                if count == 0 {
+                    return parse(bytes.span())
+                }
+                if bytes.count() + count > 33554432 {
+                    return .err(Error(line: 0, message: "LUT exceeds 32 MiB text limit"))
+                }
+                for i in 0..<count {
+                    bytes.append(chunk[i])
+                }
+        }
+    }
+}

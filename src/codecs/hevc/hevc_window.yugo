@@ -1,0 +1,140 @@
+unsafe module
+import bits
+import cabac
+import cabac_models
+import core
+import hevc_kernels
+import hevc_tables
+import raw
+
+// A group has at most 33 context-coded bins of seven bits, 16 signs and 16
+// remainders of 36 bins. Add the lag of the cursor and the last eight-byte load.
+package const group_bytes = 128
+// The last position adds 18 context-coded bins and six suffix bins, and a group
+// reached from there still needs its own reserve.
+package const block_bytes = group_bytes+24
+
+package struct Window {
+    package var active: Bool = false
+    package var bins: hevc_kernels.BinWindow = hevc_kernels.BinWindow(range: 0,gap: 0,used: 0,cursor: 0)
+    package mutating func start(_ engine: borrowing cabac.Engine, _ bytes: *u8, _ p: Int) {
+        let (range,gap) = engine.residual_window_state()
+        self.bins = hevc_kernels.BinWindow(range: u64(range)<<55,gap: gap,used: 0,cursor: p)
+        self.refill(bytes); self.active = true
+    }
+    package mutating func finish(_ engine: inout cabac.Engine, _ p: inout Int) {
+        if !self.active { return }
+        self.active = false; p = self.bins.cursor+self.bins.used
+        engine.resume_residual_window(u32(truncating: self.bins.range>>55),self.bins.gap,self.bins.used)
+    }
+    package func has_group(_ count: Int) -> Bool { return count-(self.bins.cursor>>3) >= group_bytes }
+    @inline(.always) mutating func refill(_ bytes: *u8) {
+        self.bins.cursor &+= self.bins.used; self.bins.used = 0
+        let at = raw.cast_const<u8,u64>(raw.offset_const(bytes,by: self.bins.cursor>>3))
+        let word = bits.from_big(raw.read_unaligned<u64>(at))<<u64(self.bins.cursor&7)
+        self.bins.gap = (self.bins.gap&(u64(511)<<55)) | (~word>>9)
+    }
+    @inline(.always) mutating func skip(_ quotient: u64, _ range: u64, _ n: Int) {
+        self.bins.gap = (self.bins.gap &- ((quotient &* range)<<u64(truncating: 55 &- n)))<<u64(truncating: n)
+        self.bins.used &+= n
+    }
+    @inline(.always) mutating func bypass(_ bytes: *u8, _ n: Int) -> Int {
+        if self.bins.used > 55 &- n { self.refill(bytes) }
+        let range = self.bins.range>>55
+        let quotient = cabac_models.divided(self.bins.gap>>u64(truncating: 55 &- n),range)
+        self.skip(quotient,range,n)
+        return Int(((u64(1)<<u64(truncating: n)) &- 1) &- quotient)
+    }
+    @inline(.always) mutating func remaining(_ bytes: *u8, _ rice: Int) -> Int {
+        if self.bins.used > 19 { self.refill(bytes) }
+        let range = self.bins.range>>55
+        let quotient = cabac_models.divided(self.bins.gap>>19,range)
+        let prefix = core.leading_zeros(quotient) &- 28
+        if prefix > 19 &- rice { return -1 }
+        let suffix = if prefix < 3 { rice } else { prefix &- 3 &+ rice }
+        let total = prefix &+ 1 &+ suffix
+        let taken = quotient>>u64(truncating: 36 &- total)
+        self.skip(taken,range,total)
+        let mask = (u64(1)<<u64(truncating: suffix)) &- 1
+        let base = if prefix < 3 { prefix<<rice } else { (2<<rice) &+ (1<<suffix) }
+        return base &+ Int(~taken&mask)
+    }
+    @inline(.always) package mutating func bin(_ bytes: *u8, _ states: inout hevc_tables.States, _ context: Int) -> Bool {
+        const if hevc_kernels.has_window {
+            let (next,bin) = hevc_kernels.window_bin(self.bins,bytes,&states[context],cabac_models.kernel_rows())
+            self.bins = next; return bin != 0
+        } else { core.panic("the residual window needs its kernels") }
+    }
+    @inline(.always) package mutating func prefix(_ bytes: *u8, _ states: inout hevc_tables.States, _ base: Int, _ log: Int, _ chroma: Bool) -> Int {
+        let first = base+(if chroma { 15 } else { (log-2)*3+((log-1)>>2) })
+        let shift = if chroma { log-2 } else { (log+1)>>2 }
+        var n = 0
+        while n < 2*log-1 && self.bin(bytes,&states,first+(n>>shift)) { n += 1 }
+        return n
+    }
+    @inline(.always) package mutating func coordinate(_ bytes: *u8, _ prefix: Int) -> Int {
+        if prefix < 4 { return prefix }
+        let shift = (prefix>>1)-1
+        return ((2+(prefix&1))<<shift)+self.bypass(bytes,shift)
+    }
+    @inline(.always) package mutating func significance(_ bytes: *u8, _ states: inout hevc_tables.States, _ contexts: borrowing [u8;16],
+        _ end: Int, _ low: Int) -> u32 {
+        const if hevc_kernels.has_window {
+            let (next,mask) = hevc_kernels.significance(self.bins,bytes,&states[0],&contexts[0],cabac_models.kernel_rows(),end,low)
+            self.bins = next; return mask
+        } else { core.panic("the residual window needs its kernels") }
+    }
+    @inline(.always) package mutating func single(_ bytes: *u8, _ states: inout hevc_tables.States, _ chroma: Bool) -> Int {
+        var magnitude = 1
+        if self.bin(bytes,&states,hevc_tables.greater_one+1+(if chroma { 16 } else { 0 })) {
+            magnitude = if self.bin(bytes,&states,hevc_tables.greater_two+(if chroma { 4 } else { 0 })) { 3 } else { 2 }
+        }
+        let negative = self.bypass(bytes,1) != 0
+        if magnitude == 3 {
+            let rest = self.remaining(bytes,0)
+            if rest < 0 || rest > 32765 { return 0 }
+            magnitude &+= rest
+        }
+        return if negative { -magnitude } else { magnitude }
+    }
+    package mutating func levels(_ bytes: *u8, _ states: inout hevc_tables.States, _ dst: *mut i32, _ offsets: borrowing [u8;16],
+        _ significant: u32, _ hide: Bool, _ group: Int, _ chroma: Bool, _ carry: inout Int) -> Bool {
+        let count = core.count_ones(significant); var pending = significant
+        let set = (if !chroma && group > 0 { 2 } else { 0 })+(if carry == 0 { 1 } else { 0 })
+        var flags = u32(0)
+        const if hevc_kernels.has_window {
+            let (next,mask) = hevc_kernels.greater_flags(self.bins,bytes,&states[hevc_tables.greater_one+4*set+(if chroma { 16 } else { 0 })],
+                &states[hevc_tables.greater_two+set+(if chroma { 4 } else { 0 })],cabac_models.kernel_rows(),core.min(count,8))
+            self.bins = next; flags = mask
+        }
+        let hidden = if hide { 1 } else { 0 }; let explicit = count &- hidden
+        // Hiding needs two coefficients, so at least one sign is explicit. The next
+        // sign is the top bit and a hidden one stays zero for now.
+        var signs = u32(truncating: self.bypass(bytes,explicit))<<u32(truncating: 32 &- explicit)
+        carry = if (flags&255) == 0 { 1 } else { 0 }
+        let first = flags & (u32(0) &- flags)
+        let two = if (flags&256) != 0 { first } else { u32(0) }
+        var ones = flags&255
+        var remainders = (ones^first) | two | 0xff00
+        if ones == 0 { remainders = 0xff00 }
+        var twos = two; var rice = 0; var sum = 0; var left = count
+        while true {
+            let bit = 31 &- core.leading_zeros(pending); pending ^= u32(1)<<u32(truncating: bit)
+            var magnitude = 1 &+ Int(ones&1) &+ Int(twos&1)
+            if (remainders&1) != 0 {
+                let rest = self.remaining(bytes,rice)
+                if rest < 0 { return false }
+                magnitude &+= rest
+                if magnitude > 32768 { return false }
+                if magnitude > (3<<rice) { rice = core.min(rice+1,4) }
+            }
+            ones >>= 1; twos >>= 1; remainders >>= 1
+            sum &+= magnitude; left &-= 1
+            var negative = 0 &- Int(signs>>31)
+            if left == 0 && hide { negative = 0 &- (sum&1) }
+            signs <<= 1
+            raw.offset(dst,by: Int(offsets[bit])).pointee = i32(truncating: (magnitude^negative) &- negative)
+            if left == 0 { return true }
+        }
+    }
+}

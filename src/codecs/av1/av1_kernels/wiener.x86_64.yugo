@@ -1,0 +1,283 @@
+import raw
+
+asm func wiener_both(v: ymm, src: r, const distance: Int) {
+    vmovdqu v, [src + #(0-distance)]
+    vpaddw v, v, [src + #distance]
+}
+@target_features(.avx2) @inline(.never)
+unsafe func wiener_across<const Outer: Bool, const Wide: Bool>(_ to: *mut i16, _ from: *u8, _ pitch: Int, _ rows: Int, _ taps: *i16, _ limits: *i16) {
+    asm {
+        var a: ymm("ymm15")
+        var a_x: xmm("xmm15")
+        var b, c, d, lo, hi, k, l, round, least, most: ymm
+        var out: r = to
+        var src: r = from
+        var left: r = rows
+        vpbroadcastd k, [taps]
+        vpbroadcastd l, [taps + 4]
+        vpbroadcastw least, [limits]
+        vpbroadcastw most, [limits + 2]
+        vpcmpeqd round, round, round
+        vpsrld round, round, #31
+        vpslld round, round, #2
+    line:
+        wiener_both(b,src,4)
+        wiener_both(c,src,2)
+        vmovdqu d, [src]
+        const if Outer { wiener_both(a,src,6) } else { vpxor a, a, a }
+        vpunpcklwd lo, a, b
+        vpunpckhwd hi, a, b
+        vpmaddwd lo, lo, k
+        vpmaddwd hi, hi, k
+        vpunpcklwd a, c, d
+        vpunpckhwd b, c, d
+        vpmaddwd a, a, l
+        vpmaddwd b, b, l
+        vpaddd lo, lo, a
+        vpaddd hi, hi, b
+        vpaddd lo, lo, round
+        vpaddd hi, hi, round
+        vpsrad lo, lo, #3
+        vpsrad hi, hi, #3
+        vpackssdw a, lo, hi
+        vpmaxsw a, a, least
+        vpminsw a, a, most
+        const if Wide { vmovdqu [out], a } else { vmovdqu [out], a_x }
+        add out, #160
+        add src, pitch
+        sub left, #1
+        jne line
+        vzeroupper
+    }
+}
+asm func wiener_pair(lo: ymm, hi: ymm, t: ymm, u: ymm, v: ymm, k: ymm, src: r, const line: Int, const first: Bool) {
+    vmovdqu u, [src + #(160*line)]
+    vmovdqu v, [src + #(160*line+160)]
+    const if first {
+        vpunpcklwd lo, u, v
+        vpunpckhwd hi, u, v
+        vpmaddwd lo, lo, k
+        vpmaddwd hi, hi, k
+    } else {
+        vpunpcklwd t, u, v
+        vpunpckhwd u, u, v
+        vpmaddwd t, t, k
+        vpmaddwd u, u, k
+        vpaddd lo, lo, t
+        vpaddd hi, hi, u
+    }
+}
+@target_features(.avx2) @inline(.never)
+unsafe func wiener_down<const Tall: Bool, const Bytes: Bool, const Wide: Bool>(_ dst: *mut u8, _ stride: Int, _ from: *i16, _ rows: Int, _ taps: *i16, _ limits: *i16) {
+    asm {
+        var lo: ymm("ymm15")
+        var lo_x: xmm("xmm15")
+        var hi, t, u, v, k0, k1, k2, k3, round, most, zero: ymm
+        var to: r = dst
+        var src: r = from
+        var left: r = rows
+        vpxor zero, zero, zero
+        const if Tall {
+            vpbroadcastd k0, [taps]
+            vpbroadcastd k1, [taps + 4]
+            vpbroadcastd k2, [taps + 8]
+            vpbroadcastw k3, [taps + 12]
+            vpsrld k3, k3, #16
+        } else {
+            vpbroadcastd k0, [taps + 2]
+            vpbroadcastd k1, [taps + 6]
+            vpbroadcastw k2, [taps + 10]
+            vpsrld k2, k2, #16
+        }
+        vpbroadcastw most, [limits + 4]
+        vpcmpeqd round, round, round
+        vpsrld round, round, #31
+        vpslld round, round, #10
+    line:
+        wiener_pair(lo,hi,t,u,v,k0,src,0,true)
+        wiener_pair(lo,hi,t,u,v,k1,src,2,false)
+        const if Tall {
+            wiener_pair(lo,hi,t,u,v,k2,src,4,false)
+            vmovdqu u, [src + 960]
+            vpunpcklwd t, u, zero
+            vpunpckhwd u, u, zero
+            vpmaddwd t, t, k3
+            vpmaddwd u, u, k3
+        } else {
+            vmovdqu u, [src + 640]
+            vpunpcklwd t, u, zero
+            vpunpckhwd u, u, zero
+            vpmaddwd t, t, k2
+            vpmaddwd u, u, k2
+        }
+        vpaddd lo, lo, t
+        vpaddd hi, hi, u
+        vpaddd lo, lo, round
+        vpaddd hi, hi, round
+        vpsrad lo, lo, #11
+        vpsrad hi, hi, #11
+        vpackssdw lo, lo, hi
+        const if Bytes {
+            vpackuswb lo, lo, lo
+            const if Wide {
+                vpermq lo, lo, #0x08
+                vmovdqu [to], lo_x
+            } else { vmovq [to], lo_x }
+        } else {
+            vpmaxsw lo, lo, zero
+            vpminsw lo, lo, most
+            const if Wide { vmovdqu [to], lo } else { vmovdqu [to], lo_x }
+        }
+        add to, stride
+        add src, #160
+        sub left, #1
+        jne line
+        vzeroupper
+    }
+}
+
+package unsafe func wiener<const Outer: Bool, const Tall: Bool, const Bytes: Bool>(
+    _ dst: *mut u8, _ stride: Int, _ src: *u8, _ pitch: Int, _ w: Int, _ h: Int, _ across: *i16, _ down: *i16, _ limits: *i16, _ middle: *mut i16) {
+    let more = if Tall { 3 } else { 2 }; let first = raw.offset_const(src,by: 0-more*pitch); let n = if Bytes { 1 } else { 2 }; var x = 0
+    while x < w {
+        let from = raw.offset_const(first,by: 2*x); let to = raw.offset(dst,by: n*x)
+        if x+16 <= w { wiener_across<Outer,true>(middle,from,pitch,h+2*more,across,limits); wiener_down<Tall,Bytes,true>(to,stride,raw.as_const(middle),h,down,limits) }
+        else { wiener_across<Outer,false>(middle,from,pitch,h+2*more,across,limits); wiener_down<Tall,Bytes,false>(to,stride,raw.as_const(middle),h,down,limits) }
+        x += 16
+    }
+}
+// The same filter for bytes. The first pass adds up in 16 bits. Two samples at
+// the same distance from the middle weigh at most 46 together with their tap,
+// and all taps make 128. A sum that leaves out 128 times the middle sample is
+// thus between -32640 and 32640. That part comes last, with an offset that
+// makes the limits of the result those of 16 bits.
+let wiener_order: [u8;64] = [
+    0,6,1,7,2,8,3,9,4,10,5,11,6,12,7,13,
+    1,5,2,6,3,7,4,8,5,9,6,10,7,11,8,12,
+    2,4,3,5,4,6,5,7,6,8,7,9,8,10,9,11,
+    128,3,128,4,128,5,128,6,128,7,128,8,128,9,128,10]
+@target_features(.avx2) @inline(.never)
+unsafe func wiener_bytes_across<const Outer: Bool>(_ to: *mut i16, _ from: *u8, _ pitch: Int, _ rows: Int, _ taps: *i16, _ order: *u8) {
+    asm {
+        var v: ymm("ymm15")
+        var v_x: xmm("xmm15")
+        var a, b, o0, o1, o2, o3, k0, k1, k2, k3, offset, back: ymm
+        var out: r = to
+        var src: r = from
+        var left: r = rows
+        const if Outer {
+            vbroadcasti128 o0, [order]
+            vpbroadcastb k0, [taps]
+        }
+        vbroadcasti128 o1, [order + 16]
+        vbroadcasti128 o2, [order + 32]
+        vbroadcasti128 o3, [order + 48]
+        vpbroadcastb k1, [taps + 2]
+        vpbroadcastb k2, [taps + 4]
+        vpbroadcastb k3, [taps + 6]
+        vpcmpeqw a, a, a
+        vpsllw b, a, #15
+        vpaddb k3, k3, b
+        vpsrlw back, a, #15
+        vpsllw offset, back, #2
+        vpsllw back, back, #11
+        vpsllw a, a, #14
+        vpaddw offset, offset, a
+    line:
+        vmovdqu v_x, [src - 3]
+        vinserti128 v, v, [src + 5], #1
+        vpshufb a, v, o1
+        vpmaddubsw a, a, k1
+        vpshufb b, v, o2
+        vpmaddubsw b, b, k2
+        vpaddw a, a, b
+        const if Outer {
+            vpshufb b, v, o0
+            vpmaddubsw b, b, k0
+            vpaddw a, a, b
+        }
+        vpshufb v, v, o3
+        vpmaddubsw b, v, k3
+        vpaddw a, a, b
+        vpsrlw v, v, #1
+        vpaddw v, v, offset
+        vpaddsw a, a, v
+        vpsraw a, a, #3
+        vpaddw a, a, back
+        vmovdqu [out], a
+        add out, #160
+        add src, pitch
+        sub left, #1
+        jne line
+        vzeroupper
+    }
+}
+// Values of the first pass are between -2048 and 6143, so two of them fit.
+@target_features(.avx2) @inline(.never)
+unsafe func wiener_bytes_down<const Tall: Bool, const Wide: Bool>(_ dst: *mut u8, _ stride: Int, _ from: *i16, _ rows: Int, _ taps: *i16) {
+    asm {
+        var lo: ymm("ymm15")
+        var lo_x: xmm("xmm15")
+        var a, b, c, d, hi, t, k, l, round: ymm
+        var to: r = dst
+        var src: r = from
+        var left: r = rows
+        vpbroadcastd k, [taps]
+        vpbroadcastd l, [taps + 4]
+        vpcmpeqd round, round, round
+        vpsrld round, round, #31
+        vpslld round, round, #10
+        const if !Tall { vpxor a, a, a }
+    line:
+        const if Tall {
+            vmovdqu a, [src]
+            vpaddw a, a, [src + 960]
+            vmovdqu b, [src + 160]
+            vpaddw b, b, [src + 800]
+            vmovdqu c, [src + 320]
+            vpaddw c, c, [src + 640]
+            vmovdqu d, [src + 480]
+        } else {
+            vmovdqu b, [src]
+            vpaddw b, b, [src + 640]
+            vmovdqu c, [src + 160]
+            vpaddw c, c, [src + 480]
+            vmovdqu d, [src + 320]
+        }
+        vpunpcklwd lo, a, b
+        vpunpckhwd hi, a, b
+        vpmaddwd lo, lo, k
+        vpmaddwd hi, hi, k
+        vpunpcklwd t, c, d
+        vpunpckhwd c, c, d
+        vpmaddwd t, t, l
+        vpmaddwd c, c, l
+        vpaddd lo, lo, t
+        vpaddd hi, hi, c
+        vpaddd lo, lo, round
+        vpaddd hi, hi, round
+        vpsrad lo, lo, #11
+        vpsrad hi, hi, #11
+        vpackssdw lo, lo, hi
+        vpackuswb lo, lo, lo
+        const if Wide {
+            vpermq lo, lo, #0x08
+            vmovdqu [to], lo_x
+        } else { vmovq [to], lo_x }
+        add to, stride
+        add src, #160
+        sub left, #1
+        jne line
+        vzeroupper
+    }
+}
+// Each source line must have 13 readable bytes after its last sample.
+package unsafe func wiener_bytes<const Outer: Bool, const Tall: Bool>(
+    _ dst: *mut u8, _ stride: Int, _ src: *u8, _ pitch: Int, _ w: Int, _ h: Int, _ across: *i16, _ down: *i16, _ middle: *mut i16) {
+    let more = if Tall { 3 } else { 2 }; let first = raw.offset_const(src,by: 0-more*pitch); let order: *u8 = &wiener_order[0]; var x = 0
+    while x < w {
+        wiener_bytes_across<Outer>(middle,raw.offset_const(first,by: x),pitch,h+2*more,across,order)
+        if x+16 <= w { wiener_bytes_down<Tall,true>(raw.offset(dst,by: x),stride,raw.as_const(middle),h,down) } else { wiener_bytes_down<Tall,false>(raw.offset(dst,by: x),stride,raw.as_const(middle),h,down) }
+        x += 16
+    }
+}

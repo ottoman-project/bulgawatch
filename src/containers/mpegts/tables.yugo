@@ -1,0 +1,99 @@
+import core
+import crc_msb
+import packet_stream
+import media_error
+
+struct Section {
+    var data: core.Buffer<u8>; var active: Bool = false
+    mutating func push(_ b: ReadSpan<u8>, _ start: Bool) -> Result<Bool,i32> {
+        if start {
+            if b.count < 1 || 1+Int(b[0]) >= b.count { self.active = false; return .ok(false) }
+            self.data.clear(); self.active = true
+            packet_stream.append(&self.data,b[(1+Int(b[0]))..<b.count])?
+        } else if self.active { packet_stream.append(&self.data,b)? } else { return .ok(false) }
+        if self.data.count() < 3 { return .ok(false) }
+        let size = 3+((Int(self.data.at(1).pointee)&15)<<8 | Int(self.data.at(2).pointee))
+        if self.data.count() < size { return .ok(false) }
+        self.data.truncate(count: size); self.active = false
+        return .ok(true)
+    }
+}
+func section() -> Section { return Section(data: core.buffer<u8>(capacity: 0)) }
+func intact(_ b: ReadSpan<u8>, _ crc: borrowing crc_msb.Table) -> Bool {
+    return b.count >= 12 && (b[1]&128) != 0 && (b[5]&1) != 0 && crc.update(0xffffffff,b) == 0
+}
+func pair(_ b: ReadSpan<u8>, _ at: Int) -> Int { return Int(b[at])<<8 | Int(b[at+1]) }
+
+struct Program { let number: Int; let pid: Int }
+
+func association(_ b: ReadSpan<u8>, _ crc: borrowing crc_msb.Table) -> Optional<Program> {
+    if !intact(b,crc) || b[0] != 0 { return .none }
+    var at = 8
+    while at+4 <= b.count-4 {
+        if pair(b,at) != 0 { return .some(Program(number: pair(b,at),pid: pair(b,at+2)&0x1fff)) }
+        at += 4
+    }
+    return .none
+}
+struct Entry {
+    var pid: Int = 0; var codec: packet_stream.Codec = .unknown; var kind: packet_stream.Kind = .other
+    var name: StaticString = ""; var language: [u8;3] = [0;3]
+}
+func classify(_ format: Int, _ descriptors: ReadSpan<u8>) -> Entry {
+    var e = Entry()
+    switch format {
+    case 0x01: e.kind = .video; e.name = "mpeg1video"
+    case 0x02: e.codec = .mpeg2
+    case 0x1b: e.codec = .h264
+    case 0x24: e.codec = .hevc
+    case 0x33: e.codec = .vvc
+    case 0x03, 0x04: e.codec = .mp3
+    case 0x0f: e.codec = .aac
+    case 0x11: e.kind = .audio; e.name = "aac_latm"
+    case 0x81: e.codec = .ac3
+    case 0x84, 0x87: e.codec = .eac3
+    case 0x82, 0x85, 0x86, 0x8a: e.kind = .audio; e.name = "dts"
+    case 0x83: e.kind = .audio; e.name = "truehd"
+    case 0x90: e.kind = .subtitle; e.name = "hdmv_pgs_subtitle"
+    case 0x15: e.name = "timed_id3"
+    default:
+    }
+    var at = 0
+    while at+2 <= descriptors.count {
+        let tag = descriptors[at]; let size = Int(descriptors[at+1]); at += 2
+        if size > descriptors.count-at { break }
+        let d = descriptors[at..<(at+size)]; at += size
+        if tag == 0x0a && size >= 3 { for i in 0..<3 { e.language[i] = d[i] } }
+        if format != 6 { continue }
+        if tag == 0x6a { e.codec = .ac3 }
+        else if tag == 0x7a { e.codec = .eac3 }
+        else if tag == 0x7b { e.kind = .audio; e.name = "dts" }
+        else if tag == 0x59 { e.kind = .subtitle; e.name = "dvb_subtitle" }
+        else if tag == 0x56 { e.kind = .subtitle; e.name = "dvb_teletext" }
+        else if tag == 5 && size >= 4 {
+            let id = d[0..<4]
+            if core.bytes_equal(id,core.string_bytes("Opus")) { e.kind = .audio; e.name = "opus" }
+            else if core.bytes_equal(id,core.string_bytes("AC-3")) { e.codec = .ac3 }
+            else if core.bytes_equal(id,core.string_bytes("EAC3")) { e.codec = .eac3 }
+            else if core.bytes_equal(id,core.string_bytes("HEVC")) { e.codec = .hevc }
+            else if core.bytes_equal(id,core.string_bytes("AV01")) { e.kind = .video; e.name = "av1" }
+        }
+    }
+    if e.codec != .unknown { e.kind = packet_stream.kind(e.codec) }
+    return e
+}
+func map(_ b: ReadSpan<u8>, _ crc: borrowing crc_msb.Table, _ number: Int, _ out: inout core.Buffer<Entry>) -> Result<Bool,i32> {
+    if !intact(b,crc) || b[0] != 2 || pair(b,3) != number { return .ok(false) }
+    out.clear(); var at = 12+(pair(b,10)&0xfff)
+    while at+5 <= b.count-4 {
+        let size = pair(b,at+3)&0xfff
+        if size > b.count-9-at { return .ok(false) }
+        var e = classify(Int(b[at]),b[(at+5)..<(at+5+size)]); e.pid = pair(b,at+1)&0x1fff
+        at += 5+size
+        var repeated = false
+        for i in 0..<out.count() { if out.at(i).pointee.pid == e.pid { repeated = true; if e.codec != .unknown { out.at_mut(i).pointee = e } } }
+        if repeated { continue }
+        if case .err(_) = out.try_append(e) { return .err(media_error.out_of_memory) }
+    }
+    return .ok(true)
+}

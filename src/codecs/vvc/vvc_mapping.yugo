@@ -1,0 +1,39 @@
+unsafe module
+import core
+import raw
+import vvc_aps
+import vvc_kernels
+
+package struct Tables {
+    package var forward: [u16;1024] = [u16(0);1024]; package var inverse: [u16;1024] = [u16(0);1024]
+    package var scale: [i32;16] = [i32(2048);16]; package var pivot: [i32;17] = [i32(0);17]; package var low: Int = 0; package var high: Int = 15
+    package func chroma(_ luma: Int) -> Int { return Int(self.scale[self.piece(luma)]) }
+    func piece(_ v: Int) -> Int { var i = self.low; while i <= self.high && v >= Int(self.pivot[i+1]) { i += 1 }; return core.min(i,15) }
+}
+
+package func build(_ m: vvc_aps.Mapping, _ depth: Int, _ t: *mut Tables) -> Bool {
+    let bits = depth-4; let even = 1<<bits; var words = [0;16]; var total = 0; let top = (1<<depth)-1
+    for i in m.low..<(m.high+1) {
+        words[i] = even+Int(m.delta[i]); total += words[i]
+        for w in [words[i],words[i]+m.chroma] { if w < even>>3 || w > (even<<3)-1 { return false } }
+    }
+    if total > top { return false }
+    (*t).low = m.low; (*t).high = m.high; (*t).pivot[0] = 0
+    for i in 0..<16 {
+        (*t).pivot[i+1] = (*t).pivot[i]+i32(words[i]); (*t).scale[i] = i32(if words[i] == 0 { 2048 } else { even*2048/(words[i]+m.chroma) })
+        let scale = (words[i]*2048+(even>>1))>>bits
+        for x in 0..<even { (*t).forward[i*even+x] = u16(core.min(top,Int((*t).pivot[i])+((scale*x+1024)>>11))) }
+    }
+    for v in 0...top {
+        let i = (*t).piece(v); let back = if words[i] == 0 { 0 } else { even*2048/words[i] }
+        (*t).inverse[v] = u16(core.clamp(i*even+((back*(v-Int((*t).pivot[i]))+1024)>>11),lower: 0,upper: top))
+    }
+    return true
+}
+package func apply<T: core.UnsignedInteger>(_ table: *u16, _ dst: *mut T, _ stride: Int, _ w: Int, _ h: Int) {
+    const if vvc_kernels.has_map { if raw.size_of<T>() == 2 && w&3 == 0 { vvc_kernels.map(raw.cast<T,u8>(dst),2*stride,table,w,h); return } }
+    for y in 0..<h {
+        let p = raw.offset(dst,by: y &* stride)
+        for x in 0..<w { let q = raw.offset(p,by: x); raw.write_unaligned(q,value: T(truncating: raw.read_unaligned(raw.offset_const(table,by: Int(raw.read_unaligned(raw.as_const(q)))&1023)))) }
+    }
+}

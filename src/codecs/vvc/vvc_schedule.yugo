@@ -1,0 +1,273 @@
+import core
+import raw
+import sync
+import codec_row_progress
+import media_error
+import vvc_frame
+import vvc_loop
+import vvc_reconstruct
+
+typealias Rows = codec_row_progress.Rows
+typealias Helper = (sync.Shared<Board>,Thread<()>)
+package struct Crew {
+    // Reserved once, because threads hold pointers to all of them.
+    var tracks: core.Buffer<Track>; var state: core.Buffer<State>; var lanes: vvc_reconstruct.Lanes; var loops: vvc_loop.Lanes
+    var board: Optional<sync.Shared<Board>>; var helpers: [Optional<Helper>;7]; var count: Int = 0
+    deinit { self.close() }
+}
+package unsafe func crew() -> Crew {
+    return Crew(tracks: core.buffer<Track>(capacity: 0),state: core.buffer<State>(capacity: 0),lanes: vvc_reconstruct.lanes(),loops: vvc_loop.lanes(),board: .none,helpers: [.none,.none,.none,.none,.none,.none,.none])
+}
+
+struct Progress {
+    var parsed: *mut Int; var busy: *mut Int; var chain: Int = 0
+    var stage: *mut Int; var derived: Int = 0; var deriving: Bool = false; var next: Int = 0
+    var missing: *mut Int; var clean: *mut Int; var whole: *mut Int
+    var rebuilt: Int = 0; var edge: Int = 0; var smooth: Int = 0; var shifting: Bool = false; var shifted: Int = 0; var adapt: Int = 0; var closed: Int = 0
+}
+const parsed_row: Int = 1
+const claimed_row: Int = 2
+const rebuilt_row: Int = 3
+struct Track {
+    var p: vvc_frame.Plan; var progress: Progress; var live: Bool = false; var job: Int = -1
+    var rows: core.Buffer<Rows>; var numbers: core.Buffer<Int>; var gates: *Rows; var edges: *Rows; var parsing: *Rows
+}
+func progress() -> Progress { return Progress(parsed: nil,busy: nil,stage: nil,missing: nil,clean: nil,whole: nil) }
+unsafe func track() -> Track { return Track(p: vvc_frame.plan(),progress: progress(),rows: core.buffer<Rows>(capacity: 0),numbers: core.buffer<Int>(capacity: 0),gates: nil,edges: nil,parsing: nil) }
+extension Track {
+    unsafe mutating func load(_ p: vvc_frame.Plan, _ job: Int, _ shared: Bool) -> Bool {
+        let chains = p.chain_count; let parts = p.part_count; let high = p.high; let total = 2*chains+parts+3*high
+        if !core.try_resize_buffer(&self.numbers,count: total,fill: 0) { return false }
+        let first: *mut Int = &self.numbers.mutable_span()[0]; for i in 0..<total { *raw.offset(first,by: i) = 0 }
+        var s = progress(); s.parsed = first; s.busy = raw.offset(first,by: chains); s.stage = raw.offset(s.busy,by: chains); s.missing = raw.offset(s.stage,by: parts); s.clean = raw.offset(s.missing,by: high); s.whole = raw.offset(s.clean,by: high)
+        for i in 0..<high { *raw.offset(s.missing,by: i) = p.wide }
+        self.gates = nil; self.edges = nil; self.parsing = nil
+        if shared {
+            let n = 2*parts+high
+            while self.rows.count() < n {
+                guard case .some(let r) = codec_row_progress.create() else { return false }
+                if case .err(_) = self.rows.try_append(consume r) { return false }
+            }
+            for i in 0..<n { self.rows.at(i).pointee.reset() }
+            self.gates = &self.rows.span()[0]; self.parsing = raw.offset_const(self.gates,by: parts); self.edges = raw.offset_const(self.parsing,by: parts)
+        }
+        self.p = p; self.progress = s; self.job = job; return true
+    }
+}
+// Threads share the board. Tracks and state change only under the mutex,
+// except that the caller fills tracks that are not live. The mutex counts the
+// changes.
+struct Board { let mutex: Mutex<Int>; let changed: sync.Condvar; let ticks: sync.Atomic<Int>; let state: *mut State; let tracks: *mut Track; let window: Int; let lanes: *mut vvc_reconstruct.Lane; let loops: *mut vvc_loop.Lane }
+struct State {
+    var failed: Int = 1<<62; var waiting: Int = 0; var active: Int = 0; var paused: Bool = false; var closing: Bool = false
+}
+unsafe extension Board: Sync {}
+unsafe extension Board: Send {}
+extension Crew {
+    package mutating func start(_ threads: Int, _ window: Int) -> Bool {
+        if self.tracks.count() > 0 { return false }
+        let wanted = core.clamp(core.min(threads,sync.available_parallelism())-1,lower: 0,upper: 7)
+        if !self.tracks.try_reserve(capacity: window) || !core.try_resize_buffer(&self.state,count: 1,fill: State()) { return false }
+        unsafe {
+            while self.tracks.count() < window { if case .err(_) = self.tracks.try_append(track()) { return false } }
+            if !self.lanes.reserve(wanted+1) || !self.loops.reserve(wanted+1) { return false }
+            guard case .ok(let mutex) = core.try_mutex(0,allocator: core.allocator()) else { return false }
+            let made = Board(mutex: consume mutex,changed: sync.condvar(),ticks: sync.atomic<Int>(0),state: &self.state.mutable_span()[0],tracks: &self.tracks.mutable_span()[0],window: window,lanes: self.lanes.pointer(),loops: self.loops.pointer())
+            guard case .ok(let board) = sync.try_shared(consume made,allocator: core.allocator()) else { return false }
+            while self.count < wanted {
+                guard case .ok(let thread) = core.try_spawn(serve,(board,self.count)) else { break }
+                self.helpers[self.count] = .some((board,consume thread)); self.count += 1
+            }
+            self.board = .some(consume board)
+        }
+        return true
+    }
+    package mutating func close() {
+        if case .some(let b) = borrow self.board { unsafe { let lock = core.lock_mutex(b.pointee.pointee.mutex); (*b.pointee.pointee.state).closing = true; lock.pointee += 1; b.pointee.pointee.ticks.store(lock.pointee,ordering: .releasing); drop(lock); b.pointee.pointee.changed.notify_all() } }
+        for i in 0..<self.count {
+            guard case .some(let helper) = core.replace(&self.helpers[i],.none) else { continue }
+            let (_,thread) = consume helper; core.join(consume thread)
+        }
+        self.count = 0
+    }
+    func shared() -> Ref<Board> from self {
+        guard case .some(let b) = borrow self.board else { core.panic("the crew has not started") }
+        return borrow b.pointee.pointee
+    }
+    package func live(_ at: Int) -> Bool { let w = self.shared(); unsafe { let lock = core.lock_mutex(w.pointee.mutex); let v = (*raw.offset(w.pointee.tracks,by: at)).live; drop(lock); return v } }
+    package func busy(_ job: Int) -> Bool { let w = self.shared(); unsafe { let lock = core.lock_mutex(w.pointee.mutex); let v = pending(&w.pointee,job) != nil; drop(lock); return v } }
+    package func oldest() -> Int {
+        let w = self.shared(); var n = -1
+        unsafe {
+            let lock = core.lock_mutex(w.pointee.mutex)
+            for i in 0..<w.pointee.window { let t = raw.offset(w.pointee.tracks,by: i); if (*t).live && (n < 0 || (*t).job < n) { n = (*t).job } }
+            drop(lock)
+        }
+        return n
+    }
+    package mutating func submit(_ at: Int, _ p: vvc_frame.Plan, _ job: Int) -> Bool {
+        let several = self.count > 0; let w = self.shared()
+        unsafe {
+            let t = raw.offset(w.pointee.tracks,by: at); if !(*t).load(p,job,several) { return false }
+            let lock = core.lock_mutex(w.pointee.mutex); (*t).live = true; lock.pointee += 1; w.pointee.ticks.store(lock.pointee,ordering: .releasing); drop(lock); w.pointee.changed.notify_all()
+        }
+        return true
+    }
+    package mutating func abandon() {
+        if self.tracks.count() == 0 { return }
+        let w = self.shared()
+        unsafe {
+            let s = w.pointee.state; let first = core.lock_mutex(w.pointee.mutex); (*s).paused = true; (*s).waiting += 1; drop(first)
+            var running = { [s] mutating (value: borrowing Int) -> Bool in unsafe { return (*s).active > 0 } }
+            let lock = w.pointee.changed.wait_while(core.lock_mutex(w.pointee.mutex),w.pointee.mutex,&running)
+            for i in 0..<w.pointee.window { (*raw.offset(w.pointee.tracks,by: i)).live = false }
+            (*s).waiting -= 1; (*s).paused = false; (*s).failed = 1<<62; drop(lock)
+        }
+    }
+    package mutating func run(_ goal: Int) -> Result<(),i32> {
+        let lane = self.count; let w = self.shared()
+        unsafe {
+            perform(&w.pointee,lane,goal)
+            let lock = core.lock_mutex(w.pointee.mutex); let failed = (*w.pointee.state).failed; drop(lock)
+            return if failed <= goal { .err(media_error.invalid_input) } else { .ok(()) }
+        }
+    }
+}
+func serve(_ job: (sync.Shared<Board>, Int)) -> () {
+    let (board, lane) = consume job
+    unsafe { perform(&board.pointee,lane,forever) }
+    return ()
+}
+const forever: Int = 1<<62
+enum Work { case parse(Int); case derive(Int); case rebuild(Int); case edge(Int); case offset(Int); case adapt(Int); case failure; case wait; case stop }
+struct Task { let work: Work; let on: Int }
+unsafe func pending(_ w: *Board, _ job: Int) -> *mut Track {
+    for i in 0..<(*w).window { let t = raw.offset((*w).tracks,by: i); if (*t).live && (*t).job == job { return t } }
+    return nil
+}
+
+unsafe func reached(_ w: *Board, _ goal: Int) -> Bool {
+    if goal == forever { return (*(*w).state).closing }
+    let last = core.min(goal,(*(*w).state).failed-1)
+    for i in 0..<(*w).window { let t = raw.offset((*w).tracks,by: i); if (*t).live && (*t).job <= last { return false } }
+    return true
+}
+
+unsafe func derivable(_ w: *Board, _ t: *mut Track, _ row: Int) -> Bool {
+    let p = raw.as_const(&(*t).p); let job = vvc_frame.wanted(p,row,vvc_frame.lines_per_part); if job < 0 { return true }
+    let from = pending(w,job); return from == nil || (*from).progress.rebuilt > core.min((*raw.offset_const((*p).parts,by: row)).y,(*from).p.high-1)
+}
+
+unsafe func reachable(_ w: *Board, _ t: *mut Track, _ row: Int) -> Bool {
+    let p = raw.as_const(&(*t).p); let reach = raw.offset((*p).reach,by: row*vvc_frame.lines_per_part)
+    for i in 0..<vvc_frame.lines_per_part {
+        let need = Int(*raw.offset(reach,by: i)); if need == 0 { continue }
+        let job = vvc_frame.wanted(p,row,i); if job < 0 { continue }
+        let from = pending(w,job); if from == nil { continue }
+        if (*from).progress.closed < (*from).p.high && need > (*from).progress.closed<<(*from).p.ctb { return false }
+    }
+    return true
+}
+// Later stages come first, because their samples are still cached. Parsing
+// goes before them all, since one lane parses a slice and feeds the others.
+unsafe func claim_on(_ w: *Board, _ t: *mut Track) -> Work {
+    let s: *mut Progress = &(*t).progress; let p = raw.as_const(&(*t).p); let high = (*p).high
+    for i in (*s).chain..<(*p).chain_count {
+        let c = raw.offset_const((*p).chains,by: i); let busy = raw.offset((*s).busy,by: i)
+        if *busy != 0 || *raw.offset((*s).parsed,by: i) == (*c).count { if i == (*s).chain && *raw.offset((*s).parsed,by: i) == (*c).count { (*s).chain += 1 }; continue }
+        // The row above runs already, because rows are claimed in order.
+        *busy = 1; return .parse(i)
+    }
+    if (*s).adapt < high && (*s).shifted >= core.min(high,(*s).adapt+2) { (*s).adapt += 1; return .adapt((*s).adapt-1) }
+    if !(*s).shifting && (*s).shifted < high && (*s).smooth >= core.min(high,(*s).shifted+2) { (*s).shifting = true; return .offset((*s).shifted) }
+    if (*s).edge < high && (*s).rebuilt >= core.min(high,(*s).edge+2) { (*s).edge += 1; return .edge((*s).edge-1) }
+    while (*s).next < (*s).derived && *raw.offset((*s).stage,by: (*s).next) >= claimed_row { (*s).next += 1 }
+    var best = -1
+    for i in (*s).next..<(*s).derived {
+        if *raw.offset((*s).stage,by: i) >= claimed_row { continue }
+        let above = if (*raw.offset_const((*p).parts,by: i)).top { rebuilt_row } else { *raw.offset((*s).stage,by: i-1) }
+        if above < claimed_row || (best >= 0 && above != rebuilt_row) || !reachable(w,t,i) { continue }
+        best = i; if above == rebuilt_row { break }
+    }
+    if best >= 0 { *raw.offset((*s).stage,by: best) = claimed_row; return .rebuild(best) }
+    if !(*s).deriving && (*s).derived < (*p).part_count && *raw.offset((*s).stage,by: (*s).derived) == parsed_row && derivable(w,t,(*s).derived) { (*s).deriving = true; return .derive((*s).derived) }
+    return .wait
+}
+
+unsafe func claim(_ w: *Board, _ goal: Int) -> Task {
+    if reached(w,goal) { return Task(work: .stop,on: 0) }
+    if (*(*w).state).paused { return Task(work: .wait,on: 0) }
+    var last = -1; let end = (*(*w).state).failed
+    while true {
+        var on = -1; var job = end
+        for i in 0..<(*w).window { let t = raw.offset((*w).tracks,by: i); if (*t).live && (*t).job > last && (*t).job < job { on = i; job = (*t).job } }
+        if on < 0 { return Task(work: .wait,on: 0) }
+        let work = claim_on(w,raw.offset((*w).tracks,by: on)); last = job
+        if case .wait = work { continue }
+        return Task(work: work,on: on)
+    }
+}
+
+unsafe func publish(_ w: *Board, _ task: Task, _ goal: Int) -> Bool {
+    let lock = core.lock_mutex((*w).mutex); let t = raw.offset((*w).tracks,by: task.on); let s: *mut Progress = &(*t).progress; let p = raw.as_const(&(*t).p); var keep = false
+    switch task.work {
+    case .parse(let i):
+        let n = raw.offset((*s).parsed,by: i); let c = raw.offset_const((*p).chains,by: i); *raw.offset((*s).stage,by: (*c).first+*n) = parsed_row; *n += 1
+        keep = *n < (*c).count && !(*(*w).state).paused && !reached(w,goal) && (*t).job < (*(*w).state).failed; if !keep { *raw.offset((*s).busy,by: i) = 0 }
+    case .derive(_): (*s).derived += 1; (*s).deriving = false
+    case .rebuild(let i):
+        let part = *raw.offset_const((*p).parts,by: i); *raw.offset((*s).stage,by: i) = rebuilt_row; *raw.offset((*s).missing,by: part.y) -= part.x1-part.x0
+        while (*s).rebuilt < (*p).high && *raw.offset((*s).missing,by: (*s).rebuilt) == 0 { (*s).rebuilt += 1 }
+    case .edge(let n): *raw.offset((*s).clean,by: n) = 1; while (*s).smooth < (*p).high && *raw.offset((*s).clean,by: (*s).smooth) != 0 { (*s).smooth += 1 }
+    case .offset(_): (*s).shifted += 1; (*s).shifting = false
+    case .adapt(let n):
+        *raw.offset((*s).whole,by: n) = 1; while (*s).closed < (*p).high && *raw.offset((*s).whole,by: (*s).closed) != 0 { (*s).closed += 1 }
+        if (*s).closed == (*p).high { (*t).live = false }
+    case .failure: (*(*w).state).failed = core.min((*(*w).state).failed,(*t).job)
+    case .wait: return false
+    case .stop: return false
+    }
+    if !keep { (*(*w).state).active -= 1 }
+    lock.pointee += 1; (*w).ticks.store(lock.pointee,ordering: .releasing); let waiting = (*(*w).state).waiting > 0
+    drop(lock)
+    if waiting { (*w).changed.notify_all() }
+    return keep
+}
+unsafe func obtain(_ w: *Board, _ goal: Int) -> Task {
+    while true {
+        let first = core.lock_mutex((*w).mutex); let task = claim(w,goal)
+        if case .stop = task.work { return task }
+        guard case .wait = task.work else { (*(*w).state).active += 1; return task }
+        let seen = first.pointee
+        drop(first)
+        var tries = codec_row_progress.patience; while tries > 0 && (*w).ticks.load(ordering: .acquiring) == seen { sync.spin_loop_hint(); tries -= 1 }
+        if tries > 0 { continue }
+        let second = core.lock_mutex((*w).mutex); (*(*w).state).waiting += 1
+        var still = { [seen] mutating (value: borrowing Int) -> Bool in return value == seen }
+        let lock = (*w).changed.wait_while(consume second,(*w).mutex,&still)
+        (*(*w).state).waiting -= 1
+        drop(lock)
+    }
+}
+struct Parse { let w: *Board; let on: Int; let chain: Int; let goal: Int }
+unsafe func row_parsed(_ context: *Void) -> Bool { let c = raw.cast_const<Void,Parse>(context); return publish((*c).w,Task(work: .parse((*c).chain),on: (*c).on),(*c).goal) }
+unsafe func perform(_ w: *Board, _ lane: Int, _ goal: Int) {
+    while true {
+        let task = obtain(w,goal); let t = raw.offset((*w).tracks,by: task.on); let p = raw.as_const(&(*t).p); let l = raw.offset((*w).loops,by: lane)
+        switch task.work {
+        case .parse(let i):
+            let c = Parse(w: w,on: task.on,chain: i,goal: goal)
+            if !vvc_frame.parse(p,i,(*t).parsing,raw.cast_const<Parse,Void>(&c),row_parsed) { _ = publish(w,Task(work: .failure,on: task.on),goal) }
+            continue
+        case .derive(let i): if !vvc_frame.derive(p,i) { _ = publish(w,Task(work: .failure,on: task.on),goal); continue }
+        case .rebuild(let i): vvc_frame.rebuild(p,i,raw.offset((*w).lanes,by: lane),(*t).gates)
+        case .edge(let n): vvc_frame.deblock(p,n,(*t).edges)
+        case .offset(let n): vvc_frame.offset(p,n,l)
+        case .adapt(let n): vvc_frame.adapt(p,n,l)
+        case .failure: continue
+        case .wait: continue
+        case .stop: return
+        }
+        _ = publish(w,task,goal)
+    }
+}

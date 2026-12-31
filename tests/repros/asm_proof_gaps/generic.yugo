@@ -1,0 +1,20 @@
+// yugoc --verify: a kernel with a compile-time parameter is not proved for the values it is used with.
+import core
+@verify unsafe func fill<const Wide: Bool>(_ dst: WriteSpan<u8>, _ v: u64)
+    requires dst.count >= 16
+    modifies dst
+{
+    asm {
+        var x: v
+        dup x.16b, v
+        const if Wide { str x.q, [dst] } else { str x.d, [dst] }
+    }
+}
+@verify unsafe func both(_ dst: WriteSpan<u8>, _ v: u64)
+    requires dst.count >= 16
+    modifies dst
+{
+    fill<true>(inout dst[0..<dst.count],v)
+    fill<false>(inout dst[0..<dst.count],v)
+}
+func main() { }

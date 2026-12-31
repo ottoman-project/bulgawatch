@@ -1,0 +1,80 @@
+unsafe module
+import core
+import media
+import platform
+import video_planes
+import pixel_format
+import raw
+import media_error
+
+public func describe(_ frame: *media.AVFrame, hdr: Bool = false) -> Result<platform.BWVideoFrame,
+    i32> {
+    let format = frame.pointee.format
+    let jpeg = format == media.AV_PIX_FMT_YUVJ420P || format == media.AV_PIX_FMT_YUVJ422P ||
+        format == media.AV_PIX_FMT_YUVJ444P
+    return video_planes.describe_planes(
+        Int(frame.pointee.width),
+        Int(frame.pointee.height),
+        pixel_format.describe(format)?,
+        frame.pointee.color_range,
+        jpeg,
+        frame.pointee.colorspace,
+        frame.pointee.color_primaries,
+        frame.pointee.color_trc,
+        frame.pointee.chroma_location,
+        Int(frame.pointee.sample_aspect_ratio.num),
+        Int(frame.pointee.sample_aspect_ratio.den),
+        [
+            raw.as_const(frame.pointee.data[0]),
+            raw.as_const(frame.pointee.data[1]),
+            raw.as_const(frame.pointee.data[2])
+        ],
+        [frame.pointee.linesize[0], frame.pointee.linesize[1], frame.pointee.linesize[2]],
+        metadata(frame),
+        hdr
+    )
+}
+
+public func describe_surface(_ frame: *media.AVFrame, _ surface: *mut Void, deep: Bool, hdr: Bool)
+    -> Result<platform.BWVideoFrame, i32> {
+    var view = describe(frame, hdr: hdr)?
+    view.surface = surface
+    view.left = i32(truncating: frame.pointee.crop_left)
+    view.top = i32(truncating: frame.pointee.crop_top)
+
+    if deep {
+        view.color.big_endian = 2
+    }
+    return .ok(view)
+}
+
+// Side data expires with the decoded frame. Copy validated values before enqueueing.
+public func metadata(_ frame: *media.AVFrame) -> platform.BWHdrMetadata {
+    var result = video_planes.empty_hdr()
+    let light = media.av_frame_get_side_data(frame, media.AV_FRAME_DATA_CONTENT_LIGHT_LEVEL)
+    if light != nil && light.pointee.data != nil && light.pointee.size >=
+        UInt(raw.size_of<media.AVContentLightMetadata>()) {
+        let value = raw.cast<u8, media.AVContentLightMetadata>(light.pointee.data).pointee
+        if value.MaxCLL > 0 && value.MaxCLL <= 10000 && value.MaxFALL <= value.MaxCLL {
+            result.max_cll = f64(value.MaxCLL)
+            result.max_fall = f64(value.MaxFALL)
+        }
+    }
+    let mastering = media.av_frame_get_side_data(
+        frame,
+        media.AV_FRAME_DATA_MASTERING_DISPLAY_METADATA
+    )
+    if mastering != nil && mastering.pointee.data != nil && mastering.pointee.size >=
+        UInt(raw.size_of<media.AVMasteringDisplayMetadata>()) {
+        let value = raw.cast<u8, media.AVMasteringDisplayMetadata>(mastering.pointee.data).pointee
+        if value.has_luminance != 0 && value.min_luminance.den > 0 && value.max_luminance.den > 0 {
+            let lo = f64(value.min_luminance.num) / f64(value.min_luminance.den)
+            let hi = f64(value.max_luminance.num) / f64(value.max_luminance.den)
+            if core.is_finite(lo) && core.is_finite(hi) && lo >= 0.0 && hi > lo && hi <= 10000.0 {
+                result.mastering_min = lo
+                result.mastering_max = hi
+            }
+        }
+    }
+    return result
+}

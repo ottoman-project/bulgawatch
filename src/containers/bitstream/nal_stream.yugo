@@ -1,0 +1,269 @@
+import core
+import codec_bits
+import mpeg2
+import vvc_params
+import nal_headers
+import packet_stream
+import media_error
+
+public struct Range { public let start: Int; public let end: Int }
+
+public func next_unit(_ b: ReadSpan<u8>, _ at: inout Int) -> Optional<Range> {
+    while at <= b.count-4 {
+        let code = mpeg2.start_code(b,at)
+        if code == b.count { break }
+        let start = code+3; let after = mpeg2.start_code(b,start)
+        var end = after
+        if after == b.count && b.count >= start+3 && b[b.count-3] == 0 && b[b.count-2] == 0 && b[b.count-1] == 1 { end -= 3 }
+        while end > start && b[end-1] == 0 { end -= 1 }
+        at = after
+        if end > start { return .some(Range(start: start,end: end)) }
+    }
+    at = b.count
+    return .none
+}
+public func from_annex_b(_ b: ReadSpan<u8>, _ out: inout core.Buffer<u8>) -> Result<(),i32> {
+    out.clear(); var at = 0
+    while let r = next_unit(b,&at) { packet_stream.put(&out,r.end-r.start,4)?; packet_stream.append(&out,b[r.start..<r.end])? }
+    return .ok(())
+}
+
+public func pack(_ b: ReadSpan<u8>, _ codec: packet_stream.Codec, _ out: inout core.Buffer<u8>) -> Result<(),i32> {
+    out.clear(); var at = 0
+    while let r = next_unit(b,&at) {
+        if is_marker(codec,nal_kind(codec,b[r.start..<r.end])) { continue }
+        packet_stream.put(&out,r.end-r.start,4)?; packet_stream.append(&out,b[r.start..<r.end])?
+    }
+    return .ok(())
+}
+public func to_annex_b(_ b: ReadSpan<u8>, _ width: Int, _ out: inout core.Buffer<u8>) -> Result<(),i32> {
+    var at = 0
+    while at < b.count { let nal = codec_bits.next_nal(b,&at,width)?; packet_stream.put(&out,1,4)?; packet_stream.append(&out,nal)? }
+    return .ok(())
+}
+
+public func widen(_ b: ReadSpan<u8>, _ width: Int, _ out: inout core.Buffer<u8>) -> Result<(),i32> {
+    out.clear(); var at = 0
+    while at < b.count { let nal = codec_bits.next_nal(b,&at,width)?; packet_stream.put(&out,nal.count,4)?; packet_stream.append(&out,nal)? }
+    return .ok(())
+}
+
+public func nal_kind(_ codec: packet_stream.Codec, _ nal: ReadSpan<u8>) -> Int {
+    if nal.count < header_size(codec) { return -1 }
+    switch codec {
+    case .hevc: return Int(nal[0]>>1)&63
+    case .vvc: return Int(nal[1]>>3)
+    default: return Int(nal[0])&31
+    }
+}
+public func header_size(_ codec: packet_stream.Codec) -> Int { return if codec == .h264 { 1 } else { 2 } }
+
+func is_marker(_ codec: packet_stream.Codec, _ kind: Int) -> Bool {
+    switch codec {
+    case .hevc: return kind >= 35 && kind <= 38
+    case .vvc: return (kind >= 20 && kind <= 22) || kind == 25
+    default: return kind >= 9 && kind <= 12
+    }
+}
+public func is_delimiter(_ codec: packet_stream.Codec, _ kind: Int) -> Bool {
+    return kind == (if codec == .h264 { 9 } else { if codec == .hevc { 35 } else { 20 } })
+}
+// Leading pictures that need a picture from before the key picture. H.264
+// does not mark them, so all of its leading pictures count.
+public func is_skipped(_ codec: packet_stream.Codec, _ kind: Int) -> Bool {
+    switch codec {
+    case .hevc: return kind == 8 || kind == 9
+    case .vvc: return kind == 3
+    default: return true
+    }
+}
+
+public func set_slot(_ codec: packet_stream.Codec, _ kind: Int) -> Int {
+    let first = if codec == .h264 { 6 } else { if codec == .hevc { 32 } else { 14 } }
+    return if kind >= first && kind < first+3 && !(codec == .h264 && kind == first) { kind-first } else { -1 }
+}
+
+struct Place { let at: Int; let shift: Int }
+func size_place(_ codec: packet_stream.Codec) -> Place {
+    return Place(at: if codec == .h264 { 4 } else { if codec == .hevc { 21 } else { 0 } },shift: if codec == .vvc { 1 } else { 0 })
+}
+public func length_size(_ codec: packet_stream.Codec, _ record: ReadSpan<u8>) -> Int {
+    let p = size_place(codec)
+    return if record.count > p.at { (Int(record[p.at])>>p.shift&3)+1 } else { 4 }
+}
+
+public func set_length_size(_ codec: packet_stream.Codec, _ record: inout core.Buffer<u8>) {
+    let p = size_place(codec); let b = record.at_mut(p.at); b.pointee |= u8(3<<p.shift)
+}
+
+public func is_key(_ b: ReadSpan<u8>, _ codec: packet_stream.Codec) -> Result<Bool,i32> {
+    var at = 0
+    while at < b.count {
+        let kind = nal_kind(codec,codec_bits.next_nal(b,&at,4)?)
+        if codec == .hevc { if kind < 32 { return .ok(kind >= 16 && kind <= 23) } }
+        else if codec == .vvc { if kind <= 11 { return .ok(kind >= 7 && kind <= 10) } }
+        else if kind >= 1 && kind <= 5 { return .ok(kind == 5) }
+    }
+    return .ok(false)
+}
+
+struct Entry { var id: Int; var bytes: core.Buffer<u8> }
+public struct ParameterSets {
+    public let codec: packet_stream.Codec
+    var sets: [core.Buffer<Entry>;3]
+    var rbsp: core.Buffer<u8>
+    public var sequences: core.Buffer<nal_headers.Sequence>
+    public var pictures: core.Buffer<nal_headers.Picture>
+    public var active: Int = -1
+    public var version: Int = 0
+
+    public func ready() -> Bool {
+        return self.sets[1].count() > 0 && self.sets[2].count() > 0 && (self.codec != .hevc || self.sets[0].count() > 0)
+    }
+    public func sequence() -> Optional<nal_headers.Sequence> {
+        return if self.active < 0 { .none } else { .some(self.sequences.at(self.active).pointee) }
+    }
+    public mutating func add(_ raw_nal: ReadSpan<u8>) -> Result<Bool,i32> {
+        let slot = set_slot(self.codec,nal_kind(self.codec,raw_nal))
+        if slot < 0 { return .ok(false) }
+        if self.codec == .vvc && raw_nal[0] != 0 { return .ok(true) }
+        // An Annex B remux can leave zero padding inside the stored length.
+        var end = raw_nal.count
+        while end > 0 && raw_nal[end-1] == 0 { end -= 1 }
+        let nal = raw_nal[0..<end]; let head = header_size(self.codec)
+        if nal.count <= head || nal.count > 65535 { return .err(media_error.invalid_input) }
+        codec_bits.rbsp(nal[head..<nal.count],into: &self.rbsp)?
+        var id = 0; let bytes = self.rbsp.span()
+        if slot == 0 { id = Int(bytes[0]>>4) }
+        else if slot == 1 {
+            let s = switch self.codec {
+            case .hevc: nal_headers.hevc_sequence(bytes,&id)?
+            case .vvc: nal_headers.vvc_sequence(bytes,&id)?
+            default: nal_headers.avc_sequence(bytes,&id)?
+            }
+            self.sequences.at_mut(id).pointee = s; self.active = id
+        } else {
+            let p = switch self.codec {
+            case .hevc: nal_headers.hevc_picture(bytes,&id)?
+            case .vvc: nal_headers.vvc_picture(bytes,&id)?
+            default: nal_headers.avc_picture(bytes,&id)?
+            }
+            self.pictures.at_mut(id).pointee = p
+        }
+        let list = inout self.sets[slot]
+        for i in 0..<list.pointee.count() {
+            let e = list.pointee.at_mut(i)
+            if e.pointee.id != id { continue }
+            if core.bytes_equal(e.pointee.bytes.span(),nal) { return .ok(true) }
+            e.pointee.bytes.clear(); packet_stream.append(&e.pointee.bytes,nal)?
+            self.version += 1; return .ok(true)
+        }
+        var bytes_copy = core.buffer<u8>(capacity: 0); packet_stream.append(&bytes_copy,nal)?
+        if case .err(_) = list.pointee.try_append(Entry(id: id,bytes: consume bytes_copy)) { return .err(media_error.out_of_memory) }
+        self.version += 1
+        return .ok(true)
+    }
+    public mutating func scan(_ sample: ReadSpan<u8>) -> Result<(),i32> {
+        var at = 0
+        while at < sample.count { _ = self.add(codec_bits.next_nal(sample,&at,4)?)? }
+        return .ok(())
+    }
+    public func annex_b(_ out: inout core.Buffer<u8>) -> Result<(),i32> {
+        for k in 0..<3 {
+            for e in borrow self.sets[k].span() { packet_stream.put(&out,1,4)?; packet_stream.append(&out,e.pointee.bytes.span())? }
+        }
+        return .ok(())
+    }
+    func list(_ k: Int, _ out: inout core.Buffer<u8>) -> Result<(),i32> {
+        for e in borrow self.sets[k].span() {
+            packet_stream.put(&out,e.pointee.bytes.count(),2)?; packet_stream.append(&out,e.pointee.bytes.span())?
+        }
+        return .ok(())
+    }
+    func vvc_record(_ s: nal_headers.Sequence, _ out: inout core.Buffer<u8>) -> Result<(),i32> {
+        packet_stream.put(&out,if s.nested { 0xff } else { 0xfe },1)?
+        if s.nested {
+            packet_stream.put(&out,(s.layers<<4)|s.chroma,2)?; packet_stream.put(&out,((s.depth-8)<<5)|31,1)?
+            var rbsp = core.buffer<u8>(capacity: 0); var found = false
+            for e in borrow self.sets[1].span() {
+                if e.pointee.id != self.active { continue }
+                let nal = e.pointee.bytes.span(); codec_bits.rbsp(nal[2..<nal.count],into: &rbsp)?; found = true
+            }
+            if !found { return .err(media_error.invalid_input) }
+            let b = rbsp.span(); var bits = vvc_params.Bits(bytes: b); bits.pos = 16
+            let p = vvc_params.profile(&bits,s.layers)?
+            if p.constraint_bytes > 63 { return .err(media_error.unsupported) }
+            packet_stream.put(&out,p.constraint_bytes,1)?; packet_stream.append(&out,b[2..<(bits.pos>>3)])?
+            packet_stream.put(&out,s.coded_width,2)?; packet_stream.put(&out,s.coded_height,2)?; packet_stream.put(&out,0,2)?
+        }
+        let first = if self.sets[0].count() > 0 { 0 } else { 1 }
+        packet_stream.put(&out,3-first,1)?
+        for k in first..<3 {
+            packet_stream.put(&out,128|(14+k),1)?; packet_stream.put(&out,self.sets[k].count(),2)?; self.list(k,&out)?
+        }
+        return .ok(())
+    }
+    public func record(_ out: inout core.Buffer<u8>) -> Result<(),i32> {
+        if !self.ready() { return .err(media_error.invalid_input) }
+        guard let s = self.sequence() else { return .err(media_error.invalid_input) }
+        out.clear()
+        if self.codec == .vvc { return self.vvc_record(s,&out) }
+        if self.codec == .h264 {
+            let n = self.sets[1].count(); let m = self.sets[2].count()
+            if n > 31 || m > 255 { return .err(media_error.invalid_input) }
+            for v in [1,s.profile,s.compat,s.level,255,224|n] { packet_stream.put(&out,v,1)? }
+            self.list(1,&out)?; packet_stream.put(&out,m,1)?; self.list(2,&out)?
+            if s.profile != 66 && s.profile != 77 && s.profile != 88 {
+                for v in [252|s.chroma,248|(s.depth-8),248|(s.chroma_depth-8),0] { packet_stream.put(&out,v,1)? }
+            }
+            return .ok(())
+        }
+        packet_stream.put(&out,1,1)?; packet_stream.append(&out,core.read_span(s.tier))?
+        packet_stream.put(&out,0xf000,2)?
+        for v in [252,252|s.chroma,248|(s.depth-8),248|(s.chroma_depth-8),0,0,
+            (s.layers<<3)|(if s.nested { 4 } else { 0 })|3,3] { packet_stream.put(&out,v,1)? }
+        for k in 0..<3 {
+            packet_stream.put(&out,128|(32+k),1)?; packet_stream.put(&out,self.sets[k].count(),2)?; self.list(k,&out)?
+        }
+        return .ok(())
+    }
+    public mutating func load(_ config: ReadSpan<u8>) -> Result<Int,i32> {
+        let hevc = self.codec == .hevc; let vvc = self.codec == .vvc
+        if config.count < (if hevc { 23 } else { if vvc { 2 } else { 7 } }) || (!vvc && config[0] != 1) { return .err(media_error.invalid_input) }
+        let width = length_size(self.codec,config)
+        if width == 3 { return .err(media_error.invalid_input) }
+        var pos = if hevc { 23 } else { 5 }; var arrays = if hevc { Int(config[22]) } else { 2 }
+        if vvc {
+            pos = 1
+            if (config[0]&1) != 0 {
+                var b = vvc_params.Bits(bytes: config); b.pos = 17; let layers = b.u(3)?; b.pos = 40
+                _ = vvc_params.profile(&b,core.max(1,layers))?; pos = (b.pos>>3)+6
+            }
+            arrays = codec_bits.length_prefix(config,&pos,1)?
+        }
+        for i in 0..<arrays {
+            var count = 0
+            if vvc {
+                let kind = codec_bits.length_prefix(config,&pos,1)?&31
+                count = if kind == 12 || kind == 13 { 1 } else { codec_bits.length_prefix(config,&pos,2)? }
+            } else if hevc { _ = codec_bits.length_prefix(config,&pos,1)?; count = codec_bits.length_prefix(config,&pos,2)? }
+            else { count = codec_bits.length_prefix(config,&pos,1)?; if i == 0 { count &= 31 } }
+            for _ in 0..<count { _ = self.add(codec_bits.next_nal(config,&pos,2)?)? }
+        }
+        return .ok(width)
+    }
+    public func describe(_ info: inout packet_stream.StreamInfo) {
+        guard let s = self.sequence() else { return }
+        info.video.width = s.width; info.video.height = s.height
+        info.video.sar_num = s.sar_num; info.video.sar_den = s.sar_den
+        info.video.primaries = s.primaries; info.video.transfer = s.transfer; info.video.matrix = s.matrix
+        info.video.range = s.range; info.video.reorder = s.reorder
+    }
+}
+public func parameter_sets(_ codec: packet_stream.Codec) -> Result<ParameterSets,i32> {
+    var sequences = core.buffer<nal_headers.Sequence>(capacity: 0); var pictures = core.buffer<nal_headers.Picture>(capacity: 0)
+    if !core.try_resize_buffer(&sequences,count: 32,fill: nal_headers.Sequence()) ||
+        !core.try_resize_buffer(&pictures,count: 256,fill: nal_headers.Picture()) { return .err(media_error.out_of_memory) }
+    return .ok(ParameterSets(codec: codec,sets: [core.buffer<Entry>(capacity: 0),core.buffer<Entry>(capacity: 0),core.buffer<Entry>(capacity: 0)],
+        rbsp: core.buffer<u8>(capacity: 0),sequences: consume sequences,pictures: consume pictures))
+}

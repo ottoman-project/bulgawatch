@@ -1,0 +1,359 @@
+import av1
+import av1_header
+import sample_av1
+import sample_vvc
+import vvc_samples
+import vp8
+import vp8_header
+import vp9
+import vp9_header
+import avc
+import hevc
+import codec_picture
+import codec_bits
+import core
+import heap
+import isobmff
+import mjpeg
+import sample_cursor
+import sample_hevc
+import sample_avc
+import media_error
+
+enum PictureDecoder {
+    case h264(avc.Decoder)
+    case h265(hevc.Decoder)
+    case av1(av1.Decoder)
+    // Boxed, because every stream has room for the largest case and worker
+    // threads have small stacks.
+    case vp9(Unique<vp9.Decoder>)
+    case vp8(Unique<vp8.Decoder>)
+    case jpeg(Unique<mjpeg.Decoder>)
+    case h266(Unique<vvc_samples.Decoder>)
+    func pixels() -> ReadSpan<u8> from self {
+        switch borrow self { case .h264(let d): return d.pointee.pixels(); case .h265(let d): return d.pointee.pixels(); case .av1(let d): return d.pointee.pixels(); case .vp9(let d): return d.pointee.pointee.pixels(); case .vp8(let d): return d.pointee.pointee.pixels(); case .jpeg(let d): return d.pointee.pointee.pixels(); case .h266(let d): return d.pointee.pointee.pixels() }
+    }
+    func starts_access_point(_ packet: ReadSpan<u8>) -> Result<Bool,i32> {
+        switch borrow self { case .h264(let d): return d.pointee.starts_idr(packet); case .h265(let d): return d.pointee.starts_access_point(packet); case .av1(_): return .ok(av1_header.access(packet)?.key); case .vp9(_): return vp9_key(packet); case .vp8(_): return .ok(vp8_header.tag(packet)?.key); case .jpeg(_): return .ok(true); case .h266(let d): return d.pointee.pointee.starts_access_point(packet) }
+    }
+    func updated_parameters() -> Bool {
+        switch borrow self { case .h265(let d): return d.pointee.updated_parameters; case .h266(let d): return d.pointee.pointee.updated_parameters; case .h264(_), .av1(_), .vp9(_), .vp8(_), .jpeg(_): return false }
+    }
+    mutating func restore_prefix(_ cursor: inout sample_cursor.Cursor, _ index: Int) -> Result<Bool,i32> {
+        switch inout self {
+        case .h264(_), .av1(_), .vp9(_), .vp8(_), .jpeg(_): return .err(media_error.invalid_input)
+        case .h265(let d):
+            let sample = cursor.samples[index]
+            if sample.size > 67108864 { return .err(isobmff.too_large) }
+            let width = d.pointee.length_size(); var header = [u8(0);6]; var pos = 0; var updated = false
+            while pos < sample.size {
+                let h = core.write_span(&header)
+                cursor.read_part(sample,pos,into: inout h[0..<(width+2)])?
+                var at = 0; let size = codec_bits.length_prefix(core.read_span(header),&at,width)?; pos += width
+                if size < 2 || size > sample.size-pos { return .err(media_error.invalid_input) }
+                let kind = Int((header[width]>>1)&63)
+                if kind < 32 { break }
+                if kind >= 32 && kind <= 34 {
+                    if !core.try_resize_buffer(&cursor.packet,count: size,fill: u8(0)) { return .err(media_error.out_of_memory) }
+                    cursor.feed.pointee.read(sample,pos,cursor.packet.mutable_span())?
+                    d.pointee.restore_parameter(cursor.packet.span())?; updated = true
+                }
+                pos += size
+            }; return .ok(updated)
+        case .h266(let d):
+            let sample = cursor.samples[index]
+            if sample.size > 67108864 { return .err(isobmff.too_large) }
+            let width = d.pointee.pointee.length_size(); var header = [u8(0);6]; var pos = 0; var updated = false
+            while pos < sample.size {
+                let h = core.write_span(&header)
+                cursor.read_part(sample,pos,into: inout h[0..<(width+2)])?
+                var at = 0; let size = codec_bits.length_prefix(core.read_span(header),&at,width)?; pos += width
+                if size < 2 || size > sample.size-pos { return .err(media_error.invalid_input) }
+                let kind = Int(header[width+1]>>3)
+                if kind <= 11 { break }
+                if kind == 15 || kind == 16 {
+                    if !core.try_resize_buffer(&cursor.packet,count: size,fill: u8(0)) { return .err(media_error.out_of_memory) }
+                    cursor.feed.pointee.read(sample,pos,cursor.packet.mutable_span())?
+                    d.pointee.pointee.restore_parameter(cursor.packet.span())?; updated = true
+                }
+                pos += size
+            }; return .ok(updated)
+        }
+    }
+    mutating func keep() -> Int { switch inout self { case .h266(let d): return d.pointee.pointee.keep(); case .h264(_), .h265(_), .av1(_), .vp9(_), .vp8(_), .jpeg(_): return -1 } }
+    func kept(_ at: Int) -> ReadSpan<u8> from self { switch borrow self { case .h266(let d): return d.pointee.pointee.picture(at); case .h264(_), .h265(_), .av1(_), .vp9(_), .vp8(_), .jpeg(_): return self.pixels() } }
+    mutating func give_back(_ at: Int) { switch inout self { case .h266(let d): d.pointee.pointee.give_back(at); case .h264(_), .h265(_), .av1(_), .vp9(_), .vp8(_), .jpeg(_): } }
+    mutating func flush() {
+        switch inout self { case .h264(let d): d.pointee.flush(); case .h265(let d): d.pointee.flush(); case .av1(let d): d.pointee.flush(); case .vp9(let d): d.pointee.pointee.flush(); case .vp8(let d): d.pointee.pointee.flush(); case .jpeg(_):; case .h266(let d): d.pointee.pointee.flush() }
+    }
+    mutating func decode(_ cursor: inout sample_cursor.Cursor, _ window: inout sample_hevc.Window, _ avc_window: inout sample_avc.Window, _ av1_window: inout sample_av1.Window, _ vvc_window: inout sample_vvc.Window, _ index: Int, _ primed: Bool) -> Result<codec_picture.Decoded,i32> {
+        switch inout self {
+        case .h264(let d): avc_window.decode(&d.pointee,&cursor,index,primed)?; return .ok(codec_picture.Decoded(format: d.pointee.format))
+        case .h265(let d): return window.decode(&d.pointee,&cursor,index,primed)
+        case .av1(let d): return av1_window.decode(&d.pointee,&cursor)
+        case .h266(let d): return vvc_window.decode(&d.pointee.pointee,&cursor)
+        case .vp8(let d): return d.pointee.pointee.decode(cursor.packet.span())
+        case .jpeg(let d): return d.pointee.pointee.decode(cursor.packet.span())
+        case .vp9(let d): return decode_superframe(&d.pointee.pointee,cursor.packet.span())
+        }
+    }
+}
+func vp9_key(_ packet: ReadSpan<u8>) -> Result<Bool,i32> {
+    let parts = vp9_header.index(packet,packet.count)?
+    for i in 0..<parts.count { if vp9_header.prefix(packet[parts.start(i)..<parts.ends[i]])?.key { return .ok(true) } }
+    return .ok(false)
+}
+
+func decode_superframe(_ d: inout vp9.Decoder, _ packet: ReadSpan<u8>) -> Result<codec_picture.Decoded,i32> {
+    let parts = vp9_header.index(packet,packet.count)?
+    for i in 0..<parts.count {
+        let pic = d.decode(packet[parts.start(i)..<parts.ends[i]])?
+        if i == parts.count-1 { return .ok(pic) }
+        if pic.show { return .err(media_error.unsupported) }
+    }
+    return .err(media_error.invalid_input)
+}
+func decoder(_ cursor: borrowing sample_cursor.Cursor, _ index: Int) -> Result<PictureDecoder,i32> {
+    let kind = cursor.coding(index); let config = cursor.config(index)
+    if kind == isobmff.tag("avc1") || kind == isobmff.tag("avc3") { return .ok(.h264(avc.create(config)?)) }
+    if kind == isobmff.tag("hvc1") || kind == isobmff.tag("hev1") { return .ok(.h265(hevc.create(config)?)) }
+    if kind == isobmff.tag("vvc1") || kind == isobmff.tag("vvi1") { return .ok(.h266(heap.boxed(vvc_samples.create(config)?)?)) }
+    if kind == isobmff.tag("vp09") { return .ok(.vp9(heap.boxed(vp9.create()?)?)) }
+    if kind == isobmff.tag("vp08") { return .ok(.vp8(heap.boxed(vp8.create()?)?)) }
+    if kind == isobmff.tag("jpeg") || kind == isobmff.tag("mjpa") { return .ok(.jpeg(heap.boxed(mjpeg.create(config)?)?)) }
+    if kind == isobmff.tag("av01") {
+        var av = av1.create()?; if config.count > 0 { av.configure(config)? }
+        return .ok(.av1(consume av))
+    }
+    return .err(media_error.unsupported)
+}
+
+func replaces(_ coding: Int) -> Bool { return coding == isobmff.tag("hev1") || coding == isobmff.tag("vvi1") }
+struct ParameterHistory {
+    var start: Int = -1; var next: Int = 0; var updates: core.Buffer<Int>; var replay: Int = -1
+    mutating func select(_ start: Int) {
+        if self.start != start { self.start = start; self.next = start; self.updates.clear() }
+    }
+    mutating func record(_ index: Int, _ updated: Bool) -> Result<(),i32> {
+        if self.start >= 0 && index == self.next {
+            if updated { switch self.updates.try_append(index) { case .err(_): return .err(media_error.out_of_memory); case .ok(_): } }
+            self.next += 1
+        }; return .ok(())
+    }
+    mutating func restore(_ d: inout PictureDecoder, _ cursor: inout sample_cursor.Cursor) -> Result<(),i32> {
+        if self.replay < self.updates.count() && self.updates.at(self.replay).pointee < cursor.position {
+            _ = d.restore_prefix(&cursor,self.updates.at(self.replay).pointee)?; self.replay += 1
+        } else if self.next < cursor.position {
+            let index = self.next; let updated = d.restore_prefix(&cursor,index)?
+            self.record(index,updated)?; self.replay = self.updates.count()
+        } else { self.replay = -1 }
+        return .ok(())
+    }
+}
+struct Frame {
+    var image: Int = -1; var sample: Int = -1; var pts: Int = 0; var duration: Int = 0
+    var format: codec_picture.Format = codec_picture.Format(width: 0,height: 0)
+}
+public enum Step { case frame; case again; case end }
+public struct Stream {
+    public var cursor: sample_cursor.Cursor
+    private var decoder_: PictureDecoder; private var description_: Int; private var seek_sync_: Bool
+    private var avc_window_: sample_avc.Window; private var window_: sample_hevc.Window; private var av1_window_: sample_av1.Window; private var vvc_window_: sample_vvc.Window; private var primed_: Bool = false
+    private var history_: ParameterHistory
+    private var minimum_: core.Buffer<Int>; private let reordered_: Bool
+    private var storage_: core.Buffer<codec_picture.PlaneBuffer>
+    private var pending_: [Frame;16]; private var shown_: Int
+    private let resilient_: Bool; private var began_: Bool = false; private var taken_: Bool = false
+    private var attempts_: Int = 0; private var fault_: i32 = 0; private var seeked_: Bool = false
+    private var skipping_: Bool = false; private var resumed_: Optional<Int> = .none
+    public var format: codec_picture.Format; public var pts: Int; public var duration: Int
+    public func pixels() -> ReadSpan<u8> from self {
+        if self.shown_ >= 0 && self.pending_[self.shown_].image >= 0 { return self.decoder_.kept(self.pending_[self.shown_].image) }
+        if self.shown_ >= 0 { return self.storage_.at(self.shown_).pointee.span() }
+        if self.window_.buffered { return self.window_.output.span() }
+        return self.decoder_.pixels()
+    }
+    mutating func reset_windows() { self.avc_window_.reset(); self.window_.reset(); self.av1_window_.reset(); self.vvc_window_.reset() }
+    mutating func release(_ i: Int) {
+        self.storage_.at_mut(i).pointee.release()
+        if self.pending_[i].image >= 0 { self.decoder_.give_back(self.pending_[i].image); self.pending_[i].image = -1 }
+    }
+    mutating func detach() -> Result<(),i32> {
+        for i in 0..<16 {
+            if self.pending_[i].sample < 0 || self.pending_[i].image < 0 { continue }
+            let src = self.decoder_.kept(self.pending_[i].image); let output = self.storage_.at_mut(i)
+            output.pointee.release(); let buf = inout output.pointee.bytes; buf.pointee.clear()
+            if !buf.pointee.try_reserve(capacity: src.count) || !core.try_append_bytes(&buf.pointee,src) { return .err(media_error.out_of_memory) }
+            self.decoder_.give_back(self.pending_[i].image); self.pending_[i].image = -1
+        }
+        return .ok(())
+    }
+    public mutating func seek(_ tick: Int) {
+        self.reset_windows(); self.primed_ = false
+        self.cursor.seek(tick); self.decoder_.flush(); self.description_ = 0; self.seek_sync_ = true; self.history_.replay = -1
+        for i in 0..<self.storage_.count() { self.storage_.at_mut(i).pointee.release() }
+        self.pending_ = [Frame();16]; self.shown_ = -1
+        self.skipping_ = false; self.resumed_ = .none; self.seeked_ = true; self.fault_ = 0
+    }
+    mutating func recover() -> Result<(),i32> {
+        self.reset_windows(); self.primed_ = false; self.detach()?
+        if self.description_ > 0 && replaces(self.cursor.coding(self.description_)) { self.decoder_.flush() } else { self.description_ = 0 }
+        self.seek_sync_ = false; self.history_.replay = -1; self.skipping_ = true; self.resumed_ = .none
+        return .ok(())
+    }
+    mutating func skip() -> Bool {
+        if !self.skipping_ && self.resumed_ == .none { return false }
+        let at = self.cursor.position
+        if at >= self.cursor.samples.count() { return false }
+        let samples = self.cursor.samples.columns(); let pts = samples.pts[at]
+        if samples.sync[at] { self.skipping_ = false; self.resumed_ = .some(pts); return false }
+        if let key = self.resumed_ { if pts >= key { self.resumed_ = .none; return false } }
+        self.cursor.position += 1
+        return true
+    }
+    func ready(_ pts: Int) -> Bool {
+        let position = self.cursor.position
+        if self.cursor.complete() { return position >= self.minimum_.count() || pts <= self.minimum_.at(position).pointee }
+        let next = self.cursor.samples.columns().pts
+        for i in position..<next.count { if next[i] < pts { return false } }
+        return true
+    }
+    public mutating func step() -> Result<Step,i32> {
+        self.taken_ = false
+        switch self.advance() {
+        case .err(let e):
+            if !self.resilient_ || !(self.began_ || self.seeked_) || !self.taken_ || !media_error.passable(e,self.attempts_) { return .err(e) }
+            self.attempts_ += 1; if self.fault_ == 0 { self.fault_ = e }; self.recover()?
+            return .ok(.again)
+        case .ok(let step):
+            if case .end = step { if !self.began_ && self.fault_ != 0 { return .err(self.fault_) } }
+            return .ok(step)
+        }
+    }
+    mutating func advance() -> Result<Step,i32> {
+        if self.shown_ >= 0 { self.release(self.shown_) }; self.shown_ = -1
+        if self.history_.replay >= 0 { self.history_.restore(&self.decoder_,&self.cursor)?; return .ok(.again) }
+        if self.cursor.fill()? == .pending { return .ok(.again) }
+        var first = -1; var free = -1
+        if self.reordered_ {
+            for i in 0..<16 {
+                let f = self.pending_[i]
+                if f.sample < 0 { free = i; continue }
+                if first < 0 || f.pts < self.pending_[first].pts || (f.pts == self.pending_[first].pts && f.sample < self.pending_[first].sample) { first = i }
+            }
+            if first >= 0 && self.ready(self.pending_[first].pts) {
+                let f = self.pending_[first]; self.shown_ = first; self.pending_[first].sample = -1
+                self.pts = f.pts; self.duration = self.cursor.span(f.pts,f.duration); self.format = f.format; self.cursor.feed.pointee.adjust(&self.format)
+                self.primed_ = true; return .ok(.frame)
+            }
+        }
+        if self.resilient_ && self.cursor.position < self.cursor.samples.count() && self.cursor.samples.columns().size[self.cursor.position] == 0 {
+            self.cursor.position += 1
+            if !self.skipping_ { self.recover()? }
+            return .ok(.again)
+        }
+        if self.skip() { return .ok(.again) }
+        let next: Optional<sample_cursor.Sample> = if self.avc_window_.has(self.cursor.position) { .some(self.avc_window_.next(&self.cursor)) }
+            else if self.av1_window_.has(self.cursor.position) { .some(self.av1_window_.next(&self.cursor)) }
+            else if self.vvc_window_.has(self.cursor.position) { .some(self.vvc_window_.next(&self.cursor)) }
+            else if case .h265(let d) = inout self.decoder_ { self.window_.next(&d.pointee,&self.cursor)? } else { self.cursor.next()? }
+        if let s = next {
+            let index = self.cursor.position-1; self.taken_ = true
+            if self.description_ != s.description {
+                self.reset_windows(); self.primed_ = false; self.detach()?
+                self.decoder_ = decoder(self.cursor,s.description)?; self.description_ = s.description
+                var start = -1
+                if replaces(self.cursor.coding(s.description)) {
+                    start = 0
+                    if self.cursor.feed.pointee.descriptions() > 1 {
+                        start = index; let desc = self.cursor.samples.columns().description
+                        while start > 0 && desc[start-1] == s.description { start -= 1 }
+                    }
+                }
+                self.history_.select(start)
+            }
+            if self.seek_sync_ {
+                // A recovery-point I picture in an open GOP can be followed by
+                // leading B pictures that still reference the preceding GOP.
+                if !self.cursor.feed.pointee.recovers(index) && !self.decoder_.starts_access_point(self.cursor.packet.span())? && self.cursor.back_up(index) {
+                    self.reset_windows(); self.description_ = 0
+                    return .ok(.again)
+                }
+                self.seek_sync_ = false
+                if self.history_.start >= 0 && self.history_.start < index {
+                    self.cursor.position = index; self.history_.replay = 0; return .ok(.again)
+                }
+            }
+            let decoded = self.decoder_.decode(&self.cursor,&self.window_,&self.avc_window_,&self.av1_window_,&self.vvc_window_,index,self.primed_)?
+            self.began_ = true; self.attempts_ = 0
+            self.history_.record(index,self.decoder_.updated_parameters())?
+            if decoded.discard_prior {
+                if self.reordered_ { for i in 0..<16 { self.release(i) } }
+                self.pending_ = [Frame();16]; first = -1; free = 0
+            }
+            if !decoded.show { return .ok(.again) }
+            let format = decoded.format
+            if (first < 0 || s.pts < self.pending_[first].pts) && self.ready(s.pts) {
+                self.pts = s.pts; self.duration = self.cursor.span(s.pts,s.duration); self.format = format; self.cursor.feed.pointee.adjust(&self.format)
+                self.primed_ = true; return .ok(.frame)
+            }
+            if free < 0 { return .err(media_error.too_large) }
+            let image = self.decoder_.keep()
+            if image >= 0 {
+                self.pending_[free] = Frame(image: image,sample: self.cursor.position-1,pts: s.pts,duration: s.duration,format: format)
+                return .ok(.again)
+            }
+            let size = if self.window_.buffered { self.window_.output.count() } else { self.decoder_.pixels().count }
+            var occupied = 0
+            for i in 0..<16 { if i != free { occupied += self.storage_.at(i).pointee.capacity() } }
+            if occupied+core.max(size,self.storage_.at(free).pointee.capacity()) > 268435456 {
+                occupied = 0
+                for i in 0..<16 {
+                    if self.pending_[i].sample < 0 { self.storage_.at_mut(i).pointee = codec_picture.storage() }
+                    else { occupied += self.storage_.at(i).pointee.capacity() }
+                }
+                if occupied+size > 268435456 { return .err(media_error.too_large) }
+            }
+            let output = self.storage_.at_mut(free)
+            var held = false
+            if self.window_.buffered {
+                output.pointee.exchange(&self.window_.output); held = true
+            } else {
+                switch inout self.decoder_ {
+                case .h264(let d): held = d.pointee.hold_output(&output.pointee,268435456-occupied)
+                case .h265(let d): held = d.pointee.hold_output(&output.pointee,268435456-occupied)
+                case .av1(_), .vp9(_), .vp8(_), .jpeg(_), .h266(_):
+                }
+            }
+            if !held {
+                let src = self.decoder_.pixels()
+                output.pointee.release(); let buf = inout output.pointee.bytes
+                buf.pointee.clear()
+                if !buf.pointee.try_reserve(capacity: size) || !core.try_append_bytes(&buf.pointee,src) { return .err(media_error.out_of_memory) }
+            }
+            self.pending_[free] = Frame(sample: self.cursor.position-1,pts: s.pts,duration: s.duration,format: format)
+            return .ok(.again)
+        }
+        return .ok(.end)
+    }
+}
+
+public func open(_ cursor: sample_cursor.Cursor, batch_hevc: Bool = true, playback: Bool = false, resilient: Bool = false) -> Result<Stream,i32> {
+    let complete = cursor.complete()
+    let samples = cursor.samples.columns()
+    let index = if samples.pts.count > 0 { samples.description[0] } else { 1 }
+    let codec = decoder(cursor,index)?
+    let start = if replaces(cursor.coding(index)) { 0 } else { -1 }
+    var minimum = core.buffer<Int>(capacity: 0); var storage = core.buffer<codec_picture.PlaneBuffer>(capacity: 0)
+    for i in 1..<(if complete { samples.pts.count } else { 1 }) {
+        if samples.pts[i] >= samples.pts[i-1] { continue }
+        if !core.try_resize_buffer(&minimum,count: samples.pts.count,fill: 0) { return .err(media_error.out_of_memory) }
+        var smallest = samples.pts[samples.pts.count-1]; var k = samples.pts.count
+        while k > 0 { k -= 1; smallest = core.min(smallest,samples.pts[k]); minimum.at_mut(k).pointee = smallest }
+        break
+    }
+    let reordered = !complete || minimum.count() > 0
+    if reordered { for _ in 0..<16 { switch storage.try_append(codec_picture.storage()) { case .ok(_): case .err(_): return .err(media_error.out_of_memory) } } }
+    return .ok(Stream(cursor: consume cursor,decoder_: consume codec,description_: index,seek_sync_: false,avc_window_: sample_avc.window(playback: playback),window_: sample_hevc.window(batch_hevc: batch_hevc),av1_window_: sample_av1.window(),vvc_window_: sample_vvc.window(),history_: ParameterHistory(start: start,updates: core.buffer<Int>(capacity: 0)),minimum_: consume minimum,reordered_: reordered,
+        storage_: consume storage,pending_: [Frame();16],shown_: -1,resilient_: resilient,format: codec_picture.Format(width: 0,height: 0),pts: 0,duration: 0))
+}

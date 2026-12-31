@@ -1,0 +1,38 @@
+import codec_picture
+import media_error
+import sample_cursor
+import vvc_samples
+
+package struct Window {
+    var first: Int = -1; var count: Int = 0
+    package mutating func reset() { self.count = 0 }
+    package func has(_ index: Int) -> Bool { return self.count > 0 && index == self.first }
+    package mutating func next(_ cursor: inout sample_cursor.Cursor) -> sample_cursor.Sample {
+        let index = cursor.position
+        cursor.position += 1
+        return cursor.samples[index]
+    }
+    package mutating func decode(_ d: inout vvc_samples.Decoder, _ cursor: inout sample_cursor.Cursor) -> Result<codec_picture.Decoded,i32> {
+        let index = cursor.position-1
+        if !self.has(index) {
+            if self.count != 0 { return .err(media_error.invalid_input) }
+            d.queue(cursor.packet.span())?
+            self.first = index; self.count = 1
+        }
+        while d.hungry() {
+            let at = self.first+self.count
+            if at >= cursor.samples.count() { break }
+            let s = cursor.samples[at]
+            if s.description != cursor.samples[index].description || s.size < 1 || s.size > 67108864 { break }
+            if !cursor.load(s) { break }
+            d.queue(cursor.packet.span())?
+            self.count += 1
+        }
+        self.first += 1; self.count -= 1
+        switch d.next() {
+        case .ok(let decoded): return .ok(decoded)
+        case .err(let e): self.count = 0; return .err(e)
+        }
+    }
+}
+package func window() -> Window { return Window() }

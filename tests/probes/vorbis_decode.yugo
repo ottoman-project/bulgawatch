@@ -1,0 +1,67 @@
+unsafe module
+import core
+import probe_status
+import media_error
+import media_file
+import io
+import media_stdout
+import system
+import vorbis
+
+func packet(_ bytes: ReadSpan<u8>, _ at: inout Int) -> Result<ReadSpan<u8>, i32> from bytes {
+    if bytes.count - at < 4 {
+        return .err(media_error.invalid_input)
+    }
+    let size = Int(bytes[at]) << 24 | Int(bytes[at + 1]) << 16 | Int(bytes[at + 2]) << 8 |
+        Int(bytes[at + 3])
+    at += 4
+    if size > bytes.count - at {
+        return .err(media_error.invalid_input)
+    }
+    let first = at
+    at += size
+    return .ok(bytes[first..<at])
+}
+func nanos() -> Int uses system.Clock {
+    switch system.Clock.monotonic() {
+        case .ok(let t):
+            return t.seconds * 1000000000 + t.nanoseconds
+        case .err(_):
+            return 0
+    }
+}
+func decode(_ path: ReadSpan<u8>, _ bench: Bool) -> Result<(), i32> uses system.Clock {
+    var file = media_file.open(path)?
+    var buffer = core.buffer<u8>(capacity: 0)
+    file.packet(0, file.size, &buffer)?
+    let bytes = buffer.span()
+    var at = 0
+    let id = packet(bytes, &at)?
+    let comment = packet(bytes, &at)?
+    let setup = packet(bytes, &at)?
+    var decoder = vorbis.create(id, comment, setup)?
+    while at < bytes.count {
+        let data = packet(bytes, &at)?
+        let start = if bench { nanos() } else { 0 }
+        let n = decoder.decode(data)?
+        if bench {
+            let elapsed = nanos() - start
+            print("\(n) \(elapsed)")
+        } else if n > 0 {
+            media_stdout.pcm(decoder.pcm())?
+        }
+    }
+    return .ok(())
+}
+func run() -> Result<Int, i32> uses system.Environment, system.Clock {
+    let args = probe_status.arguments()?
+    if args.count() != 3 { return .ok(probe_status.usage) }
+    let bench = core.bytes_equal(args[1].span(), core.string_bytes("--benchmark"))
+    if !bench && !core.bytes_equal(args[1].span(), core.string_bytes("--pcm")) {
+        return .ok(probe_status.usage)
+    }
+    decode(args[2].span(), bench)?
+    return .ok(probe_status.success)
+}
+
+func main() -> Int { return probe_status.exit_code(run()) }

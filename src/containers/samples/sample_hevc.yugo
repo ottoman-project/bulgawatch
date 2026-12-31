@@ -1,0 +1,266 @@
+import core
+import sync
+import codec_picture
+import codec_workers
+import hevc
+import hevc_picture
+import sample_cursor
+
+struct Entry {
+    var packet: core.Buffer<u8>; var pixels: core.Buffer<u8>
+    var updated: Bool = false
+    var result: codec_picture.Decoded = codec_picture.Decoded(format: codec_picture.Format(width: 0,height: 0))
+}
+struct Lane {
+    var decoder: hevc.Decoder; var entries: core.Buffer<Entry>
+    var first: Int = 0; var count: Int = 0; var done: Int = 0
+
+    mutating func load(_ cursor: inout sample_cursor.Cursor, _ index: Int, _ remaining: inout Int) -> Bool {
+        let sample = cursor.samples[index]
+        if sample.size < 1 || sample.size > remaining { return false }
+        guard case .ok(_) = self.entries.try_append(Entry(packet: core.buffer<u8>(capacity: 0),pixels: core.buffer<u8>(capacity: 0))) else { return false }
+        let entry = self.entries.at_mut(self.count)
+        if !core.try_resize_buffer(&entry.pointee.packet,count: sample.size,fill: u8(0)) { return false }
+        guard case .ok(_) = cursor.read(sample,into: entry.pointee.packet.mutable_span()) else { return false }
+        guard case .ok(let kind) = self.decoder.lookahead_prefix(entry.pointee.packet.span(),self.count == 0) else { return false }
+        if kind < 0 || (self.count == 0 && kind != 19 && kind != 20) { return false }
+        remaining -= sample.size; self.count += 1; return true
+    }
+    mutating func advance() {
+        if self.done == self.count { return }
+        let entry = self.entries.at_mut(self.done)
+        guard case .ok(let result) = self.decoder.decode(entry.pointee.packet.span()) else { self.count = self.done; return }
+        entry.pointee.result = result; entry.pointee.updated = self.decoder.updated_parameters; self.done += 1
+        if self.done < self.count && result.show {
+            if !core.try_append_bytes(&entry.pointee.pixels,self.decoder.pixels()) { self.count = self.done }
+        }
+    }
+}
+
+package struct Window {
+    private var workers: codec_workers.Team; private let budget: Int; private let batch_hevc: Bool
+    private var lanes: core.Buffer<Lane>; private var active: Int = 0
+    private var last: Int = -1; private var seeded: Int = -1; private var next_try: Int = 0
+    private var group_retry: Int = 0; private var group_first: Int = 0; private var group_start: Int = 0
+    private var group_end: Int = 0; private var group_closed: Bool = false; private var group_compressed: Int = 0
+    private var pair: core.Buffer<hevc.PairJob>; private var packet: core.Buffer<u8>
+    private var prefetched: Int = -1; private var paired: Int = -1
+    package var buffered: Bool = false; package var output: core.Buffer<u8>
+
+    package mutating func reset() {
+        self.active = 0; self.last = -1; self.next_try = 0; self.buffered = false
+        self.group_retry = 0; self.group_start = 0; self.group_end = 0
+        self.pair.clear(); self.packet = core.buffer<u8>(capacity: 0); self.prefetched = -1; self.paired = -1
+        self.lanes.clear(); self.output = core.buffer<u8>(capacity: 0)
+    }
+    mutating func plan(_ d: inout hevc.Decoder, _ cursor: inout sample_cursor.Cursor, _ index: Int) {
+        let samples = cursor.samples.columns()
+        let limit = core.min(samples.sync.count,index+33); let desc = samples.description[index]
+        var first = index+1
+        while first < limit && samples.description[first] == desc && !samples.sync[first] { first += 1 }
+        if first == limit || samples.description[first] != desc { self.lanes.clear(); return }
+        if first-index >= 4 && self.groups(d,index) { self.next_try = first; self.lanes.clear(); return }
+        d.release_group_work()
+        // Reserve six decoded-picture equivalents per independent decoder
+        // (reconstruction, filters and grid), and two for each queued picture
+        // (reference and display). Use the installed SPS dimensions.
+        var memory = 134217728; var compressed = 8388608
+        let distance = first-index
+        let wanted = if distance == 1 { self.budget-1 } else { 1 }
+        self.next_try = first
+        for i in 0..<wanted {
+            let start = first+i
+            if start >= samples.sync.count || !samples.sync[start] || samples.description[start] != desc { break }
+            if i == self.lanes.count() {
+                guard case .ok(let decoder) = hevc.empty_decoder(d.length_size()) else { break }
+                guard case .ok(_) = self.lanes.try_append(Lane(decoder: consume decoder,entries: core.buffer<Entry>(capacity: 0))) else { break }
+            }
+            let (earlier,rest) = core.split_write(self.lanes.mutable_span(),at: i)
+            if i == 0 {
+                if !rest[0].decoder.restart_idr(d) { break }
+                guard case .ok(_) = rest[0].decoder.lookahead_prefix(cursor.packet.span(),true) else { break }
+            } else if !rest[0].decoder.restart_idr(earlier[i-1].decoder) { break }
+            rest[0].entries.clear(); rest[0].first = start; rest[0].done = 0; rest[0].count = 0
+            if !rest[0].load(&cursor,start,&compressed) { break }
+            let bytes = rest[0].decoder.max_picture_bytes()
+            if bytes == 0 || 6*bytes > memory { break }
+            memory -= 6*bytes
+            for j in 1..<distance {
+                let at = start+j
+                if 2*bytes > memory || at >= samples.sync.count || samples.description[at] != desc || samples.sync[at] { break }
+                if !rest[0].load(&cursor,at,&compressed) { break }
+                memory -= 2*bytes
+            }
+            self.active += 1
+        }
+        self.seeded = index
+        if self.active == 0 { self.lanes.clear(); return }
+        self.active = self.workers.prepare(self.active)
+        self.lanes.truncate(count: self.active)
+        if self.active == 0 { return }
+        self.pair.clear()
+        let inner = self.budget/(1+self.active)
+        for i in 0..<self.active { self.lanes.at_mut(i).pointee.decoder.set_lanes(inner) }
+        let end = self.lanes.at(self.active-1)
+        self.last = end.pointee.first+end.pointee.count-1
+    }
+    package mutating func next(_ d: inout hevc.Decoder, _ cursor: inout sample_cursor.Cursor) -> Result<Optional<sample_cursor.Sample>,i32> {
+        if self.group_start < self.group_end && cursor.position == self.group_start {
+            d.take_packet(&cursor.packet)
+            let sample = cursor.samples[cursor.position]; cursor.position += 1
+            return .ok(.some(sample))
+        }
+        if cursor.position == self.prefetched {
+            self.prefetched = -1; core.swap(&cursor.packet,&self.packet)
+            let sample = cursor.samples[cursor.position]
+            cursor.position += 1; return .ok(.some(sample))
+        }
+        for i in 0..<self.active {
+            let lane = self.lanes.at_mut(i); let at = cursor.position-lane.pointee.first
+            if at >= 0 && at < lane.pointee.done {
+                cursor.packet = core.replace(&lane.pointee.entries.at_mut(at).pointee.packet,core.buffer<u8>(capacity: 0))
+                let sample = cursor.samples[cursor.position]
+                cursor.position += 1; return .ok(.some(sample))
+            }
+        }
+        return cursor.next()
+    }
+    package func has_pair(_ index: Int) -> Bool { return self.paired == index }
+    package func has_group(_ index: Int) -> Bool { return index >= self.group_start && index < self.group_end }
+    mutating func fill_group(_ d: inout hevc.Decoder, _ cursor: inout sample_cursor.Cursor) {
+        let samples = cursor.samples.columns()
+        while !self.group_closed && d.group_room() > 0 {
+            let at = self.group_end
+            if at >= samples.size.count || samples.sync[at] || samples.description[at] != samples.description[at-1] { break }
+            let size = samples.size[at]
+            if size < 1 || size > 8388608 { break }
+            if self.group_compressed+size > 8388608 { return }
+            if !core.try_resize_buffer(&self.packet,count: size,fill: u8(0)) { break }
+            if case .err(_) = cursor.read(cursor.samples[at],into: self.packet.mutable_span()) { break }
+            if !d.extend_group(&self.packet) { break }
+            self.group_end += 1; self.group_compressed += size
+        }
+        if d.group_room() > 0 { self.group_closed = true }
+    }
+    func groups(_ d: borrowing hevc.Decoder, _ index: Int) -> Bool {
+        return self.batch_hevc && self.budget >= 4 && index >= self.group_retry && d.format.coded_width*d.format.coded_height >= 1280*720
+    }
+    mutating func try_group(_ d: inout hevc.Decoder, _ cursor: inout sample_cursor.Cursor, _ index: Int) -> Optional<codec_picture.Decoded> {
+        let samples = cursor.samples.columns()
+        if !self.groups(d,index) || samples.sync[index] || index+3 >= samples.sync.count || samples.sync[index+1] || samples.sync[index+2] || samples.sync[index+3] { return .none }
+        self.pair.clear()
+        if !d.open_group(&cursor.packet,core.min(6,sync.available_parallelism())) { self.group_retry = index+8; return .none }
+        self.group_first = index; self.group_start = index; self.group_end = index+1; self.group_closed = false
+        self.group_compressed = samples.size[index]
+        self.fill_group(&d,&cursor)
+        d.take_packet(&cursor.packet)
+        return self.take_group(&d,&cursor)
+    }
+    mutating func take_group(_ d: inout hevc.Decoder, _ cursor: inout sample_cursor.Cursor) -> Optional<codec_picture.Decoded> {
+        guard case .ok(let pic) = d.finish_group() else { self.group_end = self.group_start; return .none }
+        self.group_compressed -= cursor.samples.columns().size[self.group_start]; self.group_start += 1
+        self.fill_group(&d,&cursor)
+        if self.group_start == self.group_end {
+            d.close_group()
+            if self.group_end-self.group_first < 4 { self.group_retry = self.group_end+32 }
+        }
+        return .some(pic)
+    }
+    mutating func try_pair(_ d: inout hevc.Decoder, _ cursor: inout sample_cursor.Cursor, _ index: Int) -> Optional<codec_picture.Decoded> {
+        let first = hevc.trailing_nal(cursor.packet.span(),d.length_size())
+        if first.count == 0 || first[0]>>1 != 0 { return .none }
+        let samples = cursor.samples.columns(); let next = index+1
+        if next >= samples.size.count || samples.description[index] != samples.description[next] || samples.sync[next] || samples.size[next] < 1 ||
+            cursor.packet.count()+samples.size[next] > 8388608 || 6*d.max_picture_bytes() > 134217728 { return .none }
+        let sample = cursor.samples[next]
+        if !core.try_resize_buffer(&self.packet,count: sample.size,fill: u8(0)) { return .none }
+        guard case .ok(_) = cursor.read(sample,into: self.packet.mutable_span()) else { return .none }
+        self.prefetched = next
+        let second = hevc.trailing_nal(self.packet.span(),d.length_size())
+        if second.count == 0 || second[0]>>1 != 0 { return .none }
+        d.release_group_work()
+        if self.pair.count() == 0 {
+            guard case .ok(_) = self.pair.try_append(hevc.pair_job()) else { return .none }
+            // A finished GOP helper still owns its DPB. Lend its idle
+            // reconstruction storage to the pair until that GOP takes over.
+            if self.active == 1 { self.lanes.at_mut(0).pointee.decoder.swap_pair_work(&self.pair.at_mut(0).pointee) }
+        }
+        guard case .ok(.some(let pic)) = d.decode_pair(first,second,self.pair.mutable_span(),&self.workers,self.budget) else { return .none }
+        if self.pair.at(0).pointee.ready() { self.paired = next }
+        return .some(pic)
+    }
+    mutating func foreground(_ d: inout hevc.Decoder, _ packet: ReadSpan<u8>) -> Result<codec_picture.Decoded,i32> {
+        let first = self.lanes.at(0)
+        if self.active == 1 && first.pointee.done == first.pointee.count { return d.decode(packet) }
+        d.set_lanes(self.budget/(1+self.active))
+        let lanes = self.lanes.mutable_span()
+        let work = { [] (lane: inout Lane,index: Int) -> () in lane.advance() }
+        let result = self.workers.run(inout lanes[0..<self.active],work,
+            { [d = inout d,packet] consuming () -> Result<codec_picture.Decoded,i32> in return d.pointee.decode(packet) })
+        d.set_lanes(self.budget)
+        return result
+    }
+    package mutating func decode(_ d: inout hevc.Decoder, _ cursor: inout sample_cursor.Cursor, _ index: Int,
+        _ primed: Bool) -> Result<codec_picture.Decoded,i32> {
+        self.buffered = false
+        if self.group_start < self.group_end {
+            if index == self.group_start { if let pic = self.take_group(&d,&cursor) { return .ok(pic) }; return d.decode(cursor.packet.span()) }
+            self.group_end = self.group_start
+        }
+        d.close_group()
+        if self.has_pair(index) {
+            self.paired = -1
+            switch d.finish_pair(&self.pair.at_mut(0).pointee) {
+            case .ok(let pic): return .ok(pic)
+            case .err(_): return d.decode(cursor.packet.span())
+            }
+        }
+        if index > self.last { self.active = 0 }
+        if self.active == 0 {
+            if !primed || self.budget < 2 || d.format.coded_width*d.format.coded_height < 131072 { return d.decode(cursor.packet.span()) }
+            if index >= self.next_try { self.plan(&d,&cursor,index) }
+            if self.active == 0 {
+                if let pic = self.try_group(&d,&cursor,index) { return .ok(pic) }
+                if let pic = self.try_pair(&d,&cursor,index) { return .ok(pic) }
+                return d.decode(cursor.packet.span())
+            }
+        }
+        let first = self.lanes.at(0)
+        if index < first.pointee.first {
+            if self.active == 1 && first.pointee.done == first.pointee.count && index+1 < first.pointee.first &&
+                d.format.coded_width == first.pointee.decoder.format.coded_width && d.format.coded_height == first.pointee.decoder.format.coded_height &&
+                d.format.depth == first.pointee.decoder.format.depth {
+                if let pic = self.try_pair(&d,&cursor,index) { return .ok(pic) }
+            }
+            let result = self.foreground(&d,cursor.packet.span())
+            // A speculative decoder inherited the parameter sets from before
+            // the batch, including its first foreground prefix. Any subsequent
+            // foreground replacement invalidates the remaining lookahead.
+            switch result {
+            case .err(let e): self.reset(); return .err(e)
+            case .ok(let pic): if d.updated_parameters && index != self.seeded { self.reset() }; return .ok(pic)
+            }
+        }
+        if self.pair.count() > 0 {
+            self.lanes.at_mut(0).pointee.decoder.swap_pair_work(&self.pair.at_mut(0).pointee); self.pair.clear()
+        }
+        for i in 0..<self.active {
+            let lane = self.lanes.at_mut(i); let at = index-lane.pointee.first
+            if at < 0 || at >= lane.pointee.done { continue }
+            let entry = lane.pointee.entries.at_mut(at)
+            if at+1 == lane.pointee.done {
+                core.swap(&d,&lane.pointee.decoder); d.set_lanes(self.budget)
+                lane.pointee.decoder.retire()
+            } else if entry.pointee.result.show {
+                core.swap(&self.output,&entry.pointee.pixels); self.buffered = true
+            }
+            d.updated_parameters = entry.pointee.updated
+            return .ok(entry.pointee.result)
+        }
+        self.reset(); return d.decode(cursor.packet.span())
+    }
+}
+package func window(batch_hevc: Bool = true) -> Window {
+    return Window(workers: codec_workers.team(),budget: hevc_picture.worker_budget(),batch_hevc: batch_hevc,
+        lanes: core.buffer<Lane>(capacity: 0),pair: core.buffer<hevc.PairJob>(capacity: 0),packet: core.buffer<u8>(capacity: 0),output: core.buffer<u8>(capacity: 0))
+}

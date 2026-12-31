@@ -1,0 +1,99 @@
+unsafe module
+import codec_image
+import codec_picture
+import container_probe
+import core
+import probe_status
+import cover_art
+import digest
+import io
+import jpeg
+import media_error
+import media_file
+import png
+import system
+import vpx_output
+import webp
+
+func turned(_ b: ReadSpan<u8>) -> Int {
+    if webp.matches(b) { return webp.orientation(b) }
+    if !jpeg.matches(b) { return 1 }
+    guard case .ok(var d) = jpeg.create() else { return 1 }
+    _ = d.decode(b)
+    return d.orientation
+}
+func decode(_ b: ReadSpan<u8>) -> Result<codec_image.Image,i32> {
+    if png.matches(b) { return png.decode(b) }
+    if jpeg.matches(b) {
+        var d = jpeg.create()?; let f = d.decode(b)?.format
+        return .ok(codec_image.Image(format: f,pixels: d.take()))
+    }
+    if webp.matches(b) { return webp.decode(b) }
+    return .err(media_error.unsupported)
+}
+// Correct the checksums of damaged chunks, so that the damage reaches the decoder.
+func seal(_ b: WriteSpan<u8>) {
+    var at = 8
+    while at <= b.count-12 {
+        let size = Int(b[at])<<24 | Int(b[at+1])<<16 | Int(b[at+2])<<8 | Int(b[at+3])
+        if size > b.count-at-12 { return }
+        let sum = digest.crc32(b[(at+4)..<(at+8+size)])
+        for i in 0..<4 { b[at+8+size+i] = u8(truncating: sum>>u32(24-8*i)) }
+        at += size+12
+    }
+}
+func damage(_ b: ReadSpan<u8>, _ rounds: Int) -> Result<Int,i32> {
+    var state = u64(88172645463325252); var fine = 0
+    var copy = core.buffer<u8>(capacity: 0)
+    if !core.try_append_bytes(&copy,b) { return .err(media_error.out_of_memory) }
+    for round in 0..<rounds {
+        var size = b.count; let whole = copy.mutable_span()
+        _ = core.copy_bytes(inout whole[0..<b.count],from: b)
+        for i in 0..<4 {
+            state ^= state<<13; state ^= state>>7; state ^= state<<17
+            let random = Int(state>>1)
+            if round&3 == 0 { size = random%(b.count+1); break }
+            let reach = if i < 2 { core.min(b.count,1024) } else { b.count }
+            whole[random%reach] = u8(truncating: random>>40)
+        }
+        if png.matches(b) { seal(inout whole[0..<size]) }
+        let all = copy.span()
+        if case .ok(_) = decode(all[0..<size]) { fine += 1 }
+    }
+    return .ok(fine)
+}
+func work(_ path: ReadSpan<u8>, _ mode: ReadSpan<u8>, _ rounds: Int) -> Result<(),i32> uses system.Clock {
+    if core.bytes_equal(mode,core.string_bytes("--cover")) {
+        let data = cover_art.embedded(path,container_probe.detect(path)?)
+        if case .ok(let art) = decode(data.span()) { print("\(art.format.width) \(art.format.height)") } else { print("none") }
+        return .ok(())
+    }
+    var file = media_file.open(path)?; var bytes = codec_image.zeroed(file.size)?
+    file.read(0,bytes.mutable_span())?
+    if core.bytes_equal(mode,core.string_bytes("--damage")) { print("\(damage(bytes.span(),rounds)?)"); return .ok(()) }
+    if core.bytes_equal(mode,core.string_bytes("--benchmark")) {
+        for _ in 0..<rounds {
+            let start = system.Clock.monotonic(); _ = decode(bytes.span())?; let end = system.Clock.monotonic()
+            if case .ok(let a) = start { if case .ok(let z) = end {
+                print("\(f64((z.seconds-a.seconds)*1000000000+z.nanoseconds-a.nanoseconds)/1000000.0)")
+            } }
+        }
+        return .ok(())
+    }
+    let image = decode(bytes.span())?; let f = image.format
+    if mode.count > 0 { print("\(f.width) \(f.height) \(f.depth) \(f.sub_x) \(f.sub_y) \(f.gbr) \(f.full) \(f.primaries) \(f.transfer) \(f.matrix) \(turned(bytes.span()))"); return .ok(()) }
+    return vpx_output.emit(image.pixels.span(),f)
+}
+func run() -> Result<Int, i32> uses system.Environment, system.Clock {
+    let args = probe_status.arguments()?
+    let n = args.count()
+    if n < 2 || n > 4 { return .ok(probe_status.usage) }
+    var rounds = 9
+    if n == 4 { rounds = 0; for c in args[2].span() { if c < 48 || c > 57 { return .ok(probe_status.usage) }; rounds = 10*rounds+Int(c)-48 } }
+    let path = args[n-1].span()
+    let mode = if n == 2 { path[0..<0] } else { args[1].span() }
+    work(path,mode,rounds)?
+    return .ok(probe_status.success)
+}
+
+func main() -> Int { return probe_status.exit_code(run()) }

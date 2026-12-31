@@ -1,0 +1,14 @@
+// The interpreter has no model for ldpsw. Natively this returns 0.
+unsafe module
+func go(_ out: *mut Int, _ from: *i32) { asm {
+    var p, q, f: x
+    mov f, from
+    ldpsw p, q, [f], #8
+    add p, p, q
+    str p, [out]
+} }
+safe func main() -> i32 {
+    let values: [i32;2] = [-3,5]; var sum = 0
+    unsafe { go(&sum,&values[0]) }
+    return i32(sum)-2
+}

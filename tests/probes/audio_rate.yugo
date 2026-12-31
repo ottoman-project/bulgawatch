@@ -1,0 +1,76 @@
+import audio_rate
+import channel_layout
+import core
+import media_stdout
+import raw
+import system
+
+const arguments_failed = 1
+const usage = 2
+const invalid_number = 3
+const invalid_settings = 4
+const read_failed = 5
+const incomplete_sample = 6
+const write_failed = 7
+
+unsafe func drain(_ processor: inout audio_rate.Processor, _ channels: Int) -> Bool {
+    while processor.next() {
+        let samples = processor.samples()
+        let count = processor.count() * channels
+        if case .err(_) = media_stdout.pcm(samples[0..<count]) { return false }
+    }
+    return true
+}
+
+func main() -> Int {
+    let allocator = core.system_allocator()
+    switch system.Environment.arguments(allocator: allocator) {
+    case .err(_): return arguments_failed
+    case .ok(let args):
+        if args.count() != 5 && args.count() != 6 { return usage }
+        var layout = channel_layout.Layout(mask: 3)
+        if args.count() == 6 {
+            guard let mask = core.parse_float64(args[5].span()) else { return invalid_number }
+            layout = channel_layout.Layout(mask: u32(mask))
+        }
+        let width = layout.channels(); let bytes_each = width * 4
+        var settings = [1.0; 3]
+        for i in 0..<3 {
+            switch core.parse_float64(args[i + 1].span()) {
+            case .none: return invalid_number
+            case .some(let x): settings[i] = x
+            }
+        }
+        let rate = Int(settings[0]); let speed = settings[1]; let chunk = Int(settings[2])
+        if !audio_rate.valid(speed) || rate < 8000 || rate > 384000 || chunk < 1 || chunk > 32768 { return invalid_settings }
+        var p = audio_rate.create(sample_rate: rate, speed: speed, preserve_pitch: args[4][0] == 121, layout: layout)
+        var data = core.buffer<u8>(capacity: 32768)
+        var block = core.buffer<u8>(capacity: 4096)
+        for _ in 0..<4096 { block.append(0) }
+        unsafe {
+            while true {
+                switch system.read(0, raw.write_span(&block[0], count: block.count())) {
+                case .err(_): return read_failed
+                case .ok(let n):
+                    if n == 0 { break }
+                    for i in 0..<n { data.append(block[i]) }
+                }
+            }
+            if data.count() % bytes_each != 0 { return incomplete_sample }
+            let bytes = data.span()
+            var offset = 0
+            while offset < bytes.count / bytes_each {
+                let n = core.min(chunk, bytes.count / bytes_each - offset)
+                let source = raw.cast_const<u8, f32>(&bytes[offset * bytes_each])
+                let accepted = p.write(raw.read_span(source, count: n * width))
+                assert(accepted > 0 && p.buffered() <= p.capacity())
+                offset += accepted
+                if !drain(&p, width) { return write_failed }
+            }
+            p.finish()
+            if !drain(&p, width) { return write_failed }
+        }
+        assert(p.done() && !p.next())
+        return 0
+    }
+}

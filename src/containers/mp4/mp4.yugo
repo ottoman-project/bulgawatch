@@ -1,0 +1,351 @@
+import aac_lc
+import core
+import flac_frame
+import io
+import isobmff
+import mp4_fragment
+import mp2_frame
+import mp4_tables
+import packet_stream
+import sample_cursor
+import system
+import media_error
+
+public let max_samples: Int = 2000000
+let metadata_limit: Int = 67108864
+public struct Description {
+    public var coding: Int
+    public var config: core.Buffer<u8>
+    public let width: Int; public let height: Int
+    public var video: packet_stream.Video = packet_stream.Video()
+    public var channels: Int = 0
+}
+public struct Track {
+    public let id: Int; public let kind: Int; public let timescale: Int
+    public let shift: Int; public let language: Int
+    public var descriptions: core.Buffer<Description>
+    public var samples: core.Columns<sample_cursor.Sample>
+}
+struct Extent { let start: Int; let end: Int }
+public struct Movie {
+    private var file_: system.File
+    public var tracks: core.Buffer<Track>
+    public let timescale: Int
+    public let duration: Int
+    public mutating func read(_ sample: sample_cursor.Sample, into bytes: WriteSpan<u8>) -> Result<(), i32> {
+        if sample.size != bytes.count { return .err(isobmff.invalid) }
+        return read_exact(&self.file_, consume bytes, sample.offset)
+    }
+    public mutating func read_part(_ sample: sample_cursor.Sample, _ at: Int, into bytes: WriteSpan<u8>) -> Result<(),i32> {
+        if at < 0 || at > sample.size-bytes.count { return .err(isobmff.invalid) }
+        return read_exact(&self.file_,consume bytes,sample.offset+at)
+    }
+}
+func read_exact(_ file: inout system.File, _ dst: WriteSpan<u8>, _ offset: Int) -> Result<(), i32> {
+    var used = 0
+    while used < dst.count {
+        switch file.read_at(inout dst[used..<dst.count], offset: offset + used) {
+        case .err(let e): return .err(-i32(e.native_code))
+        case .ok(let n): if n <= 0 { return .err(isobmff.invalid) }; used += n
+        }
+    }
+    return .ok(())
+}
+func load(_ file: inout system.File, _ e: Extent) -> Result<core.Buffer<u8>, i32> {
+    let size = e.end - e.start
+    if size > metadata_limit { return .err(isobmff.too_large) }
+    var out = core.buffer<u8>(capacity: 0)
+    if !core.try_resize_buffer(&out, count: size, fill: u8(0)) { return .err(media_error.out_of_memory) }
+    read_exact(&file, out.mutable_span(), e.start)?
+    return .ok(consume out)
+}
+func versioned(_ bytes: ReadSpan<u8>, _ r: isobmff.Region, _ short: Int, _ long: Int) -> Result<Int, i32> {
+    let v = isobmff.uint(bytes, r, 0, 1)?
+    if v > 1 { return .err(isobmff.unsupported) }
+    return .ok(if v == 1 { long } else { short })
+}
+func edit_shift(_ bytes: ReadSpan<u8>, _ trak: isobmff.Region, _ movie_scale: Int, _ scale: Int) -> Result<Int, i32> {
+    if let edts = isobmff.find(bytes, trak, isobmff.tag("edts"))? {
+        let list = isobmff.require(bytes, edts, isobmff.tag("elst"))?
+        let w = versioned(bytes, list, 4, 8)?
+        let count = isobmff.uint(bytes, list, 4, 4)?
+        if count > 2 { return .err(isobmff.unsupported) }
+        var shift = 0
+        for i in 0..<count {
+            let p = 8 + i * (w * 2 + 4)
+            let duration = isobmff.uint(bytes, list, p, w)?
+            let start = isobmff.signed(bytes, list, p + w, w)?
+            if isobmff.uint(bytes, list, p + 2 * w, 4)? != 65536 { return .err(isobmff.unsupported) }
+            if start == -1 && i == 0 && count == 2 {
+                if let ticks = core.checked_multiply(duration, scale) { shift = ticks / movie_scale }
+                else { return .err(isobmff.too_large) }
+            } else if start >= 0 && i == count - 1 { return .ok(shift - start) }
+            else { return .err(isobmff.unsupported) }
+        }
+    }
+    return .ok(0)
+}
+func is_video(_ kind: Int) -> Bool {
+    for name in [isobmff.tag("avc1"),isobmff.tag("avc3"),isobmff.tag("hvc1"),isobmff.tag("hev1"),isobmff.tag("vvc1"),isobmff.tag("vvi1"),isobmff.tag("av01"),isobmff.tag("vp09")] {
+        if kind == name { return true }
+    }
+    return false
+}
+public func is_jpeg(_ kind: Int) -> Bool { return kind == isobmff.tag("jpeg") || kind == isobmff.tag("mjpa") }
+
+func opus_head(_ b: ReadSpan<u8>, _ out: inout core.Buffer<u8>) -> Result<(), i32> {
+    if b.count < 11 || b[0] != 0 { return .err(isobmff.unsupported) }
+    let fields = [u8(1),b[1],b[3],b[2],b[7],b[6],b[5],b[4],b[9],b[8]]
+    if !core.try_append_bytes(&out, core.string_bytes("OpusHead")) || !core.try_append_bytes(&out, core.read_span(fields)) ||
+        !core.try_append_bytes(&out, b[10..<b.count]) { return .err(media_error.out_of_memory) }
+    return .ok(())
+}
+
+func hints(_ bytes: ReadSpan<u8>, _ r: isobmff.Region, _ v: inout packet_stream.Video) {
+    if case .ok(.some(let p)) = isobmff.find(bytes, r, isobmff.tag("pasp")) {
+        if case .ok(let x) = isobmff.uint(bytes, p, 0, 4), case .ok(let y) = isobmff.uint(bytes, p, 4, 4) {
+            if x > 0 && y > 0 { v.sar_num = x; v.sar_den = y }
+        }
+    }
+    if case .ok(.some(let c)) = isobmff.find(bytes, r, isobmff.tag("colr")) {
+        if c.end-c.start < 10 || !core.bytes_equal(bytes[c.start..<(c.start+3)], core.string_bytes("ncl")) { return }
+        let b = bytes[(c.start+4)..<c.end]
+        v.primaries = Int(b[0])<<8 | Int(b[1]); v.transfer = Int(b[2])<<8 | Int(b[3]); v.matrix = Int(b[4])<<8 | Int(b[5])
+        if bytes[c.start+3] == 120 && b.count > 6 { v.range = if b[6] >= 128 { 2 } else { 1 } }
+    }
+}
+
+func sound_box(_ kind: Int) -> Optional<Int> {
+    if kind == isobmff.tag("mp4a") { return .some(isobmff.tag("esds")) }
+    if kind == isobmff.tag("Opus") { return .some(isobmff.tag("dOps")) }
+    if kind == isobmff.tag("fLaC") { return .some(isobmff.tag("dfLa")) }
+    if kind == isobmff.tag("ac-3") { return .some(isobmff.tag("dac3")) }
+    if kind == isobmff.tag("ec-3") { return .some(isobmff.tag("dec3")) }
+    if kind == isobmff.tag("alac") { return .some(isobmff.tag("alac")) }
+    return .none
+}
+func description(_ bytes: ReadSpan<u8>, _ entry: isobmff.Box) -> Result<Description, i32> {
+    var kind = entry.kind; let r = entry.body
+    var config = core.buffer<u8>(capacity: 0)
+    var width = 0; var height = 0; var header = 0; var child = 0
+    if kind == isobmff.tag("mp4v") && r.end-r.start > 78 {
+        if case .ok(.some(let e)) = isobmff.find(bytes,isobmff.Region(start: r.start+78,end: r.end),isobmff.tag("esds")) {
+            if case .ok(let object) = aac_lc.object_type(bytes[e.start..<e.end]) { if object == 0x6c { kind = isobmff.tag("jpeg") } }
+        }
+    }
+    if is_jpeg(kind) {
+        if r.end-r.start < 78 || isobmff.uint(bytes, r, 6, 2)? != 1 { return .err(isobmff.unsupported) }
+        width = isobmff.uint(bytes, r, 24, 2)?; height = isobmff.uint(bytes, r, 26, 2)?
+        if case .ok(.some(let e)) = isobmff.find(bytes,isobmff.Region(start: r.start+78,end: r.end),isobmff.tag("fiel")) {
+            if !core.try_append_bytes(&config, bytes[e.start..<e.end]) { return .err(media_error.out_of_memory) }
+        }
+        var video = packet_stream.Video(); hints(bytes, isobmff.Region(start: r.start+78, end: r.end), &video)
+        return .ok(Description(coding: kind, config: consume config, width: width, height: height, video: video, channels: 0))
+    }
+    if is_video(kind) {
+        width = isobmff.uint(bytes, r, 24, 2)?; height = isobmff.uint(bytes, r, 26, 2)?
+        child = if kind == isobmff.tag("vvc1") || kind == isobmff.tag("vvi1") { isobmff.tag("vvcC") } else if kind == isobmff.tag("avc1") || kind == isobmff.tag("avc3") { isobmff.tag("avcC") } else { if kind == isobmff.tag("av01") { isobmff.tag("av1C") } else { if kind == isobmff.tag("vp09") { isobmff.tag("vpcC") } else { isobmff.tag("hvcC") } } }
+        header = 78
+    } else if let box = sound_box(kind) {
+        if isobmff.uint(bytes, r, 8, 2)? != 0 { return .err(isobmff.unsupported) }
+        child = box; header = 28
+    }
+    if header > 0 {
+        if header > r.end - r.start || isobmff.uint(bytes, r, 6, 2)? != 1 { return .err(isobmff.unsupported) }
+        let c = isobmff.require(bytes, isobmff.Region(start: r.start + header, end: r.end), child)?
+        let from = if kind == isobmff.tag("fLaC") || kind == isobmff.tag("alac") { core.min(c.start+4,c.end) } else { c.start }
+        if kind == isobmff.tag("Opus") { opus_head(bytes[c.start..<c.end], &config)? }
+        else if kind == isobmff.tag("fLaC") { config = flac_frame.configuration(bytes[from..<c.end])? }
+        else if !core.try_append_bytes(&config, bytes[from..<c.end]) { return .err(media_error.out_of_memory) }
+        if kind == isobmff.tag("mp4a"), case .ok(let object) = aac_lc.object_type(config.span()) {
+            if object == 0x69 || object == 0x6b { kind = isobmff.tag(".mp3") }
+        }
+    }
+    var video = packet_stream.Video(); var channels = 0
+    if is_video(kind) { hints(bytes, isobmff.Region(start: r.start+header, end: r.end), &video) }
+    else if header > 0 { channels = isobmff.uint(bytes, r, 16, 2)? }
+    return .ok(Description(coding: kind, config: consume config, width: width, height: height, video: video, channels: channels))
+}
+func track(_ bytes: ReadSpan<u8>, _ trak: isobmff.Region, _ movie_scale: Int, _ budget: Int) -> Result<Track, i32> {
+    let tkhd = isobmff.require(bytes, trak, isobmff.tag("tkhd"))?
+    let id = isobmff.uint(bytes, tkhd, versioned(bytes, tkhd, 12, 20)?, 4)?
+    let mdia = isobmff.require(bytes, trak, isobmff.tag("mdia"))?
+    let mdhd = isobmff.require(bytes, mdia, isobmff.tag("mdhd"))?
+    let scale = isobmff.uint(bytes, mdhd, versioned(bytes, mdhd, 12, 20)?, 4)?
+    let language = isobmff.uint(bytes, mdhd, versioned(bytes, mdhd, 20, 32)?, 2)?
+    if id == 0 || scale == 0 { return .err(isobmff.invalid) }
+    let hdlr = isobmff.require(bytes, mdia, isobmff.tag("hdlr"))?
+    let kind = isobmff.uint(bytes, hdlr, 8, 4)?
+    let minf = isobmff.require(bytes, mdia, isobmff.tag("minf"))?
+    let stbl = isobmff.require(bytes, minf, isobmff.tag("stbl"))?
+    let stsd = isobmff.require(bytes, stbl, isobmff.tag("stsd"))?
+    let count = isobmff.uint(bytes, stsd, 4, 4)?
+    if count < 1 || count > 256 { return .err(isobmff.unsupported) }
+    let shift = edit_shift(bytes, trak, movie_scale, scale)?
+    var desc = core.buffer<Description>(capacity: count); var at = stsd.start + 8
+    for _ in 0..<count {
+        let entry = isobmff.box(bytes, at, stsd.end)?
+        desc.append(description(bytes, entry)?); at = entry.body.end
+    }
+    if at != stsd.end { return .err(isobmff.invalid) }
+    let samples = mp4_tables.samples(bytes, stbl, shift, count, budget)?
+    return .ok(Track(id: id, kind: kind, timescale: scale, shift: shift, language: language,
+        descriptions: consume desc, samples: consume samples))
+}
+struct Layout {
+    var moov: Extent; var data: core.Buffer<Extent>; var fragments: core.Buffer<Extent>
+}
+func layout(_ file: inout system.File, _ size: Int) -> Result<Layout, i32> {
+    var result = Layout(moov: Extent(start: 0, end: 0), data: core.buffer<Extent>(capacity: 2), fragments: core.buffer<Extent>(capacity: 0))
+    var pos = 0; var boxes = 0
+    while pos < size {
+        boxes += 1
+        if boxes > 262144 { return .err(isobmff.too_large) }
+        var head = [u8(0); 16]
+        let n = core.min(16, size - pos)
+        { let dst = core.write_span(&head); read_exact(&file, inout dst[0..<n], pos)? }
+        let h = core.read_span(head); let r = isobmff.Region(start: 0, end: n)
+        var length = isobmff.uint(h, r, 0, 4)?; let kind = isobmff.uint(h, r, 4, 4)?
+        var header = 8
+        if length == 1 { length = isobmff.uint(h, r, 8, 8)?; header = 16 }
+        else if length == 0 { length = size - pos }
+        if length < header || length > size - pos { return .err(isobmff.invalid) }
+        let body = Extent(start: pos + header, end: pos + length)
+        if kind == isobmff.tag("moov") {
+            if result.moov.end > 0 { return .err(isobmff.invalid) }; result.moov = body
+        } else if kind == isobmff.tag("mdat") { result.data.append(body) }
+        else if kind == isobmff.tag("moof") { result.fragments.append(Extent(start: pos, end: pos + length)) }
+        pos += length
+    }
+    if result.moov.end == 0 { return .err(isobmff.unsupported) }
+    return .ok(consume result)
+}
+func contains(_ data: ReadSpan<Extent>, _ offset: Int, _ size: Int) -> Bool {
+    var lo = 0; var hi = data.count
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if data[mid].start <= offset { lo = mid + 1 } else { hi = mid }
+    }
+    return lo > 0 && size <= data[lo - 1].end - offset
+}
+func fragments(_ file: inout system.File, _ layout: borrowing Layout, _ metadata: ReadSpan<u8>, _ moov: isobmff.Region,
+    _ tracks: inout core.Buffer<Track>, _ budget: inout Int) -> Result<(), i32> {
+    let mvex = isobmff.require(metadata, moov, isobmff.tag("mvex"))?
+    var defaults = core.buffer<mp4_fragment.Defaults>(capacity: tracks.count())
+    var p = mvex.start
+    while p < mvex.end {
+        let b = isobmff.box(metadata, p, mvex.end)?
+        if b.kind == isobmff.tag("trex") {
+            let d = mp4_fragment.defaults(metadata, b.body)?
+            for prior in defaults.span() { if prior.id == d.id { return .err(isobmff.invalid) } }
+            if defaults.count() == tracks.count() { return .err(isobmff.invalid) }
+            defaults.append(d)
+        }
+        p = b.body.end
+    }
+    for extent in layout.fragments.span() {
+        let storage = load(&file, extent)?; let bytes = storage.span()
+        let moof = isobmff.box(bytes, 0, bytes.count)?
+        var pos = moof.body.start; var base = extent.start
+        while pos < bytes.count {
+            let b = isobmff.box(bytes, pos, bytes.count)?
+            if b.kind == isobmff.tag("traf") {
+                let head = isobmff.require(bytes, b.body, isobmff.tag("tfhd"))?
+                let id = isobmff.uint(bytes, head, 4, 4)?
+                var index = 0
+                while index < tracks.count() && tracks.at(index).pointee.id != id { index += 1 }
+                var di = 0
+                while di < defaults.count() && defaults.span()[di].id != id { di += 1 }
+                if index == tracks.count() || di == defaults.count() { return .err(isobmff.invalid) }
+                let t = tracks.at_mut(index)
+                let count = t.pointee.descriptions.count(); let shift = t.pointee.shift
+                base = mp4_fragment.append(bytes, b.body, extent.start, base, defaults.span()[di],
+                    count, shift, &t.pointee.samples, &budget)?
+            }
+            pos = b.body.end
+        }
+    }
+    return .ok(())
+}
+public unsafe func open(_ path: ReadSpan<u8>) -> Result<Movie, i32> {
+    var fd = -1
+    switch system.open_with(path, options: system.OpenOptions(nonblocking: true), allocator: core.allocator()) {
+    case .err(let e): return .err(-i32(e.native_code))
+    case .ok(let descriptor): fd = descriptor
+    }
+    var file = system.adopt_descriptor(fd)
+    var size = 0
+    switch file.info() {
+    case .err(let e): return .err(-i32(e.native_code))
+    case .ok(let info): if info.kind != .regular { return .err(isobmff.unsupported) }; size = info.size
+    }
+    let index = layout(&file, size)?
+    let metadata = load(&file, index.moov)?
+    let bytes = metadata.span()
+    let moov = isobmff.Region(start: 0, end: bytes.count)
+    let mvhd = isobmff.require(bytes, moov, isobmff.tag("mvhd"))?
+    let scale = isobmff.uint(bytes, mvhd, versioned(bytes, mvhd, 12, 20)?, 4)?
+    let duration = isobmff.uint(bytes, mvhd, versioned(bytes, mvhd, 16, 24)?, versioned(bytes, mvhd, 4, 8)?)?
+    if scale == 0 { return .err(isobmff.invalid) }
+    var at = 0; var budget = max_samples
+    var tracks = core.buffer<Track>(capacity: 4)
+    while at < bytes.count {
+        let b = isobmff.box(bytes, at, bytes.count)?
+        if b.kind == isobmff.tag("trak") {
+            if tracks.count() >= 256 { return .err(isobmff.too_large) }
+            let t = track(bytes, b.body, scale, budget)?
+            for prior in borrow tracks.span() { if prior.pointee.id == t.id { return .err(isobmff.invalid) } }
+            budget -= t.samples.count(); tracks.append(consume t)
+        }
+        at = b.body.end
+    }
+    if tracks.count() == 0 { return .err(isobmff.invalid) }
+    if index.fragments.count() > 0 { fragments(&file, index, bytes, moov, &tracks, &budget)? }
+    for t in borrow tracks.span() {
+        let samples = t.pointee.samples.columns()
+        for i in 0..<samples.size.count {
+            if !contains(index.data.span(), samples.offset[i], samples.size[i]) { return .err(isobmff.invalid) }
+            _ = mp4_tables.add(samples.pts[i], samples.duration[i])?
+        }
+    }
+    for i in 0..<tracks.count() {
+        let t = tracks.at_mut(i)
+        if t.pointee.samples.count() == 0 { continue }
+        let first = t.pointee.samples[0]; let d = t.pointee.descriptions.at_mut(first.description - 1)
+        if d.pointee.coding != isobmff.tag(".mp3") { continue }
+        d.pointee.config.clear()
+        if first.size < 4 || !core.try_resize_buffer(&d.pointee.config, count: 4, fill: u8(0)) { continue }
+        read_exact(&file, d.pointee.config.mutable_span(), first.offset)?
+        if case .ok(_) = mp2_frame.parse(d.pointee.config.span()) { d.pointee.coding = isobmff.tag(".mp2") }
+    }
+    return .ok(Movie(file_: consume file, tracks: consume tracks, timescale: scale, duration: duration))
+}
+
+func other_name(_ coding: Int) -> StaticString {
+    if coding == isobmff.tag("vp09") { return "vp9" }
+    if is_jpeg(coding) { return "mjpeg" }
+    if coding == isobmff.tag("vvc1") || coding == isobmff.tag("vvi1") { return "vvc" }
+    if coding == isobmff.tag("Opus") { return "opus" }
+    if coding == isobmff.tag("fLaC") { return "flac" }
+    if coding == isobmff.tag("alac") { return "alac" }
+    if coding == isobmff.tag(".mp3") { return "mp3" }
+    if coding == isobmff.tag(".mp2") { return "mp2" }
+    if coding == isobmff.tag("ac-3") { return "ac3" }
+    if coding == isobmff.tag("ec-3") { return "eac3" }
+    return "other"
+}
+public func list(_ movie: borrowing Movie) {
+    for i in 0..<movie.tracks.count() {
+        let t = movie.tracks.at(i)
+        let kind: StaticString = if t.pointee.kind == isobmff.tag("vide") { "video" } else {
+            if t.pointee.kind == isobmff.tag("soun") { "audio" } else { "other" }
+        }
+        let coding = t.pointee.descriptions.at(0).pointee.coding
+        let name: StaticString = if coding == isobmff.tag("avc1") || coding == isobmff.tag("avc3") { "h264" } else {
+            if coding == isobmff.tag("hev1") || coding == isobmff.tag("hvc1") { "hevc" } else {
+                if coding == isobmff.tag("mp4a") { "mp4a" } else { if coding == isobmff.tag("av01") { "av1" } else { other_name(coding) } }
+            }
+        }
+        print("[\(i)] \(kind) codec=\(name) track_id=\(t.pointee.id) timescale=\(t.pointee.timescale) demuxer=native-mp4")
+    }
+}

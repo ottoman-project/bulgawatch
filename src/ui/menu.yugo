@@ -1,0 +1,98 @@
+unsafe module
+import audio_session
+import core
+import osd
+import platform
+import raw
+
+public struct State {
+    var tracks: Int
+}
+
+public func state() -> State {
+    return State(tracks: 0)
+}
+
+public func item(_ on: Bool) -> i32 {
+    return if on { 1 } else { 0 }
+}
+
+public func opening(_ window: *mut platform.BWWindow, _ paused: Bool, _ speed: f64) {
+    platform.bw_window_menu(
+        window,
+        platform.BWMenuState(
+            ready: 0,
+            paused: item(paused),
+            previous: 0,
+            next: 0,
+            preserve_pitch: 0,
+            audio: 0,
+            muted: 0,
+            audio_stream: -1,
+            track_count: 0,
+            subtitles: 0,
+            subtitles_visible: 0,
+            deband: 0,
+            lut: 0,
+            effects: 0,
+            fullscreen: 0,
+            loop: 0,
+            speed: speed
+        )
+    )
+}
+
+func list(_ state: inout State, _ audio: borrowing audio_session.Session, _ window: *mut platform.BWWindow) {
+    let count = core.min(audio.track_count(), 100)
+    if count == state.tracks {
+        return
+    }
+    state.tracks = count
+    for i in 0..<count {
+        if let track = audio.track_at(i) {
+            var label = core.buffer<u8>(capacity: track.length + 1)
+            for j in 0..<track.length {
+                label.append(track.label[j])
+            }
+            label.append(0)
+            let bytes = label.span()
+            platform.bw_window_menu_track(window, i32(i), i32(track.index), raw.cast_const<u8, i8>(&bytes[0]))
+        }
+    }
+}
+
+public func update(
+    _ state: inout State,
+    _ view: osd.View,
+    _ audio: borrowing audio_session.Session,
+    _ window: *mut platform.BWWindow,
+    previous: Bool,
+    next: Bool,
+    pitch: Bool,
+    deband: Bool,
+    lut: i32
+) {
+    list(&state, audio, window)
+    platform.bw_window_menu(
+        window,
+        platform.BWMenuState(
+            ready: 1,
+            paused: item(view.paused),
+            previous: item(previous),
+            next: item(next),
+            preserve_pitch: item(pitch),
+            audio: item(view.audio),
+            muted: item(view.muted),
+            audio_stream: i32(audio.requested_track()),
+            track_count: i32(state.tracks),
+            subtitles: item(view.subtitles),
+            subtitles_visible: item(view.subtitles_visible),
+            deband: item(deband),
+            lut: lut,
+            effects: 0,
+            fullscreen: 0,
+            loop: if view.loop_end >= 0.0 { 2 } else if view.loop_start >= 0.0 { 1 } else { 0 },
+            speed: view.speed
+        )
+    )
+}

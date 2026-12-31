@@ -1,0 +1,110 @@
+import cabac
+import core
+import media_error
+import hevc_residual
+
+func value(_ result: Result<Int,i32>) -> Int {
+    switch result { case .ok(let n): return n; case .err(let e): return Int(e) }
+}
+
+func bypass_bins() {
+    let data: [u8;8] = [0x4b,0xa2,0x33,0x0f,0xb8,0x72,0xe1,0x98]
+    let all = core.read_span(data)
+    for skip in 0..<8 { for length in 2..<9 { for width in 0..<20 {
+        let bytes = all[0..<length]
+        var bulk = cabac.engine(); var scalar = cabac.engine()
+        var a = skip; var b = skip
+        guard case .ok(_) = bulk.start(bytes,&a) else { assert(false); return }
+        guard case .ok(_) = scalar.start(bytes,&b) else { assert(false); return }
+        var s = u8(3*skip); var t = s
+        assert(value(bulk.decision(bytes,&a,&s)) == value(scalar.decision(bytes,&b,&t)))
+        var expected = 0
+        for _ in 0..<width {
+            let bit = value(scalar.bypass(bytes,&b))
+            if bit < 0 { expected = bit; break }
+            expected = 2*expected+bit
+        }
+        assert(value(bulk.bypass_bits(bytes,&a,width)) == expected && a == b)
+        assert(value(bulk.decision(bytes,&a,&s)) == value(scalar.decision(bytes,&b,&t)))
+        assert(s == t && a == b)
+    } } }
+}
+
+func check<const N: Int, const M: Int>(_ data: borrowing [u8;N], _ skip: Int, _ log: Int, _ dir: Int, _ chroma: Bool,
+    _ hide: Bool, _ qp: Int, _ model: Int, _ result: Int, _ end: Int, _ pairs: borrowing [[Int;2];M]) {
+    var reader = hevc_residual.reader(core.read_span(data),skip)
+    guard case .ok(_) = reader.start(qp,model) else { assert(false); return }
+    var coeff = [i32(-40000);1024]; var expected = [i32(-40000);1024]
+    for i in 0..<M { expected[pairs[i][0]] = i32(pairs[i][1]) }
+    switch hevc_residual.coefficients(&reader,core.write_span(&coeff),log,dir,chroma,hide) {
+    case .ok(let dc): assert(result == (if dc { 1 } else { 0 }))
+    case .err(let e): assert(result == Int(e))
+    }
+    assert(reader.pos == end)
+    for i in 0..<1024 { assert(coeff[i] == expected[i]) }
+}
+
+func long_inputs() {
+    var state = u32(1); var compared = 0; var levels = 0
+    for round in 0..<600 {
+        var data = [u8(0);700]
+        for i in 0..<700 {
+            state = state &* 1664525 &+ 1013904223; var byte = state>>24
+            if round%3 != 0 { byte &= state>>16 }
+            if round%3 == 2 { byte |= (state>>8)&(state>>12)&255 }
+            data[i] = u8(byte&255)
+        }
+        let all = core.read_span(data); let log = 2+round%4; let dir = if log < 4 { (round/4)%3 } else { 0 }
+        let chroma = log < 5 && (round/12)%2 != 0; let hide = (round/24)%2 != 0
+        let long = if round%5 == 0 { 700 } else { 152+(round*7)%140 }
+        var a = hevc_residual.reader(all[0..<long],round%8); var b = hevc_residual.reader(all[0..<151],round%8)
+        guard case .ok(_) = a.start(round%52,round%3) else { continue }
+        guard case .ok(_) = b.start(round%52,round%3) else { assert(false); return }
+        for _ in 0..<40 {
+            var x = [i32(0);1024]; var y = [i32(0);1024]
+            let expected = hevc_residual.coefficients(&b,core.write_span(&y),log,dir,chroma,hide)
+            if b.pos > 8*140 { break }
+            let actual = hevc_residual.coefficients(&a,core.write_span(&x),log,dir,chroma,hide)
+            guard case .ok(let dc) = expected else {
+                if case .ok(_) = actual { assert(false) }
+                break
+            }
+            guard case .ok(let single) = actual else { assert(false); return }
+            assert(dc == single && a.pos == b.pos && x == y)
+            compared += 1
+            for v in x { if v != 0 { levels += 1 } }
+        }
+    }
+    assert(compared > 1000 && levels > 10000)
+}
+
+func main() {
+    bypass_bins()
+    long_inputs()
+    check<4,5>([0x8c,0x48,0xca,0x7f], 2,2,1,true,true,9,0,0,32,
+        [[0,-3],[1,2],[3,2],[5,1],[7,1]])
+    check<5,8>([0xd1,0xd1,0x2f,0xbf,0x9a], 2,3,2,false,true,18,1,0,37,
+        [[0,1],[8,1],[10,-1],[16,-1],[17,-1],[24,1],[48,-1],[56,-1]])
+    check<5,6>([0xa9,0xee,0x92,0x1e,0x32], 3,4,0,true,false,15,2,0,35,
+        [[16,1],[32,1],[48,1],[64,-1],[80,-1],[81,1]])
+    check<6,6>([0x4c,0x39,0x21,0x27,0xa2,0x5a], 4,5,0,false,false,33,0,0,44,
+        [[0,1],[1,2],[2,-1],[33,1],[98,-1],[256,-1]])
+    check<7,13>([0xfc,0x9d,0x40,0x32,0x64,0xf9,0x40], 6,2,0,false,false,14,0,0,53,
+        [[0,1],[1,2],[2,1],[4,-1],[5,1],[6,-1],[7,-1],[8,2],[9,1],[10,1],[12,1],[13,1],[15,1]])
+    check<5,7>([0x7c,0x52,0xee,0xca,0xa7], 6,2,0,true,true,0,1,0,38,
+        [[0,-1],[1,1],[4,-1],[5,1],[6,1],[7,1],[15,1]])
+    check<5,6>([0x5a,0x2d,0x82,0x64,0x14], 7,2,2,true,true,4,0,0,36,
+        [[0,1],[1,-1],[7,1],[12,1],[13,-1],[15,1]])
+    check<10,16>([0x76,0x01,0xe1,0x28,0x18,0x11,0x0e,0x6a,0x30,0xda], 7,2,0,false,true,9,0,0,75,
+        [[0,19],[1,7],[2,4],[3,1],[4,4],[5,1],[6,-2],[7,-1],[8,5],[9,2],[10,1],[11,-1],[12,1],[13,1],[14,-1],[15,1]])
+    check<3,1>([0x65,0xda,0x79], 1,4,0,true,true,50,0,1,18,
+        [[0,-4]])
+    check<2,1>([0x72,0x52], 0,4,0,true,false,39,0,1,10,
+        [[0,-1]])
+    check<3,2>([0x4e,0x29,0x17], 2,4,0,false,true,22,0,Int(media_error.invalid_input),24,
+        [[4,1],[38,1]])
+    check<3,3>([0x45,0xd7,0xf3], 1,3,1,false,true,6,0,Int(media_error.invalid_input),23,
+        [[32,-1],[33,-1],[34,-1]])
+    check<2,0>([0xdd,0x7d], 0,2,2,true,false,30,0,Int(media_error.invalid_input),13,
+        [])
+}

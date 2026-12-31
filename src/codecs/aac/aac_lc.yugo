@@ -1,0 +1,460 @@
+import aac_layout
+import channel_layout
+import core
+import math
+import bit_window
+import float_lanes
+import codec_bits
+import aac_tables
+import aac_synthesis
+import media_error
+import raw
+
+public struct Config { public let rate: Int; public let index: Int
+    public let plan: Optional<aac_layout.Plan>
+}
+public struct Descriptor { public let start: Int; public let end: Int }
+func descriptor(_ b: ReadSpan<u8>, _ pos: Int, _ end: Int, _ kind: Int) -> Result<Descriptor, i32> {
+    if pos >= end || Int(b[pos]) != kind { return .err(media_error.invalid_input) }
+    var n = 0; var p = pos + 1
+    for _ in 0..<4 {
+        if p == end { return .err(media_error.invalid_input) }
+        let v = b[p]; p += 1; n = (n << 7) | Int(v & 127)
+        if v < 128 {
+            if n > end - p { return .err(media_error.invalid_input) }; return .ok(Descriptor(start: p, end: p+n))
+        }
+    }
+    return .err(media_error.invalid_input)
+}
+func decoder_config(_ esds: ReadSpan<u8>) -> Result<Descriptor, i32> {
+    let es = descriptor(esds, 4, esds.count, 3)?
+    if es.end - es.start < 3 { return .err(media_error.invalid_input) }
+    let flags = esds[es.start+2]; var pos = es.start + 3
+    if (flags & 128) != 0 { pos += 2 }
+    if (flags & 64) != 0 { if pos >= es.end { return .err(media_error.invalid_input) }; pos += 1 + Int(esds[pos]) }
+    if (flags & 32) != 0 { pos += 2 }
+    let dec = descriptor(esds, pos, es.end, 4)?
+    if dec.end - dec.start < 13 { return .err(media_error.invalid_input) }
+    return .ok(dec)
+}
+
+public func object_type(_ esds: ReadSpan<u8>) -> Result<Int, i32> { return .ok(Int(esds[decoder_config(esds)?.start])) }
+
+public func specific_range(_ esds: ReadSpan<u8>) -> Result<Descriptor, i32> {
+    let dec = decoder_config(esds)?
+    return descriptor(esds, dec.start + 13, dec.end, 5)
+}
+public func config(_ esds: ReadSpan<u8>) -> Result<Config, i32> {
+    let dec = decoder_config(esds)?
+    if esds[dec.start] != 64 && esds[dec.start] != 103 { return .err(media_error.unsupported) }
+    let dsi = descriptor(esds, dec.start + 13, dec.end, 5)?
+    return specific(esds[dsi.start..<dsi.end])
+}
+
+public func specific(_ b: ReadSpan<u8>) -> Result<Config, i32> {
+    var p = 0
+    if codec_bits.read(b, &p, 5)? != 2 { return .err(media_error.unsupported) }
+    let index = codec_bits.read(b, &p, 4)?; let ch = codec_bits.read(b, &p, 4)?
+    if index >= 13 || codec_bits.read(b, &p, 3)? != 0 { return .err(media_error.unsupported) }
+    var plan: Optional<aac_layout.Plan> = .none
+    if ch > 0 { plan = .some(aac_layout.numbered(ch)?) }
+    else if b.count * 8 - p > 4 { _ = codec_bits.read(b, &p, 4)?; p -= 4; plan = .some(aac_layout.program(b, &p, 0)?) }
+    if b.count * 8 - p >= 17 && codec_bits.read(b, &p, 11)? == 0x2b7 {
+        if codec_bits.read(b, &p, 5)? != 5 || codec_bits.read(b, &p, 1)? != 0 { return .err(media_error.unsupported) }
+    }
+    let rates = [96000,88200,64000,48000,44100,32000,24000,22050,16000,12000,11025,8000,7350]
+    return .ok(Config(rate: rates[index], index: index, plan: plan))
+}
+struct Window {
+    var sequence: Int = 0; var shape: Bool = false; var bands: Int = 0; var max: Int = 0
+    var offsets: [Int; 65] = [0; 65]; var groups: Int = 1; var lengths: [Int; 8] = [1; 8]
+}
+func window(_ b: ReadSpan<u8>, _ p: inout Int, _ rate: Int) -> Result<Window, i32> {
+    var w = Window()
+    if codec_bits.read(b, &p, 1)? != 0 { return .err(media_error.invalid_input) }
+    w.sequence = codec_bits.read(b, &p, 2)?; w.shape = codec_bits.read(b, &p, 1)? == 1
+    if w.sequence == 2 {
+        w.max = codec_bits.read(b, &p, 4)?
+        for _ in 0..<7 {
+            if codec_bits.read(b, &p, 1)? == 1 { w.lengths[w.groups-1] += 1 } else { w.groups += 1 }
+        }
+        w.bands = Int(aac_tables.short_count[rate]); let at = Int(aac_tables.short_start[rate])
+        for i in 0..<(w.bands+1) { w.offsets[i] = Int(aac_tables.short_offsets[at+i]) }
+    } else {
+        w.max = codec_bits.read(b, &p, 6)?
+        if codec_bits.read(b, &p, 1)? != 0 { return .err(media_error.unsupported) }
+        w.bands = Int(aac_tables.long_count[rate]); let at = Int(aac_tables.long_start[rate])
+        for i in 0..<(w.bands+1) { w.offsets[i] = Int(aac_tables.long_offsets[at+i]) }
+    }
+    if w.max > w.bands { return .err(media_error.invalid_input) }; return .ok(w)
+}
+struct Filter { var lo: Int = 0; var hi: Int = 0; var order: Int = 0; var reverse: Bool = false; var lpc: [f32; 12] = [f32(0); 12] }
+struct Channel {
+    var w: Window = Window(); var book: [Int; 128] = [0; 128]; var scale: [f32; 128] = [f32(0); 128]
+    var spec: [f32; 1024] = [f32(0); 1024]; var filters: [Filter; 8] = [Filter(); 8]; var filter_count: Int = 0
+}
+func huff(_ b: ReadSpan<u8>, _ p: inout Int, _ book: Int) -> Result<Int, i32> {
+    return codec_bits.vlc(b,&p,book,core.read_span(aac_tables.prefix),core.read_span(aac_tables.nodes))
+}
+// Every legal scale fits here. Escapes and pulse adjustments can exceed the magnitude table.
+struct SpectralTables {
+    var scale: [f32; 256] = [f32(0); 256]
+    var magnitude: [f32; 256] = [f32(0); 256]
+    var power: [f32; 64] = [f32(0); 64]
+    // The values of every code of up to ten bits, by its first ten bits. The
+    // lowest five bits hold its length, the next three the number of signs that
+    // follow, and each value has six bits and a bias of 16. Longer codes have
+    // a zero.
+    var codes: [[u32; 1024]; 12] = [[u32(0); 1024]; 12]
+}
+
+func pack(_ book: Int, _ symbol: Int, _ length: Int) -> u32 {
+    let radix = if book <= 4 { 3 } else { if book <= 6 { 9 } else { if book <= 8 { 8 } else { if book <= 10 { 13 } else { 17 } } } }
+    let bias = if book <= 2 { 1 } else { if book == 5 || book == 6 { 4 } else { 0 } }
+    var word = u32(length); var rest = symbol; let n = if book <= 4 { 4 } else { 2 }
+    for j in 0..<n {
+        let v = rest%radix-bias; rest /= radix
+        word |= u32(v+16) << u32(8+6*(n-1-j))
+        if bias == 0 && v != 0 { word += 32 }
+    }
+    return word
+}
+func spectral_tables() -> SpectralTables {
+    var t = SpectralTables()
+    for i in 0..<256 {
+        t.scale[i] = math.exp2(f32(i - 100) * 0.25)
+        t.magnitude[i] = math.pow(f32(i), f32(4.0/3.0))
+    }
+    for i in 0..<17 { t.power[16+i] = t.magnitude[i]; t.power[16-i] = -t.magnitude[i] }
+    for book in 1..<12 {
+        for i in 0..<1024 {
+            let bytes = [u8(i>>2), u8((i&3)<<6), 0, 0]; var p = 0
+            if case .ok(let symbol) = huff(core.read_span(bytes), &p, book) { if p <= 10 { t.codes[book][i] = pack(book, symbol, p) } }
+        }
+    }
+    return t
+}
+func sections(_ b: ReadSpan<u8>, _ p: inout Int, _ c: inout Channel, _ gain: Int, _ tables: borrowing SpectralTables) -> Result<(), i32> {
+    let bits = if c.w.sequence == 2 { 3 } else { 5 }; let esc = (1 << bits) - 1
+    var spectral = gain; var noise = gain - 90; var intensity = 0; var first = true
+    for g in 0..<c.w.groups {
+        var band = 0
+        while band < c.w.max {
+            let book = codec_bits.read(b, &p, 4)?; if book == 12 { return .err(media_error.invalid_input) }
+            var end = band
+            while true {
+                let n = codec_bits.read(b, &p, bits)?; end += n
+                if end > c.w.max { return .err(media_error.invalid_input) }; if n != esc { break }
+            }
+            if end == band { return .err(media_error.invalid_input) }
+            for j in band..<end { c.book[g*c.w.max+j] = book }; band = end
+        }
+    }
+    for i in 0..<(c.w.max*c.w.groups) {
+        let book = c.book[i]; if book == 0 { continue }
+        var power = 0
+        if book == 13 {
+            if first { noise += codec_bits.read(b, &p, 9)? - 256; first = false }
+            else { noise += huff(b, &p, 0)? - 60 }
+            power = core.clamp(noise, lower: -100, upper: 155)
+        } else if book >= 14 {
+            intensity += huff(b, &p, 0)? - 60; power = -core.clamp(intensity, lower: -155, upper: 100)
+        } else {
+            spectral += huff(b, &p, 0)? - 60
+            if spectral < 0 || spectral > 255 { return .err(media_error.invalid_input) }; power = spectral - 100
+        }
+        c.scale[i] = tables.scale[power+100]
+    }
+    return .ok(())
+}
+func temporal(_ b: ReadSpan<u8>, _ p: inout Int, _ c: inout Channel, _ rate: Int) -> Result<(), i32> {
+    let short = c.w.sequence == 2
+    let limit = core.min(c.w.max, Int(if short { aac_tables.short_tns_limit[rate] } else { aac_tables.long_tns_limit[rate] }))
+    for win in 0..<(if short { 8 } else { 1 }) {
+        let count = codec_bits.read(b, &p, if short { 1 } else { 2 })?
+        if count == 0 { continue }; let res = 3 + codec_bits.read(b, &p, 1)?
+        var top = c.w.bands
+        for _ in 0..<count {
+            let bottom = core.max(0, top - codec_bits.read(b, &p, if short { 4 } else { 6 })?)
+            var f = Filter(); f.lo = win*128+c.w.offsets[core.min(bottom, limit)]
+            f.hi = win*128+c.w.offsets[core.min(top, limit)]; top = bottom
+            f.order = codec_bits.read(b, &p, if short { 3 } else { 5 })?
+            if f.order == 0 { continue }; if f.order > (if short { 7 } else { 12 }) { return .err(media_error.invalid_input) }
+            f.reverse = codec_bits.read(b, &p, 1)? != 0; let width = res - codec_bits.read(b, &p, 1)?
+            for j in 0..<f.order {
+                var v = codec_bits.read(b, &p, width)?
+                if v >= 1 << (width-1) { v -= 1 << width }
+                let k = math.sin(f32(v) * 3.141592653589793 / f32((1 << res) + (if v < 0 { 1 } else { -1 })))
+                let old = f.lpc; for a in 0..<j { f.lpc[a] += k * old[j-1-a] }; f.lpc[j] = k
+            }
+            c.filters[c.filter_count] = f; c.filter_count += 1
+        }
+    }
+    return .ok(())
+}
+func apply_tns(_ c: inout Channel) {
+    for k in 0..<c.filter_count {
+        let f = c.filters[k]; let step = if f.reverse { -1 } else { 1 }
+        var i = if f.reverse { f.hi-1 } else { f.lo }
+        for pos in 0..<(f.hi-f.lo) {
+            for j in 0..<core.min(pos, f.order) { c.spec[i] -= f.lpc[j]*c.spec[i-(j+1)*step] }; i += step
+        }
+    }
+}
+func tuple(_ b: ReadSpan<u8>, _ p: inout Int, _ book: Int, _ out: WriteSpan<Int>) -> Result<(), i32> {
+    var sym = huff(b, &p, book)?
+    let radix = if book <= 4 { 3 } else { if book <= 6 { 9 } else { if book <= 8 { 8 } else { if book <= 10 { 13 } else { 17 } } } }
+    let bias = if book <= 2 { 1 } else { if book == 5 || book == 6 { 4 } else { 0 } }
+    for j in 0..<out.count { out[out.count-1-j] = sym % radix - bias; sym /= radix }
+    if bias == 0 {
+        for j in 0..<out.count { if out[j] != 0 && codec_bits.read(b, &p, 1)? == 1 { out[j] = -out[j] } }
+    }
+    if book == 11 {
+        for j in 0..<2 {
+            if out[j] == 16 || out[j] == -16 {
+                let n = escape(b, &p)?; out[j] = if out[j] < 0 { -n } else { n }
+            }
+        }
+    }
+    return .ok(())
+}
+
+func escape(_ b: ReadSpan<u8>, _ p: inout Int) -> Result<Int, i32> {
+    let word = bit_window.window(b, p); let ones = core.leading_zeros(~word); let width = 4+ones
+    if width > 12 || p+ones+1+width > b.count*8 { return .err(media_error.invalid_input) }
+    p += ones+1+width
+    return .ok((1 << width) + bit_window.top(word<<u64(ones+1), width))
+}
+func power(_ tables: borrowing SpectralTables, _ magnitude: Int) -> f32 {
+    return if magnitude < 256 { tables.magnitude[magnitude] } else { math.pow(f32(magnitude), f32(4.0/3.0)) }
+}
+
+@inline(.never) func long_code(_ b: ReadSpan<u8>, _ p: Int, _ book: Int) -> Result<u32, i32> {
+    var q = p; let symbol = huff(b, &q, book)?
+    return .ok(pack(book, symbol, q-p))
+}
+
+@inline(.never) func escaped(_ b: ReadSpan<u8>, _ p: inout Int, _ first: Int, _ second: Int, _ scale: f32, _ tables: borrowing SpectralTables, _ out: WriteSpan<f32>) -> Result<(), i32> {
+    for j in 0..<2 {
+        if (if j == 0 { first } else { second }) != 32 { continue }
+        let size = power(tables, escape(b, &p)?)*scale; out[j] = if out[j] < 0 { -size } else { size }
+    }
+    return .ok(())
+}
+
+@inline(.always) func values<const N: Int, const Signed: Bool, const Escapes: Bool>(_ b: ReadSpan<u8>, _ position: inout Int, _ book: Int, _ scale: f32, _ tables: borrowing SpectralTables, _ out: WriteSpan<f32>) -> Result<(), i32> {
+    var p = position; let limit = b.count*8; let count = out.count
+    assert((count&3) == 0)
+    if count == 0 { return .ok(()) }
+    unsafe {
+        let codes = &tables.codes[book][0]; let powers = &tables.power[0]; let to = &out[0]
+        var at = 0
+        while at < count {
+            if p >= limit { return .err(media_error.invalid_input) }
+            // A code has at most 16 bits and four signs, so the word holds the
+            // codes of four values.
+            var word = bit_window.window(b, p)
+            const for half in 0..<(4/N) {
+                var entry = raw.read_unaligned(raw.offset_const(codes, by: Int(word>>54)))
+                if entry == 0 { entry = long_code(b, p, book)? }
+                let length = u64(entry&31); let total = length+u64((entry>>5)&7)
+                var signs = word<<length; word <<= total; p += Int(total); entry >>= 8
+                var v = [0; N]
+                const for j in 0..<N {
+                    v[j] = Int(entry&63); entry >>= 6
+                    let size = raw.read_unaligned(raw.offset_const(powers, by: v[j]))*scale
+                    // Zeros have no sign bit. Giving them one does no harm.
+                    let bits = if Signed { u32(0) } else { u32(signs>>32)&0x80000000 }
+                    raw.write_unaligned(raw.offset(to, by: at+N*half+j), value: core.f32_from_bits(core.bit_pattern32(size)^bits))
+                    if !Signed { signs <<= if v[j] != 16 { u64(1) } else { u64(0) } }
+                }
+                const if Escapes {
+                    if v[0] == 32 || v[1] == 32 {
+                        escaped(b, &p, v[0], v[1], scale, tables, inout out[(at+2*half)..<(at+2*half+2)])?
+                        word = bit_window.window(b, p)
+                    }
+                }
+            }
+            at += 4
+        }
+    }
+    if p > limit { return .err(media_error.invalid_input) }
+    position = p
+    return .ok(())
+}
+struct Pulses { var count: Int = 0; var at: [Int; 4] = [0; 4]; var amp: [Int; 4] = [0; 4] }
+func spectrum(_ b: ReadSpan<u8>, _ p: inout Int, _ c: inout Channel, _ rng: inout u32, _ pulses: Pulses, _ tables: borrowing SpectralTables) -> Result<(), i32> {
+    var first = 0
+    for g in 0..<c.w.groups {
+        for band in 0..<c.w.max {
+            let idx = g*c.w.max+band; let book = c.book[idx]
+            if book == 0 || book >= 14 { continue }
+            let scale = c.scale[idx]
+            for win in first..<(first+c.w.lengths[g]) {
+                var at = win*128+c.w.offsets[band]; let end = win*128+c.w.offsets[band+1]
+                if book == 13 {
+                    let begin = at; var energy: f32 = 0
+                    while at < end {
+                        rng = rng &* 1664525 &+ 1013904223; let sample = f32(i32(truncating: rng)) / 2147483648.0
+                        c.spec[at] = sample; energy += sample*sample; at += 1
+                    }
+                    let mul = scale / core.sqrt(energy)
+                    for i in begin..<end { c.spec[i] *= mul }; continue
+                }
+                let n = if book <= 4 { 4 } else { 2 }
+                if pulses.count == 0 {
+                    if n == 4 { if book <= 2 { values<4, true, false>(b, &p, book, scale, tables, inout c.spec[at..<end])? } else { values<4, false, false>(b, &p, book, scale, tables, inout c.spec[at..<end])? } }
+                    else if book <= 6 { values<2, true, false>(b, &p, book, scale, tables, inout c.spec[at..<end])? }
+                    else if book <= 10 { values<2, false, false>(b, &p, book, scale, tables, inout c.spec[at..<end])? }
+                    else { values<2, false, true>(b, &p, book, scale, tables, inout c.spec[at..<end])? }
+                    continue
+                }
+                while at < end {
+                    var v = [0; 4]; { let out = core.write_span(&v); tuple(b, &p, book, inout out[0..<n])? }
+                    for j in 0..<n {
+                        var q = v[j]
+                        for k in 0..<pulses.count { if pulses.at[k] == at+j { q += if q > 0 { pulses.amp[k] } else { -pulses.amp[k] } } }
+                        if q != 0 {
+                            let mag = if q < 0 { -q } else { q }
+                            let value = power(tables, mag)
+                            c.spec[at+j] = (if q < 0 { -scale } else { scale }) * value
+                        }
+                    }
+                    at += n
+                }
+            }
+        }
+        first += c.w.lengths[g]
+    }
+    return .ok(())
+}
+func channel(_ b: ReadSpan<u8>, _ p: inout Int, _ c: inout Channel, _ common: Bool, _ rate: Int, _ rng: inout u32, _ tables: borrowing SpectralTables) -> Result<(), i32> {
+    let gain = codec_bits.read(b, &p, 8)?
+    if !common { c.w = window(b, &p, rate)? }; sections(b, &p, &c, gain, tables)?
+    var pulses = Pulses()
+    if codec_bits.read(b, &p, 1)? != 0 {
+        if c.w.sequence == 2 { return .err(media_error.invalid_input) }
+        pulses.count = 1 + codec_bits.read(b, &p, 2)?; let start = codec_bits.read(b, &p, 6)?
+        if start >= c.w.bands { return .err(media_error.invalid_input) }
+        var off = c.w.offsets[start]
+        for i in 0..<pulses.count {
+            off += codec_bits.read(b, &p, 5)?; if off >= 1024 { return .err(media_error.invalid_input) }
+            pulses.at[i] = off; pulses.amp[i] = codec_bits.read(b, &p, 4)?
+        }
+    }
+    if codec_bits.read(b, &p, 1)? != 0 { temporal(b, &p, &c, rate)? }
+    if codec_bits.read(b, &p, 1)? != 0 { return .err(media_error.unsupported) }
+    return spectrum(b, &p, &c, &rng, pulses, tables)
+}
+func scaled(_ values: ReadSpan<f32>, _ gain: f32, _ out: WriteSpan<f32>) {
+    assert(values.count == out.count)
+    for i in 0..<out.count { out[i] = values[i]*gain }
+}
+
+func sums(_ a: WriteSpan<f32>, _ b: WriteSpan<f32>) {
+    assert(a.count == b.count)
+    for i in 0..<a.count { let m = a[i]; let s = b[i]; a[i] = m+s; b[i] = m-s }
+}
+func stereo(_ left: inout Channel, _ right: inout Channel, _ mask: borrowing [Bool; 128]) {
+    var first = 0
+    for g in 0..<left.w.groups {
+        for band in 0..<left.w.max {
+            let idx = g*left.w.max+band; let code = right.book[idx]
+            for win in first..<(first+left.w.lengths[g]) {
+                let from = win*128+left.w.offsets[band]; let to = win*128+left.w.offsets[band+1]
+                if code >= 14 {
+                    let sign: f32 = if (code == 14) != mask[idx] { -1 } else { 1 }
+                    scaled(left.spec[from..<to], right.scale[idx]*sign, inout right.spec[from..<to])
+                } else if mask[idx] && code < 13 && left.book[idx] < 13 { sums(inout left.spec[from..<to], inout right.spec[from..<to]) }
+            }
+        }
+        first += left.w.lengths[g]
+    }
+}
+struct Tables {
+    let synthesis: aac_synthesis.Tables
+    let spectral: SpectralTables
+}
+public struct Decoder {
+    public let rate: Int; private let index: Int; public let plan: aac_layout.Plan; private let tables_: Unique<Tables>
+    private var rng_: u32; private var overlap_: [[f32; 1024]; 8]; private var shape_: [Bool; 8]
+    private var planes_: core.Buffer<f32>; private var pcm_: core.Buffer<f32>
+    public func channels() -> Int { return self.plan.layout.channels() }
+    public func pcm() -> ReadSpan<f32> from self { return self.pcm_.span() }
+    public mutating func reset() { self.overlap_ = [[f32(0); 1024]; 8]; self.rng_ = 0x1f2e3d4c; self.shape_ = [false; 8] }
+    private mutating func finish(_ c: inout Channel, _ speaker: u32) {
+        apply_tns(&c); let at = self.plan.layout.position(speaker)
+        let planes = self.planes_.mutable_span()
+        aac_synthesis.synthesize(self.tables_.pointee.synthesis, core.read_span(c.spec), c.w.sequence, c.w.shape, self.shape_[at],
+            &self.overlap_[at], inout planes[(1024*at)..<(1024*at+1024)])
+        self.shape_[at] = c.w.shape
+    }
+    private mutating func element(_ b: ReadSpan<u8>, _ p: inout Int, _ e: aac_layout.Element) -> Result<(), i32> {
+        var left = Channel(); var right = Channel()
+        let common = e.kind == aac_layout.pair && codec_bits.read(b, &p, 1)? == 1
+        var mask = [false; 128]
+        if common {
+            left.w = window(b, &p, self.index)?; right.w = left.w
+            let mode = codec_bits.read(b, &p, 2)?; if mode == 3 { return .err(media_error.invalid_input) }
+            for i in 0..<(left.w.groups*left.w.max) { mask[i] = mode == 2 || (mode == 1 && codec_bits.read(b, &p, 1)? == 1) }
+        }
+        channel(b, &p, &left, common, self.index, &self.rng_, self.tables_.pointee.spectral)?
+        if e.kind == aac_layout.pair {
+            channel(b, &p, &right, common, self.index, &self.rng_, self.tables_.pointee.spectral)?
+            if common { stereo(&left, &right, mask) }
+        }
+        self.finish(&left, e.first)
+        if e.kind == aac_layout.pair { self.finish(&right, e.second) }
+        return .ok(())
+    }
+    public mutating func decode(_ b: ReadSpan<u8>) -> Result<(), i32> {
+        var p = 0; var found = 0; var seen = [0; 4]
+        while true {
+            let kind = codec_bits.read(b, &p, 3)?
+            if kind == 7 { break }
+            if kind == 6 {
+                var bytes = codec_bits.read(b, &p, 4)?; if bytes == 15 { bytes += codec_bits.read(b, &p, 8)? - 1 }
+                if bytes > 0 {
+                    if p > b.count*8 - 8*bytes { return .err(media_error.invalid_input) }
+                    let ext = codec_bits.read(b, &p, 4)?
+                    if ext == 13 || ext == 14 { return .err(media_error.unsupported) }; p += 8*bytes - 4
+                }
+                continue
+            }
+            if kind == 5 { _ = aac_layout.program(b, &p, 0)?; continue }
+            let tag = codec_bits.read(b, &p, 4)?
+            if kind == 4 {
+                let align = codec_bits.read(b, &p, 1)? == 1
+                var bytes = codec_bits.read(b, &p, 8)?; if bytes == 255 { bytes += codec_bits.read(b, &p, 8)? }
+                if align { p = (p+7)/8*8 }
+                if p > b.count*8 - 8*bytes { return .err(media_error.invalid_input) }; p += 8*bytes
+                continue
+            }
+            if kind == 2 { return .err(media_error.unsupported) }
+            let at = self.plan.find(kind, tag, seen[kind]); seen[kind] += 1
+            if at < 0 || (found & (1 << at)) != 0 { return .err(media_error.unsupported) }
+            found |= 1 << at
+            self.element(b, &p, self.plan.elements[at])?
+        }
+        if found != (1 << self.plan.count) - 1 || (p+7)/8 != b.count { return .err(media_error.invalid_input) }
+        float_lanes.interleave(self.planes_.span(), 1024, self.channels(), 1024, self.pcm_.mutable_span())
+        return .ok(())
+    }
+}
+
+public func create(_ cfg: Config, _ first: ReadSpan<u8>) -> Result<Decoder, i32> {
+    var plan = aac_layout.Plan()
+    if let known = cfg.plan { plan = known }
+    else {
+        if first.count == 0 { return .err(media_error.would_block) }
+        var p = 0
+        if codec_bits.read(first, &p, 3)? != 5 { return .err(media_error.unsupported) }
+        plan = aac_layout.program(first, &p, 0)?
+    }
+    let samples = 1024*plan.layout.channels()
+    var planes = core.buffer<f32>(capacity: 0); var pcm = core.buffer<f32>(capacity: 0)
+    if !core.try_resize_buffer(&planes, count: samples, fill: f32(0)) || !core.try_resize_buffer(&pcm, count: samples, fill: f32(0)) { return .err(media_error.out_of_memory) }
+    let tables = Tables(synthesis: aac_synthesis.tables(), spectral: spectral_tables())
+    return .ok(Decoder(rate: cfg.rate, index: cfg.index, plan: plan, tables_: core.unique(tables), rng_: 0x1f2e3d4c,
+        overlap_: [[f32(0); 1024]; 8], shape_: [false; 8], planes_: consume planes, pcm_: consume pcm))
+}

@@ -1,0 +1,216 @@
+import codec_picture
+import core
+import isobmff
+import audio_decoders
+import channel_layout
+import packet_audio
+import packet_stream
+import sample_cursor
+import timestamps
+import media_error
+
+struct StreamFeed: sample_cursor.Feed {
+    var reader: Unique<any packet_stream.Reader & Send>
+    let stream: Int; let coding_: Int
+    var configs: core.Buffer<core.Buffer<u8>>; var version: Int; var current: Int = 1
+    let video: packet_stream.Video; let audio: Bool
+    let scale: Int; let num: Int
+    var held: core.Deque<core.Buffer<u8>>; var first: Int = 0; var bytes: Int = 0
+    var ended: Bool = false; var failed: i32 = 0
+    var target: Optional<Int> = .none; var beyond: Int = 0
+    var sync: Int = -1; var earlier: Int = -1
+    // Nothing before landed+settle is released, in case decoding must back up.
+    var landed: Int = 0
+    let origin: Int; var bound: Int = Int.max_value
+
+    func timescale() -> Int { return self.scale }
+    func descriptions() -> Int { return self.configs.count() }
+    func coding(_ description: Int) -> Int { return self.coding_ }
+    func config(_ description: Int) -> ReadSpan<u8> from self { return self.configs.at(description-1).pointee.span() }
+    func complete() -> Bool { return false }
+    func available(_ sample: sample_cursor.Sample) -> Bool { return sample.offset >= self.first }
+    func recovers(_ index: Int) -> Bool { return index == 0 }
+    func adjust(_ format: inout codec_picture.Format) {
+        let v = self.video
+        if v.primaries != 2 { format.primaries = v.primaries }
+        if v.transfer != 2 { format.transfer = v.transfer }
+        if v.matrix != 2 && !format.gbr { format.matrix = v.matrix }
+        if v.range != 0 { format.full = v.range == 2 }
+    }
+    mutating func read(_ sample: sample_cursor.Sample, _ at: Int, _ out: WriteSpan<u8>) -> Result<(),i32> {
+        let index = sample.offset-self.first
+        if index < 0 || index >= self.held.count() { return .err(media_error.invalid_input) }
+        let bytes = self.held.at(index).pointee.span()
+        let count = out.count
+        if at < 0 || at > bytes.count-count { return .err(media_error.invalid_input) }
+        core.copy_bytes(consume out,from: bytes[at..<(at+count)])
+        return .ok(())
+    }
+    mutating func release(_ before: Int) {
+        while self.first < before {
+            guard let old = self.held.pop_front() else { return }
+            self.bytes -= old.count(); self.first += 1
+        }
+    }
+    mutating func reconfigure(_ first: ReadSpan<u8>) -> Result<(),i32> {
+        self.version = self.reader.pointee.configuration()
+        let next = config(self.reader.pointee.streams()[self.stream],first)?
+        for i in 0..<self.configs.count() {
+            if core.bytes_equal(self.configs.at(i).pointee.span(),next.span()) { self.current = i+1; return .ok(()) }
+        }
+        if case .err(_) = self.configs.try_append(consume next) { return .err(media_error.out_of_memory) }
+        self.current = self.configs.count()
+        return .ok(())
+    }
+    mutating func append(_ samples: inout core.Columns<sample_cursor.Sample>) -> Result<Bool,i32> {
+        guard let p = self.reader.pointee.next()? else { self.ended = true; return .ok(false) }
+        if p.stream != self.stream { return .ok(true) }
+        let payload = self.reader.pointee.bytes()
+        if payload.count == 0 { return .ok(true) }
+        if payload.count > sample_cursor.ahead_bytes { return .err(media_error.too_large) }
+        var copy = core.buffer<u8>(capacity: 0)
+        packet_stream.append(&copy,payload)?
+        let size = copy.count()
+        if self.reader.pointee.configuration() != self.version { self.reconfigure(copy.span())? }
+        if p.restart && samples.count() > 0 {
+            var again = core.buffer<u8>(capacity: 0); packet_stream.append(&again,self.config(self.current))?
+            if case .err(_) = self.configs.try_append(consume again) { return .err(media_error.out_of_memory) }
+            self.current = self.configs.count()
+        }
+        let scale = self.scale; let pts = p.pts*self.num
+        let s = sample_cursor.Sample(offset: self.first+self.held.count(),size: size,dts: (p.dts ?? p.pts)*self.num,pts: pts,
+            duration: p.duration*self.num,description: self.current,sync: p.key || self.audio,discard: timestamps.rescale(core.max(0,p.discard_ns),scale,1000000000)?)
+        if case .err(_) = self.held.try_push_back(consume copy) { return .err(media_error.out_of_memory) }
+        if case .err(_) = samples.try_append(s) { return .err(media_error.out_of_memory) }
+        self.bytes += s.size
+        return .ok(true)
+    }
+    mutating func fill(_ samples: inout core.Columns<sample_cursor.Sample>, _ position: inout Int) -> Result<sample_cursor.Fill,i32> {
+        if self.failed != 0 { return .err(self.failed) }
+        if let tick = self.target {
+            var more = 64
+            // Pictures after the wanted one can precede it in presentation
+            // order, so a few samples past the target settle the search.
+            while !self.ended && self.beyond <= 16 {
+                if more == 0 { return .ok(.pending) }
+                more -= 1
+                let count = samples.count()
+                if !self.append(&samples)? { break }
+                if samples.count() == count { continue }
+                let s = samples[count]
+                if s.pts > tick { self.beyond += 1 }
+                else if s.sync {
+                    self.earlier = self.sync; self.sync = count
+                    if self.earlier >= 0 { self.release(samples[self.earlier].offset) }
+                }
+            }
+            if self.sync < 0 && self.retreat(&samples) { return .ok(.pending) }
+            position = core.max(self.sync,0); self.landed = position; self.target = .none
+        }
+        if position > self.landed+sample_cursor.settle && position <= samples.count() { self.release(samples[position-1].offset) }
+        while !self.ended && samples.count()-position < sample_cursor.ahead {
+            if self.bytes > sample_cursor.ahead_bytes && samples.count()-position > 17 { break }
+            if !self.append(&samples)? { break }
+        }
+        return .ok(.ready)
+    }
+    mutating func restart(_ samples: inout core.Columns<sample_cursor.Sample>, _ tick: Int) {
+        samples.clear(); self.held.clear(); self.first = 0; self.bytes = 0
+        self.target = .some(tick); self.beyond = 0; self.ended = false; self.sync = -1; self.earlier = -1; self.failed = 0
+        if case .err(let e) = self.reader.pointee.seek(core.max(0.0,f64(tick)/f64(self.scale))) { self.failed = e }
+    }
+    mutating func seek(_ samples: inout core.Columns<sample_cursor.Sample>, _ tick: Int) -> Int {
+        self.bound = Int.max_value; self.restart(&samples,tick); return 0
+    }
+    mutating func retreat(_ samples: inout core.Columns<sample_cursor.Sample>) -> Bool {
+        if samples.count() == 0 { return false }
+        let start = samples[0].pts
+        if start <= self.origin || start >= self.bound { return false }
+        self.bound = start
+        self.restart(&samples,if let wanted = self.target { core.min(wanted,start-1) } else { start-1 })
+        return true
+    }
+}
+
+public func coding(_ codec: packet_stream.Codec) -> Int {
+    switch codec {
+    case .h264: return isobmff.tag("avc1")
+    case .hevc: return isobmff.tag("hvc1")
+    case .vvc: return isobmff.tag("vvc1")
+    case .av1: return isobmff.tag("av01")
+    case .vp8: return isobmff.tag("vp08")
+    case .vp9: return isobmff.tag("vp09")
+    case .aac: return isobmff.tag("mp4a")
+    case .mp3: return isobmff.tag(".mp3")
+    case .mp1, .mp2: return isobmff.tag(".mp2")
+    case .ac3: return isobmff.tag("ac-3")
+    case .eac3: return isobmff.tag("ec-3")
+    case .opus: return isobmff.tag("Opus")
+    case .vorbis: return isobmff.tag("vorb")
+    case .pcm, .pcm_float: return isobmff.tag("lpcm")
+    case .flac: return isobmff.tag("fLaC")
+    case .alac: return isobmff.tag("alac")
+    case .mpeg2: return isobmff.tag("mp2v")
+    case .mjpeg: return isobmff.tag("jpeg")
+    case .unknown: return 0
+    }
+}
+
+public func config(_ s: borrowing packet_stream.StreamInfo, _ first: ReadSpan<u8>) -> Result<core.Buffer<u8>,i32> {
+    var out = core.buffer<u8>(capacity: 0)
+    if s.codec == .pcm || s.codec == .pcm_float {
+        let float = s.codec == .pcm_float
+        let format: audio_decoders.Format = if s.audio.bits == 8 { .u8 } else if s.audio.bits == 16 { .s16 } else if s.audio.bits == 24 { .s24 }
+            else if s.audio.bits == 64 { .f64 } else if float { .f32 } else { .s32 }
+        guard let layout = channel_layout.described(s.audio.layout,s.audio.channels) else { return .err(media_error.unsupported) }
+        let b = audio_decoders.pcm_config(audio_decoders.Pcm(format: format,big: false,layout: layout,rate: s.audio.rate))
+        packet_stream.append(&out,core.read_span(b))?
+    } else if s.codec == .mp3 {
+        if first.count < 4 { return .err(media_error.invalid_input) }
+        packet_stream.append(&out,first[0..<4])?
+    } else { packet_stream.append(&out,s.config.span())? }
+    return .ok(consume out)
+}
+
+public func playable(_ s: borrowing packet_stream.StreamInfo) -> Bool {
+    if s.kind == .video { return coding(s.codec) != 0 }
+    if s.kind != .audio || coding(s.codec) == 0 { return false }
+    if s.codec == .mp3 { return s.audio.channels <= 2 }
+    let empty = core.buffer<u8>(capacity: 0)
+    guard case .ok(let c) = config(s,empty.span()) else { return false }
+    return packet_audio.playable(coding(s.codec),c.span())
+}
+
+public func find(_ streams: ReadSpan<packet_stream.StreamInfo>, _ kind: packet_stream.Kind, _ selected: Int = -1) -> Result<Int,i32> {
+    var present = false
+    for i in 0..<streams.count {
+        if streams[i].kind != kind || (selected >= 0 && i != selected) { continue }
+        present = true
+        if playable(streams[i]) { return .ok(i) }
+    }
+    return .err(if selected < 0 && !present { media_error.stream_not_found } else { media_error.unsupported })
+}
+public func select(_ input: Unique<any packet_stream.Reader & Send>, _ stream: Int) -> Result<sample_cursor.Cursor,i32> {
+    var reader = consume input
+    reader.pointee.select(stream)
+    var first: Optional<packet_stream.Packet> = .none
+    while let p = reader.pointee.next()? { if p.stream == stream && reader.pointee.bytes().count > 0 { first = .some(p); break } }
+    guard let p = first else { return .err(media_error.invalid_input) }
+    let payload = core.buffer<u8>(capacity: 0)
+    var held = core.deque<core.Buffer<u8>>(capacity: 0); var copy = consume payload
+    packet_stream.append(&copy,reader.pointee.bytes())?
+    let s = reader.pointee.streams()
+    let kind = coding(s[stream].codec); let num = s[stream].num; let scale = s[stream].den
+    let settings = config(s[stream],copy.span())?; let audio = s[stream].kind == .audio; let video = s[stream].video
+    if kind == 0 { return .err(media_error.unsupported) }
+    let length = reader.pointee.duration(); let size = copy.count()
+    if case .err(_) = held.try_push_back(consume copy) { return .err(media_error.out_of_memory) }
+    var samples = core.columns<sample_cursor.Sample>(capacity: 0)
+    let entry = sample_cursor.Sample(offset: 0,size: size,dts: (p.dts ?? p.pts)*num,pts: p.pts*num,duration: p.duration*num,description: 1,
+        sync: p.key || audio,discard: timestamps.rescale(core.max(0,p.discard_ns),scale,1000000000)?)
+    if case .err(_) = samples.try_append(entry) { return .err(media_error.out_of_memory) }
+    let version = reader.pointee.configuration(); var configs = core.buffer<core.Buffer<u8>>(capacity: 1); configs.append(consume settings)
+    let feed = StreamFeed(reader: consume reader,stream: stream,coding_: kind,configs: consume configs,version: version,video: video,audio: audio,
+        scale: scale,num: num,held: consume held,bytes: size,origin: entry.pts)
+    return .ok(sample_cursor.cursor(consume feed,consume samples,length))
+}

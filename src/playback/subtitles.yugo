@@ -1,0 +1,159 @@
+// libass reuses its bitmap storage. Copy the pixels before rendering the next frame.
+unsafe module
+import ass_native
+import core
+import media_cancel
+import raw
+import subtitle_input
+import subtitle_timing
+import media_error
+
+public struct Track {
+    private var library_: *mut ass_native.ass_library
+    private var renderer_: *mut ass_native.ass_renderer
+    private var track_: *mut ass_native.ass_track
+    public var visible: Bool
+    private var delay_ms_: Int
+    public func delay_ms() -> Int {
+        return self.delay_ms_
+    }
+    public mutating func set_delay(_ milliseconds: Int) {
+        self.delay_ms_ = subtitle_timing.clamp(milliseconds)
+    }
+    public func enabled() -> Bool {
+        return self.track_ != nil
+    }
+    public func event_count() -> Int {
+        return if self.track_ == nil { 0 } else { Int(self.track_.pointee.n_events) }
+    }
+    public func append(_ event: borrowing subtitle_input.Event) -> Result<(), i32> {
+        let text = event.text.span()
+        if text.count > 0 {
+            ass_native.ass_process_chunk(
+                self.track_,
+                raw.cast_const<u8, i8>(&text[0]),
+                i32(text.count),
+                event.start,
+                event.duration
+            )
+        }
+        if self.track_.pointee.n_events > 100000 {
+            return .err(media_error.limit_exceeded)
+        }
+        return .ok(())
+    }
+    public func render(
+        _ seconds: f64,
+        width: Int,
+        height: Int,
+        storage_width: Int,
+        storage_height: Int,
+        scale: f64 = 1.0,
+        raise: Int = 0
+    ) -> *mut ass_native.ass_image {
+        if self.track_ == nil || !self.visible {
+            return nil
+        }
+        if width < 1 || height < 1 || width > 16384 || height > 16384 || storage_width < 1 ||
+            storage_height < 1 || !core.is_finite(seconds) || core.abs(seconds) > 9000000000.0 {
+            return nil
+        }
+        ass_native.ass_set_frame_size(self.renderer_, i32(width), i32(height))
+        ass_native.ass_set_storage_size(
+            self.renderer_,
+            i32(storage_width),
+            i32(storage_height)
+        )
+        ass_native.ass_set_pixel_aspect(self.renderer_, 0.0)
+        ass_native.ass_set_font_scale(self.renderer_, scale)
+        ass_native.ass_set_line_position(self.renderer_, f64(raise))
+        var changed: i32 = 0
+        return ass_native.ass_render_frame(
+            self.renderer_,
+            self.track_,
+            Int(core.floor(seconds * 1000.0)) - self.delay_ms_,
+            &changed
+        )
+    }
+    deinit {
+        unsafe {
+            if self.track_ != nil {
+                ass_native.ass_free_track(self.track_)
+            }
+            if self.renderer_ != nil {
+                ass_native.ass_renderer_done(self.renderer_)
+            }
+            if self.library_ != nil {
+                ass_native.ass_library_done(self.library_)
+            }
+        }
+    }
+}
+
+public func empty() -> Track {
+    return Track(library_: nil, renderer_: nil, track_: nil, visible: true, delay_ms_: 0)
+}
+
+public func prepare(_ header: ReadSpan<u8>, _ fonts: borrowing core.Buffer<subtitle_input.Font>) -> Result<Track, i32> {
+    var track = empty()
+    track.library_ = ass_native.ass_library_init()
+    if track.library_ == nil {
+        return .err(media_error.out_of_memory)
+    }
+    track.renderer_ = ass_native.ass_renderer_init(track.library_)
+    track.track_ = ass_native.ass_new_track(track.library_)
+    if track.renderer_ == nil || track.track_ == nil {
+        return .err(media_error.out_of_memory)
+    }
+    for i in 0..<fonts.count() {
+        let name = fonts[i].name.span()
+        let data = fonts[i].data.span()
+        ass_native.ass_add_font(
+            track.library_,
+            raw.cast_const<u8, i8>(&name[0]),
+            raw.cast_const<u8, i8>(&data[0]),
+            i32(data.count)
+        )
+    }
+    ass_native.ass_set_fonts(
+        track.renderer_,
+        nil,
+        raw.cast_const<u8,
+            i8>(raw.c_string("Arial")),
+        i32(ass_native.ASS_FONTPROVIDER_AUTODETECT),
+        nil,
+        1
+    )
+    ass_native.ass_set_cache_limits(track.renderer_, 1000, 32)
+    if header.count > 0 {
+        ass_native.ass_process_codec_private(
+            track.track_,
+            raw.cast_const<u8, i8>(&header[0]),
+            i32(header.count)
+        )
+    }
+    return .ok(consume track)
+}
+
+public func open(_ path: *i8, stream_index: Int = -1, origin: f64 = 0.0) -> Result<Track, i32> {
+    if path == nil {
+        if stream_index != -1 {
+            return .err(media_error.invalid_input)
+        }
+        return .ok(empty())
+    }
+    let data = subtitle_input.load(
+        path,
+        cancel: media_cancel.token(),
+        stream_index: stream_index,
+        origin: origin
+    )?
+    let track = prepare(data.header.span(), data.fonts)?
+    for index in 0..<data.events.count() {
+        track.append(data.events[index])?
+    }
+    if data.external && track.event_count() == 0 {
+        return .err(media_error.invalid_input)
+    }
+    return .ok(consume track)
+}

@@ -1,0 +1,50 @@
+import core
+import simd
+
+typealias V = simd.Vector<i32,8>
+@inline(.always) func scale(_ v: V, _ by: i32) -> V { var r = v; for i in 0..<8 { r.lanes[i] = v.lanes[i]*by }; return r }
+@inline(.always) func round(_ v: V, _ shift: i32, _ low: i32, _ high: i32) -> V {
+    var r = v
+    for i in 0..<8 { r.lanes[i] = core.clamp((v.lanes[i]+(1<<(shift-1)))>>shift,lower: low,upper: high) }
+    return r
+}
+@inline(.always) func whole(_ v: V) -> V { var r = v; for i in 0..<8 { r.lanes[i] = v.lanes[i]<<13 }; return r }
+// One pass over eight lanes. The limits keep damaged coefficients from
+// overflowing; those of real pictures are far smaller.
+@inline(.always) func pass(_ v: inout [V;8], _ shift: i32, _ low: i32, _ high: i32) {
+    let z1 = scale(v[2]+v[6],4433)
+    let t2 = z1-scale(v[6],15137); let t3 = z1+scale(v[2],6270)
+    let t0 = whole(v[0]+v[4]); let t1 = whole(v[0]-v[4])
+    let a0 = t0+t3; let a3 = t0-t3; let a1 = t1+t2; let a2 = t1-t2
+    let z5 = scale(v[7]+v[3]+v[5]+v[1],9633)
+    let y1 = scale(v[7]+v[1],-7373); let y2 = scale(v[5]+v[3],-20995)
+    let y3 = z5-scale(v[7]+v[3],16069); let y4 = z5-scale(v[5]+v[1],3196)
+    let b0 = scale(v[7],2446)+y1+y3; let b1 = scale(v[5],16819)+y2+y4
+    let b2 = scale(v[3],25172)+y2+y3; let b3 = scale(v[1],12299)+y1+y4
+    v[0] = round(a0+b3,shift,low,high); v[7] = round(a0-b3,shift,low,high)
+    v[1] = round(a1+b2,shift,low,high); v[6] = round(a1-b2,shift,low,high)
+    v[2] = round(a2+b1,shift,low,high); v[5] = round(a2-b1,shift,low,high)
+    v[3] = round(a3+b0,shift,low,high); v[4] = round(a3-b0,shift,low,high)
+}
+@inline(.always) func transpose(_ v: inout [V;8]) {
+    let a = v
+    for i in 0..<8 { for j in 0..<8 { v[i].lanes[j] = a[j].lanes[i] } }
+}
+
+public func block(_ coefficients: ReadSpan<i16>, _ quantizer: ReadSpan<u16>, _ plane: WriteSpan<u8>, _ at: Int, _ stride: Int) {
+    assert(coefficients.count == 64 && quantizer.count == 64 && at >= 0 && stride >= 8 && at <= plane.count-7*stride-8)
+    var v = [V(lanes: [0,0,0,0,0,0,0,0]);8]
+    for y in 0..<8 { for x in 0..<8 {
+        v[y].lanes[x] = core.clamp(i32(coefficients[8*y+x])*i32(quantizer[8*y+x]),lower: -2048,upper: 2048)
+    } }
+    pass(&v,11,-16384,16384)
+    transpose(&v)
+    pass(&v,18,-128,127)
+    transpose(&v)
+    for y in 0..<8 { for x in 0..<8 { plane[at+y*stride+x] = u8(truncating: v[y].lanes[x]+128) } }
+}
+
+public func flat(_ coefficient: Int, _ quantizer: Int, _ plane: WriteSpan<u8>, _ at: Int, _ stride: Int) {
+    let value = u8(core.clamp(((core.clamp(coefficient*quantizer,lower: -2048,upper: 2048)+4)>>3)+128,lower: 0,upper: 255))
+    for y in 0..<8 { for x in 0..<8 { plane[at+y*stride+x] = value } }
+}

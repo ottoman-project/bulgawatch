@@ -1,0 +1,83 @@
+unsafe module
+import audio_transform
+import core
+import float_lanes
+import math
+import raw
+
+let pi: f64 = 3.14159265358979323846
+public struct Tables {
+    var transform: audio_transform.Tables
+    var long: [[f32; 1024]; 4] = [[f32(0); 1024]; 4]
+    var short: [[f32; 128]; 2] = [[f32(0); 128]; 2]
+}
+safe func windows(_ sine: WriteSpan<f32>, _ kbd: WriteSpan<f32>, _ alpha: f64) {
+    let n = sine.count; var sum = 0.0
+    for i in 0..<n {
+        sine[i] = f32(math.sin(pi * (f64(i) + 0.5) / f64(2 * n)))
+        let x = 2.0 * f64(i) / f64(n) - 1.0
+        let z = (pi * alpha) * (pi * alpha) * (1.0 - x * x) * 0.25
+        var term = 1.0; var value = 1.0
+        for j in 1..<40 { term *= z / f64(j * j); value += term }
+        sum += value; kbd[i] = f32(sum)
+    }
+    for i in 0..<n { kbd[i] = f32(core.sqrt(f64(kbd[i]) / (sum + 1.0))) }
+}
+public safe func tables() -> Tables {
+    var t = Tables(transform: audio_transform.tables())
+    var a = [f32(0); 1024]; var b = [f32(0); 1024]; windows(core.write_span(&a), core.write_span(&b), 4.0); t.long[0] = a; t.long[1] = b
+    var c = [f32(0); 128]; var d = [f32(0); 128]; windows(core.write_span(&c), core.write_span(&d), 6.0); t.short[0] = c; t.short[1] = d
+    for i in 0..<1024 {
+        for shape in 0..<2 { t.long[2+shape][i] = if i < 448 { 0 } else { if i >= 576 { 1 } else { t.short[shape][i-448] } } }
+    }
+    return t
+}
+
+@inline(.always) func opening<const F: Int>(_ values: borrowing [f32; 2*F], _ rise: borrowing [f32; 2*F], _ before: *f32, _ out: *mut f32) {
+    const n = 2*F; let x = &values[0]; let w = &rise[0]; var k = 0
+    while k < F {
+        let v = float_lanes.load(x,F+k); let end = float_lanes.reversed(v)
+        // Both ends are read first, because the output may replace the input.
+        let head = float_lanes.load(before,k)+v*float_lanes.load(w,k)
+        let tail = float_lanes.load(before,n-4-k)-end*float_lanes.load(w,n-4-k)
+        float_lanes.store(out,k,head); float_lanes.store(out,n-4-k,tail); k += 4
+    }
+}
+
+@inline(.always) func closing<const F: Int, const Added: Bool>(_ values: borrowing [f32; 2*F], _ fall: borrowing [f32; 2*F], _ out: *mut f32) {
+    let x = &values[0]; let w = &fall[0]; var k = 0
+    while k < F {
+        let v = -float_lanes.load(x,k)
+        let head = float_lanes.reversed(v*float_lanes.load(w,F+k)); let tail = v*float_lanes.reversed(float_lanes.load(w,F-4-k))
+        const if Added {
+            let old = raw.as_const(out)
+            float_lanes.store(out,F-4-k,float_lanes.load(old,F-4-k)+head); float_lanes.store(out,F+k,float_lanes.load(old,F+k)+tail)
+        } else { float_lanes.store(out,F-4-k,head); float_lanes.store(out,F+k,tail) }
+        k += 4
+    }
+}
+
+public safe func synthesize(_ t: borrowing Tables, _ coeff: ReadSpan<f32>, _ sequence: Int, _ current: Bool,
+    _ previous: Bool, _ overlap: inout [f32; 1024], _ pcm: WriteSpan<f32>) {
+    assert(coeff.count >= 1024 && pcm.count >= 1024)
+    let before = if previous { 1 } else { 0 }; let now = if current { 1 } else { 0 }
+    unsafe {
+        if sequence == 2 {
+            var block = [f32(0); 2048]; var x = [f32(0); 128]; let at = &block[0]
+            raw.copy_elements(at,from: raw.as_const(&overlap[0]),count: 1024)
+            for k in 0..<8 {
+                audio_transform.dct4<64>(coeff[(128*k)..<(128*k+128)],&x,f32(1)/f32(128*32768),t.transform)
+                let to = raw.offset(at,by: 448+128*k)
+                opening<64>(x,t.short[if k == 0 { before } else { now }],raw.as_const(to),to)
+                closing<64,true>(x,t.short[now],raw.offset(to,by: 128))
+            }
+            raw.copy_elements(&pcm[0],from: raw.as_const(at),count: 1024)
+            raw.copy_elements(&overlap[0],from: raw.offset_const(raw.as_const(at),by: 1024),count: 1024)
+            return
+        }
+        var x = [f32(0); 1024]
+        audio_transform.dct4<512>(coeff,&x,f32(1)/f32(1024*32768),t.transform)
+        opening<512>(x,t.long[before+(if sequence == 3 { 2 } else { 0 })],raw.as_const(&overlap[0]),&pcm[0])
+        closing<512,false>(x,t.long[now+(if sequence == 1 { 2 } else { 0 })],&overlap[0])
+    }
+}

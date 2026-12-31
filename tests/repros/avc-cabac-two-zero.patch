@@ -1,0 +1,40 @@
+diff --git a/src/cabac.yugo b/src/cabac.yugo
+index a41af51..348561d 100644
+--- a/src/cabac.yugo
++++ b/src/cabac.yugo
+@@ -97,6 +97,24 @@ package struct ResidualWindow {
+         self.bit >>= 1
+         return false
+     }
++    // Two successive zero MPS bins retain the upper portion of the gap interval.
++    // Express both discarded LPS widths in the first bin's units.
++    @inline(.always) mutating func two_zeros(_ first: u64, _ second: u64) -> Bool {
++        if ((first | second) & (u64(1)<<32)) != 0 { return false }
++        let lps0 = (u32(truncating: first)>>((self.range>>3)&24))&255
++        let mps0 = self.range &- lps0
++        let shift0 = if mps0 < 256 { 1 } else { 0 }
++        let range1 = mps0 << u32(shift0)
++        let lps1 = (u32(truncating: second)>>((range1>>3)&24))&255
++        let cut = (u64(lps0)<<55) &+ ((u64(lps1)<<55)>>u64(shift0))
++        if self.gap < cut { return false }
++        let mps1 = range1 &- lps1
++        let shift1 = if mps1 < 256 { 1 } else { 0 }
++        let consumed = shift0+shift1
++        self.range = mps1 << u32(shift1); self.gap = (self.gap &- cut)<<u64(consumed)
++        self.used &+= consumed; self.bit >>= 2
++        return true
++    }
+     @inline(.always) mutating func read(_ b: ReadSpan<u8>, _ p: inout Int, _ sig: WriteSpan<u8>, _ last: WriteSpan<u8>) {
+         let count = sig.count; var i = 0
+         while i <= count-2 {
+@@ -105,6 +123,10 @@ package struct ResidualWindow {
+             // The four contexts are distinct. Their rows can load before the first decision.
+             let sig0 = scan_rows[Int(sig[i])]; let last0 = scan_rows[Int(last[i])]
+             let sig1 = scan_rows[Int(sig[i+1])]; let last1 = scan_rows[Int(last[i+1])]
++            if self.two_zeros(sig0,sig1) {
++                sig[i] = u8(truncating: sig0>>32); sig[i+1] = u8(truncating: sig1>>32)
++                i += 2; continue
++            }
+             if self.finished_at(sig0,last0,&sig[i],&last[i]) { return }
+             if self.finished_at(sig1,last1,&sig[i+1],&last[i+1]) { return }
+             i += 2

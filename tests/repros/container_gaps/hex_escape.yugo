@@ -1,0 +1,2 @@
+import core
+func main() -> Int { return core.string_bytes("\x7fA").count-2 }

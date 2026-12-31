@@ -1,0 +1,10 @@
+// Widening loads are a single instruction on x86 but need a register operand here.
+@target_features(.avx2)
+unsafe func widen(_ from: *u8, _ to: *mut u8) {
+    asm {
+        var row: ymm
+        vpmovzxbw row, [from]
+        vmovdqu [to], row
+    }
+}
+func main() -> Int { return 0 }

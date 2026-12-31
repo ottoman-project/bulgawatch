@@ -1,0 +1,171 @@
+import codec_kernels
+import raw
+
+let long_tables: [[i16;64];9] = [
+    [0;64],
+    [0,0,0,0,2,2,2,2,2,2,2,2,0,0,0,0,0,0,0,0,0,11,32,53,58,45,32,19,6,0,0,0,0,0,0,0,0,2,4,6,6,5,4,3,2,0,0,0,0,0,0,0,1,1,0,0,0,0,0,0,1,1,0,0],
+    [0,0,0,0,0,2,3,3,2,1,1,1,1,1,1,0,0,0,0,0,0,11,32,53,59,50,41,32,23,14,5,0,0,0,0,0,0,2,4,6,6,5,4,3,2,1,1,0,0,0,0,0,1,1,0,0,0,0,0,0,0,0,1,1],
+    [0,0,0,0,2,2,2,2,2,2,2,2,0,0,0,0,0,0,0,6,19,32,45,58,53,32,11,0,0,0,0,0,0,0,0,2,3,4,5,6,6,4,2,0,0,0,0,0,0,0,1,1,0,0,0,0,0,0,1,1,0,0,0,0],
+    [0,0,0,1,1,2,2,2,2,2,2,1,1,0,0,0,0,0,0,6,19,32,45,58,58,45,32,19,6,0,0,0,0,0,0,2,3,4,5,6,6,5,4,3,2,0,0,0,0,0,1,1,0,0,0,0,0,0,0,0,1,1,0,0],
+    [0,0,1,1,1,1,2,2,2,2,1,1,1,1,0,0,0,0,0,6,19,32,45,58,59,50,41,32,23,14,5,0,0,0,0,2,3,4,5,6,6,5,4,3,2,1,1,0,0,0,1,1,0,0,0,0,0,0,0,0,0,0,1,1],
+    [0,1,1,1,1,1,1,2,3,3,2,0,0,0,0,0,0,5,14,23,32,41,50,59,53,32,11,0,0,0,0,0,0,1,1,2,3,4,5,6,6,4,2,0,0,0,0,0,1,1,0,0,0,0,0,0,0,0,1,1,0,0,0,0],
+    [0,0,1,1,1,1,2,2,2,2,1,1,1,1,0,0,0,5,14,23,32,41,50,59,58,45,32,19,6,0,0,0,0,1,1,2,3,4,5,6,6,5,4,3,2,0,0,0,1,1,0,0,0,0,0,0,0,0,0,0,1,1,0,0],
+    [0,1,1,1,1,1,1,2,2,1,1,1,1,1,1,0,0,5,14,23,32,41,50,59,59,50,41,32,23,14,5,0,0,1,1,2,3,4,5,6,6,5,4,3,2,1,1,0,1,1,0,0,0,0,0,0,0,0,0,0,0,0,1,1]]
+asm func line_load(s: ymm, at: r, const bytes: Bool) {
+    const if bytes { vpmovzxbw s, [at] } else { vmovdqu s, [at] }
+}
+asm func four_load(s: xmm, at: r, const bytes: Bool) {
+    const if bytes {
+        vmovd s, [at]
+        vpmovzxbw s, s
+    } else { vmovq s, [at] }
+}
+asm func four_store(s: xmm, at: r, const bytes: Bool) {
+    const if bytes {
+        vpackuswb s, s, s
+        vmovd [at], s
+    } else { vmovq [at], s }
+}
+
+@target_features(.avx2) @inline(.never)
+unsafe func long_lines<const Bytes: Bool>(_ s: *mut u8, _ stride: Int, _ table: *i16, _ tc: Int) {
+    asm {
+        var v: ymm("ymm15")
+        var v_x: xmm("xmm15")
+        var t: ymm("ymm14")
+        var t_x: xmm("xmm14")
+        var mean: ymm("ymm13")
+        var mean_x: xmm("xmm13")
+        var f, g, range, ends, ones, half, u: ymm
+        var from: r = s
+        var left: r
+        const if Bytes { sub from, #8 } else { sub from, #16 }
+        vmovd t_x, tc.d
+        vpbroadcastw t, t_x
+        vpmullw range, t, [table + 64]
+        vpsrlw range, range, #1
+        vmovdqu f, [table + 32]
+        vmovdqu ends, [table + 96]
+        vpcmpeqd ones, ones, ones
+        vpsrlw ones, ones, #15
+        vpsllw half, ones, #5
+        vpaddw g, half, half
+        vpsubw g, g, f
+        mov left.d, #4
+    line:
+        line_load(v,from,Bytes)
+        vpmaddwd mean, v, [table]
+        vphaddd mean, mean, mean
+        vphaddd mean, mean, mean
+        vextracti128 t_x, mean, #1
+        vpaddd mean_x, mean_x, t_x
+        vpsrld mean_x, mean_x, #3
+        vpbroadcastw mean, mean_x
+        vpxor u, u, u
+        vpavgw mean, mean, u
+        vpmaddwd t, v, ends
+        vphaddd t, t, t
+        vphaddd t, t, t
+        vpackssdw t, t, t
+        vpavgw t, t, u
+        vpmullw mean, mean, f
+        vpmullw t, t, g
+        vpaddw mean, mean, t
+        vpaddw mean, mean, half
+        vpsrlw mean, mean, #6
+        vpsubusw t, v, range
+        vpmaxuw mean, mean, t
+        vpaddw t, v, range
+        vpminuw v, mean, t
+        const if Bytes {
+            vextracti128 t_x, v, #1
+            vpackuswb v_x, v_x, t_x
+            vmovdqu [from], v_x
+        } else { vmovdqu [from], v }
+        add from, stride
+        sub left, #1
+        jne line
+        vzeroupper
+    }
+}
+asm func long_side(at: r, step: r, entry: r, left: r, mean: xmm, end: xmm, tc: xmm, full: xmm, v: xmm, f: xmm, t: xmm, const bytes: Bool) {
+line:
+    four_load(v,at,bytes)
+    vpbroadcastw f, [entry]
+    vpmullw t, mean, f
+    vpsubw f, full, f
+    vpmullw f, f, end
+    vpaddw t, t, f
+    vpsrlw f, full, #1
+    vpaddw t, t, f
+    vpsrlw t, t, #6
+    vpbroadcastw f, [entry + 32]
+    vpmullw f, f, tc
+    vpsrlw f, f, #1
+    vpaddw v, v, f
+    vpminuw t, t, v
+    vpsubw v, v, f
+    vpsubusw v, v, f
+    vpmaxuw t, t, v
+    four_store(t,at,bytes)
+    add at, step
+    add entry, #2
+    sub left, #1
+    jne line
+}
+
+@target_features(.avx2) @inline(.never)
+unsafe func long_rows<const Bytes: Bool>(_ s: *mut u8, _ stride: Int, _ table: *i16, _ lp: Int, _ lq: Int, _ tc: Int) {
+    let top = raw.offset(s,by: -8*stride); let first = raw.offset(s,by: -lp*stride); let last = raw.offset(s,by: (lq-1)*stride); let weights = raw.offset_const(table,by: 24-lp)
+    asm {
+        var mean, pe, qe, v, w, t, full, limit: xmm
+        var at: r = top
+        var entry: r = table
+        var left: r
+        mov left.d, #16
+        vpxor mean, mean, mean
+        vpcmpeqd full, full, full
+        vpsrlw full, full, #15
+        vpsllw full, full, #6
+    row:
+        four_load(v,at,Bytes)
+        vpbroadcastw w, [entry]
+        vpmullw v, v, w
+        vpaddw mean, mean, v
+        add at, stride
+        add entry, #2
+        sub left, #1
+        jne row
+        vpxor t, t, t
+        vpsrlw mean, mean, #3
+        vpavgw mean, mean, t
+        mov at, first
+        four_load(v,at,Bytes)
+        sub at, stride
+        four_load(pe,at,Bytes)
+        vpavgw pe, pe, v
+        mov at, last
+        four_load(v,at,Bytes)
+        add at, stride
+        four_load(qe,at,Bytes)
+        vpavgw qe, qe, v
+        vmovd limit, tc.d
+        vpbroadcastw limit, limit
+        mov at, first
+        mov entry, weights
+        mov left, lp
+        long_side(at,stride,entry,left,mean,pe,limit,full,v,w,t,Bytes)
+        mov left, lq
+        long_side(at,stride,entry,left,mean,qe,limit,full,v,w,t,Bytes)
+    }
+}
+
+package unsafe func long<const Rows: Bool, const Bytes: Bool>(_ s: *mut u8, _ stride: Int, _ lp: Int, _ lq: Int, _ tc: Int) {
+    let table: *i16 = &long_tables[(lp-3)/2*3+(lq-3)/2][0]
+    const if Rows { long_rows<Bytes>(s,stride,table,lp,lq,tc) } else { long_lines<Bytes>(s,stride,table,tc) }
+}
+
+@inline(.always) package unsafe func short<const Rows: Bool, const Bytes: Bool>(_ s: *mut u8, _ stride: Int, _ tc: Int, _ beta: Int, _ sides: Int) {
+    const if Rows { codec_kernels.luma_edge<Bytes,1,true>(s,stride,beta,tc,true,true,if Bytes { 255 } else { 1023 },sides) }
+    else { codec_kernels.luma_edge<Bytes,0,true>(s,stride,beta,tc,true,true,if Bytes { 255 } else { 1023 },sides) }
+}

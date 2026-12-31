@@ -1,0 +1,96 @@
+import ass_native
+import probe_status
+import cli
+import core
+import decoder
+import media
+import media_tracks
+import raw
+import subtitles
+import system
+
+const video_open_failed = 1
+const embedded_open_failed = 2
+const reference_open_failed = 3
+
+unsafe func checksum(_ track: borrowing subtitles.Track, _ seconds: f64) -> UInt {
+    var image = track.render(seconds, width: 640, height: 360, storage_width: 640, storage_height: 360)
+    var hash: UInt = 0
+    while image != nil {
+        let p = image.pointee
+        hash += 1
+        for y in 0..<Int(p.h) {
+            for x in 0..<Int(p.w) { hash = (hash * 31 + UInt(p.bitmap[y * Int(p.stride) + x])) % 1000000007 }
+        }
+        hash = (hash + UInt(p.color)) % 1000000007
+        image = p.next
+    }
+    return hash
+}
+unsafe func verify(_ track: inout subtitles.Track, _ reference: borrowing subtitles.Track, _ exact: Bool) {
+    assert(track.event_count() == 2)
+    let samples: [f64; 9] = [0.5, 1.0, 1.5, 1.999, 2.0, 3.0, 3.5, 4.0, 1.5]
+    for seconds in samples {
+        let actual = checksum(track, seconds)
+        let expected = checksum(reference, seconds)
+        assert((actual == 0) == (expected == 0))
+        if exact { assert(actual == expected) }
+    }
+    let first = checksum(track, 1.5)
+    track.set_delay(500)
+    assert(checksum(track, 1.0) == 0)
+    assert(checksum(track, 2.0) == first)
+    assert(checksum(track, 2.5) == 0)
+    track.visible = false
+    assert(checksum(track, 2.0) == 0)
+    track.visible = true
+    assert(checksum(track, 2.0) == first)
+    track.set_delay(-500)
+    assert(checksum(track, 0.5) == first)
+    assert(checksum(track, 1.5) == 0)
+}
+func terminated(_ bytes: ReadSpan<u8>) -> core.Buffer<u8> {
+    var result = core.buffer<u8>(capacity: bytes.count + 1)
+    for i in 0..<bytes.count { result.append(bytes[i]) }
+    result.append(0)
+    return consume result
+}
+unsafe func check(_ path: *i8, _ reference: *i8, _ index: Int, _ origin: f64, _ exact: Bool) -> Int {
+    switch decoder.open(path) {
+    case .err(let error): print(error); return video_open_failed
+    case .ok(let video):
+        assert(core.abs(video.origin - origin) < 0.00001)
+        switch subtitles.open(path, stream_index: index, origin: video.origin) {
+        case .err(let error): print(error); return embedded_open_failed
+        case .ok(var embedded):
+            switch subtitles.open(reference) {
+            case .err(let error): print(error); return reference_open_failed
+            case .ok(let external): verify(&embedded, external, exact)
+            }
+        }
+    }
+    return 0
+}
+func run() -> Result<Int, system.Error> uses system.Environment {
+    let args = system.Environment.arguments(allocator: core.system_allocator())?
+    if args.count() != 6 { return .ok(probe_status.usage) }
+    let path_bytes = terminated(args[1].span())
+    let path = path_bytes.span()
+    let reference_bytes = terminated(args[3].span())
+    let reference = reference_bytes.span()
+    var index = 0
+    switch cli.stream_index(args[2].span()) { case .some(let value): index = value case .none: return .ok(probe_status.usage) }
+    var origin: f64 = 0.0
+    if let value = core.parse_float64(args[4].span()) { origin = value } else { return .ok(probe_status.usage) }
+    unsafe {
+        assert(!media_tracks.supported_subtitle(media.AV_CODEC_ID_DVD_SUBTITLE))
+        let result = check(raw.cast_const<u8, i8>(&path[0]), raw.cast_const<u8, i8>(&reference[0]),
+            index, origin, args[5].span()[0] == 49)
+        if result != 0 { return .ok(result) }
+    }
+    print("embedded subtitle selection, timeline, reference masks, delay and visibility passed")
+    return .ok(0)
+}
+func main() -> Int {
+    switch run() { case .ok(let status): return status case .err(_): return probe_status.failure }
+}

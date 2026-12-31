@@ -1,0 +1,73 @@
+import core
+import probe_status
+import system
+import platform
+import render_config
+import render_plan
+import benchmark_config
+
+@extern("C") unsafe func comparison_load(_ width: i32, _ height: i32, _ hdr: i32) -> *platform.BWVideoFrame
+@extern("C") unsafe func comparison_metal(_ window: *mut platform.BWWindow, _ warmup: i32, _ frames: i32) -> i32
+@extern("C") unsafe func comparison_placebo(_ width: i32, _ height: i32, _ warmup: i32, _ frames: i32,
+    _ deband: i32, _ cubic: i32, _ ewa: i32, _ sigmoid: i32) -> i32
+@extern("C") unsafe func comparison_error() -> i32
+
+unsafe func run(_ args: borrowing core.Array<core.Array<u8>>) -> Int {
+    if args.count() != 9 { return probe_status.usage }
+    let backend = args[1].span()
+    let feature = args[2].span()
+    var numbers: [i32; 6] = [0, 0, 0, 0, 0, 0]
+    for i in 0..<6 {
+        switch benchmark_config.count(args[i + 3].span(), 1) {
+        case .none: return probe_status.usage
+        case .some(let n): numbers[i] = i32(n)
+        }
+    }
+    let w = numbers[0]; let h = numbers[1]
+    let ow = numbers[2]; let oh = numbers[3]
+    let warmup = numbers[4]; let frames = numbers[5]
+    if w % 2 != 0 || h % 2 != 0 || ow % 32 != 0 || w * oh != h * ow { return probe_status.usage }
+    var settings = render_config.settings()
+    settings.dither = .none
+    settings.output_float = true
+    settings.deband = benchmark_config.equal(feature, "deband")
+    settings.chroma_cubic = benchmark_config.equal(feature, "bicubic")
+    settings.hdr = benchmark_config.equal(feature, "bt2390")
+    settings.hdr_peak = 1000.0
+    settings.sigmoid = benchmark_config.equal(feature, "ewa-sigmoid")
+    let ewa = settings.sigmoid || benchmark_config.equal(feature, "ewa")
+    if ewa { settings.scaler = .ewa_lanczossharp }
+    else if benchmark_config.equal(feature, "lanczos") { settings.scaler = .lanczos3 }
+    else if !settings.deband && !settings.chroma_cubic && !settings.hdr &&
+        !benchmark_config.equal(feature, "base") { return probe_status.usage }
+    let frame = comparison_load(w, h, if settings.hdr { 1 } else { 0 })
+    if frame == nil { return probe_status.failure }
+    let cubic: i32 = if settings.chroma_cubic { 1 } else { 0 }
+    if benchmark_config.equal(backend, "libplacebo") {
+        return Int(comparison_placebo(ow, oh, warmup, frames, if settings.deband { 1 } else { 0 },
+            cubic, if ewa { 1 } else { 0 }, if settings.sigmoid { 1 } else { 0 }))
+    }
+    if !benchmark_config.equal(backend, "bulga") { return probe_status.usage }
+    let window = platform.bw_renderer_open(ow, oh)
+    if window == nil { return Int(comparison_error()) }
+    defer { platform.bw_window_close(window) }
+    let quality = platform.BWQualityOptions(strength: settings.deband_strength, grain: settings.deband_grain,
+        radius: settings.deband_radius, cubic: cubic, output: 1, percentile: settings.percentile)
+    if platform.bw_window_quality(window, quality) < 0 || platform.bw_window_dither(window, 0) < 0 {
+        return Int(comparison_error())
+    }
+    var plan = render_plan.create(settings)
+    switch plan.update(Int(w), Int(h), f64(w) / f64(h), window) {
+    case .err(_): return Int(comparison_error())
+    case .ok(_):
+    }
+    if plan.frame(frame.pointee, window) != 0 { return Int(comparison_error()) }
+    return Int(comparison_metal(window, warmup, frames))
+}
+
+func main() -> Int {
+    switch system.Environment.arguments(allocator: core.system_allocator()) {
+    case .err(_): return probe_status.usage
+    case .ok(let args): unsafe { return run(args) }
+    }
+}

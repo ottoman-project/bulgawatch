@@ -1,0 +1,302 @@
+import core
+import hevc_filter
+import hevc_params
+import hevc_motion
+import hevc_reference
+import hevc_row_reference
+import hevc_slice
+import hevc_samples
+import media_error
+import probe_status
+
+func publish(_ dpb: inout hevc_reference.Buffer, _ lists: [hevc_reference.List;2], _ poc: Int, _ tid: Int, _ reference: Bool,
+    _ grid: ReadSpan<hevc_filter.Cell>, _ pixels: inout hevc_samples.Pixels) -> Result<(),i32> {
+    let regions = [hevc_slice.Region(end: 1,lists: lists)]
+    return dpb.publish(core.read_span(regions),core.read_span([0]),4,poc,tid,reference,16,16,grid,&pixels,8)
+}
+func reference_sets() -> Result<(),i32> {
+    let explicit: [u8;2] = [0x6a,0x75]; var b = hevc_params.Bits(bytes: core.read_span(explicit))
+    let empty = [hevc_params.RefSet();0]
+    let first = hevc_params.ref_set(&b,core.read_span(empty),false)?
+    assert(b.pos == 16 && first.count == 3 && first.used == 6)
+    assert(first.delta[0] == -1 && first.delta[1] == -4 && first.delta[2] == 2)
+
+    let predicted: [u8;2] = [0xa5,0x80]; var p = hevc_params.Bits(bytes: core.read_span(predicted))
+    let previous = [first]
+    let second = hevc_params.ref_set(&p,core.read_span(previous),false)?
+    assert(p.pos == 9 && second.count == 3 && second.used == 3)
+    assert(second.delta[0] == -3 && second.delta[1] == 1 && second.delta[2] == 3)
+
+    let slice: [u8;2] = [0xae,0x10]; var s = hevc_params.Bits(bytes: core.read_span(slice))
+    let history = [first,second]
+    let third = hevc_params.ref_set(&s,core.read_span(history),true)?
+    assert(s.pos == 12 && third.count == 2 && third.used == 3 && third.delta[0] == -1 && third.delta[1] == -2)
+    let missing: [u8;1] = [0xb0]; var bad = hevc_params.Bits(bytes: core.read_span(missing))
+    switch hevc_params.ref_set(&bad,core.read_span(history),true) {
+    case .err(let e): assert(e == media_error.invalid_input)
+    case .ok(_): return .err(probe_status.verification_failed)
+    }
+    return .ok(())
+}
+func list(_ dpb: inout hevc_reference.Buffer, _ b: inout hevc_params.Bits, _ set: hevc_params.RefSet,
+    _ poc: Int, _ count: Int, _ mod: Bool, _ s: hevc_params.Sequence, _ tid: Int, _ dir: Int) -> Result<hevc_reference.List,i32> {
+    let refs = dpb.candidates(set,hevc_params.LongSet(),poc,s,tid,false)?; return refs.list(&b,count,mod,dir)
+}
+func reference_lists() -> Result<(),i32> {
+    var dpb = hevc_reference.buffer(); var s = hevc_params.Sequence(max_refs: [4;7])
+    s.format.coded_width = 16; s.format.coded_height = 16
+    var grid = [hevc_filter.Cell();16]; var pixels = hevc_samples.pixels()
+    assert(pixels.resize(384)); pixels.mutable_span<u8>()[0] = 17
+    publish(&dpb,[hevc_reference.List();2],0,0,true,core.read_span(grid),&pixels)?
+    let syntax: [u8;1] = [0xd0]; var b = hevc_params.Bits(bytes: core.read_span(syntax))
+    var set = hevc_params.RefSet(count: 1,used: 1); set.delta[0] = -1
+    let first = list(&dpb,&b,set,1,3,true,s,0,0)?
+    assert(b.pos == 0 && first.slot[2] == first.slot[0] && first.distance[1] == 1)
+    assert(pixels.resize(384)); pixels.mutable_span<u8>()[0] = 24; publish(&dpb,[first,hevc_reference.List()],1,0,true,core.read_span(grid),&pixels)?
+    set.count = 2; set.used = 3; set.delta[1] = -2
+    let remap = list(&dpb,&b,set,2,3,true,s,0,0)?
+    assert(b.pos == 4 && remap.distance[0] == 2 && remap.distance[1] == 1 && remap.slot[2] == remap.slot[0])
+    set.used = 2
+    let older = list(&dpb,&b,set,2,1,false,s,0,0)?
+    var projected = dpb.marking; var keep = first; keep.long_slots = first.keep
+    _ = projected.project(keep,2,0,s.format,false)?
+    var sibling = hevc_params.RefSet(count: 1); sibling.delta[0] = -1
+    let long = hevc_params.LongSet(count: 1,used: 1,full: 1)
+    let future = projected.candidates(sibling,long,3,s,0,false)?
+    let active = future.list(&b,1,false,0)?
+    assert(active.is_long(0) && active.distance[0] == 3 && active.keep != keep.keep)
+    sibling.used = 1
+    guard case .err(media_error.invalid_input) = projected.candidates(sibling,long,3,s,0,false) else { return .err(probe_status.verification_failed) }
+    _ = projected.candidates(sibling,long,3,s,1,false)?
+    sibling.delta[0] = -2
+    guard case .err(media_error.invalid_input) = projected.candidates(sibling,long,3,s,1,false) else { return .err(probe_status.verification_failed) }
+    assert(dpb.pixels()[0] == 24)
+    assert(pixels.resize(384)); pixels.mutable_span<u8>()[0] = 42; grid[0] = hevc_filter.Cell(mv: [hevc_filter.Motion(x: 8,ref_idx: 0),hevc_filter.Motion()])
+    publish(&dpb,[older,hevc_reference.List()],2,0,false,core.read_span(grid),&pixels)?
+    assert(dpb.pixels()[0] == 42)
+    set.used = 3
+    let higher = list(&dpb,&b,set,3,2,false,s,1,0)?
+    assert(dpb.frames.at(higher.slot[1]).pointee.pixels.span<u8>()[0] == 24)
+    let sample = dpb.frames.at(higher.slot[0]).pointee.motion.span()[0]
+    assert(sample.x == 8 && sample.distance == 2)
+    switch list(&dpb,&b,set,3,2,false,s,0,0) {
+    case .err(let e): assert(e == media_error.invalid_input)
+    case .ok(_): return .err(probe_status.verification_failed)
+    }
+    publish(&dpb,[higher,hevc_reference.List()],3,1,true,core.read_span(grid),&pixels)?
+    set.count = 1; set.used = 1; set.delta[0] = -4
+    switch list(&dpb,&b,set,4,1,false,s,1,0) {
+    case .err(let e): assert(e == media_error.invalid_input)
+    case .ok(_): return .err(probe_status.verification_failed)
+    }
+    dpb.flush(); assert(dpb.pixels().count == 0)
+    return .ok(())
+}
+func long_lists() -> Result<(),i32> {
+    var dpb = hevc_reference.buffer(); var s = hevc_params.Sequence(max_refs: [4;7],poc_bits: 4)
+    s.format.coded_width = 16; s.format.coded_height = 16
+    var grid = [hevc_filter.Cell();16]; var pixels = hevc_samples.pixels()
+    let empty = [u8(0);0]; var b = hevc_params.Bits(bytes: core.read_span(empty))
+    publish(&dpb,[hevc_reference.List();2],0,0,true,core.read_span(grid),&pixels)?
+    var short = hevc_params.RefSet(); let long = hevc_params.LongSet(count: 1,used: 1,full: 1)
+    for poc in [4,8] {
+        let refs = dpb.candidates(short,long,poc,s,0,false)?
+        let l0 = refs.list(&b,1,false,0)?
+        publish(&dpb,[l0,hevc_reference.List()],poc,0,true,core.read_span(grid),&pixels)?
+        short.count = 1; short.delta[0] = -4; short.used = 1
+    }
+    short.count = 2; short.used = 3; short.delta[0] = -2; short.delta[1] = 2
+    let refs = dpb.candidates(short,long,6,s,0,false)?
+    let l0 = refs.list(&b,3,false,0)?; let l1 = refs.list(&b,3,false,1)?
+    assert(l0.distance[0] == 2 && l0.distance[1] == -2 && l0.distance[2] == 6)
+    assert(l1.distance[0] == -2 && l1.distance[1] == 2 && l1.distance[2] == 6)
+    assert(l0.is_long(2) && l1.is_long(2) && !l0.is_long(1) && !l1.is_long(0))
+    grid[0].mv = [hevc_filter.Motion(ref_idx: 2),hevc_filter.Motion(ref_idx: 0)]
+    publish(&dpb,[l0,l1],6,0,true,core.read_span(grid),&pixels)?
+    short.count = 1; short.used = 1; short.delta[0] = -1
+    let next = dpb.candidates(short,long,7,s,0,false)?; let cur = next.list(&b,1,false,0)?
+    let samples = dpb.frames.at(cur.slot[0]).pointee.motion.span()
+    assert(samples[0].distance == hevc_reference.long_motion && samples[1].distance == -2)
+    return .ok(())
+}
+
+func merge_candidates() {
+    var seq = hevc_params.Sequence(); seq.ctb = 5
+    seq.format.coded_width = 64; seq.format.coded_height = 64
+    var pred = hevc_motion.Prediction(); pred.lists[0].count = 2; pred.lists[1].count = 2
+    var grid = [hevc_filter.Cell();256]
+    for i in 0..<256 {
+        for dir in 0..<2 {
+            if ((i+i/16)>>(2*dir))&1 != 0 {
+                grid[i].mv[dir] = hevc_filter.Motion(x: i16(i),y: i16(-i),ref_idx: i8(i&1))
+            }
+        }
+    }
+    let empty = [hevc_reference.Sample();0]
+    let starts = [hevc_slice.Start(),hevc_slice.Start(x: 32,y: 0,next_row: 32)]
+    for n in [8,16,32] { for y in 0..<(64/n) { for x in 0..<(64/n) {
+        let cu = hevc_motion.Block(x: x*n,y: y*n,w: n,h: n)
+        for part in 0..<8 { for idx in 0..<(if part == 0 { 1 } else if part == 3 { 4 } else { 2 }) {
+            let b = hevc_motion.block(cu.x,cu.y,n,part,idx)
+            for level in [2,3,4,5] { for start in starts {
+                let search = if n == 8 && level > 2 { cu } else { b }
+                let all = hevc_motion.neighbours(core.read_span(grid),seq,cu,search,part,idx,level,true,start)
+                for choice in [0,1,4] {
+                    let expected = hevc_motion.merged(all,core.read_span(empty),seq,search,pred,choice)
+                    let actual = hevc_motion.merge_prediction(core.read_span(grid),core.read_span(empty),seq,pred,cu,b,part,idx,level,start,choice)
+                    for dir in 0..<2 {
+                        assert(actual[dir].ref_idx == expected[dir].ref_idx && actual[dir].x == expected[dir].x && actual[dir].y == expected[dir].y)
+                    }
+                }
+            } }
+        } }
+    } } }
+}
+func predictors() {
+    var s = hevc_params.Sequence(); s.format.coded_width = 32; s.format.coded_height = 16
+    var pred = hevc_motion.Prediction(temporal: true,col_stride: 1)
+    pred.lists[0].count = 2; pred.lists[0].distance[0] = -2; pred.lists[0].distance[1] = 3
+    var grid = [hevc_filter.Cell();32]
+    let col = [hevc_reference.Sample(x: 8,y: -4,distance: -2);2]
+    let b = hevc_motion.Block(x: 16,y: 0,w: 16,h: 16)
+    // Reference 1 precedes the current picture. The collocated sample points
+    // forwards, so the 3 / -2 distance ratio reverses both components.
+    var neighbours = hevc_motion.neighbours(core.read_span(grid),s,b,b,0,0,2,false)
+    let t = hevc_motion.predictor(neighbours,core.read_span(col),s,b,pred,0,1,0)
+    assert(t.x == -12 && t.y == 6)
+    pred.temporal = false; grid[27].mv[0] = hevc_filter.Motion(x: -6,y: 4,ref_idx: 0)
+    neighbours = hevc_motion.neighbours(core.read_span(grid),s,b,b,0,0,2,false)
+    let a = hevc_motion.predictor(neighbours,core.read_span(col),s,b,pred,0,1,0)
+    assert(a.x == 9 && a.y == -6)
+    neighbours = hevc_motion.neighbours(core.read_span(grid),s,b,b,0,0,2,true)
+    for choice in 1..<4 {
+        let z = hevc_motion.merged(neighbours,core.read_span(col),s,b,pred,choice)
+        assert(z[0].x == 0 && z[0].y == 0 && z[0].ref_idx == (if choice == 2 { 1 } else { 0 }))
+        assert(z[1].ref_idx == -1)
+    }
+    pred.temporal = true; pred.col_stride = 2
+    pred.lists[0].distance[0] = 2; pred.lists[1].count = 1; pred.lists[1].distance[0] = 3
+    let pair = [hevc_reference.Sample(x: 8,distance: 2),hevc_reference.Sample(y: 6,distance: 3)]
+    let cols = [pair[0],pair[1],pair[0],pair[1]]
+    var empty = [[hevc_filter.Motion();2];5]
+    let both = hevc_motion.merged(empty,core.read_span(cols),s,b,pred,0)
+    assert(both[0].x == 8 && both[0].y == 0 && both[1].x == 0 && both[1].y == 6)
+    empty[0][1] = hevc_filter.Motion(x: 9,ref_idx: 0)
+    let cross = hevc_motion.predictor(empty,core.read_span(cols),s,b,pred,0,1,0)
+    assert(cross.x == 9 && cross.y == 0)
+    empty[1][0] = hevc_filter.Motion(y: 4,ref_idx: 0)
+    pred.temporal = false
+    let combined = hevc_motion.merged(empty,core.read_span(cols),s,b,pred,2)
+    assert(combined[0].y == 4 && combined[1].x == 9)
+
+    pred.lists[0].count = 3; pred.lists[0].distance[2] = 5
+    pred.lists[0].slot[1] = 1; pred.lists[0].slot[2] = 2; pred.lists[0].long_slots = 6
+    var left = [[hevc_filter.Motion();2];5]
+    left[0][0] = hevc_filter.Motion(x: 12,y: -6,ref_idx: 1)
+    let direct = hevc_motion.predictor(left,core.read_span(col),s,b,pred,0,2,0)
+    assert(direct.x == 12 && direct.y == -6)
+    assert(hevc_motion.predictor(left,core.read_span(col),s,b,pred,0,0,0).ref_idx < 0)
+    left[0][0] = hevc_filter.Motion(); pred.temporal = true; pred.col_stride = 1
+    let lt = [hevc_reference.Sample(x: 11,y: -9,distance: hevc_reference.long_motion);2]
+    let temporal = hevc_motion.predictor(left,core.read_span(lt),s,b,pred,0,2,0)
+    assert(temporal.x == 11 && temporal.y == -9)
+    assert(hevc_motion.predictor(left,core.read_span(lt),s,b,pred,0,0,0).ref_idx < 0)
+    assert(hevc_motion.predictor(left,core.read_span(col),s,b,pred,0,2,0).ref_idx < 0)
+}
+func deblock_pairs() {
+    let a = hevc_filter.Motion(ref_idx: 0); let b = hevc_filter.Motion(x: 8,ref_idx: 0)
+    var slots0 = [0;15]; var slots1 = [0;15]
+    slots0[1] = 1; slots1[0] = 1
+    for change in [0,4] {
+        var pixels = [u8(0);384]; var grid = [hevc_filter.Cell(qp: 40,mv: [a,b]);16]
+        for y in 0..<16 { for x in 0..<16 { pixels[16*y+x] = if x < 8 { u8(100) } else { u8(108) } } }
+        for j in 0..<4 {
+            grid[4*j+2].mv = [hevc_filter.Motion(x: i16(8+change),ref_idx: 1),hevc_filter.Motion(ref_idx: 1)]
+            grid[4*j+2].edges = 4
+        }
+        let regions = [hevc_slice.Region(end: 1,lists: [hevc_slice.List(slot: slots0),hevc_slice.List(slot: slots1)])]
+        hevc_filter.deblock<u8,8,0>(core.write_span(&pixels),core.read_span(grid),16,16,[0,0],4,core.read_span(regions),core.read_span([0]))
+        assert((pixels[7] == 100 && pixels[8] == 108) == (change == 0))
+    }
+}
+func slice_motion() -> Result<(),i32> {
+    let p = hevc_slice.List(count: 1,distance: [7;15])
+    let q = hevc_slice.List(count: 1,long_slots: 1,distance: [3;15])
+    let regions = [hevc_slice.Region(end: 1,lists: [p,q]),hevc_slice.Region(start: 1,end: 2,lists: [q,hevc_slice.List()])]
+    var grid = [hevc_filter.Cell();32]; var pixels = hevc_samples.pixels()
+    grid[0].mv = [hevc_filter.Motion(x: 1,ref_idx: 0),hevc_filter.Motion(x: 2,ref_idx: 0)]
+    grid[4].mv = [hevc_filter.Motion(x: 3,ref_idx: 0),hevc_filter.Motion()]
+    var dpb = hevc_reference.buffer()
+    dpb.publish(core.read_span(regions),core.read_span([0,1]),4,8,0,true,32,16,core.read_span(grid),&pixels,8)?
+    let frame = dpb.frames.at(0); let motion = frame.pointee.motion.span()
+    assert(frame.pointee.motion_lists == 2 && motion.count == 4)
+    assert(motion[0].x == 1 && motion[0].distance == 7 && motion[1].distance == hevc_reference.long_motion)
+    assert(motion[2].x == 3 && motion[2].distance == hevc_reference.long_motion && motion[3].distance == 0)
+    return .ok(())
+}
+func slice_filters() {
+    let owners = [0,1]
+    for flags in 0..<4 {
+        // Strength is one only when the actual picture identities differ.
+        let other = flags&1
+        let across = (flags&2) != 0
+        let a = hevc_slice.List(); let b = hevc_slice.List(slot: [other;15])
+        let regions = [hevc_slice.Region(end: 1,lists: [a,a]),hevc_slice.Region(start: 1,end: 2,across: across,lists: [b,b])]
+        let mv = [hevc_filter.Motion(ref_idx: 0),hevc_filter.Motion()]
+        var grid = [hevc_filter.Cell(qp: 40,mv: mv);32]; var pixels = [u8(0);768]
+        for y in 0..<16 { for x in 0..<32 { pixels[y*32+x] = if x < 16 { u8(100) } else { u8(108) } } }
+        for j in 0..<4 { grid[j*8+4].edges = 4 }
+        hevc_filter.deblock<u8,8,1>(core.write_span(&pixels),core.read_span(grid),32,16,[0,0],4,core.read_span(regions),core.read_span(owners))
+        assert((pixels[15] != 100 && pixels[16] != 108) == (across && other != 0))
+        let entry = hevc_filter.Sao(kind: [2,0,0],offsets: [1,1,-1,-1,0,0,0,0,0,0,0,0])
+        let entries = [entry;2]; var src = [u8(100);512]
+        for y in 0..<16 { src[32*y+15] = 90; src[32*y+16] = 110 }
+        var dst = src
+        hevc_filter.offset<u8,8,1>(core.write_span(&dst),core.read_span(src),32,16,16,0,core.read_span(entries),core.read_span(grid),core.read_span(owners),core.read_span(regions))
+        assert((dst[15] == 91 && dst[16] == 109) == across)
+        if !across { assert(dst[15] == 90 && dst[16] == 110) }
+    }
+}
+func grid_rectangles() {
+    let stride = 19; let height = 17
+    let old = hevc_filter.Cell(depth: 3,mode: 25,qp: -3,nonzero: true,edges: 15,bypass: true)
+    let pair = [hevc_filter.Motion(x: -3,y: 17,ref_idx: 1),hevc_filter.Motion(x: 9,y: -2,ref_idx: 0)]
+    for w in [1,2,3,4,6,8,12,16] { for h in [1,2,3,4,6,8,12,16] {
+        let x = stride-w; let y = height-h
+        let block = hevc_motion.Block(x: 4*x,y: 4*y,w: 4*w,h: 4*h)
+        var cells = [old;19*17]
+        for kind in 0..<3 {
+            let value = if kind == 2 { hevc_filter.Cell() } else { hevc_filter.Cell(depth: 1,qp: 34,skip: kind == 0,mv: pair) }
+            let left: u8 = if kind == 0 { 5 } else if kind == 1 { 4 } else { 0 }
+            let top: u8 = if kind == 0 { 10 } else if kind == 1 { 8 } else { 0 }
+            hevc_motion.fill_cells(core.write_span(&cells),stride,block,value,top,left)
+            for j in 0..<height { for i in 0..<stride {
+                var want = if i >= x && j >= y { value } else { old }
+                if i >= x && j == y { want.edges |= top }
+                if i == x && j >= y { want.edges |= left }
+                let got = cells[j*stride+i]
+                assert(got.depth == want.depth && got.mode == want.mode && got.qp == want.qp && got.edges == want.edges)
+                assert(got.skip == want.skip && got.nonzero == want.nonzero && got.bypass == want.bypass)
+                for d in 0..<2 {
+                    assert(got.mv[d].x == want.mv[d].x && got.mv[d].y == want.mv[d].y && got.mv[d].ref_idx == want.mv[d].ref_idx)
+                }
+            } }
+        }
+    } }
+}
+func checks() -> Result<(),i32> {
+    grid_rectangles()
+    merge_candidates(); predictors(); deblock_pairs(); slice_filters(); slice_motion()?; reference_sets()?; reference_lists()?; return long_lists()
+}
+func main() -> Int {
+    // Last row of an 8-high PU ending at 32. An odd chroma phase can need
+    // more source rows even when the luma motion is whole-pel.
+    assert(hevc_row_reference.needed(32,0,64) == 32)
+    assert(hevc_row_reference.needed(32,1,64) == 36)
+    assert(hevc_row_reference.needed(32,4,64) == 36)
+    assert(hevc_row_reference.needed(32,-1,64) == 35)
+    assert(hevc_row_reference.needed(32,-4,64) == 34)
+    assert(hevc_row_reference.needed(32,-512,64) == 2)
+    assert(hevc_row_reference.needed(32,512,64) == 64)
+    switch checks() { case .ok(_): return 0; case .err(_): return probe_status.failure }
+}

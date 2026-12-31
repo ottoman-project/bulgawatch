@@ -1,0 +1,813 @@
+import codec_picture
+import probe_status
+import arm64
+import target
+import codec_kernel_config
+import vp9_kernels
+import core
+import vp8_bits
+import vp9_entropy
+import vp9_edge
+import vp9_filter
+import vp9_header
+import vp9_mask
+import vp9_motion
+import vp9_reuse
+import vp9_pixels
+import vp9_predict
+import vp9_residual
+import vp9_rows
+import vp9_tables
+import vp9_transform
+import media_error
+
+func edges<const VERTICAL: Bool, const BYTES: Int>(_ depth: Int) {
+    let pitch = 47; let at = 8*pitch+8*BYTES+1
+    let line = if VERTICAL { pitch } else { BYTES }
+    let step = if VERTICAL { BYTES } else { pitch }
+    let scale = 1<<(depth-8); let maximum = (1<<depth)-1
+    for size in [4,8,16] { for base in [0,maximum/2,maximum-7*scale] {
+        var expected = [u8(177);800]
+        for lane in 0..<8 { for tap in 0..<16 {
+            let side = if tap < 8 { 0 } else { 1 }
+            let offset: Int
+            switch lane {
+            case 0: offset = 0
+            case 1: offset = 7*side
+            case 2: offset = 6*side+(tap&1)
+            case 3: offset = 7*side+(if tap < 4 || tap >= 12 { 3 } else { 0 })
+            case 4: offset = (15-tap)*2
+            case 5: offset = 200*side
+            case 6: offset = 30*(tap&1)
+            default: offset = 7-5*side
+            }
+            let value = core.clamp(base+scale*offset,lower: 0,upper: maximum)
+            vp9_pixels.put(core.write_span(&expected),at+lane*line+(tap-8)*step,depth,value)
+        } }
+        var actual = expected
+        for lane in 0..<8 {
+            vp9_filter.sample<BYTES,VERTICAL>(core.write_span(&expected),at+lane*line,step,depth,size,12*scale,50*scale,scale)
+        }
+        vp9_edge.apply<VERTICAL,BYTES>(core.write_span(&actual),at,pitch,depth,size,12*scale,50*scale,scale)
+        assert(core.bytes_equal(core.read_span(actual),core.read_span(expected)))
+    } }
+}
+
+func edge_thresholds<const VERTICAL: Bool, const BYTES: Int>(_ depth: Int) {
+    let pitch = 47; let at = 8*pitch+8*BYTES+1
+    let line = if VERTICAL { pitch } else { BYTES }; let step = if VERTICAL { BYTES } else { pitch }
+    let scale = 1<<(depth-8); let maximum = (1<<depth)-1
+    var seed = u32(9137)
+    for trial in 0..<64 {
+        let size = [4,8,16][trial%3]; let limit = (1+trial%31)*scale
+        let bound = (4+3*(trial%63))*scale; let threshold = (trial%4)*scale
+        var actual = [u8(131);800]
+        for lane in 0..<8 {
+            let base = [0,maximum/2,maximum][lane%3]
+            for tap in 0..<16 {
+                seed = seed &* 1664525 &+ 1013904223
+                let side = if tap < 8 { -1 } else { 1 }
+                let offset: Int
+                if trial%8 == 0 { offset = 0 }
+                else if trial%8 == 1 { offset = if tap == 15 && lane == 7 { 1 } else { 0 } }
+                else if lane%3 == 0 { offset = side*(bound/4+lane/3-1) }
+                else if lane%3 == 1 { offset = side*(if tap == 6 || tap == 9 { threshold+lane-4 } else { 2*scale }) }
+                else { offset = Int(seed>>22)%(2*limit+1)-limit }
+                vp9_pixels.put(core.write_span(&actual),at+lane*line+(tap-8)*step,depth,
+                    core.clamp(base+offset,lower: 0,upper: maximum))
+            }
+        }
+        let before = actual
+        var expected = actual
+        for lane in 0..<8 {
+            vp9_filter.sample<BYTES,VERTICAL>(core.write_span(&expected),at+lane*line,step,depth,size,limit,bound,threshold)
+        }
+        let wrote = vp9_edge.apply<VERTICAL,BYTES>(core.write_span(&actual),at,pitch,depth,size,limit,bound,threshold)
+        assert(core.bytes_equal(core.read_span(actual),core.read_span(expected)))
+        assert(wrote || core.bytes_equal(core.read_span(actual),core.read_span(before)))
+        if trial%8 == 0 { assert(!wrote) }
+    }
+}
+
+// The boundary sum can exceed a byte. The first two lanes score 255 and 256.
+// The other lanes exercise signed saturation and flat filtering near 0 and 255.
+func short_edge_bounds<const VERTICAL: Bool>() {
+    let lanes: [[u8;8];8] = [
+        [70,70,70,70,172,172,172,172], [68,68,68,70,172,172,172,172],
+        [168,168,168,170,70,70,70,70], [70,70,70,70,170,168,168,168],
+        [0,1,0,0,24,25,24,23], [255,254,255,255,231,230,231,232],
+        [0,2,0,0,24,25,24,23], [255,253,255,255,231,230,231,232]
+    ]
+    let step = if VERTICAL { 1 } else { 8 }; let line = if VERTICAL { 8 } else { 1 }
+    var input = [u8(0);64]
+    for lane in 0..<8 { for tap in 0..<8 { input[lane*line+tap*step] = lanes[lane][tap] } }
+    for size in [4,8] { for bound in [191,254,255] {
+        var expected = input; var actual = input
+        for lane in 0..<8 {
+            vp9_filter.sample<1,VERTICAL>(core.write_span(&expected),4*step+lane*line,step,8,size,63,bound,1)
+        }
+        vp9_edge.apply<VERTICAL,1>(core.write_span(&actual),4*step,8,8,size,63,bound,1)
+        assert(core.bytes_equal(core.read_span(actual),core.read_span(expected)))
+    } }
+}
+
+func paired_edges<const VERTICAL: Bool>() {
+    let pitch = 39; let at = if VERTICAL { 11 } else { 8*pitch+3 }
+    let line = if VERTICAL { pitch } else { 1 }; let step = if VERTICAL { 1 } else { pitch }
+    for trial in 0..<64 {
+        var actual = [u8(133);640]
+        for lane in 0..<16 { for tap in 0..<16 {
+            let side = if tap < 8 { 0 } else { 1 }
+            let pattern = if lane < 8 { trial&7 } else { trial>>3 }
+            let base = 32+lane
+            let value: Int
+            switch pattern {
+            case 0: value = base
+            case 1: value = base+5*side
+            case 2: value = base+5*side+(if tap < 4 || tap >= 12 { 4 } else { 0 })
+            case 3: value = base+60*side
+            case 4: value = base+2*tap
+            case 5: value = base+(if tap == 0 || tap == 15 { 1 } else { 0 })
+            case 6: value = core.clamp(251+side*(lane-8),lower: 0,upper: 255)
+            default: value = base+(lane%4)*side*11+(tap&1)
+            }
+            actual[at+lane*line+(tap-8)*step] = u8(value)
+        } }
+        var expected = actual; var singles = actual
+        for lane in 0..<16 { vp9_filter.sample<1,VERTICAL>(core.write_span(&expected),at+lane*line,step,8,16,9,39,1) }
+        let left = vp9_edge.apply<VERTICAL,1>(core.write_span(&singles),at,pitch,8,16,9,39,1)
+        let right = vp9_edge.apply<VERTICAL,1>(core.write_span(&singles),at+8*line,pitch,8,16,9,39,1)
+        let wrote = vp9_edge.pair<VERTICAL>(core.write_span(&actual),at,pitch,9,39,1)
+        assert(wrote == (left || right))
+        assert(core.bytes_equal(core.read_span(actual),core.read_span(expected)))
+    }
+}
+
+func paired_mask(_ sx: Int, _ sy: Int, _ cells: Int) {
+    let f = codec_picture.Format(width: 8*cells,height: 8*cells,coded_width: 64,coded_height: 64,sub_x: sx,sub_y: sy)
+    let pitch = f.plane(1).stride
+    var masks = [vp9_mask.Superblock();1]; var settings = vp9_mask.Settings()
+    settings.limits[1] = vp9_mask.Limit(interior: 12,boundary: 44,hev: 2)
+    settings.limits[2] = vp9_mask.Limit(interior: 3,boundary: 9,hev: 0)
+    var actual = [u8(203);4096]
+    for y in 0..<(64/sy) { for x in 0..<(64/sx) {
+        let steps = [100,100,95,96,99,99,100,100]
+        actual[y*pitch+x] = u8(steps[(x/4)&7]+(y/8)%3)
+    } }
+    var expected = actual
+    for axis in 0..<2 {
+        let vertical = axis == 0; let step = if vertical { 1 } else { pitch }; let line = if vertical { pitch } else { 1 }
+        var edges = vp9_mask.Edges()
+        for y in 0..<cells { for x in 0..<cells {
+            if x%sx != 0 || y%sy != 0 { continue }
+            let pos = 8*y+x; let bit = u64(1)<<u64(pos)
+            let along = if vertical { y/sy } else { x/sx }; let across = if vertical { x/sx } else { y/sy }
+            if across == 0 { continue }
+            let lanes = if vertical { core.min(8,8*(cells-y)/sy) } else { core.min(8,8*(cells-x)/sx) }
+            if across%2 != 0 && along%4 < 2 { continue }
+            let size = if across%2 == 0 { 16 } else { 4 }
+            edges.outer |= bit
+            if size == 16 { edges.sixteen |= bit } else { edges.inner |= bit }
+            let level = if ((x/sx+y/sy)%7) == 3 { 2 } else { 1 }
+            masks[0].levels[pos] = u8(level)
+            let l = settings.limits[level]; let at = (8*y/sy)*pitch+8*x/sx
+            for lane in 0..<lanes {
+                let a = at+lane*line
+                vp9_filter.sample<1,false>(core.write_span(&expected),a,step,8,size,l.interior,l.boundary,l.hev)
+                if size == 4 { vp9_filter.sample<1,false>(core.write_span(&expected),a+4*step,step,8,4,l.interior,l.boundary,l.hev) }
+            }
+        } }
+        masks[0].y[axis] = edges; masks[0].uv[axis] = edges
+    }
+    var flags = [u8(0);3]
+    unsafe {
+        let band = vp9_filter.Band(first: 0,end: 1,pixel_row: 0,stride: 1,cols: cells,rows: cells)
+        vp9_filter.filter_band(core.write_span(&actual),core.read_span(masks),band,f,settings,1,vp9_filter.Writes(first: &flags[0],count: 1))
+    }
+    assert(core.bytes_equal(core.read_span(actual),core.read_span(expected)))
+}
+
+func weighted(_ edge: borrowing [Int;98], _ d: Int) -> Int {
+    return (edge[31+d]+2*edge[32+d]+edge[33+d]+2)>>2
+}
+func intra_sample(_ mode: Int, _ i: Int, _ j: Int, _ size: Int, _ edge: borrowing [Int;98], _ dc: Int, _ maximum: Int) -> Int {
+    let v: Int
+    switch mode {
+    case 0: v = dc
+    case 1: v = edge[33+j]
+    case 2: v = edge[31-i]
+    case 3: v = if i+j+2 < 2*size { weighted(edge,i+j+2) } else { edge[32+2*size] }
+    case 4: v = weighted(edge,j-i)
+    case 5:
+        let d = 2*j-i
+        if d >= 0 && (d&1) == 0 { v = (edge[32+d/2]+edge[33+d/2]+1)>>1 }
+        else { v = weighted(edge,if d >= -1 { (d+1)>>1 } else { d+1 }) }
+    case 6:
+        let d = 2*i-j
+        if d >= 0 && (d&1) == 0 { v = (edge[32-d/2]+edge[31-d/2]+1)>>1 }
+        else { v = weighted(edge,if d >= -1 { -((d+1)>>1) } else { -d-1 }) }
+    case 7:
+        let k = i+j/2; let a = edge[31-core.min(k,size-1)]; let b = edge[31-core.min(k+1,size-1)]
+        v = if (j&1) == 0 { (a+b+1)>>1 } else { (a+2*b+edge[31-core.min(k+2,size-1)]+2)>>2 }
+    case 8:
+        let k = i/2+j
+        v = if (i&1) == 0 { (edge[33+k]+edge[34+k]+1)>>1 } else { weighted(edge,k+2) }
+    default: v = core.clamp(edge[33+j]+edge[31-i]-edge[32],lower: 0,upper: maximum)
+    }
+    return v
+}
+
+func intra_rows(_ depth: Int, _ tx: Int) {
+    let n = 4<<tx; let bytes = (depth+7)/8; let pitch = 71
+    let mid = 1<<(depth-1); let maximum = 2*mid-1
+    for x in 0..<2 { for y in 0..<2 { for right in [false,true] {
+        let cols = n+1+(if tx == 0 { n } else { 0 })
+        let w = if right { cols } else { x+n-2 }
+        let h = if right { if y == 0 { y+1 } else { y+n } } else { y+n-1 }
+        var source = [u8(197);2400]
+        for i in 0..<(n+1) { for j in 0..<cols {
+            vp9_pixels.put(core.write_span(&source),1+i*pitch+j*bytes,depth,(i*883+j*541+i*j*17)&maximum)
+        } }
+        var edge = [0;98]; var sum = 0
+        edge[32] = if y == 0 { mid-1 } else { if x == 0 { mid+1 } else { vp9_pixels.get(core.read_span(source),1,depth) } }
+        for j in 0..<n {
+            edge[33+j] = if y > 0 { vp9_pixels.get(core.read_span(source),1+core.min(x+j,w-1)*bytes,depth) } else { mid-1 }
+            edge[31-j] = if x > 0 { vp9_pixels.get(core.read_span(source),1+core.min(y+j,h-1)*pitch,depth) } else { mid+1 }
+            if x > 0 { sum += edge[31-j] }; if y > 0 { sum += edge[33+j] }
+        }
+        for j in n..<(2*n) {
+            edge[33+j] = if y > 0 && right && tx == 0 { vp9_pixels.get(core.read_span(source),1+(x+j)*bytes,depth) } else { edge[32+n] }
+        }
+        let count = (x+y)*n; let dc = if count == 0 { mid } else { (sum+count/2)/count }
+        for mode in 0..<10 {
+            var actual = source; var expected = source
+            for i in 0..<n { for j in 0..<n {
+                let v = intra_sample(mode,i,j,n,edge,dc,maximum)
+                vp9_pixels.put(core.write_span(&expected),1+(y+i)*pitch+(x+j)*bytes,depth,v)
+            } }
+            unsafe {
+                var dst = vp9_rows.strip(&actual[0],2400,0,pitch,1,cols*bytes,n+1)
+                vp9_pixels.intra(&dst,depth,x,y,w,h,tx,mode,x!=0,right)
+            }
+            assert(core.bytes_equal(core.read_span(actual),core.read_span(expected)))
+        }
+    } } }
+}
+
+func skipped_blocks(_ depth: Int, _ tx: Int) {
+    let n = 4<<tx; let bytes = (depth+7)>>3; let pitch = 135
+    var source = [u8(197);9000]
+    for y in 0..<65 { for x in 0..<65 {
+        vp9_pixels.put(core.write_span(&source),1+y*pitch+x*bytes,depth,(541*x+883*y+x*y*17)&((1<<depth)-1))
+    } }
+    for width in [n,2*n,64] { for height in [n,2*n,64] {
+        for x in 0..<2 { for y in 0..<2 { for mode in 0..<3 {
+            var actual = source; var expected = source
+            unsafe {
+                var dst = vp9_rows.strip(&actual[0],9000,0,pitch,1,65*bytes,65)
+                var reference = vp9_rows.strip(&expected[0],9000,0,pitch,1,65*bytes,65)
+                if mode == 0 { vp9_pixels.skipped_dc(&dst,depth,x,y,width,height,tx,x>0) }
+                else { vp9_pixels.skipped_axial(&dst,depth,x,y,width,height,mode==1,x>0) }
+                for i in 0..<(height/n) { for j in 0..<(width/n) {
+                    vp9_pixels.intra(&reference,depth,x+j*n,y+i*n,x+width,y+height,tx,mode,x>0 || j>0,j+1<width/n)
+                } }
+            }
+            assert(core.bytes_equal(core.read_span(actual),core.read_span(expected)))
+        } } }
+    } }
+}
+
+func compare_coefficients(_ reader: vp8_bits.Reader, _ b: ReadSpan<u8>, _ p: borrowing vp9_entropy.Probs, _ models: ReadSpan<u32>,
+    _ depth: Int, _ tx: Int, _ kind: Int, _ context: Int, _ seed: Int) {
+    var counted = vp9_entropy.Tile(r: reader,adapting: true)
+    var plain = vp9_entropy.Tile(r: reader,adapting: false)
+    var a = [u8(65);2048]; var c = a
+    var s = vp9_residual.Scratch(); var t = vp9_residual.Scratch()
+    unsafe {
+        var dst = vp9_rows.strip(&a[0],2048,0,64,0,64,32)
+        var ref = vp9_rows.strip(&c[0],2048,0,64,0,64,32)
+        let v = vp9_residual.add(&plain,b,p,models,&dst,0,0,depth,tx,kind,false,false,false,context,13,19,&s)
+        assert(v == vp9_residual.add(&counted,b,p,models,&ref,0,0,depth,tx,kind,false,false,false,context,13,19,&t))
+    }
+    assert(core.bytes_equal(core.read_span(a),core.read_span(c)))
+    assert(core.bytes_equal(core.read_span(s.energy),core.read_span(t.energy)))
+    for j in 0..<64 {
+        assert(plain.r.valid() == counted.r.valid())
+        let probability = u8(1+(seed+31*j)%255)
+        assert(plain.r.bit(b,probability) == counted.r.bit(b,probability))
+    }
+}
+
+func coefficient_readers() {
+    var input = [u8(0);192]; var rng: u32 = 12345
+    var p = [u8(128);vp9_tables.prob_count]
+    for trial in 0..<24 {
+        for i in 0..<192 {
+            rng = rng &* 1664525 &+ 1013904223; input[i] = u8(truncating: rng>>24)
+        }
+        let b = core.read_span(input); let end = if trial < 12 { trial+1 } else { 170+trial%4 }
+        for i in 0..<(16*108) {
+            let v = if i%3 == 0 { 1+trial%5 } else { 1+(31*i+17*trial)%255 }
+            p[vp9_tables.coef_probs+i] = u8(v)
+        }
+        let models = vp9_residual.token_models(p,true)
+        for tx in 0..<4 { for kind in 0..<(if tx == 3 { 1 } else { 4 }) {
+            compare_coefficients(vp8_bits.reader(b,1,end),b,p,core.read_span(models),8+2*(trial%3),tx,kind,trial%3,trial)
+        } }
+    }
+}
+
+func prefix_bit(_ bytes: inout [u8;16], _ bit: inout Int, _ one: Bool) {
+    if one { bytes[bit/8] |= u8(1)<<u8(7-bit%8) }
+    bit += 1
+}
+func coefficient_prefixes() {
+    const if vp9_kernels.has_vp9_tokens {
+        for i in 0..<8 {
+            let entry = vp9_kernels.vp9_default_eight(i)
+            assert(entry.pos == vp9_tables.scans[48+i])
+            assert(entry.energy_offset == 12*vp9_tables.coefband_8x8plus[i]+1)
+        }
+    }
+    let p = [u8(128);vp9_tables.prob_count]
+    let models = vp9_residual.token_models(p,true)
+    for last in 0..<10 { for gaps in [false,true] {
+        var bytes = [u8(0);16]; var bit = 1; var previous = false
+        prefix_bit(&bytes,&bit,true)
+        for i in 0..<(last+1) {
+            if previous { prefix_bit(&bytes,&bit,true) }
+            previous = !gaps || i == last || i%3 == 1
+            prefix_bit(&bytes,&bit,previous)
+            if previous {
+                prefix_bit(&bytes,&bit,false)
+                prefix_bit(&bytes,&bit,(i&1) != 0)
+            }
+        }
+        prefix_bit(&bytes,&bit,false)
+        let b = core.read_span(bytes); var reader = vp8_bits.reader(b,0,b.count)
+        var state = reader.registers(); state[3] = 128; reader.resume(state)
+        for depth in [10,12] { for kind in [0,3] {
+            compare_coefficients(reader,b,p,core.read_span(models),depth,1,kind,0,last)
+        } }
+    } }
+}
+
+func coefficient_signs() {
+    var bytes = [u8(39);192]
+    let start = vp9_tables.coef_probs
+    var p = [u8(128);vp9_tables.prob_count]; p[start] = 1; p[start+1] = 1
+    for pivot in 1..<256 {
+        p[start+2] = u8(pivot)
+        let models = vp9_residual.token_models(p,true)
+        let low = 1+((252*pivot)>>8); let shift = core.leading_zeros(u32(low))&7
+        let half = ((low<<shift)+1)>>1
+        let boundary = (u32(2)<<24)+(u32(half)<<u32(24-shift))
+        for value in [boundary-1,boundary] {
+            for i in 0..<4 { bytes[i] = u8(truncating: value>>u32(24-8*i)) }
+            let b = core.read_span(bytes); let reader = vp8_bits.reader(b,0,b.count)
+            var check = reader
+            assert(check.bit(b,1) == 1 && check.bit(b,1) == 1 && check.bit(b,u8(pivot)) == 0)
+            assert(check.half(b) == (if value == boundary { 1 } else { 0 }))
+            compare_coefficients(reader,b,p,core.read_span(models),8,0,0,0,pivot)
+        }
+    }
+}
+
+func transform_digest(_ tx: Int) -> u64 {
+    let n = 4<<tx; var digest: u64 = 0xcbf29ce484222325
+    for kind in 0..<(if tx == 3 { 1 } else { 4 }) {
+        for scale in [1,4096,131071] {
+            var v = [i32(0);1024]
+            for i in 0..<(n*n) { v[i] = i32(truncating: (((i*941+317)%2029)-1014)*scale) }
+            vp9_transform.inverse(core.write_span(&v),tx,kind,false,n*n)
+            for i in 0..<(n*n) { digest = (digest ^ u64(u32(truncating: v[i]))) &* 1099511628211 }
+        }
+    }
+    return digest
+}
+
+func transforms() {
+    let golden: [u64;4] = [0x7a9a07817fd74ab0, 0xab364ff1137b2086, 0xc454047c3f1fad91, 0xd3ff8a92bda577b6]
+    for tx in 0..<4 { assert(transform_digest(tx) == golden[tx]) }
+    let bases = [0,48,240,1008]
+    for which in 0..<5 {
+        let tx = [1,2,2,3,3][which]; let threshold = [12,10,38,34,135][which]
+        let n = 4<<tx
+        for eob in (threshold-1)..<(threshold+2) {
+            var expected = [i32(0);1024]
+            for i in 0..<eob {
+                let index = Int(vp9_tables.scans[bases[tx]+i])
+                expected[index] = i32(((i*1051+317)%8191)-4095)
+            }
+            var actual = expected
+            vp9_transform.inverse(core.write_span(&expected),tx,0,false,n*n)
+            vp9_transform.inverse(core.write_span(&actual),tx,0,false,eob)
+            for i in 0..<(n*n) { assert(actual[i] == expected[i]) }
+        }
+    }
+}
+
+func fused_eight(_ depth: Int) {
+    let pitch = 23; let bytes = (depth+7)>>3; let maximum = (1<<depth)-1
+    for eob in [2,12,13,64] { for amplitude in [17,471,1<<23] {
+        var coeff = [i32(0);64]
+        for i in 0..<eob { coeff[Int(vp9_tables.scans[48+i])] = i32((i%5-2)*amplitude) }
+        var source = [u8(139);210]
+        for y in 0..<8 { for x in 0..<8 {
+            vp9_pixels.put(core.write_span(&source),1+y*pitch+x*bytes,depth,(x*233+y*71)&maximum)
+        } }
+        var expected = source; var actual = source
+        var transformed = coeff
+        vp9_transform.inverse(core.write_span(&transformed),1,0,false,eob)
+        unsafe {
+            var dst = vp9_rows.strip(&actual[0],210,0,pitch,1,8*bytes,8)
+            let used = vp9_transform.try_add_eight(core.read_span(coeff),&dst,0,0,depth,eob)
+            assert(used == (amplitude < 1<<23))
+            if used {
+                var oracle = vp9_rows.strip(&expected[0],210,0,pitch,1,8*bytes,8)
+                vp9_residual.add_pixels<1,false>(&oracle,0,0,depth,core.read_span(transformed),0)
+            }
+        }
+        assert(core.bytes_equal(core.read_span(actual),core.read_span(expected)))
+    } }
+}
+
+func interpolation() {
+    var source = [u8(0);1600]; var seed = u32(517)
+    for depth in [8,10,12] {
+        let bytes = (depth+7)/8; let pitch = 83
+        for y in 0..<12 { for x in 0..<40 {
+            seed = seed &* 1664525 &+ 1013904223
+            vp9_pixels.put(core.write_span(&source),1+y*pitch+x*bytes,depth,Int(seed>>16)&((1<<depth)-1))
+        } }
+        for width in [4,8,12,16,32] { for step in [bytes,pitch] { for avg in [false,true] {
+            for mode in 0..<4 { for phase in 1..<16 {
+                let n = 2*pitch+7*step+width*bytes
+                let at = mode*128+8*phase; let weights = vp9_tables.subpel_filters[at..<(at+8)]
+                var expected = [u8(5);256]; var actual = expected
+                unsafe {
+                    vp9_kernels.vp9_axis_portable(source[1..<(1+n)],pitch,step,&expected[1],71,width,3,weights,depth,avg)
+                    vp9_kernels.vp9_axis(source[1..<(1+n)],pitch,step,&actual[1],71,width,3,weights,depth,avg)
+                }
+                assert(core.bytes_equal(core.read_span(expected),core.read_span(actual)))
+                const if target.is_arm64 && codec_kernel_config.enabled {
+                    // An i8mm host normally bypasses the signed-dot variant.
+                    if depth == 8 && step == 1 && (width == 4 || (width&7) == 0) && arm64.is_supported(.dotprod) {
+                        actual = [u8(5);256]
+                        unsafe { vp9_kernels.horizontal_dot(source[1..<(1+n)],pitch,&actual[1],71,width,3,weights,avg) }
+                        assert(core.bytes_equal(core.read_span(expected),core.read_span(actual)))
+                    }
+                }
+            } }
+        } } }
+        for width in [4,8,16,32,64] {
+            let pitch = 2*width+7; let out_pitch = pitch+2
+            var input = [u8(31);448]; var expected = [u8(197);448]
+            for y in 0..<3 { for x in 0..<width {
+                let mask = (1<<depth)-1
+                vp9_pixels.put(core.write_span(&input),1+y*pitch+x*bytes,depth,(817*x+91*y)&mask)
+                vp9_pixels.put(core.write_span(&expected),3+y*out_pitch+x*bytes,depth,(571*x+29*y+1)&mask)
+            } }
+            var actual = expected
+            unsafe {
+                vp9_kernels.vp9_average_portable(input[1..<448],pitch,&expected[3],out_pitch,width,3,depth)
+                vp9_kernels.vp9_average(input[1..<448],pitch,&actual[3],out_pitch,width,3,depth)
+            }
+            assert(core.bytes_equal(core.read_span(expected),core.read_span(actual)))
+        }
+    }
+}
+
+func vertical_interpolation() {
+    let pitch = 37; let stride = 35
+    var source = [u8(0);37*19]
+    for mode in 0..<4 { for phase in 0..<16 {
+        let at = 128*mode+8*phase; let weights = vp9_tables.subpel_filters[at..<(at+8)]
+        var sum = 0; var magnitude = 0
+        for k in 0..<8 { let w = Int(weights[k]); sum += w; magnitude += if w < 0 { -w } else { w } }
+        assert(sum == 128 && magnitude <= 256)
+        for y in 0..<19 { for x in 0..<32 {
+            let high = (weights[y&7] > 0) == ((x&1) != 0)
+            source[1+y*pitch+x] = if x < 2 { if high { 255 } else { 0 } } else { u8(truncating: 139*y+97*x+7*x*y) }
+        } }
+        for w in [4,8,12,32] { for h in [4,8,12] { for avg in [false,true] {
+            let src = source[1..<(1+(h+6)*pitch+w)]
+            var expected = [u8(139);35*12]; var actual = expected
+            unsafe {
+                vp9_kernels.vp9_axis_portable(src,pitch,pitch,&expected[1],stride,w,h,weights,8,avg)
+                vp9_kernels.vp9_axis(src,pitch,pitch,&actual[1],stride,w,h,weights,8,avg)
+            }
+            assert(core.bytes_equal(core.read_span(expected),core.read_span(actual)))
+        } } }
+    } }
+}
+
+func reused_interpolation() {
+    var scratch = [u8(213);vp9_predict.scratch_bytes]
+    let pitch = 143; let out_pitch = 131
+    var source = [u8(0);71*143]
+    for depth in [12,8,10] {
+        let bytes = (depth+7)>>3
+        for y in 0..<71 { for x in 0..<71 {
+            vp9_pixels.put(core.write_span(&source),1+y*pitch+x*bytes,depth,(271*x+733*y+19*x*y)&((1<<depth)-1))
+        } }
+        for w in [64,4,32] {
+            let h = if w == 4 { 8 } else { w }
+            let stride = w*bytes; let length = (h+7)*stride
+            let input = source[1..<(1+(h+6)*pitch+(w+7)*bytes)]
+            var expected = [u8(53);64*131]; var actual = expected
+            for avg in [false,true] {
+                let fx = if avg { 3 } else { 7 }; let fy = if avg { 11 } else { 5 }
+                let mode = if avg { 0 } else { 2 }
+                let wx = mode*128+8*fx; let wy = mode*128+8*fy
+                var reference = [u8(0);vp9_predict.scratch_bytes]
+                unsafe {
+                    vp9_kernels.vp9_axis_portable(input,pitch,bytes,&reference[0],stride,w,h+7,vp9_tables.subpel_filters[wx..<(wx+8)],depth,false)
+                    vp9_kernels.vp9_axis_portable(reference[0..<length],stride,stride,&expected[1],out_pitch,w,h,vp9_tables.subpel_filters[wy..<(wy+8)],depth,avg)
+                    var dst = vp9_rows.strip(&actual[0],64*out_pitch,0,out_pitch,1,stride,h)
+                    vp9_predict.unscaled(&scratch,input,pitch,&dst,0,0,w,h,mode,fx,fy,depth,avg)
+                }
+                assert(core.bytes_equal(core.read_span(actual),core.read_span(expected)))
+            }
+        }
+    }
+}
+
+func scaled_motion(_ depth: Int) {
+    let bytes = (depth+7)>>3; let maximum = (1<<depth)-1
+    let plane = codec_picture.Plane(offset: 1,stride: 43,row_bytes: 19*bytes,rows: 13)
+    var source = [u8(77);600]
+    for y in 0..<13 { for x in 0..<19 {
+        vp9_pixels.put(core.write_span(&source),1+y*43+x*bytes,depth,(x*271+y*733+19*x*y)&maximum)
+    } }
+    let pitch = 43
+    for mode in 0..<4 { for step in [7,17,32] { for avg in [false,true] {
+        let x0 = if avg { 201 } else { -7 }; let y0 = if avg { -31 } else { 64 }
+        var expected = [u8(53);672]
+        for i in 0..<14 { for j in 0..<16 {
+            vp9_pixels.put(core.write_span(&expected),1+i*pitch+j*bytes,depth,(i*19+j*55)&maximum)
+        } }
+        var actual = expected
+        for i in 0..<14 { for j in 0..<16 {
+            let x = x0+j*step; let y = y0+i*step
+            var v = 64
+            for b in 0..<8 {
+                let sy = core.clamp((y>>4)+b-3,lower: 0,upper: 12); var h = 64
+                for a in 0..<8 {
+                    let sx = core.clamp((x>>4)+a-3,lower: 0,upper: 18)
+                    h += Int(vp9_tables.subpel_filters[128*mode+8*(x&15)+a])*vp9_pixels.get(core.read_span(source),1+sy*43+sx*bytes,depth)
+                }
+                v += Int(vp9_tables.subpel_filters[128*mode+8*(y&15)+b])*core.clamp(h>>7,lower: 0,upper: maximum)
+            }
+            v = core.clamp(v>>7,lower: 0,upper: maximum)
+            if avg { v = (v+((i*19+j*55)&maximum)+1)>>1 }
+            vp9_pixels.put(core.write_span(&expected),1+i*pitch+j*bytes,depth,v)
+        } }
+        unsafe {
+            var dst = vp9_rows.strip(&actual[0],672,0,pitch,1,16*bytes,14)
+            vp9_predict.scaled(core.read_span(source),plane,&dst,0,0,16,14,mode,depth,avg,x0,y0,step,step)
+        }
+        assert(core.bytes_equal(core.read_span(actual),core.read_span(expected)))
+    } } }
+}
+
+func interior_motion(_ sx: Int, _ sy: Int) -> Result<(),i32> {
+    let f = codec_picture.Format(width: 55,height: 47,coded_width: 64,coded_height: 64,sub_x: sx,sub_y: sy)
+    let header = vp9_header.Header(tag: vp9_header.Tag(),format: f)
+    var picture = codec_picture.storage()
+    assert(core.try_resize_buffer(&picture.bytes,count: 12288,fill: u8(0)))
+    let data = picture.bytes.mutable_span()
+    for i in 0..<data.count { data[i] = u8(truncating: i*43+(i/16)*17+(i/4096)*19) }
+    var frames = core.buffer<codec_picture.PlaneBuffer>(capacity: 1)
+    if case .err(_) = frames.try_append(consume picture) { return .err(media_error.out_of_memory) }
+    let bank = vp9_predict.Pictures(formats: [f;8],slots: [0;8],frames: consume frames)
+    let refs = vp9_predict.references(bank,header)
+    var scratch = [u8(197);vp9_predict.scratch_bytes]
+    let cols = [0,16,-5,0,-7,8,-184,120,0,-32768]
+    let rows = [0,-16,0,7,-3,8,0,0,184,32767]
+    for i in 0..<10 {
+        var m = vp9_motion.Mode(size: 5,refs: [1,0],filter: u8(i%4))
+        m.mv[0][0] = vp9_motion.MV(row: i16(rows[i]),col: i16(cols[i]))
+        // At the visible edge an integer luma position can still need
+        // fractional chroma taps outside the picture.
+        let fits = i < 6 || ((i == 6 || i == 7) && sx == 1) || (i == 8 && sy == 1)
+        for mask in 0..<8 {
+            let retained = [(mask&1) != 0,(mask&2) != 0,(mask&4) != 0]
+            var actual = [u8(203);12288]; var expected = actual
+            unsafe {
+                var dst = [vp9_rows.strip(&actual[0],12288,0,64,16,32,64),
+                    vp9_rows.strip(&actual[0],12288,4096,64,16/sx,32/sx,64/sy),
+                    vp9_rows.strip(&actual[0],12288,8192,64,16/sx,32/sx,64/sy)]
+                assert(vp9_predict.single_interior(&dst,&scratch,bank,refs[0],f,m,16,24,16,16,8,retained) == fits)
+                if fits { for plane in 0..<3 {
+                    if retained[plane] { continue }
+                    let dx = if plane == 0 { 1 } else { sx }; let dy = if plane == 0 { 1 } else { sy }
+                    var out = vp9_rows.strip(&expected[0],12288,4096*plane,64,16/dx,32/dx,64/dy)
+                    vp9_predict.inter(&out,&scratch,bank,core.read_span(refs),header,m,3,2,plane,16/dx,24/dx,16/dy,16/dx,8/dy,0)?
+                } }
+            }
+            assert(core.bytes_equal(core.read_span(actual),core.read_span(expected)))
+        }
+    }
+    return .ok(())
+}
+
+func copies<const N: Int>() {
+    var source = [u8(0);480]; var actual = [u8(23);512]; var expected = actual
+    let pitch = N+7; let out_pitch = N+13
+    for i in 0..<480 { source[i] = u8(truncating: i*37) }
+    for y in 0..<3 { for x in 0..<N { expected[7+y*out_pitch+x] = source[3+y*pitch+x] } }
+    unsafe {
+        var tile = vp9_rows.strip(&actual[0],512,0,out_pitch,5,N+4,3)
+        vp9_predict.copy_rows<N>(source[3..<(3+2*pitch+N)],pitch,&tile,2,0,3)
+    }
+    assert(core.bytes_equal(core.read_span(actual),core.read_span(expected)))
+}
+
+func residuals<const TX: Int, const DC: Bool>(_ depth: Int) {
+    const N = 4<<TX
+    let bytes = (depth+7)/8; let pitch = N*bytes+11; let maximum = (1<<depth)-1
+    let deltas = [i32(-2147483647)-1,-23,0,17,2147483647]
+    var values = [i32(0);N*N]
+    for j in 0..<(if DC { 5 } else { 1 }) {
+        var actual = [u8(171);2560]; var expected = actual
+        for y in 0..<N { for x in 0..<N {
+            let i = y*N+x; let at = (y+1)*pitch+1+bytes+x*bytes
+            let prediction = (73*i+11)&maximum
+            values[i] = deltas[i%5]
+            let delta = Int(if DC { deltas[j] } else { values[i] })
+            vp9_pixels.put(core.write_span(&actual),at,depth,prediction)
+            vp9_pixels.put(core.write_span(&expected),at,depth,core.clamp(prediction+delta,lower: 0,upper: maximum))
+        } }
+        unsafe {
+            var dst = vp9_rows.strip(&actual[0],2560,0,pitch,1,(N+1)*bytes,N+1)
+            vp9_residual.add_pixels<TX,DC>(&dst,1,1,depth,core.read_span(values),Int(deltas[j]))
+        }
+        assert(core.bytes_equal(core.read_span(actual),core.read_span(expected)))
+    }
+}
+
+func skipped_boundaries(_ depth: Int, _ sx: Int, _ sy: Int, _ wide: Bool) {
+    let format = codec_picture.Format(width: 128,height: 128,coded_width: 128,coded_height: 128,depth: depth,sub_x: sx,sub_y: sy)
+    let q = format.plane(1); let bytes = format.sample_bytes(); let top = 64/sy-8
+    let band = vp9_filter.Band(first: 1,end: 2,pixel_row: top,stride: 2,cols: 16,rows: 16)
+    var fast = [vp9_mask.Superblock();2]; var general = fast; var settings = vp9_mask.Settings()
+    settings.limits[20] = vp9_mask.Limit(interior: 20<<(depth-8),boundary: 60<<(depth-8),hev: 1<<(depth-8))
+    for bx in 0..<2 {
+        fast[bx].boundary_level = 20; fast[bx].wide_boundary = wide; general[bx].levels = [u8(20);64]
+        var edges = [vp9_mask.Edges();2]
+        for i in 0..<8 {
+            if bx > 0 && i%sy == 0 { edges[0].outer |= u64(1)<<u64(8*i) }
+            if i%sx == 0 { edges[1].outer |= u64(1)<<u64(i) }
+        }
+        for axis in 0..<2 {
+            if wide { edges[axis].sixteen = edges[axis].outer } else { edges[axis].eight = edges[axis].outer }
+        }
+        general[bx].y = edges; general[bx].uv = edges
+    }
+    var a = [u8(0);18432]
+    for y in top..<(128/sy) { for x in 0..<(128/sx) {
+        let v = if x < 64/sx { 16 } else { if y < 64/sy { 20 } else { 24 } }
+        vp9_pixels.put(core.write_span(&a),(y-top)*q.stride+x*bytes,depth,v<<(depth-8))
+    } }
+    var b = a; var flags = [u8(0);12]; var expected = flags
+    unsafe {
+        vp9_filter.filter_band(core.write_span(&a),core.read_span(fast),band,format,settings,1,vp9_filter.Writes(first: &flags[0],count: 4))
+        vp9_filter.filter_band(core.write_span(&b),core.read_span(general),band,format,settings,1,vp9_filter.Writes(first: &expected[0],count: 4))
+    }
+    assert(core.bytes_equal(core.read_span(a),core.read_span(b)))
+    assert(core.bytes_equal(core.read_span(flags),core.read_span(expected)))
+    assert(flags[6] == 0 && flags[7] == (vp9_reuse.top | vp9_reuse.left))
+}
+
+func mode_rows() {
+    var blocks = [vp9_motion.ModeBlock();12]
+    for i in 0..<12 { for cell in 0..<64 {
+        var mode = vp9_motion.Mode()
+        mode.mv[0][0].row = i16(64*i+cell)
+        blocks[i].record(cell&7,cell>>3,1,1,mode)
+    } }
+    unsafe {
+        var grid = vp9_motion.rows(&blocks[0],12,4,1,2,3)
+        for row in 0..<3 {
+            grid.select_row(row)
+            for size in 0..<13 {
+                let height = core.max(1,vp9_motion.heights[size]/8)
+                var y = row*8
+                while y < (row+1)*8 {
+                    for i in 0..<8 {
+                        let off = 16*size+2*i
+                        let yy = y+Int(vp9_tables.mv_ref_blocks[off])
+                        let xx = 8+Int(vp9_tables.mv_ref_blocks[off+1])
+                        if yy >= 0 {
+                            let m = grid.neighbor(xx,yy)
+                            let block = 4*(yy/8)+1+xx/8
+                            assert(Int(m.pointee.mv[0][0].row) == 64*block+8*(yy&7)+(xx&7))
+                        }
+                    }
+                    y += height
+                }
+            }
+        }
+    }
+}
+
+func motion_search_order() -> Result<(),i32> {
+    var blocks = [vp9_motion.ModeBlock();4]
+    for y in 0..<16 { for x in 0..<16 {
+        let slot = (x+y)&1
+        var m = vp9_motion.Mode(refs: if slot == 0 { [1,0] } else { [2,1] })
+        for sub in 0..<4 { m.mv[slot][sub] = vp9_motion.MV(row: i16(y+8*sub),col: i16(x)) }
+        blocks[(y/8)*2+x/8].record(x,y,1,1,m)
+    } }
+    let h = vp9_header.Header(tag: vp9_header.Tag(),format: codec_picture.Format(width: 128,height: 128),high_mv: true)
+    let coding = vp9_entropy.Coding(); let p = [u8(128);vp9_tables.prob_count]
+    let unused = vp9_motion.Mode()
+    let search = vp9_motion.Search(x: 8,y: 8,cols: 16,rows: 16,start: 0,end: 16,prior: borrow unused,use_prior: false)
+    unsafe {
+        var grid = vp9_motion.rows(&blocks[0],4,2,0,2,2); grid.select_row(1)
+        let above = grid.neighbor(8,7); let left = grid.neighbor(7,8)
+        for size in 3..<13 { for index in 0..<2 {
+            let bytes: [u8;4] = [if index == 0 { 160 } else { 208 },0,0,0]
+            let b = core.read_span(bytes); var tile = vp9_entropy.Tile(r: vp8_bits.reader(b,0,4),adapting: false)
+            var m = vp9_motion.Mode(size: u8(size))
+            vp9_motion.read(&tile,b,p,h,coding,search,grid,above.pointee,left.pointee,1,false,&m)?
+            let off = 16*size+2*index
+            for sub in 0..<4 {
+                assert(Int(m.sub[sub]) == 10+index)
+                assert(m.mv[0][sub].row == 32+vp9_tables.mv_ref_blocks[off])
+                assert(m.mv[0][sub].col == 8+vp9_tables.mv_ref_blocks[off+1])
+            }
+        } }
+        let bytes: [u8;4] = [0xb5,0x15,0,0]; let b = core.read_span(bytes)
+        var tile = vp9_entropy.Tile(r: vp8_bits.reader(b,0,4),adapting: false); var m = vp9_motion.Mode(size: 0)
+        vp9_motion.read(&tile,b,p,h,coding,search,grid,above.pointee,left.pointee,1,false,&m)?
+        for sub in 0..<4 {
+            assert(Int(m.sub[sub]) == 10+(sub&1))
+            assert(Int(m.mv[0][sub].row) == 23+8*(sub&1) && m.mv[0][sub].col == 8)
+        }
+    }
+    return .ok(())
+}
+
+func reuse_history() -> Result<(),i32> {
+    var history = vp9_reuse.history()
+    var format = codec_picture.Format(width: 256,height: 192,coded_width: 256,coded_height: 192)
+    var masks = [vp9_mask.Superblock();12]
+    let first = history.begin(format)?; assert(!first)
+    history.publish(0,core.read_span(masks),4,false)
+    for i in 0..<12 {
+        for plane in 0..<3 { assert(history.versions.at(i).pointee[9][plane] == 0) }
+        masks[i].inherited_slot = 0
+    }
+    let second = history.begin(format)?; assert(second)
+    history.changes.at_mut(12+4).pointee = vp9_reuse.left
+    history.changes.at_mut(24+6).pointee = vp9_reuse.top
+    history.changes.at_mut(7).pointee = vp9_reuse.inside
+    history.changes.at_mut(9).pointee = vp9_reuse.left
+    history.publish(1,core.read_span(masks),4,true)
+    for i in 0..<12 {
+        for plane in 0..<3 {
+            let changed = if plane == 0 { i == 7 || i == 8 || i == 9 } else { if plane == 1 { i == 4 } else { i == 2 || i == 6 } }
+            assert((history.versions.at(i).pointee[1][plane] != history.versions.at(i).pointee[0][plane]) == changed)
+        }
+    }
+    let third = history.begin(format)?; assert(third)
+    for i in 0..<12 { masks[i].inherited_slot = 1 }
+    history.publish(0,core.read_span(masks),4,false)
+    for i in 0..<12 { for plane in 0..<3 {
+        let versions = borrow history.versions.at(i).pointee
+        assert(versions.pointee[9][plane] == 1 && versions.pointee[0][plane] == versions.pointee[1][plane])
+    } }
+
+    let active = history.begin(format)?; assert(active)
+    let retry = history.begin(format)?; assert(!retry)
+    format.width -= 1
+    let resized = history.begin(format)?; assert(!resized)
+    for slot in 0..<10 { for plane in 0..<3 { assert(history.versions.at(0).pointee[slot][plane] == 0) } }
+    return .ok(())
+}
+
+func main() -> Int {
+    mode_rows(); coefficient_readers(); coefficient_prefixes(); coefficient_signs()
+    if case .err(_) = motion_search_order() { return probe_status.failure }
+    if case .err(_) = reuse_history() { return probe_status.failure }
+    paired_edges<false>(); paired_edges<true>()
+    for sx in [1,2] { for sy in [1,2] { for cells in [7,8] { paired_mask(sx,sy,cells) } } }
+    edges<true,1>(8); edges<false,1>(8); edge_thresholds<true,1>(8); edge_thresholds<false,1>(8)
+    short_edge_bounds<true>(); short_edge_bounds<false>()
+    for depth in [10,12] {
+        edges<true,2>(depth); edges<false,2>(depth); edge_thresholds<true,2>(depth); edge_thresholds<false,2>(depth)
+    }
+    copies<4>(); copies<8>(); copies<16>(); copies<32>(); copies<64>(); copies<128>()
+    for depth in [8,10,12] {
+        for sx in [1,2] { for sy in [1,2] { for wide in [false,true] { skipped_boundaries(depth,sx,sy,wide) } } }
+        fused_eight(depth); scaled_motion(depth)
+        for tx in 0..<4 { intra_rows(depth,tx); skipped_blocks(depth,tx) }
+        residuals<0,false>(depth); residuals<1,false>(depth); residuals<2,false>(depth); residuals<3,false>(depth)
+        residuals<0,true>(depth); residuals<1,true>(depth); residuals<2,true>(depth); residuals<3,true>(depth)
+    }
+    for sx in [1,2] { for sy in [1,2] { if case .err(_) = interior_motion(sx,sy) { return probe_status.failure } } }
+    interpolation(); vertical_interpolation(); reused_interpolation(); transforms()
+    return 0
+}

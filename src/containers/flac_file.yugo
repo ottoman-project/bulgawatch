@@ -1,0 +1,163 @@
+// FLAC files. Frames have no stored length, so each one ends where the next
+// valid header with the right number begins.
+import sync_file
+import core
+import crc16
+import flac_frame
+import media_file
+import packet_stream
+import stream_config
+import tag_text
+import media_error
+
+const chunk = 262144
+struct Point { let sample: Int; let at: Int }
+struct Reader: packet_stream.Reader {
+    var file: media_file.File; let start: Int; let end: Int; let flac: flac_frame.Info
+    let first: flac_frame.Header
+    var window: core.Buffer<u8>; var base: Int = 0; var from: Int = 0; var to: Int = 0
+    var pos: Int; var points: core.Buffer<Point>
+    let info: core.Buffer<packet_stream.StreamInfo>; var length: Int = 0
+    func streams() -> ReadSpan<packet_stream.StreamInfo> from self { return self.info.span() }
+    func bytes() -> ReadSpan<u8> from self { let b = self.window.span(); return b[self.from..<self.to] }
+    func duration() -> f64 { return f64(self.length)/f64(self.flac.rate) }
+    mutating func need(_ at: Int, _ count: Int) -> Result<(),i32> {
+        let last = self.base+self.window.count()
+        if at >= self.base && (at+count <= last || last == self.end) { return .ok(()) }
+        self.file.packet(at,core.min(core.max(chunk,count),self.end-at),&self.window)?
+        self.base = at
+        return .ok(())
+    }
+    func belongs(_ h: flac_frame.Header) -> Bool {
+        return h.variable == self.first.variable && h.channels == self.flac.layout.channels() && (h.rate == 0 || h.rate == self.flac.rate)
+    }
+    func sample(_ h: flac_frame.Header) -> Int { return if h.variable { h.number } else { h.number*self.flac.most } }
+    mutating func search(_ from: Int, _ limit: Int) -> Result<Optional<(Int,flac_frame.Header)>,i32> {
+        var at = from
+        while at < limit-6 {
+            self.need(at,flac_frame.longest_header)?
+            let b = self.window.span(); var i = at-self.base
+            let stop = core.min(b.count,limit-self.base); let whole = self.base+b.count == self.end
+            while i < stop {
+                if b[i] == 255 {
+                    if i+flac_frame.longest_header > b.count && !whole { break }
+                    if case .ok(let h) = flac_frame.parse(b[i..<core.min(b.count,i+flac_frame.longest_header)]) {
+                        if self.belongs(h) { return .ok(.some((self.base+i,h))) }
+                    }
+                }
+                i += 1
+            }
+            if whole || i >= limit-self.base { break }
+            at = self.base+i
+        }
+        return .ok(.none)
+    }
+    mutating func take() -> Result<Optional<flac_frame.Header>,i32> {
+        guard let found = self.search(self.pos,self.end)? else { return .ok(.none) }
+        let at = found.0; let h = found.1; var next = at+h.size
+        let follower = if h.variable { h.number+h.samples } else { h.number+1 }
+        var crc = 0; var checked = at
+        var guess = 0; var after = -1
+        while true {
+            guard let other = self.search(next,self.end)? else { next = self.end; break }
+            if other.1.number == follower { next = other.0; break }
+            self.need(at,other.0-at)?
+            let b = self.window.span(); crc = crc16.sum(b[(checked-self.base)..<(other.0-self.base)],crc); checked = other.0
+            if crc == 0 { next = other.0; break }
+            if other.1.number == after { next = guess; break }
+            if other.1.number > h.number { guess = other.0; after = other.1.number+(if other.1.variable { other.1.samples } else { 1 }) }
+            next = other.0+1
+            if next-at > 1<<25 { return .err(media_error.too_large) }
+        }
+        self.need(at,next-at)?
+        self.from = at-self.base; self.to = next-self.base; self.pos = next
+        return .ok(.some(h))
+    }
+    mutating func next() -> Result<Optional<packet_stream.Packet>,i32> {
+        guard let h = self.take()? else { return .ok(.none) }
+        let pts = self.sample(h)
+        let extra = if self.flac.samples > 0 { core.min(h.samples,core.max(0,pts+h.samples-self.flac.samples)) } else { 0 }
+        return .ok(.some(packet_stream.Packet(pts: pts,duration: h.samples,key: true,discard_ns: extra*1000000000/self.flac.rate)))
+    }
+    mutating func seek(_ seconds: f64) -> Result<(),i32> {
+        if !core.is_finite(seconds) || seconds < 0 || seconds >= 9e9 { return .err(media_error.invalid_input) }
+        let target = Int(seconds*f64(self.flac.rate)); var low = self.start; var high = self.end
+        for p in self.points.span() {
+            if p.sample <= target { low = core.max(low,p.at) } else { high = core.min(high,p.at) }
+        }
+        while high-low > chunk {
+            let middle = low+(high-low)/2
+            guard let found = self.search(middle,high)? else { high = middle; continue }
+            // A false header would lead nowhere, so ask for the frame after it.
+            self.pos = found.0
+            guard let h = self.take()? else { high = middle; continue }
+            if self.sample(h) <= target { low = found.0 } else { high = middle }
+        }
+        self.pos = low
+        while true {
+            let at = self.pos
+            guard let h = self.take()? else { self.pos = at; break }
+            if self.sample(h)+h.samples > target { self.pos = self.base+self.from; break }
+        }
+        return .ok(())
+    }
+}
+func signature(_ f: inout media_file.File) -> Result<Optional<Int>,i32> {
+    let at = sync_file.id3_end(&f)?
+    if at > f.size-42 { return .ok(.none) }
+    for i in 0..<4 { if f.byte(at+i)? != Int(core.string_bytes("fLaC")[i]) { return .ok(.none) } }
+    return .ok(.some(at+4))
+}
+public func matches(_ f: inout media_file.File) -> Result<Bool,i32> {
+    if let _ = signature(&f)? { return .ok(true) }
+    return .ok(false)
+}
+public func open(_ input: media_file.File) -> Result<Unique<any packet_stream.Reader & Send>,i32> {
+    var file = consume input
+    guard let head = signature(&file)? else { return .err(media_error.invalid_input) }
+    var at = head; var blocks = core.buffer<u8>(capacity: 0); var seeks = core.buffer<u8>(capacity: 0)
+    var info = packet_stream.info(.flac,1,1); var last = false
+    while !last {
+        let kind = file.byte(at)?; let size = file.byte(at+1)?<<16 | file.byte(at+2)?<<8 | file.byte(at+3)?
+        last = kind >= 128
+        if size > file.size-at-4 || (kind&127) == 127 { return .err(media_error.invalid_input) }
+        if size > 0 && ((kind&127) == 0 || (kind&127) == 3 || (kind&127) == 4) {
+            var body = core.buffer<u8>(capacity: 0); file.packet(at+4,size,&body)?
+            if (kind&127) == 3 { packet_stream.append(&seeks,body.span())? }
+            else {
+                packet_stream.put(&blocks,(kind&127)<<24 | size,4)?; packet_stream.append(&blocks,body.span())?
+                if (kind&127) == 4 { tag_text.comments(body.span(),0,&info)? }
+            }
+        }
+        at += 4+size
+    }
+    info.config = flac_frame.configuration(blocks.span())?
+    let flac = flac_frame.info(info.config.span())?
+    info.den = flac.rate; let none = core.buffer<u8>(capacity: 0); stream_config.complete(&info,none.span())
+    if flac.least == flac.most { info.duration = flac.most }
+    var streams = core.buffer<packet_stream.StreamInfo>(capacity: 1); streams.append(consume info)
+    var points = core.buffer<Point>(capacity: 0); let table = seeks.span()
+    for i in 0..<(table.count/18) {
+        var sample = 0; var offset = 0
+        for j in 0..<8 { sample = sample<<8 | (if j == 0 { Int(table[i*18])&127 } else { Int(table[i*18+j]) }); offset = offset<<8 | (if j == 0 { Int(table[i*18+8])&127 } else { Int(table[i*18+8+j]) }) }
+        if table[i*18] >= 128 || offset >= file.size-at { continue }
+        if case .err(_) = points.try_append(Point(sample: sample,at: at+offset)) { return .err(media_error.out_of_memory) }
+    }
+    var end = file.size
+    if end-at > 128 && file.byte(end-128)? == 84 && file.byte(end-127)? == 65 && file.byte(end-126)? == 71 { end -= 128 }
+    if end-at < 8 { return .err(media_error.invalid_input) }
+    var probe = core.buffer<u8>(capacity: 0); file.packet(at,core.min(end-at,flac_frame.longest_header),&probe)?
+    var out = Reader(file: consume file,start: at,end: end,flac: flac,first: flac_frame.parse(probe.span())?,window: core.buffer<u8>(capacity: 0),
+        pos: at,points: consume points,info: consume streams,length: flac.samples)
+    if out.length == 0 {
+        var back = chunk
+        while out.length == 0 {
+            out.pos = core.max(at,end-back)
+            while let h = out.take()? { out.length = core.max(out.length,out.sample(h)+h.samples) }
+            if back >= end-at { break }
+            back *= 8
+        }
+        out.pos = at
+    }
+    return .ok(Unique<any packet_stream.Reader & Send>(core.unique(consume out)))
+}

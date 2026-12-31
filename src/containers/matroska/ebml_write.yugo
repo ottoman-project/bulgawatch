@@ -1,0 +1,40 @@
+import core
+import packet_stream
+
+public func id(_ out: inout core.Buffer<u8>, _ value: Int) -> Result<(),i32> {
+    return packet_stream.put(&out,value,if value > 0xffffff { 4 } else if value > 0xffff { 3 } else if value > 0xff { 2 } else { 1 })
+}
+
+public func size(_ out: inout core.Buffer<u8>, _ value: Int) -> Result<(),i32> {
+    var width = 1
+    while width < 8 && value >= (1<<(7*width))-1 { width += 1 }
+    return packet_stream.put(&out,value | 1<<(7*width),width)
+}
+public func bytes(_ out: inout core.Buffer<u8>, _ name: Int, _ value: ReadSpan<u8>) -> Result<(),i32> {
+    id(&out,name)?; size(&out,value.count)?
+    return packet_stream.append(&out,value)
+}
+public func uint(_ out: inout core.Buffer<u8>, _ name: Int, _ value: Int) -> Result<(),i32> {
+    var width = 1
+    while width < 8 && (value>>(8*width)) != 0 { width += 1 }
+    id(&out,name)?; size(&out,width)?
+    return packet_stream.put(&out,value,width)
+}
+public func sint(_ out: inout core.Buffer<u8>, _ name: Int, _ value: Int) -> Result<(),i32> {
+    id(&out,name)?; size(&out,8)?
+    return packet_stream.put(&out,value,8)
+}
+public func float(_ out: inout core.Buffer<u8>, _ name: Int, _ value: f64) -> Result<(),i32> {
+    id(&out,name)?; size(&out,8)?
+    return packet_stream.put(&out,Int(i64(truncating: core.bit_pattern(value))),8)
+}
+public func string(_ out: inout core.Buffer<u8>, _ name: Int, _ value: StaticString) -> Result<(),i32> {
+    return bytes(&out,name,core.string_bytes(value))
+}
+
+public func void(_ out: inout core.Buffer<u8>, _ count: Int) -> Result<(),i32> {
+    id(&out,0xec)?
+    if count < 10 { packet_stream.put(&out,128|(count-2),1)? } else { packet_stream.put(&out,(count-9)|(1<<56),8)? }
+    for _ in 0..<(if count < 10 { count-2 } else { count-9 }) { packet_stream.put(&out,0,1)? }
+    return .ok(())
+}

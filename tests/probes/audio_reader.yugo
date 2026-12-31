@@ -1,0 +1,127 @@
+import alac
+import audio_decoders
+import container_file
+import container_probe
+import core
+import flac
+import packet_audio
+import packet_stream
+import media_stdout
+import probe_status
+import stream_feed
+import system
+import media_error
+
+func put(_ out: inout core.Buffer<u8>, _ x: i32, _ depth: Int) {
+    let v = u32(truncating: x)<<u32(32-depth)
+    for i in 0..<4 { out.append(u8((v>>u32(8*i))&255)) }
+}
+unsafe func exact(_ path: ReadSpan<u8>) -> Result<(),i32> {
+    var r = container_file.open(path,container_probe.detect(path)?)?
+    let codec = r.pointee.streams()[0].codec
+    var out = core.buffer<u8>(capacity: 0)
+    if codec == .flac {
+        var d = flac.create(r.pointee.streams()[0].config.span())?
+        while let _ = r.pointee.next()? {
+            let n = d.decode(r.pointee.bytes())?; out.clear()
+            for i in 0..<n { for c in 0..<d.info.layout.channels() { put(&out,d.channel(c)[i],d.bits) } }
+            media_stdout.write(out.span())?
+        }
+        return .ok(())
+    }
+    if codec != .alac { return .err(media_error.unsupported) }
+    var d = alac.create(r.pointee.streams()[0].config.span())?
+    while let _ = r.pointee.next()? {
+        let n = d.decode(r.pointee.bytes())?; out.clear()
+        for i in 0..<n { for c in 0..<d.config.channels { put(&out,d.channel(c)[i],d.config.bits) } }
+        media_stdout.write(out.span())?
+    }
+    return .ok(())
+}
+unsafe func open(_ path: ReadSpan<u8>) -> Result<packet_audio.Stream,i32> {
+    return packet_audio.open(container_file.select(path,container_probe.detect(path)?,.audio)?)
+}
+unsafe func decode(_ path: ReadSpan<u8>, _ at: f64, _ warm: Bool) -> Result<(),i32> {
+    var s = open(path)?
+    if warm { while true { if case .end = s.step()? { break } } }
+    if at >= 0 { s.seek(at)? }
+    while true {
+        switch s.step()? {
+        case .again: continue
+        case .end: return .ok(())
+        case .frame: media_stdout.pcm(s.pcm())?
+        }
+    }
+}
+unsafe func now() -> f64 {
+    let clock = system.os_clock()
+    guard case .ok(let t) = clock.monotonic() else { return 0 }
+    return f64(t.seconds)+f64(t.nanoseconds)*1e-9
+}
+unsafe func measure(_ path: ReadSpan<u8>) -> Result<(),i32> {
+    var s = open(path)?; var total = 0; let start = now()
+    var ended = false
+    while !ended { switch s.step()? { case .again:; case .end: ended = true; case .frame: total += s.pcm().count/s.channels() } }
+    print("\(total) \(s.channels()) \(s.rate) \(now()-start)")
+    return .ok(())
+}
+unsafe func repeat(_ path: ReadSpan<u8>, _ passes: Int) -> Result<(),i32> {
+    var cursor = container_file.select(path,container_probe.detect(path)?,.audio)?
+    var data = core.buffer<u8>(capacity: 0); var ends = core.buffer<Int>(capacity: 0); var description = 0
+    while let s = cursor.next()? {
+        packet_stream.append(&data,cursor.packet.span())?; description = s.description
+        if case .err(_) = ends.try_append(data.count()) { return .err(media_error.out_of_memory) }
+    }
+    if ends.count() == 0 { return .err(media_error.invalid_input) }
+    let all = data.span(); let coding = cursor.coding(description)
+    var decoder = audio_decoders.create(coding,cursor.config(description),all[0..<ends[0]])?
+    for _ in 0..<passes {
+        var at = 0; var total = 0; decoder.pointee.reset()
+        for end in ends.span() { if case .ok(let n) = decoder.pointee.decode(all[at..<end]) { total += n }; at = end }
+        if total == 0 { return .err(media_error.failed) }
+    }
+    return .ok(())
+}
+unsafe func formats(_ path: ReadSpan<u8>, _ at: f64) -> Result<(),i32> {
+    var s = packet_audio.open(container_file.select(path,container_probe.detect(path)?,.audio)?,resilient: true)?
+    if at >= 0 { s.seek(at)? }
+    var mask = u32(0); var rate = 0; var count = 0
+    while true {
+        switch s.step()? {
+        case .again: continue
+        case .end: print("\(count) samples"); return .ok(())
+        case .frame:
+            if s.format.layout.mask != mask || s.rate != rate {
+                if count > 0 { print("\(count) samples") }
+                mask = s.format.layout.mask; rate = s.rate; count = 0
+                print("\((s.pts*1000+rate/2)/rate) \(rate) \(mask)")
+            }
+            count += s.pcm().count/s.channels()
+        }
+    }
+}
+// Keep decoder errors separate from argument failures and within the audio harness range.
+const first_decoder_error = 3
+const decoder_error_count = 200
+
+func main() -> Int {
+    guard case .ok(let args) = system.Environment.arguments(allocator: core.system_allocator()) else { return probe_status.failure }
+    if args.count() != 3 && args.count() != 4 { return probe_status.usage }
+    var at = -1.0
+    if args.count() == 4 { guard let n = core.parse_float64(args[3].span()) else { return probe_status.usage }; at = n/1000 }
+    let mode = args[1].span(); let path = args[2].span()
+    var result: Result<(),i32> = .ok(())
+    unsafe {
+        if core.bytes_equal(mode,core.string_bytes("--exact")) { result = exact(path) }
+        else if core.bytes_equal(mode,core.string_bytes("--time")) { result = measure(path) }
+        else if core.bytes_equal(mode,core.string_bytes("--formats")) { result = formats(path,at) }
+        else if core.bytes_equal(mode,core.string_bytes("--once")) { result = repeat(path,1) }
+        else if core.bytes_equal(mode,core.string_bytes("--twice")) { result = repeat(path,2) }
+        else { result = decode(path,at,mode.count > 7) }
+    }
+    switch result {
+        case .ok(_): return probe_status.success
+        case .err(let error):
+            return first_decoder_error + probe_status.magnitude(error) % decoder_error_count
+    }
+}

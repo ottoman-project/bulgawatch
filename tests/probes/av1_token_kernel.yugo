@@ -1,0 +1,81 @@
+unsafe module
+import core
+import raw
+import av1_kernels
+import av1_range
+
+// The interpreter cannot follow pointers loaded from memory, so compare whole buffers.
+struct Random { var state: u64 = 0x9e3779b97f4a7c15 }
+extension Random {
+    mutating func next(_ n: Int) -> Int { self.state ^= self.state<<13; self.state ^= self.state>>7; self.state ^= self.state<<17; return Int((self.state>>20)%u64(n)) }
+}
+
+func tokens<const Class: Int>(_ r: inout Random) -> Bool {
+    let size = 1+r.next(90); var data = core.buffer_repeating(u8(0),count: size); for i in 0..<size { data.at_mut(i).pointee = u8(if r.next(4) == 0 { 255*r.next(2) } else { r.next(256) }) }
+    let bwl = 2+r.next(4); let height = 4<<r.next(4); let pitch = (1<<bwl)+4; let total = height<<bwl; let count = 1+r.next(total)
+    var cdfs = [[u16(0);252];2]; for i in 0..<63 { let p = 30000-r.next(9000); let q = p-1000-r.next(9000); let v = [u16(p),u16(q),u16(q-1000-r.next(9000)),u16(r.next(33))]; for k in 0..<4 { cdfs[0][4*i+k] = v[k]; cdfs[1][4*i+k] = v[k] } }
+    var offsets = [u8(0);25]; for i in 0..<25 { offsets[i] = u8(r.next(22)) }
+    var scan = [u16(0);1024]; for i in 0..<count { scan[i] = u16(i) }; for i in 1..<core.max(count,2) { if count > 1 { let j = r.next(i+1); let v = scan[i]; scan[i] = scan[j]; scan[j] = v } }
+    var maps = [[u8(0);1300];2]; let span = data.span(); var one = av1_range.reader(span,adapt: true); var two = av1_range.reader(span,adapt: true)
+    var marks = [u32(0);1024]; var marked = 0
+    const if av1_kernels.has_marks {
+        var work = av1_kernels.Levels(reader: raw.cast<av1_range.Reader,u8>(&one),map: &maps[0][0],scan: raw.as_const(&scan[0]),base: &cdfs[0][0],count: count,bwl: bwl,more: &cdfs[0][168],offsets: raw.as_const(&offsets[0]),marks: &marks[0])
+        av1_kernels.levels<Class>(&work); marked = raw.distance(raw.as_const(work.marks),from: raw.as_const(&marks[0]))
+    } else {
+        var work = av1_kernels.Levels(reader: raw.cast<av1_range.Reader,u8>(&one),map: &maps[0][0],scan: raw.as_const(&scan[0]),base: &cdfs[0][0],count: count,bwl: bwl,more: &cdfs[0][168],offsets: raw.as_const(&offsets[0]))
+        av1_kernels.levels(&work)
+    }
+    var c = count-1
+    while c >= 0 {
+        let pos = Int(scan[c]); let row = pos>>bwl; let col = pos-(row<<bwl); let at = row*pitch+col; let near = [1,pitch,if Class == 0 { pitch+1 } else { if Class == 1 { 2*pitch } else { 2 } },if Class == 0 { 2 } else { if Class == 1 { 3*pitch } else { 3 } },if Class == 0 { 2*pitch } else { if Class == 1 { 4*pitch } else { 4 } }]
+        var low = 0; var full = 0
+        for k in 0..<5 { if at+near[k] < 1300 { let v = Int(maps[1][at+near[k]]&63); low += core.min(v,3); if k < 3 { full += v } } }
+        var ctx = core.min((low+1)>>1,4)
+        if Class == 0 { ctx = if pos == 0 { 0 } else { ctx+Int(offsets[5*core.min(row,4)+core.min(col,4)]) } } else { ctx += 26+5*core.min(if Class == 1 { row } else { col },2) }
+        var level = two.symbol<4>(&cdfs[1][4*ctx])
+        if level > 2 {
+            full = core.min((full+1)>>1,6)
+            if pos != 0 { full += if (if Class == 0 { row < 2 && col < 2 } else { if Class == 1 { row == 0 } else { col == 0 } }) { 7 } else { 14 } }
+            for _ in 0..<4 { let more = two.symbol<4>(&cdfs[1][168+4*full]); level += more; if more < 3 { break } }
+        }
+        maps[1][at] = u8(level | (core.min(level,3)<<6)); c -= 1
+    }
+    for i in 0..<1300 { if maps[0][i] != maps[1][i] { return false } }
+    for i in 0..<252 { if cdfs[0][i] != cdfs[1][i] { return false } }
+    var out = [u32(0);1024]; let scale = 4+r.next(20000); let shift = r.next(3); let most = (1<<15)-1
+    var at = 0; var total_sum = 0; var written = 0
+    const if av1_kernels.has_marks {
+        var nonzero = 0
+        for i in 0..<count { let pos = Int(scan[i]); if maps[1][(pos>>bwl)*pitch+(pos&((1<<bwl)-1))] != 0 { nonzero += 1 } }
+        if nonzero != marked { return false }
+        var signs = av1_kernels.Signs(marks: raw.as_const(&marks[0]),out: &out[0],at: marked,scale: scale,shift: shift,most: most,sum: 0)
+        if marked > 0 { av1_kernels.signs(raw.cast<av1_range.Reader,u8>(&one),&signs) }
+        at = marked-signs.at; total_sum = signs.sum; written = raw.distance(raw.as_const(signs.out),from: raw.as_const(&out[0]))
+    } else {
+        var signs = av1_kernels.Signs(map: raw.as_const(&maps[0][0]),scan: raw.as_const(&scan[0]),out: &out[0],at: 0,end: count,bwl: bwl,scale: scale,shift: shift,most: most,sum: 0)
+        av1_kernels.signs(raw.cast<av1_range.Reader,u8>(&one),&signs)
+        at = signs.at; total_sum = signs.sum; written = raw.distance(raw.as_const(signs.out),from: raw.as_const(&out[0]))
+    }
+    var n = 0; var sum = 0; c = 0
+    while c < count {
+        let pos = Int(scan[c]); let row = pos>>bwl; let level = Int(maps[1][row*pitch+pos-(row<<bwl)]&63); if level > 14 { break }
+        c += 1; if level == 0 { continue }
+        let negative = two.bit() != 0; sum += level; let v = core.min(((level*scale)&0xffffff)>>shift,if negative { most+1 } else { most })
+        if out[n] != (u32(truncating: if negative { -v } else { v })<<12) | u32(pos) { return false }
+        n += 1
+    }
+    if at != (if av1_kernels.has_marks { n } else { c }) || total_sum != sum || written != n { return false }
+    return one.literal(30) == two.literal(30) && one.overrun() == two.overrun()
+}
+
+const token_mismatch = 1
+const vertical_token_mismatch = 2
+const horizontal_token_mismatch = 3
+
+func main() -> Int {
+    if !av1_kernels.available() { print("The processor has no AVX2."); return 0 }
+    var r = Random()
+    const if av1_kernels.has_tokens { for _ in 0..<2000 { if !tokens<0>(&r) { return token_mismatch } } }
+    const if av1_kernels.has_line_tokens { for _ in 0..<2000 { if !tokens<1>(&r) { return vertical_token_mismatch }; if !tokens<2>(&r) { return horizontal_token_mismatch } } }
+    return 0
+}

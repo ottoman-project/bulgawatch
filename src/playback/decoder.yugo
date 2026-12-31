@@ -1,0 +1,589 @@
+unsafe module
+import media
+import core
+import audio_tracks
+import media_tracks
+import media_cancel
+import provider_interrupt
+import raw
+import hardware_frame
+import media_engine
+import media_error
+
+public typealias VideoDecoder = StreamDecoder
+
+enum Found {
+    case nothing
+    case ready
+    case at(Int)
+}
+
+public struct StreamDecoder {
+    private var cancel_: provider_interrupt.Interrupt
+    private var format_: *mut media.AVFormatContext
+    private var codec_: *mut media.AVCodecContext
+    private var packet_: *mut media.AVPacket
+    private var frame_: *mut media.AVFrame
+    private var stream_: i32
+    private var draining_: Bool
+    private var pending_packet_: Bool
+    private var hardware_: media_engine.Hardware
+    private var wanted_: media_engine.Hardware
+    private var single_: Bool = false
+    private var staging_: *mut media.AVFrame = nil
+    private var pixels_: core.Buffer<u8>
+    private var device_: StaticString = ""
+    private let direct_: Bool
+    private var surface_: *mut Void = nil
+    private var deep_: Bool = false
+    private var last_: Int = media.AV_NOPTS_VALUE
+    private var passed_: Int = media.AV_NOPTS_VALUE
+    private var from_: f64 = 0.0
+    private var untimed_: Bool = false
+    private var goal_: Int = 0
+    private var key_: Int = 0
+    private var tries_: Int = 0
+    private var seen_: Bool = false
+    private var faults_: Int = 0
+    private var fault_: i32 = 0
+    // How often in a row memory was missing. A damaged size can be the reason.
+    private var short_: Int = 0
+    private var stuck_: Bool = false
+    public var time_base: f64
+    public var origin: f64
+    public var duration: f64
+
+    public func stream_index() -> Int {
+        return Int(self.stream_)
+    }
+    public func audio_catalogue() -> Result<core.Buffer<audio_tracks.Track>, i32> {
+        return media_tracks.audio(raw.as_const(self.format_))
+    }
+
+    public func stream_time_base() -> media.AVRational {
+        return self.format_.pointee.streams[Int(self.stream_)].pointee.time_base
+    }
+
+    public func frame() -> *media.AVFrame {
+        return raw.as_const(self.frame_)
+    }
+
+    public func device() -> StaticString {
+        return self.device_
+    }
+
+    public mutating func next() -> Result<Bool, i32> {
+        while true {
+            switch self.decode() {
+                case .ok(let available):
+                    let pts = if available { self.frame_.pointee.best_effort_timestamp } else { media.AV_NOPTS_VALUE }
+                    if self.tries_ > 0 && self.key_ != media.AV_NOPTS_VALUE {
+                        if !available || pts > self.goal_ {
+                            self.tries_ -= 1
+                            self.land(self.key_ - 1)?
+                            continue
+                        }
+                        self.tries_ = 0
+                    }
+                    if !available {
+                        return if !self.seen_ && self.fault_ != 0 { .err(self.fault_) } else { .ok(false) }
+                    }
+                    self.seen_ = true
+                    self.short_ = 0
+                    if self.passed_ != media.AV_NOPTS_VALUE {
+                        if pts != media.AV_NOPTS_VALUE && pts <= self.passed_ {
+                            continue
+                        }
+                        self.passed_ = media.AV_NOPTS_VALUE
+                    }
+                    self.last_ = pts
+                    self.untimed_ = pts == media.AV_NOPTS_VALUE
+                    return .ok(true)
+                case .err(let error):
+                    if self.stuck_ || self.cancel_.interrupted() {
+                        return .err(error)
+                    }
+                    if self.refused() {
+                        self.wanted_ = .off
+                        self.leave_hardware()?
+                        continue
+                    }
+                    if self.codec_.pointee.opaque != nil && !self.untimed_ {
+                        self.leave_hardware()?
+                        continue
+                    }
+                    if self.fault_ == 0 {
+                        self.fault_ = error
+                    }
+                    self.faults_ += 1
+                    if error == media_error.out_of_memory {
+                        self.short_ += 1
+                    }
+                    if self.short_ >= 8 || (!self.seen_ && self.faults_ >= 1000) {
+                        return .err(error)
+                    }
+            }
+        }
+    }
+
+    private func refused() -> Bool {
+        let io = self.format_.pointee.pb
+        return self.hardware_ != .off && !self.untimed_ && io != nil && io.pointee.seekable != 0 &&
+            media.bw_hardware_refused(raw.as_const(self.codec_)) != 0
+    }
+
+    private mutating func leave_hardware() -> Result<(), i32> {
+        let codec = self.codec_.pointee.codec
+        self.close_codec(broken: self.last_ == media.AV_NOPTS_VALUE)
+        self.hardware_ = .off
+        self.device_ = ""
+        self.pixels_ = core.buffer<u8>(capacity: 0)
+        self.open_codec(codec)?
+        let last = self.last_
+        let start = if last != media.AV_NOPTS_VALUE { f64(last) * self.time_base - self.origin } else { self.from_ }
+        if core.is_err(self.rewind(start)) {
+            if self.cancel_.interrupted() {
+                return .err(media.AVERROR_EXIT)
+            }
+            self.tries_ = 0
+            self.draining_ = false
+        }
+        self.last_ = last
+        self.passed_ = last
+        return .ok(())
+    }
+
+    mutating func close_codec(broken: Bool = false) {
+        media.bw_hardware_detach(self.codec_, if broken { 1 } else { 0 })
+        media.avcodec_free_context(&self.codec_)
+    }
+
+    mutating func open_codec(_ codec: *media.AVCodec) -> Result<(), i32> {
+        let stream = self.format_.pointee.streams[Int(self.stream_)]
+        self.codec_ = media.avcodec_alloc_context3(codec)
+        if self.codec_ == nil {
+            return .err(media_error.out_of_memory)
+        }
+        let copied = media.avcodec_parameters_to_context(self.codec_, raw.as_const(stream.pointee.codecpar))
+        if copied < 0 {
+            return .err(copied)
+        }
+        self.codec_.pointee.pkt_timebase = stream.pointee.time_base
+        self.single_ = self.codec_.pointee.codec_type != media.AVMEDIA_TYPE_VIDEO
+        if self.hardware_ != .off {
+            let attached = media.bw_hardware_attach(self.codec_, if self.hardware_ == .on { 1 } else { 0 })
+            if attached < 0 {
+                return .err(attached)
+            }
+            self.single_ = self.single_ || attached > 0
+        }
+        self.codec_.pointee.flags |= media.AV_CODEC_FLAG_UNALIGNED
+        self.codec_.pointee.thread_count = if self.single_ { 1 } else { 0 }
+        let ready = media.avcodec_open2(self.codec_, codec, nil)
+        return if ready < 0 { .err(ready) } else { .ok(()) }
+    }
+
+    public func surface() -> *mut Void {
+        return self.surface_
+    }
+    public func deep() -> Bool {
+        return self.deep_
+    }
+
+    private mutating func unpack() -> Result<(), i32> {
+        let format = self.frame_.pointee.format
+        let name: StaticString = if format == media.AV_PIX_FMT_VIDEOTOOLBOX {
+            "videotoolbox"
+        } else if format == media.AV_PIX_FMT_VAAPI {
+            "vaapi"
+        } else if format == media.AV_PIX_FMT_VULKAN { "vulkan" } else { "" }
+        self.device_ = name
+        self.surface_ = nil
+        if core.string_bytes(name).count == 0 {
+            return .ok(())
+        }
+        if format != media.AV_PIX_FMT_VIDEOTOOLBOX {
+            self.frame_.pointee.width -= i32(truncating: self.frame_.pointee.crop_left)
+            self.frame_.pointee.height -= i32(truncating: self.frame_.pointee.crop_top)
+        }
+        if self.direct_ {
+            var deep: i32 = 0
+            self.surface_ = media.bw_hardware_surface(self.codec_, self.frame_, &deep)
+            self.deep_ = deep != 0
+            if self.surface_ != nil {
+                self.frame_.pointee.format = if self.deep_ { media.AV_PIX_FMT_YUV420P10LE } else { media.AV_PIX_FMT_YUV420P }
+                return .ok(())
+            }
+        }
+        if self.staging_ == nil {
+            self.staging_ = media.av_frame_alloc()
+            if self.staging_ == nil {
+                return .err(media_error.out_of_memory)
+            }
+        }
+        let read = media.bw_hardware_read(self.staging_, raw.as_const(self.frame_))
+        if read < 0 {
+            return .err(read)
+        }
+        let mapped = self.staging_.pointee
+        if mapped.format != media.AV_PIX_FMT_P010LE && mapped.format != media.AV_PIX_FMT_NV12 {
+            return .err(media_error.unsupported)
+        }
+        let image = media.BWDecodedFrame(
+            surface: nil, data: [mapped.data[0], mapped.data[1]],
+            linesize: [mapped.linesize[0], mapped.linesize[1]], width: mapped.width, height: mapped.height,
+            deep: if mapped.format == media.AV_PIX_FMT_P010LE { 1 } else { 0 }, locked: 0, number: 0
+        )
+        let planes = hardware_frame.unpack(
+            &image,
+            Int(self.frame_.pointee.width),
+            Int(self.frame_.pointee.height),
+            Int(self.frame_.pointee.crop_left),
+            Int(self.frame_.pointee.crop_top),
+            &self.pixels_
+        )
+        if format == media.AV_PIX_FMT_VIDEOTOOLBOX {
+            media.av_frame_unref(self.staging_)
+        }
+        let p = planes?
+        let start = &self.pixels_.mutable_span()[0]
+        self.frame_.pointee.data[0] = start
+        self.frame_.pointee.data[1] = raw.offset(start, by: p.cb)
+        self.frame_.pointee.data[2] = raw.offset(start, by: p.cr)
+        self.frame_.pointee.linesize[0] = i32(p.luma)
+        self.frame_.pointee.linesize[1] = i32(p.chroma)
+        self.frame_.pointee.linesize[2] = i32(p.chroma)
+        self.frame_.pointee.format = if p.deep { media.AV_PIX_FMT_YUV420P10LE } else { media.AV_PIX_FMT_YUV420P }
+        return .ok(())
+    }
+
+    private mutating func decode() -> Result<Bool, i32> {
+        media.av_frame_unref(self.frame_)
+        while true {
+            if self.cancel_.interrupted() {
+                return .err(media.AVERROR_EXIT)
+            }
+            let received = media.avcodec_receive_frame(self.codec_, self.frame_)
+            if received == 0 {
+                self.unpack()?
+                return .ok(true)
+            }
+            if received == media.AVERROR_EOF {
+                return .ok(false)
+            }
+            if received != media.BW_AVERROR_AGAIN {
+                return .err(received)
+            }
+            if self.draining_ {
+                self.stuck_ = true
+                return .err(media_error.failed)
+            }
+            if self.pending_packet_ {
+                let sent = media.avcodec_send_packet(self.codec_, raw.as_const(self.packet_))
+                media.av_packet_unref(self.packet_)
+                self.pending_packet_ = false
+                if sent < 0 {
+                    return .err(sent)
+                }
+                if self.refused() {
+                    return .err(media_error.unsupported)
+                }
+                continue
+            }
+            let read_result = media.av_read_frame(self.format_, self.packet_)
+            if read_result == media.AVERROR_EOF || read_result == media.AVERROR_INVALIDDATA {
+                if read_result != media.AVERROR_EOF && self.fault_ == 0 {
+                    self.fault_ = read_result
+                }
+                self.draining_ = true
+                let sent = media.avcodec_send_packet(self.codec_, nil)
+                if sent < 0 {
+                    return .err(sent)
+                }
+                continue
+            }
+            if read_result < 0 {
+                self.stuck_ = true
+                return .err(read_result)
+            }
+            if self.packet_.pointee.stream_index != self.stream_ {
+                media.av_packet_unref(self.packet_)
+                continue
+            }
+            self.pending_packet_ = true
+        }
+    }
+
+    public func timestamp() -> f64 {
+        let pts = self.frame_.pointee.best_effort_timestamp
+        if pts == media.AV_NOPTS_VALUE {
+            return -1.0
+        }
+        return f64(pts) * self.time_base - self.origin
+    }
+
+    public func frame_duration() -> f64 {
+        if self.frame_.pointee.duration > 0 {
+            return f64(self.frame_.pointee.duration) * self.time_base
+        }
+        let rate = self.format_.pointee.streams[Int(self.stream_)].pointee.avg_frame_rate
+        if rate.num > 0 && rate.den > 0 {
+            return f64(rate.den) / f64(rate.num)
+        }
+        return 0.0
+    }
+    public mutating func seek(_ seconds: f64, generation: Int = 0) -> Result<(), i32> {
+        self.cancel_.arm(generation)
+        if self.cancel_.interrupted() {
+            return .err(media.AVERROR_EXIT)
+        }
+        self.from_ = seconds
+        self.untimed_ = false
+        self.passed_ = media.AV_NOPTS_VALUE
+        self.last_ = media.AV_NOPTS_VALUE
+        if self.hardware_ != self.wanted_ {
+            let codec = self.codec_.pointee.codec
+            self.close_codec()
+            self.hardware_ = self.wanted_
+            self.open_codec(codec)?
+        }
+        return self.rewind(seconds)
+    }
+
+    private mutating func rewind(_ seconds: f64) -> Result<(), i32> {
+        let video = self.codec_.pointee.codec_type == media.AVMEDIA_TYPE_VIDEO
+        // A millisecond allows for rounding. A search can cut the first packets of sound,
+        // so it starts a little earlier.
+        let early = if video { -0.001 } else if self.searches() { 0.1 } else { 0.0 }
+        self.goal_ = Int(core.floor((seconds + self.origin - early) / self.time_base))
+        self.tries_ = if video { 2 } else { 0 }
+        return self.land(self.goal_)
+    }
+
+    // Seeking without an index can land between key pictures. Search progressively
+    // farther back until a key picture precedes the target.
+    private mutating func land(_ limit: Int) -> Result<(), i32> {
+        let time = f64(limit) * self.time_base
+        var back = 0.0
+        var stop = limit
+        while time - back > self.origin && back <= 64.0 {
+            self.jump(time - back)?
+            switch self.look(limit, stop, last: back > 0.0)? {
+                case .ready: return .ok(())
+                case .at(let place):
+                    if place < 0 || core.is_err(self.jump(0.0, place: place)) {
+                        self.jump(time - back)?
+                        let _ = self.look(limit, stop, last: false)?
+                    }
+                    return .ok(())
+                case .nothing:
+            }
+            stop = Int((time - back) / self.time_base)
+            back = if back == 0.0 { 1.0 } else { 2.0 * back }
+        }
+        self.tries_ = 0
+        if back > 64.0 {
+            return self.jump(time)
+        }
+        return if core.is_err(self.jump(self.origin - 10.0)) { self.jump(self.origin) } else { .ok(()) }
+    }
+
+    private mutating func look(_ limit: Int, _ stop: Int, last: Bool) -> Result<Found, i32> {
+        var found: Found = .nothing
+        let slack = if self.codec_.pointee.codec_type == media.AVMEDIA_TYPE_VIDEO { 0 } else { Int(0.03 / self.time_base) }
+        var first = true
+        while true {
+            let result = media.av_read_frame(self.format_, self.packet_)
+            if self.cancel_.interrupted() {
+                return .err(media.AVERROR_EXIT)
+            }
+            if result < 0 {
+                return .ok(found)
+            }
+            let dts = self.packet_.pointee.dts
+            let stream = self.packet_.pointee.stream_index
+            if stream != self.stream_ {
+                media.av_packet_unref(self.packet_)
+                let base = self.format_.pointee.streams[Int(stream)].pointee.time_base
+                if f64(dts) * f64(base.num) / f64(base.den) > f64(stop) * self.time_base + 3.0 {
+                    return .ok(found)
+                }
+                continue
+            }
+            let pts = if self.packet_.pointee.pts == media.AV_NOPTS_VALUE { dts } else { self.packet_.pointee.pts }
+            let timed = pts != media.AV_NOPTS_VALUE
+            let key = self.packet_.pointee.flags & media.AV_PKT_FLAG_KEY != 0
+            if (first && !timed) || (!last && key && timed && pts <= limit + slack) {
+                self.key_ = pts
+                self.pending_packet_ = true
+                return .ok(.ready)
+            }
+            first = false
+            if key && timed && pts <= limit {
+                self.key_ = pts
+                found = .at(self.packet_.pointee.pos)
+            }
+            media.av_packet_unref(self.packet_)
+            if (if dts == media.AV_NOPTS_VALUE { pts } else { dts }) > stop {
+                return .ok(found)
+            }
+        }
+    }
+
+    private func searches() -> Bool {
+        return self.format_.pointee.iformat.pointee.flags & media.AVFMT_TS_DISCONT != 0
+    }
+
+    private mutating func jump(_ seconds: f64, place: Int = -1) -> Result<(), i32> {
+        // A search must look at this stream, because others can start later or lie in another
+        // place. Lists often have only the pictures.
+        let search = self.searches()
+        let unit = if search { self.time_base } else { 1.0 / f64(media.AV_TIME_BASE) }
+        let to = if place < 0 { Int(core.floor(seconds / unit + 0.5)) } else { place }
+        let flags: i32 = if place < 0 { 0 } else { media.AVSEEK_FLAG_BYTE }
+        let stream: i32 = if search { self.stream_ } else { -1 }
+        let result = media.avformat_seek_file(self.format_, stream, -9223372036854775808, to, to, flags)
+        if self.cancel_.interrupted() {
+            return .err(media.AVERROR_EXIT)
+        }
+        if result < 0 {
+            return .err(result)
+        }
+        media.avcodec_flush_buffers(self.codec_)
+        media.av_packet_unref(self.packet_)
+        media.av_frame_unref(self.frame_)
+        self.pending_packet_ = false
+        self.draining_ = false
+        self.stuck_ = false
+        return .ok(())
+    }
+
+    deinit {
+        unsafe {
+            media.av_frame_free(&self.frame_)
+            media.av_packet_free(&self.packet_)
+            media.av_frame_free(&self.staging_)
+            media.bw_hardware_detach(self.codec_, 0)
+            media.avcodec_free_context(&self.codec_)
+            media.avformat_close_input(&self.format_)
+        }
+    }
+}
+
+public func open(_ path: *i8) -> Result<StreamDecoder, i32> {
+    return open_stream(path, media.AVMEDIA_TYPE_VIDEO, media_cancel.token(), 0)
+}
+
+public func open_cancellable(
+    _ path: *i8,
+    cancel: media_cancel.Token,
+    generation: Int,
+    hardware: media_engine.Hardware = .off,
+    direct: Bool = false
+) -> Result<StreamDecoder, i32> {
+    return open_stream(path, media.AVMEDIA_TYPE_VIDEO, cancel, generation, hardware: hardware, direct: direct)
+}
+
+public func open_audio(_ path: *i8, stream: Int = -1) -> Result<StreamDecoder, i32> {
+    return open_stream(path, media.AVMEDIA_TYPE_AUDIO, media_cancel.token(), 0, stream)
+}
+
+public func open_audio_cancellable(
+    _ path: *i8,
+    cancel: media_cancel.Token,
+    generation: Int,
+    stream: Int = -1
+) -> Result<StreamDecoder, i32> {
+    return open_stream(path, media.AVMEDIA_TYPE_AUDIO, cancel, generation, stream)
+}
+
+func open_stream(
+    _ path: *i8,
+    _ kind: i32,
+    _ cancel: media_cancel.Token,
+    _ generation: Int,
+    _ selected: Int = -1,
+    hardware: media_engine.Hardware = .off,
+    direct: Bool = false
+) -> Result<StreamDecoder, i32> {
+    var decoder = StreamDecoder(
+        cancel_: provider_interrupt.interrupt(cancel, generation: generation),
+        format_: nil,
+        codec_: nil,
+        packet_: nil,
+        frame_: nil,
+        stream_: -1,
+        draining_: false,
+        pending_packet_: false,
+        hardware_: hardware,
+        wanted_: hardware,
+        pixels_: core.buffer<u8>(capacity: 0),
+        direct_: direct,
+        time_base: 0.0,
+        origin: 0.0,
+        duration: 0.0
+    )
+    if cancel.interrupted(generation) {
+        return .err(media.AVERROR_EXIT)
+    }
+    decoder.format_ = media.avformat_alloc_context()
+    if decoder.format_ == nil {
+        return .err(media_error.out_of_memory)
+    }
+    decoder.format_.pointee.interrupt_callback = decoder.cancel_.callback()
+    let opened = media.avformat_open_input(&decoder.format_, path, nil, nil)
+    if opened < 0 {
+        return .err(opened)
+    }
+    let info = media.avformat_find_stream_info(decoder.format_, nil)
+    if cancel.interrupted(generation) {
+        return .err(media.AVERROR_EXIT)
+    }
+    if info < 0 {
+        return .err(info)
+    }
+    var codec: *media.AVCodec = nil
+    if decoder.format_.pointee.nb_streams > 4096 {
+        return .err(media_error.limit_exceeded)
+    }
+    var index: i32 = -1
+    if selected >= 0 {
+        if selected >= Int(decoder.format_.pointee.nb_streams) {
+            return .err(media_error.invalid_input)
+        }
+        let parameters = decoder.format_.pointee.streams[selected].pointee.codecpar
+        if parameters.pointee.codec_type != kind {
+            return .err(media_error.invalid_input)
+        }
+        codec = media.avcodec_find_decoder(parameters.pointee.codec_id)
+        if codec == nil {
+            return .err(media.AVERROR_DECODER_NOT_FOUND)
+        }
+        index = i32(selected)
+    } else {
+        index = media.av_find_best_stream(decoder.format_, kind, -1, -1, &codec, 0)
+    }
+    if index < 0 {
+        return .err(index)
+    }
+    decoder.stream_ = index
+    let stream = decoder.format_.pointee.streams[Int(index)]
+    decoder.open_codec(codec)?
+    decoder.packet_ = media.av_packet_alloc()
+    decoder.frame_ = media.av_frame_alloc()
+    if decoder.packet_ == nil || decoder.frame_ == nil {
+        return .err(media_error.out_of_memory)
+    }
+    let base = stream.pointee.time_base
+    if base.den <= 0 || base.num <= 0 {
+        return .err(media_error.invalid_input)
+    }
+    decoder.time_base = f64(base.num) / f64(base.den)
+    if decoder.format_.pointee.start_time != media.AV_NOPTS_VALUE {
+        decoder.origin = f64(decoder.format_.pointee.start_time) / f64(media.AV_TIME_BASE)
+    }
+    if decoder.format_.pointee.duration != media.AV_NOPTS_VALUE {
+        decoder.duration = f64(decoder.format_.pointee.duration) / f64(media.AV_TIME_BASE)
+    }
+    return .ok(consume decoder)
+}

@@ -1,0 +1,501 @@
+import raw
+
+@target_features(.avx2) @inline(.never)
+package unsafe func steps<const Watch: Bool>(_ program: *u64, _ data: *mut i16) -> Int {
+    return asm -> (largest: Int) {
+        var most: ymm("ymm15")
+        var most_x: xmm("xmm15")
+        var other: ymm("ymm14")
+        var other_x: xmm("xmm14")
+        var next: r = program
+        var left, a, b: r
+        var x, y, lo, hi, k, l, round: ymm
+        vpcmpeqd round, round, round
+        vpsrld round, round, #31
+        vpslld round, round, #11
+        vpxor most, most, most
+    run:
+        mov left, [next]
+        add next, #8
+        shr left, #1
+        jb sums
+        je done
+    rotation:
+        mov a.d, [next]
+        mov b.d, [next + 4]
+        vmovdqu x, [data + a]
+        vmovdqu y, [data + b]
+        vpbroadcastd k, [next + 8]
+        vpbroadcastd l, [next + 12]
+        add next, #16
+        vpunpcklwd lo, x, y
+        vpunpckhwd hi, x, y
+        vpmaddwd x, lo, k
+        vpmaddwd y, hi, k
+        vpmaddwd lo, lo, l
+        vpmaddwd hi, hi, l
+        vpaddd x, x, round
+        vpaddd y, y, round
+        vpaddd lo, lo, round
+        vpaddd hi, hi, round
+        vpsrad x, x, #12
+        vpsrad y, y, #12
+        vpsrad lo, lo, #12
+        vpsrad hi, hi, #12
+        vpackssdw x, x, y
+        vpackssdw lo, lo, hi
+        vmovdqu [data + a], x
+        vmovdqu [data + b], lo
+        const if Watch {
+            vpabsw x, x
+            vpabsw lo, lo
+            vpmaxuw most, most, x
+            vpmaxuw most, most, lo
+        }
+        sub left, #1
+        jne rotation
+        jmp run
+    sums:
+        mov a.d, [next]
+        mov b.d, [next + 4]
+        add next, #8
+        vmovdqu x, [data + a]
+        vmovdqu y, [data + b]
+        const if Watch {
+            vpaddsw lo, x, y
+            vpsubsw x, x, y
+        } else {
+            vpaddw lo, x, y
+            vpsubw x, x, y
+        }
+        vmovdqu [data + a], lo
+        vmovdqu [data + b], x
+        sub left, #1
+        jne sums
+        jmp run
+    done:
+        xor largest.d, largest.d
+        const if Watch {
+            vextracti128 other_x, most, #1
+            vpmaxuw most_x, most_x, other_x
+            vpsrldq other_x, most_x, #8
+            vpmaxuw most_x, most_x, other_x
+            vpsrldq other_x, most_x, #4
+            vpmaxuw most_x, most_x, other_x
+            vpsrldq other_x, most_x, #2
+            vpmaxuw most_x, most_x, other_x
+            vpextrw largest.d, most_x, #0
+        }
+        vzeroupper
+    }
+}
+asm func survey_join(v: ymm, v_x: xmm, t_x: xmm, out: r, const kind: Int) {
+    vextracti128 t_x, v, #1
+    const if kind == 0 { vpaddd v_x, v_x, t_x }
+    const if kind == 1 { vpmaxsd v_x, v_x, t_x }
+    const if kind == 2 { vpor v_x, v_x, t_x }
+    vpshufd t_x, v_x, #0x4e
+    const if kind == 0 { vpaddd v_x, v_x, t_x }
+    const if kind == 1 { vpmaxsd v_x, v_x, t_x }
+    const if kind == 2 { vpor v_x, v_x, t_x }
+    vpshufd t_x, v_x, #0xb1
+    const if kind == 0 { vpaddd v_x, v_x, t_x }
+    const if kind == 1 { vpmaxsd v_x, v_x, t_x }
+    const if kind == 2 { vpor v_x, v_x, t_x }
+    vmovd [out + #(4*kind)], v_x
+}
+
+@target_features(.avx2) @inline(.never)
+package unsafe func survey(_ tokens: *u32, _ count: Int, _ result: *mut i32) {
+    asm {
+        var total: ymm("ymm15")
+        var total_x: xmm("xmm15")
+        var most: ymm("ymm14")
+        var most_x: xmm("xmm14")
+        var used: ymm("ymm13")
+        var used_x: xmm("xmm13")
+        var v: ymm("ymm12")
+        var v_x: xmm("xmm12")
+        var p: r = tokens
+        var left: r = count
+        var out: r = result
+        vpxor total, total, total
+        vpxor most, most, most
+        vpxor used, used, used
+    next:
+        vmovdqu v, [p]
+        vpor used, used, v
+        vpsrad v, v, #12
+        vpabsd v, v
+        vpaddd total, total, v
+        vpmaxsd most, most, v
+        add p, #32
+        sub left, #8
+        jne next
+        survey_join(total,total_x,v_x,out,0)
+        survey_join(most,most_x,v_x,out,1)
+        survey_join(used,used_x,v_x,out,2)
+        vzeroupper
+    }
+}
+
+@target_features(.avx2) @inline(.never)
+package unsafe func take(_ from: *mut i16, _ to: *mut i16, _ count: Int, _ scale: Int) {
+    asm {
+        var p: r = from
+        var q: r = to
+        var left: r = count
+        var v, k, zero: ymm
+        var k_x: xmm
+        vpxor zero, zero, zero
+        vmovd k_x, scale.d
+        vpbroadcastw k, k_x
+        test scale, scale
+        je plain
+    scaled:
+        vpmulhrsw v, k, [p]
+        vmovdqu [q], v
+        vmovdqu [p], zero
+        add p, #32
+        add q, #32
+        sub left, #1
+        jne scaled
+        jmp done
+    plain:
+        vmovdqu v, [p]
+        vmovdqu [q], v
+        vmovdqu [p], zero
+        add p, #32
+        add q, #32
+        sub left, #1
+        jne plain
+    done:
+        vzeroupper
+    }
+}
+@target_features(.avx2) @inline(.never)
+package unsafe func clear(_ from: *mut i16, _ count: Int) {
+    asm {
+        var p: r = from
+        var left: r = count
+        var zero: ymm
+        vpxor zero, zero, zero
+    line:
+        vmovdqu [p], zero
+        add p, #32
+        sub left, #1
+        jne line
+        vzeroupper
+    }
+}
+
+@target_features(.avx2) @inline(.never)
+package unsafe func magnitude<const Half: Bool>(_ from: *i16, _ count: Int) -> Int {
+    return asm -> (most: Int) {
+        var p: r = from
+        var left: r = count
+        var sums: ymm("ymm15")
+        var sums_x: xmm("xmm15")
+        var v: ymm("ymm14")
+        var v_x: xmm("xmm14")
+        vpxor sums, sums, sums
+    line:
+        const if Half { vmovdqu v_x, [p] } else { vmovdqu v, [p] }
+        vpabsw v, v
+        vpaddusw sums, sums, v
+        add p, #32
+        sub left, #1
+        jne line
+        vextracti128 v_x, sums, #1
+        vpmaxuw sums_x, sums_x, v_x
+        vpsrldq v_x, sums_x, #8
+        vpmaxuw sums_x, sums_x, v_x
+        vpsrldq v_x, sums_x, #4
+        vpmaxuw sums_x, sums_x, v_x
+        vpsrldq v_x, sums_x, #2
+        vpmaxuw sums_x, sums_x, v_x
+        vpextrw most.d, sums_x, #0
+        vzeroupper
+    }
+}
+asm func turn_load(row: ymm, row_x: xmm, data: r, order: r, a: r, b: r, half: ymm, shift: xmm, const index: Int) {
+    mov a.d, [order + #(4*index)]
+    mov b.d, [order + #(4*index+16)]
+    vmovdqu row_x, [data + a]
+    vinserti128 row, row, [data + b], #1
+    vpaddsw row, row, half
+    vpsraw row, row, shift
+}
+
+@target_features(.avx2) @inline(.never)
+package unsafe func turn(_ data: *i16, _ order: *u32, _ to: *mut i16, _ shift: Int) {
+    asm {
+        var a: ymm("ymm15")
+        var a_x: xmm("xmm15")
+        var b: ymm("ymm14")
+        var b_x: xmm("xmm14")
+        var c: ymm("ymm13")
+        var c_x: xmm("xmm13")
+        var d: ymm("ymm12")
+        var d_x: xmm("xmm12")
+        var t: ymm("ymm11")
+        var t_x: xmm("xmm11")
+        var u: ymm
+        var by: xmm
+        var p, q: r
+        vmovd by, shift.d
+        vpcmpeqw t, t, t
+        vpsrlw t, t, #15
+        vpsllw t, t, by
+        vpsrlw t, t, #1
+        turn_load(a,a_x,data,order,p,q,t,by,0)
+        turn_load(b,b_x,data,order,p,q,t,by,1)
+        turn_load(c,c_x,data,order,p,q,t,by,2)
+        turn_load(d,d_x,data,order,p,q,t,by,3)
+        vpunpcklwd t, a, b
+        vpunpckhwd a, a, b
+        vpunpcklwd u, c, d
+        vpunpckhwd c, c, d
+        vpunpckhdq b, t, u
+        vpunpckldq t, t, u
+        vpunpckhdq d, a, c
+        vpunpckldq c, a, c
+        vpermq a, t, #0xd8
+        vpermq b, b, #0xd8
+        vpermq c, c, #0xd8
+        vpermq d, d, #0xd8
+        vextracti128 [to], a, #0
+        vextracti128 [to + 32], a, #1
+        vextracti128 [to + 64], b, #0
+        vextracti128 [to + 96], b, #1
+        vextracti128 [to + 128], c, #0
+        vextracti128 [to + 160], c, #1
+        vextracti128 [to + 192], d, #0
+        vextracti128 [to + 224], d, #1
+        vzeroupper
+    }
+}
+
+@target_features(.avx2) @inline(.never)
+package unsafe func add_rows<const Size: Int, const Bytes: Bool>(_ dst: *mut u8, _ stride: Int, _ data: *i16, _ order: *u32, _ rows: Int, _ top: Int) {
+    asm {
+        var v: ymm("ymm15")
+        var v_x: xmm("xmm15")
+        var p: ymm("ymm14")
+        var p_x: xmm("xmm14")
+        var most: ymm("ymm13")
+        var most_x: xmm("xmm13")
+        var zero, half: ymm
+        var to: r = dst
+        var next: r = order
+        var left: r = rows
+        var at: r
+        vmovd most_x, top.d
+        vpbroadcastw most, most_x
+        vpxor zero, zero, zero
+        vpcmpeqw half, half, half
+        vpsrlw half, half, #15
+        vpsllw half, half, #11
+    line:
+        mov at.d, [next]
+        add next, #4
+        const if Size == 16 { vpmulhrsw v, half, [data + at] } else {
+            vmovdqu v_x, [data + at]
+            vpmulhrsw v, v, half
+        }
+        const if Bytes {
+            const if Size == 16 { vpmovzxbw p, [to] }
+            const if Size == 8 { vpmovzxbw p_x, [to] }
+            const if Size == 4 {
+                vmovd p_x, [to]
+                vpmovzxbw p_x, p_x
+            }
+            vpaddw v, v, p
+            vpackuswb v, v, v
+            const if Size == 16 {
+                vpermq v, v, #0x08
+                vmovdqu [to], v_x
+            }
+            const if Size == 8 { vmovq [to], v_x }
+            const if Size == 4 { vmovd [to], v_x }
+        } else {
+            const if Size == 16 { vpaddw v, v, [to] }
+            const if Size == 8 { vpaddw v_x, v_x, [to] }
+            const if Size == 4 {
+                vmovq p_x, [to]
+                vpaddw v, v, p
+            }
+            vpmaxsw v, v, zero
+            vpminsw v, v, most
+            const if Size == 16 { vmovdqu [to], v }
+            const if Size == 8 { vmovdqu [to], v_x }
+            const if Size == 4 { vmovq [to], v_x }
+        }
+        add to, stride
+        sub left, #1
+        jne line
+        vzeroupper
+    }
+}
+
+@target_features(.avx2) @inline(.never)
+package unsafe func add_flat<const Bytes: Bool>(_ dst: *mut u8, _ stride: Int, _ width: Int, _ rows: Int, _ value: Int, _ top: Int) {
+    asm {
+        var v: ymm("ymm15")
+        var v_x: xmm("xmm15")
+        var p: ymm("ymm14")
+        var p_x: xmm("xmm14")
+        var most: ymm("ymm13")
+        var most_x: xmm("xmm13")
+        var less, zero: ymm
+        var line: r = dst
+        var left: r = rows
+        var to, n: r
+        vpxor zero, zero, zero
+        vmovd v_x, value.d
+        vpbroadcastw v, v_x
+        vmovd most_x, top.d
+        vpbroadcastw most, most_x
+        const if Bytes {
+            vpsubw less, zero, v
+            vpackuswb v, v, v
+            vpackuswb less, less, less
+        }
+    row:
+        mov to, line
+        mov n, width
+    next:
+        const if Bytes {
+            cmp n, #32
+            jl narrow
+            vpaddusb p, v, [to]
+            vpsubusb p, p, less
+            vmovdqu [to], p
+            add to, #32
+            sub n, #32
+            jne next
+            jmp ready
+        narrow:
+            cmp n, #16
+            jl eight
+            vmovdqu p_x, [to]
+            vpaddusb p, p, v
+            vpsubusb p, p, less
+            vmovdqu [to], p_x
+            jmp ready
+        eight:
+            cmp n, #8
+            jl four
+            vmovq p_x, [to]
+            vpaddusb p, p, v
+            vpsubusb p, p, less
+            vmovq [to], p_x
+            jmp ready
+        four:
+            vmovd p_x, [to]
+            vpaddusb p, p, v
+            vpsubusb p, p, less
+            vmovd [to], p_x
+        ready:
+        } else {
+            cmp n, #16
+            jl narrow
+            vpaddw p, v, [to]
+            vpmaxsw p, p, zero
+            vpminsw p, p, most
+            vmovdqu [to], p
+            add to, #32
+            sub n, #16
+            jne next
+            jmp ready
+        narrow:
+            cmp n, #8
+            jl four
+            vmovdqu p_x, [to]
+            vpaddw p, p, v
+            vpmaxsw p, p, zero
+            vpminsw p, p, most
+            vmovdqu [to], p_x
+            jmp ready
+        four:
+            vmovq p_x, [to]
+            vpaddw p, p, v
+            vpmaxsw p, p, zero
+            vpminsw p, p, most
+            vmovq [to], p_x
+        ready:
+        }
+        add line, stride
+        sub left, #1
+        jne row
+        vzeroupper
+    }
+}
+
+@target_features(.avx2) @inline(.never)
+package unsafe func scale(_ data: *mut i16, _ count: Int, _ whole: Int, _ fraction: Int) {
+    asm {
+        var p: r = data
+        var left: r = count
+        var v, u, k, m: ymm
+        var x: xmm
+        vmovd x, whole.d
+        vpbroadcastw k, x
+        vmovd x, fraction.d
+        vpbroadcastw m, x
+    line:
+        vmovdqu v, [p]
+        vpmulhrsw u, v, m
+        vpmullw v, v, k
+        vpaddw v, v, u
+        vmovdqu [p], v
+        add p, #32
+        sub left, #1
+        jne line
+        vzeroupper
+    }
+}
+asm func sine_sum(out: ymm, ac: ymm, ac2: ymm, bd: ymm, bd2: ymm, t: ymm, u: ymm, k: ymm, table: r, const row: Int) {
+    vpbroadcastd k, [table + #(8*row)]
+    vpmaddwd t, ac, k
+    vpmaddwd u, ac2, k
+    vpbroadcastd k, [table + #(8*row+4)]
+    vpmaddwd out, bd, k
+    vpaddd t, t, out
+    vpmaddwd out, bd2, k
+    vpaddd u, u, out
+    vpcmpeqd k, k, k
+    vpsrld k, k, #31
+    vpslld k, k, #11
+    vpaddd t, t, k
+    vpaddd u, u, k
+    vpsrad t, t, #12
+    vpsrad u, u, #12
+    vpackssdw out, t, u
+}
+
+let sine_factors: [i16;16] = [1321,3803,3344,2482, 2482,-1321,3344,-3803, 3344,-3344,0,3344, 3803,2482,-3344,-1321]
+@target_features(.avx2) @inline(.never)
+package unsafe func sine4(_ data: *mut i16) {
+    let table: *i16 = &sine_factors[0]
+    asm {
+        var ac, ac2, bd, bd2, t, u, k, a, b, c, d: ymm
+        vmovdqu a, [data]
+        vmovdqu b, [data + 32]
+        vmovdqu c, [data + 64]
+        vmovdqu d, [data + 96]
+        vpunpcklwd ac, a, c
+        vpunpckhwd ac2, a, c
+        vpunpcklwd bd, b, d
+        vpunpckhwd bd2, b, d
+        sine_sum(a,ac,ac2,bd,bd2,t,u,k,table,0)
+        sine_sum(b,ac,ac2,bd,bd2,t,u,k,table,1)
+        sine_sum(c,ac,ac2,bd,bd2,t,u,k,table,2)
+        sine_sum(d,ac,ac2,bd,bd2,t,u,k,table,3)
+        vmovdqu [data], a
+        vmovdqu [data + 32], b
+        vmovdqu [data + 64], c
+        vmovdqu [data + 96], d
+        vzeroupper
+    }
+}

@@ -1,0 +1,755 @@
+import audio_filter
+import audio_rate
+import audio_tracks
+import audio_native
+import channel_layout
+import core
+import audio_input
+import media_engine
+import provider
+import media_cancel
+import raw
+import sync
+import system
+
+import native_io
+import media_error
+
+public enum State: core.Equatable {
+    case opening
+    case absent
+    case buffering
+    case playing
+    case paused
+    case ended
+    case failed
+}
+
+public struct Snapshot {
+    public var state: State
+    public var stream: Int
+    public var track_revision: Int
+    public var track_error: i32
+    public var generation: Int
+    public var position: f64
+    public var measured_at: f64
+    public var buffered_until: f64
+    public var underrun_frames: UInt
+    public var underrun_total: UInt
+    public var underrun_callbacks: UInt
+    public var queued_seconds: f64
+    public var latency_seconds: f64
+    public var sample_rate: i32
+    public var speed: f64
+    public var error: i32
+    public var video_held: Bool
+}
+
+public func empty_snapshot(
+    state: State = .absent,
+    generation: Int = 0,
+    position: f64 = 0.0,
+    error: i32 = 0
+) -> Snapshot {
+    return Snapshot(
+        state: state,
+        stream: -1,
+        track_revision: 0,
+        track_error: 0,
+        generation: generation,
+        position: position,
+        measured_at: 0.0,
+        buffered_until: position,
+        underrun_frames: 0,
+        underrun_total: 0,
+        underrun_callbacks: 0,
+        queued_seconds: 0.0,
+        latency_seconds: 0.0,
+        sample_rate: 0,
+        speed: 1.0,
+        error: error,
+        video_held: false
+    )
+}
+
+struct Control {
+    var stream: Int
+    var track_revision: Int
+    var track_error: i32
+    var generation: Int
+    var target: f64
+    var paused: Bool
+    var wait_for_video: Bool
+    var volume: f32
+    var quit: Bool
+    var speed: f64
+    var preserve_pitch: Bool
+    var delay: f64
+}
+
+struct Job {
+    let engine: media_engine.Engine
+    let speakers: u32
+    let catalogue: sync.Shared<Mutex<core.Buffer<audio_tracks.Track>>>
+    let cancel: media_cancel.Token
+    let path: core.Buffer<u8>
+    let languages: core.Buffer<u8>
+    let control: sync.Shared<Mutex<Control>>
+    let snapshot: sync.Shared<Mutex<Snapshot>>
+}
+
+public struct Session {
+    private let catalogue_: sync.Shared<Mutex<core.Buffer<audio_tracks.Track>>>
+    private let cancel_: media_cancel.Token
+    private let control_: sync.Shared<Mutex<Control>>
+    private let snapshot_: sync.Shared<Mutex<Snapshot>>
+    private var workers_: core.Buffer<Thread<Int>>
+    public func snapshot() -> Snapshot {
+        return core.lock_mutex(self.snapshot_.pointee).pointee
+    }
+    public func track_count() -> Int {
+        return core.lock_mutex(self.catalogue_.pointee).pointee.count()
+    }
+    public func track(_ index: Int) -> Optional<audio_tracks.Track> {
+        let tracks = core.lock_mutex(self.catalogue_.pointee)
+        for track in tracks.pointee.span() {
+            if track.index == index {
+                return .some(track)
+            }
+        }
+        return .none
+    }
+    public func track_at(_ position: Int) -> Optional<audio_tracks.Track> {
+        let tracks = core.lock_mutex(self.catalogue_.pointee)
+        return if position >= 0 && position < tracks.pointee.count() {
+            .some(tracks.pointee[position])
+        } else { .none }
+    }
+    public func requested_track() -> Int {
+        return core.lock_mutex(self.control_.pointee).pointee.stream
+    }
+    public func select(_ index: Int, at seconds: f64, wait_for_video: Bool = false)
+        -> Optional<Int> {
+        if seconds < 0.0 || !core.is_finite(seconds) {
+            return .none
+        }
+        if let _ = self.track(index) {
+            let control = core.lock_mutex(self.control_.pointee)
+            if control.pointee.quit || control.pointee.stream == index {
+                return .none
+            }
+            if core.lock_mutex(self.snapshot_.pointee).pointee.state == .failed {
+                return .none
+            }
+            control.pointee.stream = index
+            control.pointee.track_revision += 1
+            control.pointee.track_error = 0
+            control.pointee.generation += 1
+            control.pointee.target = seconds
+            control.pointee.wait_for_video = wait_for_video
+            self.cancel_.request(control.pointee.generation)
+            return .some(control.pointee.generation)
+        }
+        return .none
+    }
+    public func cycle(at seconds: f64, wait_for_video: Bool = false) -> Optional<Int> {
+        let current = self.requested_track()
+        var next = -1
+        {
+            let tracks = core.lock_mutex(self.catalogue_.pointee)
+            let count = tracks.pointee.count()
+            if count < 2 {
+                return .none
+            }
+            next = tracks.pointee[0].index
+            for i in 0..<count {
+                if tracks.pointee[i].index == current {
+                    next = tracks.pointee[(i + 1) % count].index
+                    break
+                }
+            }
+        }
+        return self.select(next, at: seconds, wait_for_video: wait_for_video)
+    }
+    public func pause(_ paused: Bool) {
+        core.lock_mutex(self.control_.pointee).pointee.paused = paused
+    }
+    public func delay(_ seconds: f64) {
+        core.lock_mutex(self.control_.pointee).pointee.delay = seconds
+    }
+    public func volume(_ volume: f32) {
+        core.lock_mutex(self.control_.pointee).pointee.volume = volume
+    }
+    public func seek(_ seconds: f64) -> Int {
+        let control = core.lock_mutex(self.control_.pointee)
+        control.pointee.generation += 1
+        control.pointee.target = seconds
+        control.pointee.wait_for_video = false
+        self.cancel_.request(control.pointee.generation)
+        return control.pointee.generation
+    }
+    public func retime(
+        _ seconds: f64,
+        speed: f64,
+        preserve_pitch: Bool,
+        wait_for_video: Bool = false
+    ) -> Int {
+        assert(audio_rate.valid(speed))
+        let control = core.lock_mutex(self.control_.pointee)
+        control.pointee.speed = speed
+        control.pointee.preserve_pitch = preserve_pitch
+        control.pointee.generation += 1
+        control.pointee.target = seconds
+        control.pointee.wait_for_video = wait_for_video
+        self.cancel_.request(control.pointee.generation)
+        return control.pointee.generation
+    }
+    // A stale video acknowledgement must never start a newer audio request.
+    // User pause is independent of this hold and survives its release.
+    public func release_video(_ generation: Int) {
+        let control = core.lock_mutex(self.control_.pointee)
+        if control.pointee.generation == generation {
+            control.pointee.wait_for_video = false
+        }
+    }
+    public func hold_video(_ generation: Int) {
+        let control = core.lock_mutex(self.control_.pointee)
+        if control.pointee.generation == generation {
+            control.pointee.wait_for_video = true
+        }
+    }
+    public func request_stop() {
+        core.lock_mutex(self.control_.pointee).pointee.quit = true
+        self.cancel_.stop()
+    }
+    public mutating func stop() {
+        self.request_stop()
+        while let thread = self.workers_.pop() {
+            let _ = core.join(consume thread)
+        }
+    }
+    deinit {
+        self.stop()
+    }
+}
+
+public func start(
+    _ path: ReadSpan<u8>,
+    enabled: Bool = true,
+    speed: f64 = 1.0,
+    preserve_pitch: Bool = true,
+    stream: Int = -1,
+    engine: media_engine.Engine = .auto,
+    speakers: u32 = 0,
+    languages: Optional<ReadSpan<u8>> = .none,
+    delay: f64 = 0.0,
+    wait_for_video: Bool = false
+) -> Session {
+    assert(audio_rate.valid(speed))
+    var bytes = core.buffer<u8>(capacity: path.count + 1)
+    for index in 0..<path.count {
+        bytes.append(path[index])
+    }
+    bytes.append(0)
+    var preferred = core.buffer<u8>(capacity: 32)
+    if let list = languages {
+        let _ = core.try_append_bytes(&preferred, list)
+    }
+    let control = sync.shared(
+        core.mutex(
+            Control(
+                stream: stream,
+                track_revision: 0,
+                track_error: 0,
+                generation: 0,
+                target: 0.0,
+                paused: false,
+                wait_for_video: wait_for_video,
+                volume: 1.0,
+                quit: false,
+                speed: speed,
+                preserve_pitch: preserve_pitch,
+                delay: delay
+            )
+        )
+    )
+    let snapshot = sync.shared(
+        core.mutex(empty_snapshot(state: if enabled { .opening } else { .absent }))
+    )
+    let catalogue = sync.shared(core.mutex(core.buffer<audio_tracks.Track>(capacity: 0)))
+    let cancel = media_cancel.token()
+    var workers = core.buffer<Thread<Int>>(capacity: 1)
+    if !enabled {
+        return Session(
+            catalogue_: catalogue,
+            cancel_: cancel,
+            control_: control,
+            snapshot_: snapshot,
+            workers_: consume workers
+        )
+    }
+    let job = Job(
+        engine: engine,
+        speakers: speakers,
+        catalogue: catalogue,
+        cancel: cancel,
+        path: consume bytes,
+        languages: consume preferred,
+        control: control,
+        snapshot: snapshot
+    )
+    switch core.try_spawn(work, consume job) {
+        case .ok(let thread):
+            workers.append(consume thread)
+        case .err(_):
+            let state = core.lock_mutex(snapshot.pointee)
+            state.pointee.state = .failed
+            state.pointee.error = media_error.out_of_memory
+    }
+    return Session(
+        catalogue_: catalogue,
+        cancel_: cancel,
+        control_: control,
+        snapshot_: snapshot,
+        workers_: consume workers
+    )
+}
+
+func publish(_ job: borrowing Job, _ snapshot: Snapshot) {
+    core.lock_mutex(job.snapshot.pointee).pointee = snapshot
+}
+
+func publish_state(
+    _ job: borrowing Job,
+    _ state: State,
+    _ generation: Int,
+    _ position: f64,
+    _ error: i32
+) {
+    let snapshot = core.lock_mutex(job.snapshot.pointee)
+    snapshot.pointee.state = state
+    snapshot.pointee.generation = generation
+    snapshot.pointee.position = position
+    snapshot.pointee.buffered_until = position
+    snapshot.pointee.queued_seconds = 0.0
+    snapshot.pointee.error = error
+    snapshot.pointee.video_held = false
+}
+
+func publish_metrics(_ job: borrowing Job, _ status: audio_native.BWAudioStatus) {
+    let snapshot = core.lock_mutex(job.snapshot.pointee)
+    snapshot.pointee.underrun_frames = status.underrun_frames
+    snapshot.pointee.underrun_total = status.underrun_total_frames
+    snapshot.pointee.underrun_callbacks = status.underrun_callbacks
+    snapshot.pointee.queued_seconds = status.queued_seconds
+    snapshot.pointee.latency_seconds = status.latency_seconds
+    snapshot.pointee.sample_rate = status.sample_rate
+}
+
+unsafe func seconds(_ clock: borrowing system.OsClock) -> f64 {
+    switch clock.monotonic() {
+        case .ok(let time):
+            return f64(time.seconds) + f64(time.nanoseconds) / 1000000000.0
+        case .err(_):
+            return 0.0
+    }
+}
+
+unsafe func wait(_ clock: borrowing system.OsClock) {
+    let _ = clock.sleep(seconds: 0, nanoseconds: 2000000)
+}
+
+func work(_ job: Job) -> Int {
+    unsafe {
+        let path = job.path.span()
+        var output: *mut audio_native.BWAudio = nil
+        defer {
+            if output != nil {
+                if audio_native.bw_audio_stop(output) < 0 {
+                    let snapshot = core.lock_mutex(job.snapshot.pointee)
+                    snapshot.pointee.state = .failed
+                    snapshot.pointee.error = media_error.failed
+                }
+                publish_metrics(job, audio_native.bw_audio_status(output))
+                audio_native.bw_audio_close(output)
+            }
+        }
+        while true {
+            let initial = core.lock_mutex(job.control.pointee).pointee
+            if initial.quit {
+                return 0
+            }
+            switch audio_input.open(
+                path,
+                job.engine,
+                job.cancel,
+                initial.generation,
+                initial.stream
+            ) {
+                case .err(let code):
+                    if job.cancel.interrupted(initial.generation) {
+                        continue
+                    }
+                    if restore_track(job, initial, code) {
+                        continue
+                    }
+                    let absent = code == media_error.stream_not_found && initial.stream < 0
+                    if finish_error(
+                        job,
+                        initial,
+                        if absent { .absent } else { .failed },
+                        if absent { 0 } else { code }
+                    ) {
+                        return Int(code)
+                    }
+                    continue
+                case .ok(var input):
+                    if job.cancel.interrupted(initial.generation) {
+                        continue
+                    }
+                    if core.lock_mutex(job.catalogue.pointee).pointee.count() == 0 {
+                        switch input.source.pointee.catalogue() {
+                            case .err(let code):
+                                if finish_error(job, initial, .failed, code) {
+                                    return Int(code)
+                                }
+                                continue
+                            case .ok(let tracks):
+                                let wanted = if initial.stream < 0 {
+                                    audio_tracks.preferred(tracks.span(), job.languages.span(), input.stream)
+                                } else { input.stream }
+                                core.lock_mutex(job.catalogue.pointee).pointee = consume tracks
+                                if wanted != input.stream {
+                                    let control = core.lock_mutex(job.control.pointee)
+                                    if control.pointee.stream < 0 {
+                                        control.pointee.stream = wanted
+                                    }
+                                    continue
+                                }
+                        }
+                    }
+                    {
+                        let control = core.lock_mutex(job.control.pointee)
+                        if control.pointee.generation != initial.generation {
+                            continue
+                        }
+                        control.pointee.stream = input.stream
+                    }
+                    if output == nil {
+                        output = audio_native.bw_audio_open(job.speakers)
+                        if output == nil {
+                            print("CoreAudio output could not be opened")
+                            native_io.puts(audio_native.bw_audio_error())
+                            if finish_error(job, initial, .failed, media_error.failed) {
+                                return 1
+                            }
+                            continue
+                        }
+                    }
+                    let result = playback(job, &input, output)
+                    if job.cancel.interrupted(initial.generation) && !job.cancel.stopped() {
+                        audio_native.bw_audio_pause(output, 1)
+                        continue
+                    }
+                    if job.cancel.stopped() {
+                        return 0
+                    }
+                    if result != 0 {
+                        audio_native.bw_audio_pause(output, 1)
+                        if restore_track(job, initial, i32(result)) {
+                            continue
+                        }
+                        if finish_error(job, initial, .failed, i32(result)) {
+                            return result
+                        }
+                        continue
+                    }
+                    return result
+            }
+        }
+    }
+}
+
+func restore_track(_ job: borrowing Job, _ attempted: Control, _ code: i32) -> Bool {
+    let previous = core.lock_mutex(job.snapshot.pointee).pointee
+    if attempted.track_revision <= previous.track_revision || previous.stream < 0 ||
+        previous.stream == attempted.stream {
+        return false
+    }
+    {
+        let control = core.lock_mutex(job.control.pointee)
+        if control.pointee.quit || control.pointee.generation != attempted.generation {
+            return true
+        }
+        control.pointee.stream = previous.stream
+        control.pointee.track_error = code
+    }
+    publish_state(job, .buffering, attempted.generation, attempted.target, 0)
+    return true
+}
+
+unsafe func playback(
+    _ job: borrowing Job,
+    _ input: inout audio_input.Input,
+    _ output: *mut audio_native.BWAudio
+) -> Int {
+    let clock = system.os_clock()
+    var generation = -1
+    var resume = 0.0
+    var moved = false
+    while true {
+        let control = core.lock_mutex(job.control.pointee).pointee
+        if control.quit {
+            return 0
+        }
+        if control.stream != input.stream {
+            return Int(provider.interrupted)
+        }
+        if control.generation == generation && !moved {
+            wait(clock)
+            continue
+        }
+        if control.generation != generation {
+            resume = control.target
+        }
+        generation = control.generation
+        publish_metrics(job, audio_native.bw_audio_status(output))
+        if moved {
+            if !reopen(output, clock) {
+                return Int(media_error.failed)
+            }
+        } else if audio_native.bw_audio_reset(output) < 0 {
+            return Int(media_error.failed)
+        }
+        if generation != 0 || moved {
+            let result = input.seek(core.max(0.0, resume - control.delay), generation: generation)
+            if job.cancel.interrupted(generation) {
+                return Int(provider.interrupted)
+            }
+            switch result {
+                case .err(let code):
+                    return Int(code)
+                case .ok(_):
+            }
+        }
+        moved = false
+        var request = control
+        request.target = resume
+        let result = epoch(job, &input, output, request, clock)
+        if job.cancel.interrupted(generation) {
+            return Int(provider.interrupted)
+        }
+        if result == output_moved {
+            resume = core.max(resume, core.lock_mutex(job.snapshot.pointee).pointee.position)
+            moved = true
+            continue
+        }
+        if result != 0 {
+            return Int(result)
+        }
+    }
+}
+
+const output_moved: i32 = 1
+
+unsafe func reopen(_ output: *mut audio_native.BWAudio, _ clock: borrowing system.OsClock) -> Bool {
+    for _ in 0..<50 {
+        if audio_native.bw_audio_reopen(output) == 0 {
+            return true
+        }
+        let _ = clock.sleep(seconds: 0, nanoseconds: 20000000)
+    }
+    print("CoreAudio output could not be reopened")
+    native_io.puts(audio_native.bw_audio_error())
+    return false
+}
+
+// Publish terminal states only while the request is still current. Holding the
+// command lock makes a fatal result and a new selection mutually exclusive.
+func finish_error(_ job: borrowing Job, _ request: Control, _ state: State, _ code: i32) -> Bool {
+    let control = core.lock_mutex(job.control.pointee)
+    if control.pointee.quit || control.pointee.generation != request.generation {
+        return false
+    }
+    publish_state(job, state, request.generation, request.target, code)
+    return true
+}
+
+unsafe func epoch(
+    _ job: borrowing Job,
+    _ input: inout audio_input.Input,
+    _ output: *mut audio_native.BWAudio,
+    _ initial: Control,
+    _ clock: borrowing system.OsClock
+) -> i32 {
+    publish_state(job, .buffering, initial.generation, initial.target, 0)
+    switch input.next() {
+        case .err(let code):
+            return code
+        case .ok(let available):
+            if !available {
+                audio_native.bw_audio_finish(output)
+                publish_state(job, .ended, initial.generation, initial.target, 0)
+                let ended = core.lock_mutex(job.snapshot.pointee)
+                ended.pointee.stream = initial.stream
+                ended.pointee.track_revision = initial.track_revision
+                ended.pointee.track_error = initial.track_error
+                return 0
+            }
+    }
+    let device = audio_native.bw_audio_status(output)
+    let rate = device.sample_rate
+    switch audio_filter.create(
+        input.source.pointee.frame(),
+        input.base,
+        sample_rate: rate,
+        speed: initial.speed,
+        preserve_pitch: initial.preserve_pitch,
+        start: .some(input.origin + initial.target - initial.delay),
+        layout: channel_layout.Layout(mask: device.layout)
+    ) {
+        case .err(let code):
+            return code
+        case .ok(var converter):
+            switch converter.push(input.source.pointee.frame()) {
+                case .err(let code):
+                    return code
+                case .ok(_):
+            }
+            var input_ended = false
+            var filter_ended = false
+            var pending = false
+            var offset = 0
+            var written = 0
+            while true {
+                let control = core.lock_mutex(job.control.pointee).pointee
+                if control.quit || control.generation != initial.generation {
+                    return 0
+                }
+                audio_native.bw_audio_pause(
+                    output,
+                    if control.paused || control.wait_for_video { 1 } else { 0 }
+                )
+                audio_native.bw_audio_volume(output, control.volume)
+                var status = audio_native.bw_audio_status(output)
+                if status.error != 0 {
+                    return status.error
+                }
+                if status.moved != 0 {
+                    return output_moved
+                }
+                if status.started == 0 && !control.paused && !control.wait_for_video &&
+                    (status.queued_seconds >= 0.1 || (filter_ended && written > 0)) {
+                    if audio_native.bw_audio_start(output) < 0 {
+                        return media_error.failed
+                    }
+                    status = audio_native.bw_audio_status(output)
+                }
+                let fully_played = filter_ended && status.position_seconds >= f64(written) /
+                    f64(rate) - 0.5 / f64(rate)
+                var state: State = if status.started != 0 { .playing } else { .buffering }
+                if control.wait_for_video {
+                    state = .buffering
+                }
+                if control.paused {
+                    state = .paused
+                }
+                if fully_played {
+                    state = .ended
+                }
+                let prior = core.lock_mutex(job.snapshot.pointee).pointee
+                publish(
+                    job,
+                    Snapshot(
+                        state: state,
+                        stream: if written > 0 ||
+                            fully_played { initial.stream } else { prior.stream },
+                        track_revision: if written > 0 ||
+                            fully_played { initial.track_revision } else { prior.track_revision },
+                        track_error: if written > 0 ||
+                            fully_played { initial.track_error } else { prior.track_error },
+                        generation: initial.generation,
+                        position: initial.target + status.position_seconds *
+                            converter.speed,
+                        measured_at: seconds(clock),
+                        buffered_until: initial.target + f64(written) / f64(rate) *
+                            converter.speed,
+                        underrun_frames: status.underrun_frames,
+                        underrun_total: status.underrun_total_frames,
+                        underrun_callbacks: status.underrun_callbacks,
+                        queued_seconds: status.queued_seconds,
+                        latency_seconds: status.latency_seconds,
+                        sample_rate: rate,
+                        speed: converter.speed,
+                        error: 0,
+                        video_held: control.wait_for_video
+                    )
+                )
+                if fully_played {
+                    audio_native.bw_audio_pause(output, 1)
+                    return 0
+                }
+                if status.queued_seconds >= 0.25 || filter_ended {
+                    wait(clock)
+                    continue
+                }
+                if pending {
+                    // The converter already resolves source gaps, overlaps and seek
+                    // preroll before speed/pitch processing. Its output samples are
+                    // continuous. Reinterpreting rounded filter PTS here can drop a
+                    // sample and insert silence at the next block (audible clicks).
+                    if offset >= converter.count() {
+                        pending = false
+                        continue
+                    }
+                    let pointer = raw.offset_const(converter.samples(), by: offset * converter.channels)
+                    let count = Int(
+                        audio_native.bw_audio_write(
+                            output,
+                            pointer,
+                            u32(converter.count() - offset)
+                        )
+                    )
+                    offset += count
+                    written += count
+                    if count == 0 {
+                        wait(clock)
+                    }
+                    if offset >= converter.count() {
+                        pending = false
+                    }
+                    continue
+                }
+                let result = converter.next()
+                if result == audio_filter.ended {
+                    filter_ended = true
+                    audio_native.bw_audio_finish(output)
+                    continue
+                }
+                if result == 0 {
+                    offset = 0
+                    pending = true
+                    continue
+                }
+                if result != audio_filter.again {
+                    return result
+                }
+                if input_ended {
+                    return media_error.invalid_input
+                }
+                switch input.next() {
+                    case .err(let code):
+                        return code
+                    case .ok(let available):
+                        input_ended = !available
+                }
+                switch converter.push(
+                    if input_ended { nil } else { input.source.pointee.frame() }
+                ) {
+                    case .err(let code):
+                        return code
+                    case .ok(_):
+                }
+            }
+    }
+}

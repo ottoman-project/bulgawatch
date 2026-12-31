@@ -1,0 +1,51 @@
+unsafe module
+import core
+import media_engine
+import platform
+
+public protocol Source {
+    mutating func next() -> Result<Bool, i32>
+    mutating func seek(_ seconds: f64, generation: Int) -> Result<(), i32>
+    func view(_ hdr: Bool) -> Result<platform.BWVideoFrame, i32>
+    func device() -> StaticString
+    func timestamp() -> f64
+    func frame_duration() -> f64
+}
+
+public struct Input {
+    public var source: Unique<any Source>
+    public let duration: f64
+    public let origin: f64
+    public let engine: media_engine.Engine = .native
+    public let try_provider_hardware: Bool = false
+    package var buffered: Bool = false
+
+    public mutating func next() -> Result<Bool, i32> {
+        if self.buffered {
+            self.buffered = false
+            return .ok(true)
+        }
+        return self.source.pointee.next()
+    }
+
+    public mutating func seek(_ seconds: f64, generation: Int) -> Result<(), i32> {
+        self.buffered = false
+        let at = if self.engine == .native { seconds + self.origin } else { seconds }
+        return self.source.pointee.seek(at, generation: generation)
+    }
+
+    public func timestamp() -> f64 {
+        let time = self.source.pointee.timestamp()
+        return if self.engine == .native { time - self.origin } else { time }
+    }
+
+    public func accelerated() -> Bool {
+        return core.string_bytes(self.source.pointee.device()).count > 0
+    }
+
+    public mutating func prime() -> Result<Bool, i32> {
+        if self.buffered { return .ok(true) }
+        self.buffered = self.source.pointee.next()?
+        return .ok(self.buffered)
+    }
+}

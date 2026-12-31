@@ -1,0 +1,61 @@
+import codec_picture
+import core
+import jpeg
+import media_error
+
+public struct Decoder {
+    private var picture_: jpeg.Decoder
+    private let bottom_: Bool; private var woven_: core.Buffer<u8>; private var fields_: Bool = false
+    private var format_: codec_picture.Format = codec_picture.Format(width: 0,height: 0)
+    public func pixels() -> ReadSpan<u8> from self { return if self.fields_ { self.woven_.span() } else { self.picture_.pixels() } }
+    public mutating func decode(_ b: ReadSpan<u8>) -> Result<codec_picture.Decoded,i32> {
+        var f = self.picture_.decode(b)?.format; let at = second(b,self.picture_.end)
+        self.fields_ = false
+        if at > 0 {
+            let bottom = self.bottom_ || below(b)
+            self.weave(f,bottom)?
+            if case .ok(let other) = self.picture_.decode(b[at..<b.count]), other.format.width == f.width && other.format.height == f.height &&
+                other.format.sub_x == f.sub_x && other.format.sub_y == f.sub_y && other.format.gbr == f.gbr {
+                self.weave(f,!bottom)?; self.fields_ = true
+                f = self.format_
+            } else { f = self.picture_.decode(b)?.format }
+        }
+        f.primaries = 2; f.transfer = 2
+        return .ok(codec_picture.Decoded(format: f))
+    }
+    mutating func weave(_ f: codec_picture.Format, _ bottom: Bool) -> Result<(),i32> {
+        var out = f; out.height = 2*f.height; out.coded_width = f.width; out.coded_height = out.height
+        let last = out.plane(2)
+        if !core.try_resize_buffer(&self.woven_,count: last.offset+last.stride*last.rows,fill: u8(128)) { return .err(media_error.out_of_memory) }
+        let from = self.picture_.pixels(); let to = self.woven_.mutable_span()
+        for i in 0..<3 {
+            let a = f.plane(i); let b = out.plane(i)
+            for y in 0..<a.rows {
+                let row = 2*y+(if bottom { 1 } else { 0 })
+                if row >= b.rows { break }
+                let at = b.offset+row*b.stride; let start = a.offset+y*a.stride
+                _ = core.copy_bytes(inout to[at..<(at+a.row_bytes)],from: from[start..<(start+a.row_bytes)])
+            }
+        }
+        self.format_ = out
+        return .ok(())
+    }
+}
+
+func second(_ b: ReadSpan<u8>, _ end: Int) -> Int {
+    var at = end
+    while at < b.count-3 && at < end+4096 {
+        if b[at] == 255 && b[at+1] == 0xd8 && b[at+2] == 255 { return at }
+        at += 1
+    }
+    return 0
+}
+
+func below(_ b: ReadSpan<u8>) -> Bool {
+    return b.count > 11 && b[2] == 255 && b[3] == 0xe0 && core.bytes_equal(b[6..<10],core.string_bytes("AVI1")) && b[10] == 2
+}
+
+public func create(_ fields: ReadSpan<u8>) -> Result<Decoder,i32> {
+    let bottom = fields.count >= 2 && fields[0] == 2 && (fields[1] == 6 || fields[1] == 14)
+    return .ok(Decoder(picture_: jpeg.create()?,bottom_: bottom,woven_: core.buffer<u8>(capacity: 0)))
+}

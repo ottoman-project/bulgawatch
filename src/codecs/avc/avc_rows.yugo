@@ -1,0 +1,132 @@
+// A producer copies finalized rows into a separate planar snapshot. Readers can
+// borrow only published prefixes. The snapshot never resizes during dispatch.
+import core
+import raw
+import sync
+import codec_row_progress
+import media_error
+
+package scoped struct Planes {
+    package let y: ReadSpan<u8>; package let cb: ReadSpan<u8>; package let cr: ReadSpan<u8>
+    package func plane(_ k: Int) -> ReadSpan<u8> from self { return if k == 0 { self.y } else if k == 1 { self.cb } else { self.cr } }
+}
+@inline(.always) package func planes(_ pixels: ReadSpan<u8>) -> Planes from pixels {
+    let c = pixels.count/6
+    return Planes(y: pixels[0..<(4*c)],cb: pixels[(4*c)..<(5*c)],cr: pixels[(5*c)..<pixels.count])
+}
+public struct Colocated {
+    public var x: i16 = 0; public var y: i16 = 0; public var identity: i32 = 0
+}
+
+package struct Gate {
+    var storage: core.Buffer<u8>; let address: *mut u8
+    // Fixed batches reclaim this history after join. Rolling commits can copy
+    // the completed records while later pictures still read them.
+    var history: core.Buffer<Colocated>; let motion: *mut Colocated; package let per_row: Int
+    package let shared_pixels: Optional<sync.Shared<core.Buffer<u8>>> = .none
+    let width: Int; let height: Int
+    package let progress: codec_row_progress.Rows
+    package func write(_ pixels: ReadSpan<u8>, _ top: Int, _ first: Int, _ end: Int) {
+        assert(top >= 0 && first >= 0 && first < end && top+end <= self.height && (top|first|end)%2 == 0)
+        assert(end*self.width <= pixels.count/3*2)
+        let c = self.width*self.height/4; let band = pixels.count/6
+        for k in 0..<3 {
+            let plane = if k == 0 { 0 } else { 3+k }
+            let divisor = if k == 0 { 1 } else { 4 }
+            let offset = first*self.width/divisor; let size = (end-first)*self.width/divisor
+            unsafe { raw.copy_bytes(raw.offset(self.address,by: plane*c+top*self.width/divisor+offset),from: &pixels[plane*band+offset],count: size) }
+        }
+        self.progress.signal(top+end)
+    }
+    package func copy_history(_ out: inout core.Buffer<Colocated>) -> Bool {
+        if !core.try_resize_buffer(&out,count: self.history.count(),fill: Colocated()) { return false }
+        if out.count() > 0 {
+            unsafe { raw.copy_bytes(raw.cast<Colocated,u8>(&out.mutable_span()[0]),from: raw.cast_const<Colocated,u8>(raw.as_const(self.motion)),
+                count: out.count()*raw.stride_of<Colocated>()) }
+        }
+        return true
+    }
+    package unsafe func motion_address(_ first: Int, _ end: Int) -> *mut Colocated {
+        assert(self.per_row > 0 && first >= 0 && first < end && end <= self.height/16)
+        return raw.offset(self.motion,by: first*self.per_row)
+    }
+    package func motion_row(_ row: Int, _ cached: inout Int) -> Result<ReadSpan<Colocated>,i32> from self {
+        assert(row >= 0 && row < self.height/16)
+        self.wait(16*(row+1),&cached)?
+        unsafe {
+            return .ok(raw.anchored_read_span<Colocated,Gate>(raw.offset_const(raw.as_const(self.motion),by: row*self.per_row),
+                anchor: self,count: self.per_row))
+        }
+    }
+    func wait(_ end: Int, _ cached: inout Int) -> Result<(),i32> {
+        if cached < end {
+            cached = self.progress.read(end)
+            if cached < 0 { return .err(media_error.invalid_input) }
+        }
+        return .ok(())
+    }
+    package func read(_ end: Int, _ cached: inout Int) -> Result<Planes,i32> from self {
+        self.wait(end,&cached)?
+        return .ok(self.prefix(cached))
+    }
+    func prefix(_ n: Int) -> Planes from self {
+        assert(n > 0 && n <= self.height)
+        let y = self.width*self.height; let used = self.width*n
+        unsafe {
+            let p = raw.as_const(self.address)
+            return Planes(y: raw.anchored_read_span<u8,Gate>(p,anchor: self,count: used),
+                cb: raw.anchored_read_span<u8,Gate>(raw.offset_const(p,by: y),anchor: self,count: used/4),
+                cr: raw.anchored_read_span<u8,Gate>(raw.offset_const(p,by: y+y/4),anchor: self,count: used/4))
+        }
+    }
+}
+
+unsafe extension Gate: Send {}
+unsafe extension Gate: Sync {}
+package func gate(_ bytes: inout core.Buffer<u8>, _ history: inout core.Buffer<Colocated>, _ width: Int, _ height: Int, _ blocks: Int, share_pixels: Bool = false) -> Optional<sync.Shared<Gate>> {
+    guard case .some(let progress) = codec_row_progress.create() else { return .none }
+    if !core.try_resize_buffer(&bytes,count: width*height*3/2,fill: u8(0)) { return .none }
+    let per = (width/16)*blocks
+    if !core.try_resize_buffer(&history,count: (height/16)*per,fill: Colocated()) { return .none }
+    unsafe {
+        let motion: *mut Colocated = if per == 0 { nil } else { &history.mutable_span()[0] }
+        let address = &bytes.mutable_span()[0]
+        var owner: Optional<sync.Shared<core.Buffer<u8>>> = .none
+        if share_pixels {
+            switch sync.try_shared(core.replace(&bytes,core.buffer<u8>(capacity: 0)),allocator: core.allocator()) {
+            case .err(let old): bytes = consume old; return .none
+            case .ok(let shared): owner = .some(consume shared)
+            }
+        }
+        let g = Gate(storage: core.replace(&bytes,core.buffer<u8>(capacity: 0)),address: address,
+            history: core.replace(&history,core.buffer<Colocated>(capacity: 0)),motion: motion,per_row: per,shared_pixels: consume owner,width: width,height: height,progress: consume progress)
+        switch sync.try_shared(consume g,allocator: core.allocator()) {
+        case .ok(let value): return .some(consume value)
+        case .err(_): return .none
+        }
+    }
+}
+package struct Links {
+    package var inputs: [Optional<sync.Shared<Gate>>;16]
+    package var output: Optional<sync.Shared<Gate>> = .none
+
+    package func connected() -> Bool {
+        if case .some(_) = borrow self.output { return true }
+        for i in 0..<16 { if case .some(_) = borrow self.inputs[i] { return true } }
+        return false
+    }
+    package mutating func reclaim(_ pixels: inout core.Buffer<u8>, _ history: inout core.Buffer<Colocated>) {
+        if let gate = core.replace(&self.output,.none) {
+            guard case .ok(var owner) = sync.take_unique(consume gate) else { core.panic("AVC row reader retained after join") }
+            core.swap(&pixels,&owner.pointee.storage)
+            core.swap(&history,&owner.pointee.history)
+        }
+    }
+}
+package func links() -> Links { return Links(inputs: [.none;16]) }
+
+package func needed(_ bottom: Int, _ dy: Int, _ height: Int) -> Int {
+    let y = bottom+(dy>>2)+(if (dy&3) != 0 { 3 } else { 0 })
+    let chroma = 2*(bottom/2+(dy>>3)+(if (dy&7) != 0 { 1 } else { 0 }))
+    return core.clamp(core.max(y,chroma),lower: 2,upper: height)
+}

@@ -1,0 +1,313 @@
+import raw
+import core
+import vp9_header
+import vp9_entropy
+import vp9_tables
+import media_error
+
+public struct MV { public var row: i16 = 0; public var col: i16 = 0 }
+public struct Mode {
+    public var size: u8 = 0; public var tx: u8 = 0; public var skip: Bool = false; public var predicted: Bool = false
+    public var segment: u8 = 0; public var sub: [u8;4] = [0;4]; public var uv: u8 = 0
+    public var refs: [u8;2] = [0;2]; public var filter: u8 = 4
+    public var mv: [[MV;4];2] = [[MV();4];2]
+}
+
+public struct ModeBlock {
+    package var owners: [u8;64] = [u8(0);64]
+    package var records: [Mode;64] = [Mode();64]
+    @inline(.always) package func at(_ x: Int, _ y: Int) -> Ref<Mode> from self {
+        return borrow self.records[Int(self.owners[(y&7)*8+(x&7)])]
+    }
+    package mutating func record(_ x: Int, _ y: Int, _ w: Int, _ h: Int, _ mode: borrowing Mode) {
+        let origin = (y&7)*8+(x&7)
+        self.records[origin] = mode
+        if w == 8 && h == 8 { self.owners = [u8(0);64]; return }
+        for j in 0..<h { for i in 0..<w { self.owners[origin+8*j+i] = u8(origin) } }
+    }
+}
+
+public noncopyable struct ModeRows {
+    private let first: *mut ModeBlock
+    private let pitch: Int
+    private let height: Int
+    public let width: Int
+    private var row_index: Int = 0
+    private var bases: [*mut ModeBlock;2]
+
+    package mutating func select_row(_ row: Int) {
+        assert(row >= 0 && row < self.height)
+        unsafe {
+            let here = raw.offset(self.first,by: row*self.pitch)
+            self.bases[row&1] = here
+            self.bases[(row&1)^1] = if row == 0 { here } else { raw.offset(here,by: -self.pitch) }
+        }
+        self.row_index = row
+    }
+    // Blocks never cross a superblock boundary. Positive motion-search offsets
+    // are smaller than the block height and negative ones reach at most three
+    // cells back, so every spatial neighbor is in one of these two rows.
+    @inline(.always) package func neighbor(_ x: Int, _ y: Int) -> Ref<Mode> from self {
+        unsafe {
+            let base = raw.as_const(self.bases[(y>>3)&1])
+            let row = raw.anchored_read_span<ModeBlock,ModeRows>(base,anchor: self,count: self.width)
+            return row[x>>3].at(x,y)
+        }
+    }
+    @inline(.always) package mutating func current_row() -> WriteSpan<ModeBlock> from self {
+        let width = self.width
+        unsafe { return raw.anchored_write_span<ModeBlock,ModeRows>(self.bases[self.row_index&1],anchor: &self,count: width) }
+    }
+}
+
+package unsafe func rows(_ first: *mut ModeBlock, _ count: Int, _ pitch: Int, _ left: Int, _ width: Int, _ height: Int) -> ModeRows {
+    assert(left >= 0 && width > 0 && left+width <= pitch && height > 0 && pitch*height <= count)
+    let base = raw.offset(first,by: left)
+    return ModeRows(first: base,pitch: pitch,height: height,width: width,bases: [base,base])
+}
+public let widths: [Int;13] = [4,4,8,8,8,16,16,16,32,32,32,64,64]
+public let heights: [Int;13] = [4,8,4,8,16,8,16,32,16,32,64,32,64]
+func flag(_ v: Bool) -> Int { return if v { 1 } else { 0 } }
+func contains(_ m: borrowing Mode, _ r: u8) -> Bool { return m.refs[0] == r || m.refs[1] == r }
+func single_context(_ a: borrowing Mode, _ l: borrowing Mode, _ have_a: Bool, _ have_l: Bool, _ r: u8) -> Int {
+    let has_a = have_a && a.refs[0] != 0; let has_l = have_l && l.refs[0] != 0
+    if !has_a && !has_l { return 2 }
+    if !has_a || !has_l {
+        let m = if has_a { a } else { l }
+        let match = flag(contains(m,r))
+        if m.refs[1] == 0 {
+            if r == 2 && m.refs[0] == 1 { return if have_a && have_l { 3 } else { 2 } }
+            return 4*match
+        }
+        if r == 1 { return 1+match }
+        return if have_a && have_l { 1+2*match } else { 3*match }
+    }
+    let ac = a.refs[1] != 0; let lc = l.refs[1] != 0
+    if ac && lc {
+        if r == 1 { return 1+flag(contains(a,r) || contains(l,r)) }
+        return if a.refs[0] == l.refs[0] && a.refs[1] == l.refs[1] { 3*flag(contains(a,r)) } else { 2 }
+    }
+    if ac || lc {
+        let s = if ac { l.refs[0] } else { a.refs[0] }
+        let hit = flag(if ac { contains(a,r) } else { contains(l,r) })
+        if s == r { return 3+hit }
+        return if r == 2 && s == 1 { 1+2*hit } else { hit }
+    }
+    if r == 2 {
+        if a.refs[0] == 1 && l.refs[0] == 1 { return 3 }
+        if a.refs[0] == 1 || l.refs[0] == 1 { return 4*flag(contains(a,r) || contains(l,r)) }
+    }
+    return 2*(flag(contains(a,r))+flag(contains(l,r)))
+}
+func comp_context(_ a: borrowing Mode, _ l: borrowing Mode, _ ha: Bool, _ hl: Bool, _ fixed: Int) -> Int {
+    if !ha && !hl { return 1 }
+    let ac = a.refs[1] != 0; let lc = l.refs[1] != 0
+    if !ha || !hl {
+        let m = if ha { a } else { l }; return if m.refs[1] != 0 { 3 } else { flag(Int(m.refs[0])==fixed) }
+    }
+    if ac && lc { return 4 }
+    if ac || lc { let r = Int(if ac { l.refs[0] } else { a.refs[0] }); return 2+flag(r==0 || r==fixed) }
+    return flag((Int(a.refs[0])==fixed) != (Int(l.refs[0])==fixed))
+}
+func variable_context(_ a: borrowing Mode, _ l: borrowing Mode, _ ha: Bool, _ hl: Bool, _ idx: Int, _ c: borrowing vp9_entropy.Coding) -> Int {
+    let aa = ha && a.refs[0] != 0; let ll = hl && l.refs[0] != 0
+    if !aa && !ll { return 2 }
+    let ac = a.refs[1] != 0; let lc = l.refs[1] != 0
+    let ar = Int(a.refs[if ac { idx } else { 0 }]); let lr = Int(l.refs[if lc { idx } else { 0 }])
+    let last = c.variable[1]
+    if !aa || !ll {
+        let hit = flag((if aa { ar } else { lr }) != last)
+        if ha && hl { return 1+2*hit }
+        return hit*(if (aa && ac) || (ll && lc) { 4 } else { 3 })
+    }
+    if ar == lr && ar == last { return 0 }
+    if ac && lc { return if ar == lr { 4 } else { 2 } }
+    if !ac && !lc {
+        if (ar == c.fixed && lr == c.variable[0]) || (lr == c.fixed && ar == c.variable[0]) { return 4 }
+        return if ar == lr { 3 } else { 1 }
+    }
+    if (if ac { ar } else { lr }) == last { return 1 }
+    return if (if ac { lr } else { ar }) == last { 2 } else { 4 }
+}
+
+let inter_tree: [i8;6] = [-2,2,0,4,-1,-3]
+let class_tree: [i8;20] = [0,2,-1,4,6,8,-2,-3,10,12,-4,-5,-6,14,16,18,-7,-8,-9,-10]
+let four_tree: [i8;6] = [0,2,-1,4,-2,-3]
+let filter_tree: [i8;4] = [0,2,-1,-2]
+func hp(_ m: MV) -> Bool { return Int(m.row)> -64 && Int(m.row)<64 && Int(m.col)> -64 && Int(m.col)<64 }
+func delta(_ t: inout vp9_entropy.Tile, _ b: ReadSpan<u8>, _ p: borrowing vp9_entropy.Probs, _ axis: Int, _ high: Bool) -> Int {
+    let sign = t.decision(b,p,vp9_tables.mv_sign_prob+axis)
+    let cls = t.tree(b,p,vp9_tables.mv_class_probs+10*axis,core.read_span(class_tree))
+    var d = 0; var frac = 0; var base = 0
+    if cls == 0 {
+        d = t.decision(b,p,vp9_tables.mv_class0_bit_prob+axis)
+        frac = t.tree(b,p,vp9_tables.mv_class0_fr_probs+axis*6+d*3,core.read_span(four_tree))
+    } else {
+        for i in 0..<cls { d |= t.decision(b,p,vp9_tables.mv_bits_prob+10*axis+i)<<i }
+        base = 2<<(cls+2)
+        frac = t.tree(b,p,vp9_tables.mv_fr_probs+3*axis,core.read_span(four_tree))
+    }
+    let index = (if cls == 0 { vp9_tables.mv_class0_hp_prob } else { vp9_tables.mv_hp_prob })+axis
+    let bit = if high { t.decision(b,p,index) } else { 1 }
+    if !high && t.adapting { t.counts[index][1] &+= 1 }
+    let value = base+8*d+2*frac+bit+1
+    return if sign == 0 { value } else { -value }
+}
+func mode_counter(_ mode: u8) -> Int {
+    if mode < 10 { return 9 }
+    if mode == 12 { return 3 }
+    return if mode == 13 { 1 } else { 0 }
+}
+func equal(_ a: MV, _ b: MV) -> Bool { return a.row == b.row && a.col == b.col }
+struct Pair {
+    var v: [MV;2] = [MV();2]; var count: Int = 0
+    mutating func append(_ m: MV) {
+        if self.count < 2 && (self.count == 0 || !equal(self.v[0],m)) { self.v[self.count] = m; self.count += 1 }
+    }
+}
+
+let absent_neighbor: Mode = Mode(sub: [u8(10);4])
+scoped struct Neighbors {
+    let first: Ref<Mode>; let second: Ref<Mode>
+    func context() -> Int {
+        let counter = mode_counter(self.first.pointee.sub[3])+mode_counter(self.second.pointee.sub[3])
+        return [2,3,4,1,3,0,0,0,0,5,5,0,5,0,0,0,0,0,6][counter]
+    }
+}
+public scoped struct Search {
+    public var x: Int; public var y: Int; public var cols: Int; public var rows: Int
+    public var start: Int; public var end: Int
+    public let prior: Ref<Mode>; public var use_prior: Bool
+    func offset_neighbor(_ grid: borrowing ModeRows, _ size: Int, _ i: Int, _ absent: borrowing Mode) -> Ref<Mode> from (grid,absent) {
+        let off = 16*size+2*i
+        let row = self.y+Int(vp9_tables.mv_ref_blocks[off]); let col = self.x+Int(vp9_tables.mv_ref_blocks[off+1])
+        if row < 0 || row >= self.rows || col < self.start || col >= self.end { return borrow absent }
+        return grid.neighbor(col-self.start,row)
+    }
+    func candidates(_ grid: borrowing ModeRows, _ neighbors: borrowing Neighbors, _ h: borrowing vp9_header.Header, _ size: Int,
+        _ ref_id: Int, _ block: Int, _ needed: Int) -> Pair {
+        var pair = Pair()
+        for i in 0..<2 {
+            let n = if i == 0 { neighbors.first } else { neighbors.second }
+            let j = if Int(n.pointee.refs[0]) == ref_id { 0 } else { 1 }
+            if Int(n.pointee.refs[j]) == ref_id {
+                let sub = if block >= 0 { [1,2,1,3,3,2,3,3][2*block+1-i] } else { 3 }
+                pair.append(n.pointee.mv[j][sub])
+                if pair.count == needed { return pair }
+            }
+        }
+        let end = if self.use_prior { 9 } else { 8 }
+        for pass in 0..<2 { for i in (if pass == 0 { 2 } else { 0 })..<end {
+            let n = if i == 8 { self.prior } else if i == 0 { neighbors.first } else if i == 1 { neighbors.second }
+            else { self.offset_neighbor(grid,size,i,absent_neighbor) }
+            for j in 0..<2 {
+                let r = Int(n.pointee.refs[j])
+                if r == 0 || ((pass == 0) != (r == ref_id)) { continue }
+                if pass == 1 && j == 1 && equal(n.pointee.mv[0][3],n.pointee.mv[1][3]) { continue }
+                var v = n.pointee.mv[j][3]
+                if pass == 1 && h.bias[r] != h.bias[ref_id] { v = MV(row: i16(truncating: -Int(v.row)),col: i16(truncating: -Int(v.col))) }
+                pair.append(v)
+                if pair.count == needed { return pair }
+            }
+        } }
+        return pair
+    }
+    func clamp_candidate(_ vector: MV, _ size: Int, _ lower_precision: Bool, _ high_mv: Bool) -> MV {
+        let w = core.max(1,widths[size]/8); let ht = core.max(1,heights[size]/8)
+        var r = core.clamp(Int(vector.row),lower: -64*self.y-128,upper: 64*(self.rows-self.y-ht)+128)
+        var c = core.clamp(Int(vector.col),lower: -64*self.x-128,upper: 64*(self.cols-self.x-w)+128)
+        if lower_precision && (!high_mv || !hp(MV(row: i16(r),col: i16(c)))) { r = 2*(r/2); c = 2*(c/2) }
+        return MV(row: i16(r),col: i16(c))
+    }
+    func predictor(_ grid: borrowing ModeRows, _ neighbors: borrowing Neighbors, _ h: borrowing vp9_header.Header, _ m: borrowing Mode,
+        _ ref_index: Int, _ block: Int, _ near: Bool) -> MV {
+        let size = Int(m.size); let ref_id = Int(m.refs[ref_index])
+        let needed = if near { 2 } else { 1 }
+        if block <= 0 {
+            let pair = self.candidates(grid,neighbors,h,size,ref_id,block,needed)
+            return self.clamp_candidate(pair.v[needed-1],size,block < 0,h.high_mv)
+        }
+        let first = m.mv[ref_index][if block == 3 { 2 } else { 0 }]
+        if !near { return first }
+        if block == 3 {
+            if !equal(first,m.mv[ref_index][1]) { return m.mv[ref_index][1] }
+            if !equal(first,m.mv[ref_index][0]) { return m.mv[ref_index][0] }
+        }
+        let pair = self.candidates(grid,neighbors,h,size,ref_id,block,2)
+        for i in 0..<2 {
+            let v = self.clamp_candidate(pair.v[i],size,false,h.high_mv)
+            if !equal(v,first) { return v }
+        }
+        return MV()
+    }
+}
+func read_vector(_ t: inout vp9_entropy.Tile, _ b: ReadSpan<u8>, _ p: borrowing vp9_entropy.Probs,
+    _ h: borrowing vp9_header.Header, _ search: borrowing Search, _ grid: borrowing ModeRows, _ neighbors: borrowing Neighbors, _ m: borrowing Mode,
+    _ ref_index: Int, _ block: Int, _ mode: Int) -> Result<MV,i32> {
+    if mode == 12 { return .ok(MV()) }
+    let v = search.predictor(grid,neighbors,h,m,ref_index,if mode == 13 { -1 } else { block },mode == 11)
+    if mode != 13 { return .ok(v) }
+    let high = h.high_mv && hp(v)
+    let joint = t.tree(b,p,vp9_tables.mv_joint_probs,core.read_span(four_tree))
+    let row = Int(v.row)+(if (joint&2) != 0 { delta(&t,b,p,0,high) } else { 0 })
+    let col = Int(v.col)+(if (joint&1) != 0 { delta(&t,b,p,1,high) } else { 0 })
+    if row <= -16384 || col <= -16384 || row >= 16384 || col >= 16384 { return .err(media_error.invalid_input) }
+    return .ok(MV(row: i16(row),col: i16(col)))
+}
+public func read(_ t: inout vp9_entropy.Tile, _ b: ReadSpan<u8>, _ p: borrowing vp9_entropy.Probs,
+    _ h: borrowing vp9_header.Header, _ c: borrowing vp9_entropy.Coding, _ search: borrowing Search, _ grid: borrowing ModeRows,
+    _ a: borrowing Mode, _ l: borrowing Mode, _ forced: Int, _ seg_skip: Bool, _ m: inout Mode) -> Result<(),i32> {
+    let ha = search.y>0; let hl = search.x>search.start
+    var comp = c.reference == 1
+    if forced >= 0 { m.refs[0] = u8(forced) }
+    else {
+        if c.reference == 2 { comp = t.decision(b,p,vp9_tables.comp_mode_prob+comp_context(a,l,ha,hl,c.fixed)) != 0 }
+        if comp {
+            let idx = h.bias[c.fixed]; let ctx = variable_context(a,l,ha,hl,1-idx,c)
+            m.refs[idx] = u8(c.fixed); m.refs[1-idx] = u8(c.variable[t.decision(b,p,vp9_tables.comp_ref_prob+ctx)])
+        } else {
+            m.refs[0] = 1
+            if t.decision(b,p,vp9_tables.single_ref_prob+2*single_context(a,l,ha,hl,1)) != 0 {
+                m.refs[0] = u8(2+t.decision(b,p,vp9_tables.single_ref_prob+2*single_context(a,l,ha,hl,2)+1))
+            }
+        }
+    }
+    let size = Int(m.size)
+    let above = if ha { borrow a } else { borrow absent_neighbor }
+    let left = if hl { borrow l } else { borrow absent_neighbor }
+    let neighbors = if size == 9 || size == 12 {
+        Neighbors(first: search.offset_neighbor(grid,size,0,absent_neighbor),second: search.offset_neighbor(grid,size,1,absent_neighbor))
+    } else if size == 4 || size == 7 || size == 10 {
+        Neighbors(first: left,second: above)
+    } else { Neighbors(first: above,second: left) }
+    let mode_at = vp9_tables.inter_mode_probs+3*neighbors.context()
+    var mode = 12
+    if size >= 3 && !seg_skip { mode = 10+t.tree(b,p,mode_at,core.read_span(inter_tree)) }
+    if h.filter == 4 {
+        let af = if ha && a.refs[0] != 0 { Int(a.filter) } else { 3 }; let lf = if hl && l.refs[0] != 0 { Int(l.filter) } else { 3 }
+        let ctx = if af == lf || lf == 3 { af } else { if af == 3 { lf } else { 3 } }
+        m.filter = u8(t.tree(b,p,vp9_tables.interp_filter_probs+2*ctx,core.read_span(filter_tree)))
+    } else { m.filter = u8(h.filter) }
+    let lists = if m.refs[1] == 0 { 1 } else { 2 }
+    if size >= 3 {
+        m.sub = [u8(mode);4]
+        for k in 0..<lists {
+            let v = read_vector(&t,b,p,h,search,grid,neighbors,m,k,-1,mode)?
+            m.mv[k] = [v;4]
+        }
+        return .ok(())
+    }
+    if seg_skip { return .err(media_error.invalid_input) }
+    let dx = widths[size]/4; let dy = heights[size]/4
+    var j = 0
+    while j < 2 { var i = 0; while i < 2 {
+        let block = 2*j+i
+        mode = 10+t.tree(b,p,mode_at,core.read_span(inter_tree))
+        for k in 0..<lists {
+            let v = read_vector(&t,b,p,h,search,grid,neighbors,m,k,block,mode)?
+            for yy in j..<(j+dy) { for xx in i..<(i+dx) { m.mv[k][2*yy+xx] = v; m.sub[2*yy+xx] = u8(mode) } }
+        }
+        i += dx
+    }; j += dy }
+    return .ok(())
+}

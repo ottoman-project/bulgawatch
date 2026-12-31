@@ -1,0 +1,178 @@
+import core
+import codec_bits
+import codec_picture
+import media_error
+
+public struct Index {
+    public var count: Int = 1
+    public var ends: [Int;8] = [0;8]
+    public func start(_ i: Int) -> Int { return if i == 0 { 0 } else { self.ends[i-1] } }
+}
+
+public func index(_ tail: ReadSpan<u8>, _ size: Int) -> Result<Index,i32> {
+    if size <= 0 || tail.count < core.min(34,size) || tail.count > size { return .err(media_error.invalid_input) }
+    var out = Index(); out.ends[0] = size
+    let marker = Int(tail[tail.count-1])
+    if marker>>5 != 6 { return .ok(out) }
+    let count = 1+(marker&7); let width = 1+((marker>>3)&3)
+    let at = tail.count-2-count*width
+    if at < 0 || Int(tail[at]) != marker { return .ok(out) }
+    let payload = size-(2+count*width)
+    var end = 0
+    for i in 0..<count {
+        var n = 0
+        for j in 0..<width { n |= Int(tail[at+1+i*width+j])<<(8*j) }
+        if n == 0 || n > payload-end { return .err(media_error.invalid_input) }
+        end += n; out.ends[i] = end
+    }
+    if end != payload { return .err(media_error.invalid_input) }
+    out.count = count
+    return .ok(out)
+}
+
+public struct Tag {
+    public var profile: Int = 0; public var existing: Int = -1
+    public var key: Bool = false; public var show: Bool = true
+    public var resilient: Bool = false; public var bits: Int = 0
+}
+public func prefix(_ b: ReadSpan<u8>) -> Result<Tag,i32> {
+    var p = 0
+    if codec_bits.read(b,&p,2)? != 2 { return .err(media_error.invalid_input) }
+    let low = codec_bits.read(b,&p,1)?
+    let profile = low+2*codec_bits.read(b,&p,1)?
+    if profile == 3 && codec_bits.read(b,&p,1)? != 0 { return .err(media_error.invalid_input) }
+    if codec_bits.read(b,&p,1)? != 0 {
+        let slot = codec_bits.read(b,&p,3)?
+        return .ok(Tag(profile: profile,existing: slot,bits: p))
+    }
+    let key = codec_bits.read(b,&p,1)? == 0
+    let show = codec_bits.read(b,&p,1)? != 0
+    let resilient = codec_bits.read(b,&p,1)? != 0
+    return .ok(Tag(profile: profile,key: key,show: show,resilient: resilient,bits: p))
+}
+public struct Features {
+    public var ref_delta: [Int;4] = [1,0,-1,-1]
+    public var mode_delta: [Int;2] = [0;2]
+    public var absolute: Bool = false
+    public var enabled: [Bool;32] = [false;32]; public var value: [Int;32] = [0;32]
+}
+public struct Header {
+    public var tag: Tag; public var format: codec_picture.Format
+    public var intra: Bool = false; public var refresh: Int = 0; public var refs: [Int;3] = [0;3]
+    public var bias: [Int;4] = [0;4]; public var high_mv: Bool = false; public var filter: Int = 0
+    public var reset: Int = 0; public var context: Int = 0
+    public var save: Bool = false; public var frame_parallel: Bool = false
+    public var level: Int = 0; public var sharp: Int = 0; public var adjust: Bool = false
+    public var ref_changes: Int = 0; public var mode_changes: Int = 0; public var changes: Bool = false; public var data: Bool = false
+    public var quant: Int = 0; public var delta: [Int;3] = [0;3]; public var lossless: Bool = false
+    public var segmented: Bool = false; public var map: Bool = false; public var temporal: Bool = false
+    public var seg_prob: [u8;10] = [255;10]
+    public var tile_x: Int = 0; public var tile_y: Int = 0
+    public var raw_end: Int = 0; public var compressed_end: Int = 0
+}
+func signed(_ b: ReadSpan<u8>, _ p: inout Int, _ n: Int) -> Result<Int,i32> {
+    let mag = codec_bits.read(b,&p,n)?
+    return .ok(if codec_bits.read(b,&p,1)? == 1 { -mag } else { mag })
+}
+func color(_ b: ReadSpan<u8>, _ p: inout Int, _ profile: Int, _ f: inout codec_picture.Format) -> Result<(),i32> {
+    f.depth = if profile >= 2 { 10+2*codec_bits.read(b,&p,1)? } else { 8 }
+    let cs = codec_bits.read(b,&p,3)?
+    if cs == 6 { return .err(media_error.invalid_input) }
+    f.gbr = cs == 7; f.full = f.gbr || codec_bits.read(b,&p,1)? != 0
+    f.matrix = [2,5,1,6,7,9,2,0][cs]
+    if f.gbr { f.primaries = 1; f.transfer = 13 }
+    if (profile&1) != 0 {
+        f.sub_x = if f.gbr { 1 } else { 1+codec_bits.read(b,&p,1)? }
+        f.sub_y = if f.gbr { 1 } else { 1+codec_bits.read(b,&p,1)? }
+        if (f.sub_x == 2 && f.sub_y == 2) || codec_bits.read(b,&p,1)? != 0 { return .err(media_error.invalid_input) }
+    } else if f.gbr { return .err(media_error.invalid_input) }
+    return .ok(())
+}
+public func parse(_ b: ReadSpan<u8>, _ refs: borrowing [codec_picture.Format;8], _ previous: codec_picture.Format,
+    _ features: inout Features) -> Result<Header,i32> {
+    let t = prefix(b)?; var p = t.bits
+    var h = Header(tag: t,format: previous)
+    if t.existing >= 0 {
+        h.format = refs[t.existing]
+        if h.format.width == 0 { return .err(media_error.invalid_input) }
+        return .ok(h)
+    }
+    h.intra = t.key || (!t.show && codec_bits.read(b,&p,1)? != 0)
+    if !t.key && !t.resilient { h.reset = codec_bits.read(b,&p,2)? }
+    var explicit_size = true
+    if h.intra {
+        if codec_bits.read(b,&p,24)? != 0x498342 { return .err(media_error.invalid_input) }
+        h.format = codec_picture.Format(width: 0,height: 0,matrix: 5)
+        if t.key || t.profile > 0 { color(b,&p,t.profile,&h.format)? }
+        h.refresh = if t.key { 255 } else { codec_bits.read(b,&p,8)? }
+    } else {
+        if previous.width == 0 { return .err(media_error.invalid_input) }
+        h.refresh = codec_bits.read(b,&p,8)?
+        for i in 0..<3 {
+            h.refs[i] = codec_bits.read(b,&p,3)?; h.bias[i+1] = codec_bits.read(b,&p,1)?
+            let f = refs[h.refs[i]]
+            if f.width == 0 || f.depth != previous.depth || f.sub_x != previous.sub_x || f.sub_y != previous.sub_y { return .err(media_error.invalid_input) }
+        }
+        for i in 0..<3 {
+            if codec_bits.read(b,&p,1)? != 0 {
+                let f = refs[h.refs[i]]; h.format.width = f.width; h.format.height = f.height
+                explicit_size = false; break
+            }
+        }
+    }
+    if explicit_size { h.format.width = 1+codec_bits.read(b,&p,16)?; h.format.height = 1+codec_bits.read(b,&p,16)? }
+    let w = h.format.width; let rows = h.format.height
+    h.format.coded_width = (w+7)& ~7; h.format.coded_height = (rows+7)& ~7
+    h.format.sar_num = 1; h.format.sar_den = 1
+    if codec_bits.read(b,&p,1)? != 0 {
+        let rw = 1+codec_bits.read(b,&p,16)?; let rh = 1+codec_bits.read(b,&p,16)?
+        h.format.aspect(rw*rows,rh*w)
+    }
+    if !h.intra {
+        h.high_mv = codec_bits.read(b,&p,1)? != 0
+        h.filter = if codec_bits.read(b,&p,1)? == 1 { 4 } else { [1,0,2,3][codec_bits.read(b,&p,2)?] }
+    }
+    if t.resilient { h.frame_parallel = true }
+    else { h.save = codec_bits.read(b,&p,1)? != 0; h.frame_parallel = codec_bits.read(b,&p,1)? != 0 }
+    h.context = codec_bits.read(b,&p,2)?
+    if h.intra || t.resilient { features = Features(); h.bias = [0;4] }
+    h.level = codec_bits.read(b,&p,6)?; h.sharp = codec_bits.read(b,&p,3)?
+    h.adjust = codec_bits.read(b,&p,1)? != 0
+    if h.adjust && codec_bits.read(b,&p,1)? != 0 {
+        h.changes = true
+        for i in 0..<4 { if codec_bits.read(b,&p,1)? != 0 { features.ref_delta[i] = signed(b,&p,6)?; h.ref_changes |= 1<<i } }
+        for i in 0..<2 { if codec_bits.read(b,&p,1)? != 0 { features.mode_delta[i] = signed(b,&p,6)?; h.mode_changes |= 1<<i } }
+    }
+    h.quant = codec_bits.read(b,&p,8)?
+    for i in 0..<3 { if codec_bits.read(b,&p,1)? != 0 { h.delta[i] = signed(b,&p,4)? } }
+    h.lossless = h.quant == 0 && h.delta[0] == 0 && h.delta[1] == 0 && h.delta[2] == 0
+    h.segmented = codec_bits.read(b,&p,1)? != 0
+    if h.segmented {
+        h.map = codec_bits.read(b,&p,1)? != 0
+        if h.map {
+            for i in 0..<7 { if codec_bits.read(b,&p,1)? != 0 { h.seg_prob[i] = u8(codec_bits.read(b,&p,8)?) } }
+            h.temporal = codec_bits.read(b,&p,1)? != 0
+            if h.temporal { for i in 7..<10 { if codec_bits.read(b,&p,1)? != 0 { h.seg_prob[i] = u8(codec_bits.read(b,&p,8)?) } } }
+        }
+        if codec_bits.read(b,&p,1)? != 0 {
+            h.data = true; features.absolute = codec_bits.read(b,&p,1)? != 0
+            for i in 0..<32 {
+                let k = i&3
+                features.enabled[i] = codec_bits.read(b,&p,1)? != 0; features.value[i] = 0
+                if features.enabled[i] {
+                    features.value[i] = if k < 2 { signed(b,&p,if k == 0 { 8 } else { 6 })? }
+                        else { codec_bits.read(b,&p,if k == 2 { 2 } else { 0 })? }
+                }
+            }
+        }
+    }
+    let sb = (w+63)>>6
+    while (64<<h.tile_x) < sb { h.tile_x += 1 }
+    while (sb>>(h.tile_x+1)) >= 4 && codec_bits.read(b,&p,1)? != 0 { h.tile_x += 1 }
+    h.tile_y = codec_bits.read(b,&p,1)?
+    if h.tile_y == 1 { h.tile_y += codec_bits.read(b,&p,1)? }
+    let length = codec_bits.read(b,&p,16)?
+    h.raw_end = (p+7)>>3; h.compressed_end = h.raw_end+length
+    if length == 0 || h.compressed_end >= b.count { return .err(media_error.invalid_input) }
+    return .ok(h)
+}

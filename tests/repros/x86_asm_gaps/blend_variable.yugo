@@ -1,0 +1,15 @@
+unsafe module
+import raw
+
+@target_features(.avx2) @inline(.never)
+unsafe func pick(_ p: *mut f32) {
+    asm {
+        var a, b: ymm
+        vmovdqu a, [p]
+        vpxor b, b, b
+        vblendvps a, a, b, a
+        vmovdqu [p], a
+        vzeroupper
+    }
+}
+func main() -> Int { var v = [f32(-1);8]; pick(&v[0]); return if v[3] == 0 { 0 } else { 1 } }

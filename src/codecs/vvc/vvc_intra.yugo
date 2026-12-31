@@ -1,0 +1,308 @@
+unsafe module
+import core
+import raw
+import av1_lanes
+import vvc_tables
+
+typealias V = av1_lanes.V
+
+package struct Edges { package var above: Int = 0; package var left: Int = 0; package var corner: Bool = false }
+package struct Job {
+    package var mode: Int = 0; package var lw: Int = 0; package var lh: Int = 0; package var depth: Int = 10
+    package var luma: Bool = true; package var line: Int = 0; package var bdpcm: Bool = false
+    package var parted: Bool = false; package var cw: Int = 0; package var ch: Int = 0
+}
+
+let origin: Int = 72
+let room: Int = 280
+typealias Run = [i16;280]
+
+let angles: [i16;93] = [512,341,256,171,128,102,86,73,64,57,51,45,39,35,32,29,26,23,20,18,16,14,12,10,8,6,4,3,2,1,0,-1,-2,-3,-4,-6,-8,-10,-12,-14,-16,-18,-20,-23,-26,-29,-32,
+    -29,-26,-23,-20,-18,-16,-14,-12,-10,-8,-6,-4,-3,-2,-1,0,1,2,3,4,6,8,10,12,14,16,18,20,23,26,29,32,35,39,45,51,57,64,73,86,102,128,171,256,341,512]
+let cubic: [i16;128] = [0,64,0,0, -1,63,2,0, -2,62,4,0, -2,60,7,-1, -2,58,10,-2, -3,57,12,-2, -4,56,14,-2, -4,55,15,-2, -4,54,16,-2, -5,53,18,-2, -6,52,20,-2, -6,49,24,-3, -6,46,28,-4, -5,44,29,-4, -4,42,30,-4, -4,39,33,-4,
+    -4,36,36,-4, -4,33,39,-4, -4,30,42,-4, -4,29,44,-5, -4,28,46,-6, -3,24,49,-6, -2,20,52,-6, -2,18,53,-5, -2,16,54,-4, -2,15,55,-4, -2,14,56,-4, -2,12,57,-3, -2,10,58,-2, -1,7,60,-2, 0,4,62,-2, 0,2,63,-1]
+let smooth: [i16;128] = [16,32,16,0, 16,32,16,0, 15,31,17,1, 15,31,17,1, 14,30,18,2, 14,30,18,2, 13,29,19,3, 13,29,19,3, 12,28,20,4, 12,28,20,4, 11,27,21,5, 11,27,21,5, 10,26,22,6, 10,26,22,6, 9,25,23,7, 9,25,23,7,
+    8,24,24,8, 8,24,24,8, 7,23,25,9, 7,23,25,9, 6,22,26,10, 6,22,26,10, 5,21,27,11, 5,21,27,11, 4,20,28,12, 4,20,28,12, 3,19,29,13, 3,19,29,13, 2,18,30,14, 2,18,30,14, 1,17,31,15, 1,17,31,15]
+let distances: [u8;8] = [255,255,24,14,2,0,0,0]
+
+@inline(.always) func get<T: core.UnsignedInteger>(_ p: *T, _ i: Int) -> Int { return Int(raw.read_unaligned(raw.offset_const(p,by: i))) }
+@inline(.always) func set<T: core.UnsignedInteger>(_ p: *mut T, _ i: Int, _ v: Int) { raw.write_unaligned(raw.offset(p,by: i),value: T(truncating: v)) }
+@inline(.always) func item(_ p: *i16, _ i: Int) -> Int { return Int(raw.read_unaligned(raw.offset_const(p,by: i))) }
+@inline(.always) func store<T: core.UnsignedInteger>(_ p: *mut T, _ v: V, _ left: Int) {
+    if left >= 8 { av1_lanes.store<T>(p,v) } else { av1_lanes.store_part<T>(p,v,left) }
+}
+
+func gather<T: core.UnsignedInteger>(_ dst: *mut T, _ stride: Int, _ e: Edges, _ line: Int, _ n: Int, _ m: Int, _ depth: Int, _ above: *mut i16, _ left: *mut i16) {
+    let from = raw.as_const(dst); let up = raw.offset_const(from,by: 0-(1+line)*stride); let have = core.min(n,e.above); let low = core.min(m,e.left)
+    if !e.corner && have <= 0 && low <= 0 {
+        let v = i16(truncating: 1<<(depth-1))
+        for i in 0..<(n+line+1) { *raw.offset(above,by: i) = v }
+        for i in 0..<(m+line+1) { *raw.offset(left,by: i) = v }
+        return
+    }
+    let first = if low > 0 { get<T>(from,0-1-line) } else { if e.corner { get<T>(from,0-stride-1-line) } else { get<T>(up,0) } }
+    for i in 0..<low { *raw.offset(left,by: i+1+line) = i16(truncating: get<T>(from,i*stride-1-line)) }
+    let bottom = if low > 0 { *raw.offset(left,by: low+line) } else { i16(truncating: first) }
+    for i in core.max(0,low)..<m { *raw.offset(left,by: i+1+line) = bottom }
+    if e.corner {
+        for i in 0..<(line+1) { *raw.offset(left,by: i) = i16(truncating: get<T>(from,(i-1-line)*stride-1-line)); *raw.offset(above,by: i) = i16(truncating: get<T>(up,i-1-line)) }
+    } else { for i in 0..<(line+1) { *raw.offset(left,by: i) = i16(truncating: first); *raw.offset(above,by: i) = i16(truncating: first) } }
+    var x = 0
+    while x+8 <= have { av1_lanes.store<i16>(raw.offset(above,by: x+1+line),av1_lanes.load<T>(raw.offset_const(up,by: x))); x = x &+ 8 }
+    while x < have { *raw.offset(above,by: x+1+line) = i16(truncating: get<T>(up,x)); x = x &+ 1 }
+    let last = *raw.offset(above,by: core.max(0,have)+line)
+    for i in core.max(0,have)..<n { *raw.offset(above,by: i+1+line) = last }
+}
+func soften(_ above: *mut i16, _ left: *mut i16, _ n: Int, _ m: Int) {
+    let corner = (Int(*raw.offset(left,by: 1))+2*Int(*above)+Int(*raw.offset(above,by: 1))+2)>>2
+    for (p,count) in [(above,n),(left,m)] {
+        var before = Int(*p)
+        for i in 1..<count { let q = raw.offset(p,by: i); let v = Int(*q); *q = i16(truncating: (before+2*v+Int(*raw.offset(p,by: i+1))+2)>>2); before = v }
+        *p = i16(truncating: corner)
+    }
+}
+package func wide_mode(_ mode: Int, _ lw: Int, _ lh: Int) -> Int {
+    if lw == lh || mode < 2 || mode > 66 { return mode }
+    let ratio = if lw > lh { lw-lh } else { lh-lw }
+    if lw > lh { return if mode < (if ratio > 1 { 8+2*ratio } else { 8 }) { mode+65 } else { mode } }
+    return if mode > (if ratio > 1 { 60-2*ratio } else { 60 }) { mode-67 } else { mode }
+}
+package func predict<T: core.UnsignedInteger>(_ dst: *mut T, _ stride: Int, _ j: borrowing Job, _ e: Edges) {
+    let w = 1<<j.lw; let h = 1<<j.lh; let n = if j.parted { (1<<j.cw)+w } else { 2*w }; let m = if j.parted { (1<<j.ch)+h } else { 2*h }
+    var a: Run = [i16(0);280]; var l: Run = [i16(0);280]; let above: *mut i16 = &a[origin]; let left: *mut i16 = &l[origin]
+    gather<T>(dst,stride,e,j.line,n,m,j.depth,above,left)
+    let mode = if j.parted { wide_mode(j.mode,j.cw,j.ch) } else { wide_mode(j.mode,j.lw,j.lh) }
+    let angle = if mode > 1 || mode < 0 { Int(angles[if mode < 0 { mode+14 } else { mode+12 }]) } else { 0 }
+    let whole = mode == 0 || (mode != 1 && angle != 0 && (angle&31) == 0)
+    if whole && j.luma && j.line == 0 && !j.parted && j.lw+j.lh > 5 { soften(above,left,n,m) }
+    let weighted = w >= 4 && h >= 4 && j.line == 0 && !j.bdpcm; let top = (1<<j.depth)-1
+    if mode == 0 { planar<T>(dst,stride,j.lw,j.lh,raw.as_const(above),raw.as_const(left)) }
+    else if mode == 1 { flat<T>(dst,stride,j.lw,j.lh,raw.offset_const(raw.as_const(above),by: j.line+1),raw.offset_const(raw.as_const(left),by: j.line+1)) }
+    if mode == 0 || mode == 1 {
+        if weighted { blend<T>(dst,stride,w,h,(j.lw+j.lh-2)>>2,raw.as_const(above),raw.as_const(left)) }
+        return
+    }
+    let direct = mode >= 34; let sharp = whole || j.line != 0 || j.parted || !j.luma || core.min(distance(mode,50),distance(mode,18)) <= Int(distances[(j.lw+j.lh)>>1])
+    if direct { angular<T>(dst,stride,j.lw,j.lh,above,left,n,m,j,angle,sharp,weighted,top); return }
+    var turned = raw.uninit<[u16;4096]>(); let t = raw.cast<[u16;4096],T>(raw.uninit_pointer<[u16;4096]>(&turned))
+    angular<T>(t,h,j.lh,j.lw,left,above,m,n,j,angle,sharp,weighted,top)
+    turn<T>(dst,stride,raw.as_const(t),h,w,h)
+}
+@inline(.always) func distance(_ a: Int, _ b: Int) -> Int { return if a > b { a-b } else { b-a } }
+func planar<T: core.UnsignedInteger>(_ dst: *mut T, _ stride: Int, _ lw: Int, _ lh: Int, _ above: *i16, _ left: *i16) {
+    let w = 1<<lw; let h = 1<<lh; let below = item(left,h+1); let right = item(above,w+1); let half = i32(w*h); let shift = i32(lw+lh+1)
+    for y in 0..<h {
+        let to = raw.offset(dst,by: y &* stride); let side = item(left,y+1); let base = i32((((y+1)*below)<<lw)+(((w-1)*side)<<lh)+((right)<<lh))+half; let step = i32((right-side)<<lh); let f = i32((h-1-y)<<lw)
+        for x in 0..<w { raw.write_unaligned(raw.offset(to,by: x),value: T(truncating: (base &+ step &* i32(truncating: x) &+ f &* i32(raw.read_unaligned(raw.offset_const(above,by: x &+ 1))))>>shift)) }
+    }
+}
+func flat<T: core.UnsignedInteger>(_ dst: *mut T, _ stride: Int, _ lw: Int, _ lh: Int, _ above: *i16, _ left: *i16) {
+    let w = 1<<lw; let h = 1<<lh; var sum = 0
+    if w >= h { for x in 0..<w { sum = sum &+ item(above,x) } }
+    if h >= w { for y in 0..<h { sum = sum &+ item(left,y) } }
+    let k = if w == h { lw+1 } else { core.max(lw,lh) }; let v = av1_lanes.splat((sum+((1<<k)>>1))>>k)
+    for y in 0..<h { var x = 0; let to = raw.offset(dst,by: y &* stride); while x < w { put<T>(raw.offset(to,by: x),v,w-x); x = x &+ 8 } }
+}
+@inline(.always) func put<T: core.UnsignedInteger>(_ p: *mut T, _ v: V, _ left: Int) {
+    if left == 1 { raw.write_unaligned(p,value: T(truncating: v.lanes[0])) } else { store<T>(p,v,left) }
+}
+@inline(.always) func zip(_ a: V, _ b: V) -> V { return [a.lanes[0],b.lanes[0],a.lanes[1],b.lanes[1],a.lanes[2],b.lanes[2],a.lanes[3],b.lanes[3]] }
+@inline(.always) func zip_high(_ a: V, _ b: V) -> V { return [a.lanes[4],b.lanes[4],a.lanes[5],b.lanes[5],a.lanes[6],b.lanes[6],a.lanes[7],b.lanes[7]] }
+
+func turn<T: core.UnsignedInteger>(_ dst: *mut T, _ stride: Int, _ from: *T, _ pitch: Int, _ w: Int, _ h: Int) {
+    if w >= 8 && h >= 8 {
+        var y = 0
+        while y < h { var x = 0; while x < w {
+            let p = raw.offset_const(from,by: x &* pitch &+ y); let to = raw.offset(dst,by: y &* stride &+ x)
+            let a0 = av1_lanes.load<T>(p); let a1 = av1_lanes.load<T>(raw.offset_const(p,by: pitch)); let a2 = av1_lanes.load<T>(raw.offset_const(p,by: 2 &* pitch)); let a3 = av1_lanes.load<T>(raw.offset_const(p,by: 3 &* pitch))
+            let a4 = av1_lanes.load<T>(raw.offset_const(p,by: 4 &* pitch)); let a5 = av1_lanes.load<T>(raw.offset_const(p,by: 5 &* pitch)); let a6 = av1_lanes.load<T>(raw.offset_const(p,by: 6 &* pitch)); let a7 = av1_lanes.load<T>(raw.offset_const(p,by: 7 &* pitch))
+            let b0 = zip(a0,a4); let b1 = zip_high(a0,a4); let b2 = zip(a1,a5); let b3 = zip_high(a1,a5); let b4 = zip(a2,a6); let b5 = zip_high(a2,a6); let b6 = zip(a3,a7); let b7 = zip_high(a3,a7)
+            let c0 = zip(b0,b4); let c1 = zip_high(b0,b4); let c2 = zip(b1,b5); let c3 = zip_high(b1,b5); let c4 = zip(b2,b6); let c5 = zip_high(b2,b6); let c6 = zip(b3,b7); let c7 = zip_high(b3,b7)
+            av1_lanes.store<T>(to,zip(c0,c4)); av1_lanes.store<T>(raw.offset(to,by: stride),zip_high(c0,c4)); av1_lanes.store<T>(raw.offset(to,by: 2 &* stride),zip(c1,c5)); av1_lanes.store<T>(raw.offset(to,by: 3 &* stride),zip_high(c1,c5))
+            av1_lanes.store<T>(raw.offset(to,by: 4 &* stride),zip(c2,c6)); av1_lanes.store<T>(raw.offset(to,by: 5 &* stride),zip_high(c2,c6)); av1_lanes.store<T>(raw.offset(to,by: 6 &* stride),zip(c3,c7)); av1_lanes.store<T>(raw.offset(to,by: 7 &* stride),zip_high(c3,c7))
+            x = x &+ 8
+        }; y = y &+ 8 }
+        return
+    }
+    if w >= 4 && h >= 4 {
+        var y = 0
+        while y < h { var x = 0; while x < w {
+            let p = raw.offset_const(from,by: x &* pitch &+ y); let to = raw.offset(dst,by: y &* stride &+ x)
+            let a = av1_lanes.pair<T>(p,raw.offset_const(p,by: pitch)); let b = av1_lanes.pair<T>(raw.offset_const(p,by: 2 &* pitch),raw.offset_const(p,by: 3 &* pitch))
+            let c = zip(a,b); let d = zip_high(a,b)
+            av1_lanes.store_pair<T>(to,raw.offset(to,by: stride),zip(c,d)); av1_lanes.store_pair<T>(raw.offset(to,by: 2 &* stride),raw.offset(to,by: 3 &* stride),zip_high(c,d))
+            x = x &+ 4
+        }; y = y &+ 4 }
+        return
+    }
+    for y in 0..<h { let to = raw.offset(dst,by: y &* stride); for x in 0..<w { raw.write_unaligned(raw.offset(to,by: x),value: raw.read_unaligned(raw.offset_const(from,by: x &* pitch &+ y))) } }
+}
+
+typealias Weights = [i16;24]
+@inline(.always) func column_weights(_ scale: Int) -> Weights { var k: Weights = [i16(0);24]; for i in 0..<(3<<scale) { k[i] = i16(truncating: weight(i,scale)) }; return k }
+
+@inline(.always) func some<T: core.UnsignedInteger>(_ p: *T, _ left: Int) -> V { return if left >= 8 { av1_lanes.load<T>(p) } else { av1_lanes.pair<T>(p,p) } }
+
+func blend<T: core.UnsignedInteger>(_ dst: *mut T, _ stride: Int, _ w: Int, _ h: Int, _ scale: Int, _ above: *i16, _ left: *i16) {
+    let across = column_weights(scale); let reach = 3<<scale
+    for y in 0..<h {
+        let to = raw.offset(dst,by: y &* stride); let wt = i16(truncating: weight(y,scale)); let side = i16(truncating: item(left,y+1)); let end = if wt == 0 { core.min(w,reach) } else { w }; var x = 0
+        while x < end {
+            let p = raw.offset(to,by: x); let k = av1_lanes.load<i16>(&across[core.min(x,16)]); let a = av1_lanes.load<i16>(raw.offset_const(above,by: x &+ 1)); var v = some<T>(raw.as_const(p),w-x)
+            for i in 0..<8 { let sum = side &* k.lanes[i] &+ a.lanes[i] &* wt &+ (64 &- k.lanes[i] &- wt) &* v.lanes[i] &+ 32; v.lanes[i] = i16(truncating: u16(truncating: sum)>>6) }
+            store<T>(p,v,w-x); x = x &+ 8
+        }
+    }
+}
+@inline(.always) func weight(_ i: Int, _ scale: Int) -> Int { let k = (i<<1)>>scale; return if k > 5 { 0 } else { 32>>k } }
+func log2(_ v: Int) -> Int { return 63-Int(core.leading_zeros(u64(v))) }
+
+func angular<T: core.UnsignedInteger>(_ dst: *mut T, _ stride: Int, _ lw: Int, _ lh: Int, _ main: *mut i16, _ side: *mut i16, _ n: Int, _ m: Int, _ j: borrowing Job, _ angle: Int, _ sharp: Bool, _ weighted: Bool, _ top: Int) {
+    let w = 1<<lw; let h = 1<<lh; let line = j.line; let size = if angle < 0 { 0-angle } else { angle }
+    let inverse = if angle == 0 { 0 } else { (16384+size/2)/size*(if angle < 0 { -1 } else { 1 }) }
+    if angle < 0 { for x in 1..<(h+1) { *raw.offset(main,by: 0-x) = *raw.offset(side,by: core.min((256-x*inverse)>>9,h)) } }
+    else {
+        let last = *raw.offset(main,by: n+line)
+        for x in 1..<(core.max(1,w/h)*line+3) { *raw.offset(main,by: n+line+x) = last }
+    }
+    let from = raw.as_const(main)
+    for y in 0..<h {
+        let to = raw.offset(dst,by: y &* stride); let at = (y+1+line)*angle; let whole = (at>>5)+line; let part = at&31; let p = raw.offset_const(from,by: whole); var x = 0
+        if part == 0 && sharp { while x < w { put<T>(raw.offset(to,by: x),av1_lanes.load<i16>(raw.offset_const(p,by: x &+ 1)),w-x); x = x &+ 8 } }
+        else if j.luma {
+            let f: *i16 = if sharp { &cubic[4*part] } else { &smooth[4*part] }
+            let f0 = i32(*f); let f1 = i32(*raw.offset_const(f,by: 1)); let f2 = i32(*raw.offset_const(f,by: 2)); let f3 = i32(*raw.offset_const(f,by: 3))
+            while x < w {
+                let a = av1_lanes.load<i16>(raw.offset_const(p,by: x)); let b = av1_lanes.load<i16>(raw.offset_const(p,by: x &+ 1)); let c = av1_lanes.load<i16>(raw.offset_const(p,by: x &+ 2)); let d = av1_lanes.load<i16>(raw.offset_const(p,by: x &+ 3)); var v = a
+                for i in 0..<8 { v.lanes[i] = i16(truncating: core.clamp((i32(a.lanes[i]) &* f0 &+ i32(b.lanes[i]) &* f1 &+ i32(c.lanes[i]) &* f2 &+ i32(d.lanes[i]) &* f3 &+ 32)>>6,lower: 0,upper: i32(top))) }
+                put<T>(raw.offset(to,by: x),v,w-x); x = x &+ 8
+            }
+        } else {
+            let k = i16(part)
+            while x < w {
+                let a = av1_lanes.load<i16>(raw.offset_const(p,by: x &+ 1)); let b = av1_lanes.load<i16>(raw.offset_const(p,by: x &+ 2)); var v = a
+                for i in 0..<8 { v.lanes[i] = (a.lanes[i] &* (32 &- k) &+ b.lanes[i] &* k &+ 16)>>5 }
+                put<T>(raw.offset(to,by: x),v,w-x); x = x &+ 8
+            }
+        }
+    }
+    if !weighted || angle < 0 { return }
+    if angle == 0 {
+        let scale = (lw+lh-2)>>2; let corner = Int(*side); let across = column_weights(scale); let reach = core.min(w,3<<scale); let most = i16(truncating: top)
+        for y in 0..<h {
+            let to = raw.offset(dst,by: y &* stride); let d = i16(truncating: Int(*raw.offset(side,by: y+1))-corner); var x = 0
+            while x < reach {
+                // Halving the product first keeps it in 16 bits and changes no result.
+                let p = raw.offset(to,by: x); let k = av1_lanes.load<i16>(&across[x]); var v = some<T>(raw.as_const(p),w-x)
+                for i in 0..<8 { v.lanes[i] = core.clamp(v.lanes[i] &+ ((((d &* k.lanes[i])>>1) &+ 16)>>5),lower: 0,upper: most) }
+                store<T>(p,v,w-x); x = x &+ 8
+            }
+        }
+        return
+    }
+    let scale = core.min(2,lh-log2(3*inverse-2)+8); if scale < 0 { return }
+    let reach = core.min(w,3<<scale); let across = column_weights(scale); var from_side = [0;12]; var near = [i16(0);16]
+    for x in 0..<reach { from_side[x] = (((x+1)*inverse+256)>>9)+1 }
+    for y in 0..<h {
+        let to = raw.offset(dst,by: y &* stride); let row = raw.offset(side,by: y); var x = 0
+        for i in 0..<reach { near[i] = *raw.offset(row,by: from_side[i]) }
+        while x < reach {
+            let p = raw.offset(to,by: x); let k = av1_lanes.load<i16>(&across[x]); let a = av1_lanes.load<i16>(raw.as_const(&near[x])); var v = some<T>(raw.as_const(p),w-x)
+            for i in 0..<8 { let sum = a.lanes[i] &* k.lanes[i] &+ (64 &- k.lanes[i]) &* v.lanes[i] &+ 32; v.lanes[i] = i16(truncating: u16(truncating: sum)>>6) }
+            store<T>(p,v,w-x); x = x &+ 8
+        }
+    }
+}
+
+package func matrix<T: core.UnsignedInteger>(_ dst: *mut T, _ stride: Int, _ lw: Int, _ lh: Int, _ depth: Int, _ mode: Int, _ transposed: Bool, _ e: Edges) {
+    let w = 1<<lw; let h = 1<<lh; var a: Run = [i16(0);280]; var l: Run = [i16(0);280]; let above: *mut i16 = &a[origin]; let left: *mut i16 = &l[origin]
+    gather<T>(dst,stride,e,0,w,h,depth,above,left)
+    let kind = if lw == 2 && lh == 2 { 0 } else { if lw == 2 || lh == 2 || (lw == 3 && lh == 3) { 1 } else { 2 } }
+    let edge = if kind == 0 { 1 } else { 2 }; let size = if kind == 2 { 8 } else { 4 }; var input = [0;8]; let half = 1<<edge
+    for i in 0..<half {
+        input[if transposed { i+half } else { i }] = average(raw.offset_const(raw.as_const(above),by: 1),lw-edge,i)
+        input[if transposed { i } else { i+half }] = average(raw.offset_const(raw.as_const(left),by: 1),lh-edge,i)
+    }
+    let base = input[0]; let count = if kind == 2 { 7 } else { 2*half }; var sum = 0
+    for i in 0..<count { input[i] = if kind == 2 { input[i+1]-base } else { if i == 0 { (1<<(depth-1))-base } else { input[i]-base } }; sum += input[i] }
+    let m: *u8 = switch kind { case 0: &vvc_tables.mip4[mode*64]; case 1: &vvc_tables.mip8[mode*128]; default: &vvc_tables.mip16[mode*448] }
+    let top = (1<<depth)-1; var small = [0;64]
+    for i in 0..<(size*size) {
+        var v = 32-32*sum
+        for k in 0..<count { v += Int(*raw.offset_const(m,by: i*count+k))*input[k] }
+        let at = if transposed { (i%size)*size+i/size } else { i }
+        small[at] = core.clamp((v>>6)+base,lower: 0,upper: top)
+    }
+    let ux = w/size; let uy = h/size; let from = raw.as_const(dst)
+    for y in 0..<size {
+        let to = raw.offset(dst,by: ((y+1)*uy-1) &* stride); var before = Int(*raw.offset(left,by: (y+1)*uy))
+        for x in 0..<size {
+            let next = small[y*size+x]
+            for k in 1..<(ux+1) { set<T>(to,x*ux+k-1,((ux-k)*before+k*next+ux/2)/ux) }
+            before = next
+        }
+    }
+    if uy == 1 { return }
+    for y in 0..<size { for x in 0..<w {
+        let before = if y == 0 { Int(*raw.offset(above,by: x+1)) } else { get<T>(from,(y*uy-1)*stride+x) }; let next = get<T>(from,((y+1)*uy-1)*stride+x)
+        for k in 1..<uy { set<T>(dst,(y*uy+k-1)*stride+x,((uy-k)*before+k*next+uy/2)/uy) }
+    } }
+}
+func average(_ p: *i16, _ shift: Int, _ i: Int) -> Int {
+    if shift <= 0 { return item(p,i) }
+    var sum = 0; for k in 0..<(1<<shift) { sum += item(p,(i<<shift)+k) }
+    return (sum+((1<<shift)>>1))>>shift
+}
+
+package struct Cross { package var mode: Int = 81; package var edge: Bool = false; package var centered: Bool = false }
+let slopes: [u8;16] = [0,7,6,5,5,4,4,3,3,2,2,1,1,1,1,0]
+@inline(.always) func shrink<T: core.UnsignedInteger>(_ p: *T, _ stride: Int, _ l: Int, _ centered: Bool) -> Int {
+    if centered { return (get<T>(p,0-stride)+get<T>(p,0-l)+4*get<T>(p,0)+get<T>(p,1)+get<T>(p,stride)+4)>>3 }
+    return (get<T>(p,0-l)+get<T>(p,stride-l)+2*(get<T>(p,0)+get<T>(p,stride))+get<T>(p,1)+get<T>(p,stride+1)+4)>>3
+}
+
+package func from_luma<T: core.UnsignedInteger>(_ dst: *mut T, _ stride: Int, _ luma: *T, _ pitch: Int, _ lw: Int, _ lh: Int, _ depth: Int, _ c: Cross, _ e: Edges) {
+    let w = 1<<lw; let h = 1<<lh; let up = e.above > 0; let side = e.left > 0; let from = raw.as_const(dst)
+    let across = if !up || c.mode == 82 { 0 } else { if c.mode == 81 { w } else { w+core.min(core.max(0,core.min(w,e.above-w)),h) } }
+    let down = if !side || c.mode == 83 { 0 } else { if c.mode == 81 { h } else { h+core.min(core.max(0,core.min(h,e.left-h)),w) } }
+    if across == 0 && down == 0 { for y in 0..<h { for x in 0..<w { set<T>(dst,y*stride+x,1<<(depth-1)) } }; return }
+    var y4 = [0;4]; var c4 = [0;4]; var count = 0; let more = if up && side && c.mode == 81 { 0 } else { 1 }
+    if across > 0 {
+        let start = across>>(2+more); let step = core.max(1,across>>(1+more))
+        for i in 0..<core.min(across,(1+more)<<1) {
+            let x = start+i*step; let l = if x > 0 || side { 1 } else { 0 }; c4[count] = get<T>(from,x-stride)
+            if c.edge { let p = raw.offset_const(luma,by: 2*x-pitch); y4[count] = (get<T>(p,0-l)+2*get<T>(p,0)+get<T>(p,1)+2)>>2 }
+            else { y4[count] = shrink<T>(raw.offset_const(luma,by: 2*x-2*pitch),pitch,l,c.centered) }
+            count += 1
+        }
+    }
+    if down > 0 {
+        let start = down>>(2+more); let step = core.max(1,down>>(1+more))
+        for i in 0..<core.min(down,(1+more)<<1) {
+            let y = start+i*step; let p = raw.offset_const(luma,by: 2*y*pitch-2); c4[count] = get<T>(from,y*stride-1)
+            y4[count] = if c.centered && y == 0 && !up { (get<T>(p,0)+get<T>(p,-1)+4*get<T>(p,0)+get<T>(p,1)+get<T>(p,pitch)+4)>>3 } else { shrink<T>(p,pitch,1,c.centered) }
+            count += 1
+        }
+    }
+    if count == 2 { y4[3] = y4[0]; c4[3] = c4[0]; y4[2] = y4[1]; c4[2] = c4[1]; y4[0] = y4[1]; c4[0] = c4[1]; y4[1] = y4[3]; c4[1] = c4[3] }
+    var a0 = 0; var a1 = 2; var b0 = 1; var b1 = 3
+    if y4[a0] > y4[a1] { let t = a0; a0 = a1; a1 = t }
+    if y4[b0] > y4[b1] { let t = b0; b0 = b1; b1 = t }
+    if y4[a0] > y4[b1] { var t = a0; a0 = b0; b0 = t; t = a1; a1 = b1; b1 = t }
+    if y4[a1] > y4[b0] { let t = a1; a1 = b0; b0 = t }
+    let high = (y4[b0]+y4[b1]+1)>>1; let high_c = (c4[b0]+c4[b1]+1)>>1; let low = (y4[a0]+y4[a1]+1)>>1; let low_c = (c4[a0]+c4[a1]+1)>>1
+    var a = 0; var k = 0; var b = low_c; let diff = high-low
+    if diff != 0 {
+        let change = high_c-low_c; var x = log2(diff); let part = ((diff<<4)>>x)&15; if part != 0 { x += 1 }
+        let size = if change < 0 { -change } else { change }; let y = if size > 0 { log2(size)+1 } else { 0 }
+        a = (change*(Int(slopes[part])|8)+((1<<y)>>1))>>y; k = 3+x-y
+        if k < 1 { k = 1; a = if a > 0 { 15 } else { if a < 0 { -15 } else { 0 } } }
+        b = low_c-((a*low)>>k)
+    }
+    let top = (1<<depth)-1
+    for y in 0..<h { for x in 0..<w {
+        let p = raw.offset_const(luma,by: 2*y*pitch+2*x); let l = if x > 0 || side { 1 } else { 0 }
+        let v = if c.centered && y == 0 && !up { (get<T>(p,0)+get<T>(p,0-l)+4*get<T>(p,0)+get<T>(p,1)+get<T>(p,pitch)+4)>>3 } else { shrink<T>(p,pitch,l,c.centered) }
+        set<T>(dst,y*stride+x,core.clamp(((v*a)>>k)+b,lower: 0,upper: top))
+    } }
+}

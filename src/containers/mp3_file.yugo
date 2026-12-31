@@ -1,0 +1,550 @@
+unsafe module
+import core
+import mp3
+import mp3_frame
+import vpx_file
+import media_error
+
+package safe func header(_ f: inout vpx_file.File, _ at: Int) -> Result<mp3_frame.Header, i32> {
+    if at < 0 || at > f.size - 4 || f.byte(at)? != 255 {
+        return .err(media_error.invalid_input)
+    }
+    let b = [u8(255), u8(f.byte(at + 1)?), u8(f.byte(at + 2)?), u8(f.byte(at + 3)?)]
+    return mp3_frame.parse(core.read_span(b))
+}
+
+safe func word(_ b: ReadSpan<u8>, _ pos: Int) -> Int {
+    return Int(b[pos]) << 24 | Int(b[pos + 1]) << 16 | Int(b[pos + 2]) << 8 | Int(b[pos + 3])
+}
+
+safe func tag(_ b: ReadSpan<u8>, _ pos: Int, _ name: StaticString) -> Bool {
+    let text = core.string_bytes(name)
+    return pos >= 0 && pos <= b.count - text.count && core.bytes_equal(
+        b[pos..<(pos + text.count)],
+        text
+    )
+}
+
+package struct FileInfo {
+    package let first: Int
+    package let end: Int
+    package let free_size: Int
+    package let format: mp3_frame.Header
+}
+
+safe func id3_size(_ f: inout vpx_file.File, _ at: Int) -> Result<Int, i32> {
+    var length = 0
+    for i in 6..<10 {
+        let n = f.byte(at + i)?
+        if n >= 128 {
+            return .err(media_error.invalid_input)
+        }
+        length = (length << 7) + n
+    }
+    return .ok(length)
+}
+
+package safe func info(_ f: inout vpx_file.File) -> Result<FileInfo, i32> {
+    var first = 0
+    var end = f.size
+    while end - first >= 10 && f.byte(first)? == 73 && f.byte(first + 1)? == 68 && f.byte(
+        first + 2
+    )? == 51 {
+        let version = f.byte(first + 3)?
+        let flags = f.byte(first + 5)?
+        if version < 2 || version > 4 {
+            return .err(media_error.invalid_input)
+        }
+        let length = id3_size(&f, first)?
+        first += 10 + length + (if version == 4 && (flags & 16) != 0 { 10 } else { 0 })
+        if first > end {
+            return .err(media_error.invalid_input)
+        }
+    }
+    if end - first >= 128 && f.byte(end - 128)? == 84 && f.byte(end - 127)? == 65 && f.byte(
+        end - 126
+    )? == 71 {
+        end -= 128
+    }
+    while end - first >= 20 && f.byte(end - 10)? == 51 && f.byte(end - 9)? == 68 && f.byte(
+        end - 8
+    )? == 73 {
+        let footer = end - 10
+        if f.byte(footer + 3)? != 4 || (f.byte(footer + 5)? & 16) == 0 {
+            break
+        }
+        let start = footer - id3_size(&f, footer)? - 10
+        if start < first || f.byte(start)? != 73 || f.byte(start + 1)? != 68 || f.byte(start +
+                2)? != 51 {
+            return .err(media_error.invalid_input)
+        }
+        for i in 3..<10 {
+            if f.byte(start + i)? != f.byte(footer + i)? {
+                return .err(media_error.invalid_input)
+            }
+        }
+        end = start
+    }
+    let h = header(&f, first)?
+    var free = 0
+    if h.bytes == 0 {
+        // Padding can alternate, so infer the unpadded length and confirm it.
+        let upper = core.min(end - 4, first + mp3.max_frame_bytes)
+        for pos in (first + h.side_start() + h.side_bytes())..<(upper + 1) {
+            switch header(&f, pos) {
+                case .err(_):
+                    continue
+                case .ok(let next):
+                    if next.rate != h.rate || next.bytes != 0 {
+                        continue
+                    }
+                    let length = pos - first - h.padding
+                    let third = pos + length + next.padding
+                    if third != end {
+                        switch header(&f, third) {
+                            case .err(_):
+                                continue
+                            case .ok(let follow):
+                                if follow.rate != h.rate || follow.bytes != 0 {
+                                    continue
+                                }
+                        }
+                    }
+                    free = length
+                    break
+            }
+        }
+        if free == 0 {
+            return .err(media_error.invalid_input)
+        }
+    }
+    let size = if h.bytes == 0 { free + h.padding } else { h.bytes }
+    if size < h.side_start() + h.side_bytes() || size > end - first {
+        return .err(media_error.invalid_input)
+    }
+    if size < end - first {
+        let next = header(&f, first + size)?
+        if next.rate != h.rate {
+            return .err(media_error.invalid_input)
+        }
+    }
+    return .ok(FileInfo(first: first, end: end, free_size: free, format: h))
+}
+
+public func matches(_ path: ReadSpan<u8>) -> Bool {
+    switch vpx_file.open(path) {
+        case .err(_):
+            return false
+        case .ok(var f):
+            return !core.is_err(info(&f))
+    }
+}
+
+package struct TagInfo {
+    package var present: Bool = false
+    package var skip: Int = 0
+    package var stop: Int = -1
+    package var frames: Int = 0
+    package var padding: Int = -1
+}
+
+package safe func presentation(_ b: ReadSpan<u8>, _ h: mp3_frame.Header) -> TagInfo {
+    var at = 4 + h.side_bytes()
+    if !tag(b, at, "Xing") && !tag(b, at, "Info") {
+        at = h.side_start() + h.side_bytes()
+    }
+    if !tag(b, at, "Xing") && !tag(b, at, "Info") {
+        if b.count >= 62 && tag(b, 36, "VBRI") && b[40] == 0 && b[41] == 1 {
+            return TagInfo(present: true, frames: word(b, 50))
+        }
+        return TagInfo()
+    }
+    var out = TagInfo(present: true)
+    if at + 8 > b.count {
+        return out
+    }
+    let flags = word(b, at + 4)
+    at += 8
+    var frames = 0
+    if (flags & 1) != 0 {
+        if at + 4 > b.count {
+            return out
+        }
+        frames = word(b, at)
+        out.frames = frames
+        at += 4
+    }
+    if (flags & 2) != 0 {
+        at += 4
+    }
+    if (flags & 4) != 0 {
+        at += 100
+    }
+    if (flags & 8) != 0 {
+        at += 4
+    }
+    if at + 24 > b.count || !(
+        tag(b, at, "LAME") || tag(b, at, "Lavc") || tag(b, at, "Lavf")
+    ) {
+        return out
+    }
+    let delay = Int(b[at + 21]) << 4 | Int(b[at + 22] >> 4)
+    let padding = (Int(b[at + 22]) & 15) << 8 | Int(b[at + 23])
+    let total = frames * h.samples()
+    if (frames > 0 && delay + padding >= total) || (delay == 0 && padding == 0) {
+        return out
+    }
+    out.skip = delay + 529
+    out.padding = padding
+    if frames > 0 {
+        out.stop = total - padding + 529
+    }
+    return out
+}
+
+const period = 64
+struct Point {
+    let offset: Int
+    let slots: Int
+}
+
+public enum Step {
+    case again
+    case frame
+    case end
+}
+
+public struct Stream {
+    public let format: mp3_frame.Header
+    var file: vpx_file.File
+    let end: Int
+    let free_size: Int
+    var trim: TagInfo
+    var position: Int
+    var number: Int = 0
+    var slots: Int = 0
+    var index: core.Buffer<Point>
+    var packet: core.Buffer<u8>
+    var decoder: Unique<mp3.Decoder>
+    var error: i32 = 0
+    var drained: Bool = false
+    var seeking: Bool = false
+    var resume: Int = 0
+    var target: Int = 0
+    var lo: Int = 0
+    var hi: Int = 0
+    let resilient: Bool
+    var junk: Int = 0
+    var held: Int = -1
+    var last: Int = -1
+    var began: Bool = false
+    var fault: i32 = 0
+    public var pts: Int = 0
+    public func declared_samples() -> Int {
+        if self.trim.stop >= 0 {
+            return self.trim.stop - self.trim.skip
+        }
+        return if self.trim.frames == 0 { -1 } else { self.trim.frames * self.format.samples() }
+    }
+    public func channels() -> Int {
+        return self.decoder.pointee.channels
+    }
+    public func pcm() -> ReadSpan<f32> from self {
+        let samples = self.decoder.pointee.pcm()
+        return samples[(self.lo * self.channels())..<(self.hi * self.channels())]
+    }
+    public mutating func seek(_ sample: Int) {
+        self.target = core.min(core.max(0, sample), 9223372036854775807 - self.trim.skip)
+        self.seeking = true
+        self.drained = false
+        self.error = 0
+        self.fault = 0
+        self.junk = 0
+        self.lo = 0
+        self.hi = 0
+        self.decoder.pointee.reset()
+    }
+    mutating func move_to(_ point: Int) {
+        let entry = self.index.at(point)
+        self.position = entry.pointee.offset
+        self.slots = entry.pointee.slots
+        self.number = point * period
+        self.junk = 0
+        self.held = -1
+    }
+    mutating func frame_size(_ h: mp3_frame.Header) -> Result<Int, i32> {
+        let n = if h.bytes == 0 { self.free_size + h.padding } else { h.bytes }
+        if h.rate != self.format.rate {
+            return .err(media_error.unsupported)
+        }
+        if (h.bytes == 0 && self.free_size == 0) || n < h.side_start() + h.side_bytes() ||
+            n > self.end - self.position {
+            return .err(media_error.invalid_input)
+        }
+        return .ok(n)
+    }
+    mutating func frame() -> Result<Optional<mp3_frame.Header>, i32> {
+        if self.junk == 0 {
+            let e: i32
+            switch header(&self.file, self.position) {
+                case .err(let code):
+                    e = code
+                case .ok(let h):
+                    switch self.frame_size(h) {
+                        case .ok(let n):
+                            if !self.resilient || self.position == self.last || self.follows(self.position + n)? {
+                                return .ok(.some(h))
+                            }
+                            e = media_error.invalid_input
+                            self.held = self.position
+                        case .err(let code):
+                            e = code
+                    }
+            }
+            if !self.resilient || (e != media_error.invalid_input && e != media_error.unsupported) {
+                return .err(e)
+            }
+            if self.fault == 0 && self.held < 0 {
+                self.fault = e
+            }
+            self.position += 1
+            self.junk = 1
+        }
+        for _ in 0..<65536 {
+            if self.position + 4 > self.end {
+                self.last = self.held
+                self.position = if self.held >= 0 { self.held } else { self.end }
+                self.held = -1
+                self.junk = 0
+                return .ok(.none)
+            }
+            if self.file.byte(self.position)? == 255, case .ok(let h) = header(&self.file, self.position) {
+                if h.samples() == self.format.samples(), case .ok(let n) = self.frame_size(h) {
+                    if self.follows(self.position + n)? {
+                        break
+                    }
+                }
+            }
+            self.position += 1
+            self.junk += 1
+            if self.junk % 65536 == 0 {
+                return .ok(.none)
+            }
+        }
+        // Lost frames keep their time. Estimate their number from the mean size.
+        let begin = self.index.at(0).pointee.offset
+        let good = self.position - self.junk - begin
+        let mean = if self.number > 0 { core.max(1, good / self.number) } else {
+            core.max(1, if self.format.bytes > 0 { self.format.bytes } else { self.free_size })
+        }
+        let lost = core.max(1, (self.junk + mean / 2) / mean)
+        self.junk = 0
+        self.held = -1
+        self.decoder.pointee.reset()
+        for _ in 0..<lost {
+            self.count()?
+        }
+        return .ok(.none)
+    }
+    mutating func follows(_ at: Int) -> Result<Bool, i32> {
+        if at >= self.end - 3 {
+            return .ok(at <= self.end)
+        }
+        switch header(&self.file, at) {
+            case .ok(let h):
+                return .ok(h.rate == self.format.rate)
+            case .err(let e):
+                return if e == media_error.io_error { .err(e) } else { .ok(false) }
+        }
+    }
+    mutating func advance(_ h: mp3_frame.Header, _ size: Int) -> Result<(), i32> {
+        self.position += size
+        self.slots += size - h.side_start() - h.side_bytes()
+        return self.count()
+    }
+    mutating func count() -> Result<(), i32> {
+        self.number += 1
+        if self.number % period == 0 && self.index.count() == self.number / period {
+            switch self.index.try_append(Point(offset: self.position, slots: self.slots)) {
+                case .err(_):
+                    return .err(media_error.out_of_memory)
+                case .ok(_):
+                    return .ok(())
+            }
+        }
+        return .ok(())
+    }
+    mutating func locate() -> Result<Step, i32> {
+        let raw_target = self.target + self.trim.skip
+        if self.trim.stop >= 0 && raw_target >= self.trim.stop {
+            return .ok(.end)
+        }
+        // Two complete granules rebuild IMDCT overlap and the 16 synthesis rows.
+        let wanted = core.max(0, raw_target / self.format.samples() - 2) / period
+        let last = self.index.count() - 1
+        if wanted > last {
+            if self.junk == 0 {
+                self.move_to(last)
+            }
+            for _ in 0..<period {
+                if self.position == self.end {
+                    return .ok(.end)
+                }
+                guard let h = self.frame()? else {
+                    continue
+                }
+                let n = self.frame_size(h)?
+                self.advance(h, n)?
+            }
+            return .ok(.again)
+        }
+        var start = 0
+        var upper = wanted
+        let latest = self.index.at(wanted).pointee.slots - 511
+        while start < upper {
+            let middle = start + (upper - start + 1) / 2
+            if self.index.at(middle).pointee.slots <= latest {
+                start = middle
+            } else {
+                upper = middle - 1
+            }
+        }
+        self.move_to(start)
+        self.resume = wanted * period
+        self.seeking = false
+        return .ok(.again)
+    }
+    mutating func next_frame() -> Result<Step, i32> {
+        // Gapless playback needs the exact final sample even when the tag omits the frame count.
+        // Scan only frame headers and yield between batches so cancellation stays responsive.
+        if self.trim.padding >= 0 && self.trim.frames == 0 {
+            for _ in 0..<period {
+                if self.position == self.end {
+                    self.trim.frames = self.number
+                    let total = self.number * self.format.samples()
+                    if self.number == 0 {
+                        return .ok(.end)
+                    }
+                    self.trim.stop = total - self.trim.padding + 529
+                    if self.trim.stop <= self.trim.skip {
+                        self.trim.skip = 0
+                        self.trim.stop = -1
+                    }
+                    self.move_to(0)
+                    break
+                }
+                guard let h = self.frame()? else {
+                    continue
+                }
+                let size = self.frame_size(h)?
+                self.advance(h, size)?
+            }
+            return .ok(.again)
+        }
+        if self.seeking {
+            return self.locate()
+        }
+        if self.position == self.end {
+            let start = self.number * self.format.samples()
+            if self.drained || self.trim.frames != self.number || self.trim.stop <= start {
+                return .ok(.end)
+            }
+            self.drained = true
+            self.hi = core.min(self.decoder.pointee.drain(), self.trim.stop - start)
+            self.lo = core.max(0, self.target + self.trim.skip - start)
+            if self.lo >= self.hi {
+                return .ok(.end)
+            }
+            self.pts = start + self.lo - self.trim.skip
+            return .ok(.frame)
+        }
+        guard let h = self.frame()? else {
+            return .ok(.again)
+        }
+        let size = self.frame_size(h)?
+        self.file.packet(self.position, size, &self.packet)?
+        let num = self.number
+        self.advance(h, size)?
+        let b = self.packet.span()
+        if num < self.resume {
+            self.decoder.pointee.prime(b[(h.side_start() + h.side_bytes())..<size])
+            return .ok(.again)
+        }
+        let start = num * h.samples()
+        let n: Int
+        switch self.decoder.pointee.decode(b) {
+            case .ok(let count):
+                n = count
+                self.began = true
+            case .err(let e):
+                if !self.resilient || (e != media_error.invalid_input && e != media_error.unsupported) {
+                    return .err(e)
+                }
+                if self.fault == 0 {
+                    self.fault = e
+                }
+                // Later frames can have data in this one.
+                self.decoder.pointee.prime(b[(h.side_start() + h.side_bytes())..<size])
+                return .ok(.again)
+        }
+        self.lo = core.max(0, self.trim.skip + self.target - start)
+        self.hi = if self.trim.stop < 0 { n } else { core.min(n, self.trim.stop - start) }
+        if self.lo >= self.hi {
+            return .ok(.again)
+        }
+        self.pts = start + self.lo - self.trim.skip
+        return .ok(.frame)
+    }
+    public mutating func step() -> Result<Step, i32> {
+        self.lo = 0
+        self.hi = 0
+        if self.error != 0 {
+            return .err(self.error)
+        }
+        switch self.next_frame() {
+            case .err(let e):
+                self.error = e
+                return .err(e)
+            case .ok(.frame):
+                return .ok(.frame)
+            case .ok(.end):
+                if !self.began && self.fault != 0 {
+                    return .err(self.fault)
+                }
+                return .ok(.end)
+            case .ok(let other):
+                self.lo = 0
+                self.hi = 0
+                return .ok(other)
+        }
+    }
+}
+
+public func open(_ path: ReadSpan<u8>, raw_frames: Bool = false, resilient: Bool = false) -> Result<Stream, i32> {
+    var f = vpx_file.open(path)?
+    let i = info(&f)?
+    var packet = core.buffer<u8>(capacity: mp3.max_frame_bytes)
+    let size = if i.format.bytes > 0 { i.format.bytes } else { i.free_size + i.format.padding }
+    f.packet(i.first, size, &packet)?
+    let trim = if raw_frames { TagInfo() } else { presentation(packet.span(), i.format) }
+    let start = i.first + (if trim.present { size } else { 0 })
+    var index = core.buffer<Point>(capacity: 32)
+    index.append(Point(offset: start, slots: 0))
+    guard case .ok(let decoder) = core.try_unique(mp3.create(), allocator: core.allocator()) else {
+        return .err(media_error.out_of_memory)
+    }
+    return .ok(
+        Stream(
+            format: i.format,
+            file: consume f,
+            end: i.end,
+            free_size: i.free_size,
+            trim: trim,
+            position: start,
+            index: consume index,
+            packet: consume packet,
+            decoder: consume decoder,
+            resilient: resilient
+        )
+    )
+}

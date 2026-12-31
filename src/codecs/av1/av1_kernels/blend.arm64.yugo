@@ -1,0 +1,110 @@
+asm func blend_mix(out: v, a: v, b: v, first: v, second: v, top: v, zero: v, const even: Bool, const shift: Int, const bytes: Bool) {
+    const if even {
+        shadd out.8h, a.8h, b.8h
+        const if bytes { sqrshrun out.8b, out.8h, #4 } else {
+            srshr out.8h, out.8h, #4
+            smax out.8h, out.8h, zero.8h
+            smin out.8h, out.8h, top.8h
+        }
+    } else {
+        var lo, hi: v
+        smull lo.4s, a.4h, first.4h
+        smull2 hi.4s, a.8h, first.8h
+        smlal lo.4s, b.4h, second.4h
+        smlal2 hi.4s, b.8h, second.8h
+        rshrn out.4h, lo.4s, #shift
+        rshrn2 out.8h, hi.4s, #shift
+        const if bytes { sqxtun out.8b, out.8h } else {
+            smax out.8h, out.8h, zero.8h
+            smin out.8h, out.8h, top.8h
+        }
+    }
+}
+asm func blend_store(s: v, dst: x, width: x, const bytes: Bool) {
+    tbnz width, #2, four
+    tbnz width, #1, two
+    const if bytes { str s.d, [dst], #8 } else { str s.q, [dst], #16 }
+    b done
+four:
+    const if bytes { str s.s, [dst] } else { str s.d, [dst] }
+    b done
+two:
+    const if bytes { str s.h, [dst] } else { str s.s, [dst] }
+done:
+}
+
+asm func blend_block(dst: x, stride: x, a: x, b: x, pitch: x, width: x, height: x, mask: x, mask_pitch: x, weights: x, limit: x,
+    const even: Bool, const masked: Bool, const halved: Bool, const bytes: Bool) {
+    var line, to, p, q, m, n, left, rows: x
+    var va, vb, out, first, second, top, zero, full: v
+    mov line, dst
+    mov rows, height
+    mov p, a
+    mov q, b
+    mov m, mask
+    dup top.8h, limit.w
+    movi zero.8h, #0
+    const if masked { movi full.8h, #64 } else {
+        const if !even {
+            ldr full.s, [weights]
+            dup first.8h, full.h[0]
+            dup second.8h, full.h[1]
+        }
+    }
+row:
+    mov to, line
+    mov left, width
+    const if halved { add n, m, mask_pitch }
+next:
+    ldr va.q, [p], #16
+    ldr vb.q, [q], #16
+    const if masked {
+        const if halved {
+            ldr first.q, [m], #16
+            ldr second.q, [n], #16
+            uaddlp first.8h, first.16b
+            uadalp first.8h, second.16b
+            urshr first.8h, first.8h, #2
+        } else {
+            ldr first.d, [m], #8
+            uxtl first.8h, first.8b
+        }
+        sub second.8h, full.8h, first.8h
+        blend_mix(out,va,vb,first,second,top,zero,false,10,bytes)
+    } else { blend_mix(out,va,vb,first,second,top,zero,even,8,bytes) }
+    blend_store(out,to,width,bytes)
+    subs left, left, #8
+    b.gt next
+    add n, width, #7
+    and n, n, #0xfffffffffffffff8
+    sub p, p, n, lsl #1
+    sub q, q, n, lsl #1
+    add p, p, pitch
+    add q, q, pitch
+    const if masked {
+        const if halved {
+            sub m, m, n, lsl #1
+            add m, m, mask_pitch, lsl #1
+        } else {
+            sub m, m, n
+            add m, m, mask_pitch
+        }
+    }
+    add line, line, stride
+    subs rows, rows, #1
+    b.ne row
+}
+
+package unsafe func average<const Bytes: Bool>(_ dst: *mut u8, _ stride: Int, _ a: *i16, _ b: *i16, _ pitch: Int, _ w: Int, _ h: Int, _ top: Int) {
+    let none: *u8 = nil; let zero = 0
+    asm { blend_block(dst,stride,a,b,pitch,w,h,none,zero,none,top,true,false,false,Bytes) }
+}
+
+package unsafe func weigh<const Bytes: Bool>(_ dst: *mut u8, _ stride: Int, _ a: *i16, _ b: *i16, _ pitch: Int, _ w: Int, _ h: Int, _ weights: *i16, _ top: Int) {
+    let none: *u8 = nil; let zero = 0
+    asm { blend_block(dst,stride,a,b,pitch,w,h,none,zero,weights,top,false,false,false,Bytes) }
+}
+package unsafe func mask_blend<const Halved: Bool, const Bytes: Bool>(_ dst: *mut u8, _ stride: Int, _ a: *i16, _ b: *i16, _ pitch: Int, _ w: Int, _ h: Int, _ mask: *u8, _ mask_pitch: Int, _ top: Int) {
+    let none: *u8 = nil
+    asm { blend_block(dst,stride,a,b,pitch,w,h,mask,mask_pitch,none,top,false,true,Halved,Bytes) }
+}

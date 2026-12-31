@@ -1,0 +1,80 @@
+import audio_session
+import probe_status
+import core
+import io
+import system
+import media_stdout
+
+func nap() uses system.Clock { switch system.Clock.sleep(seconds: 0, nanoseconds: 2000000) { case .ok(_): case .err(_): core.panic("sleep") } }
+func ready(_ s: borrowing audio_session.Session, _ generation: Int, _ stream: Int, _ position: f64, ended: Bool = false) uses system.Clock {
+    for _ in 0..<3000 {
+        let v = s.snapshot()
+        assert(v.state != .failed)
+        if v.generation == generation && v.stream == stream &&
+            ((ended && v.state == .ended) || (!ended && v.state == .paused && v.queued_seconds >= 0.15)) {
+            assert(core.abs(v.position - position) < 0.00001)
+            return
+        }
+        nap()
+    }
+    let v = s.snapshot(); print("timeout generation=\(v.generation) stream=\(v.stream) target=\(v.position) queued=\(v.queued_seconds)")
+    core.panic("track readiness timeout")
+}
+func selected(_ s: borrowing audio_session.Session, _ stream: Int, _ position: f64, held: Bool = false) -> Int {
+    if let generation = s.select(stream, at: position, wait_for_video: held) { return generation }
+    core.panic("selection rejected")
+}
+func run(_ path: ReadSpan<u8>, _ restore: Bool) uses system.Clock {
+    var s = audio_session.start(path, stream: 1); s.pause(true); s.volume(0.35)
+    ready(s, 0, 1, 0.0); assert(s.track_count() == 3)
+    assert(s.requested_track() == 1)
+    for i in 1..<4 {
+        if let track = s.track(i) {
+            var label = core.buffer<u8>(capacity: 192)
+            for n in 0..<track.length {
+                let c = track.label[n]; assert(c >= 32 && c != 92 && c != 123 && c != 125 && c != 127)
+                label.append(c)
+            }
+            unsafe { if case .err(_) = media_stdout.write(label.span()) { core.panic("track label write failed") } }
+            print("")
+        } else { core.panic("missing track") }
+    }
+    if restore {
+        print("READY_FOR_REPLACEMENT")
+        var byte = [u8(0); 1]
+        unsafe { switch system.read(0, core.write_span(&byte)) { case .ok(let n): assert(n == 1); case .err(_): core.panic("handshake") } }
+        let _ = selected(s, 2, 0.2); let g = selected(s, 3, 0.4); ready(s, g, 1, 0.4)
+        assert(s.snapshot().track_error != 0 && s.snapshot().track_revision == 2 && s.requested_track() == 1)
+        s.stop(); print("PASS failed switch restored previous track"); return
+    }
+    assert(s.select(0, at: 0.2) == .none && s.select(99, at: 0.2) == .none)
+    let first = selected(s, 2, 0.3, held: true); ready(s, first, 2, 0.3)
+    assert(s.snapshot().video_held && s.snapshot().track_revision == 1)
+    s.release_video(first - 1); for _ in 0..<20 { nap() }; assert(s.snapshot().video_held)
+    s.release_video(first); for _ in 0..<20 { nap() }; assert(s.snapshot().state == .paused && s.snapshot().position == 0.3)
+    let rate = s.retime(0.3, speed: 2.0, preserve_pitch: false); ready(s, rate, 2, 0.3)
+    let third = selected(s, 3, 0.3); ready(s, third, 3, 0.3)
+    assert(s.snapshot().speed == 2.0 && s.snapshot().track_revision == 2)
+    s.pause(false)
+    for _ in 0..<200 { if s.snapshot().state == .playing { break }; nap() }
+    let before = s.snapshot(); for _ in 0..<30 { nap() }; let after = s.snapshot()
+    assert(after.position > before.position && core.abs(after.position - before.position - (after.measured_at - before.measured_at) * 2.0) < 0.04)
+    s.pause(true)
+    for _ in 0..<40 { let _ = s.select(1, at: 0.2); let _ = s.select(2, at: 0.4) }
+    let final = selected(s, 1, 0.5); ready(s, final, 1, 0.5)
+    assert(s.snapshot().speed == 2.0)
+    let seek = s.seek(0.7); ready(s, seek, 1, 0.7)
+    let end = selected(s, 3, 3.0); ready(s, end, 3, 3.0, ended: true)
+    let back = selected(s, 2, 0.25); ready(s, back, 2, 0.25)
+    assert(s.snapshot().speed == 2.0 && s.snapshot().track_error == 0)
+    s.stop(); print("PASS selection, held/paused/playing switch, rate/pitch, stale requests, seek and EOF")
+}
+func main() -> Int {
+    switch system.Environment.arguments(allocator: core.system_allocator()) {
+    case .err(_): return probe_status.usage
+    case .ok(let args):
+        if args.count() != 3 { return probe_status.usage }
+        run(args[1].span(), args[2][0] == 114)
+    }
+    return 0
+}

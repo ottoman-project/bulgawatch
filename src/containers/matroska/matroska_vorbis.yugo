@@ -1,0 +1,254 @@
+import core
+import vorbis
+import matroska
+import media_error
+
+public func decoder(_ cursor: inout matroska.Cursor, _ index: Int) -> Result<vorbis.Decoder, i32> {
+    if index < 0 || index >= cursor.tracks.count() {
+        return .err(media_error.invalid_input)
+    }
+    let track = cursor.tracks.at(index).pointee
+    if track.kind != 2 || !track.enabled || track.encoded() || !track.is_codec("vorbis") {
+        return .err(media_error.unsupported)
+    }
+    guard let e = track.private_data else {
+        return .err(media_error.invalid_input)
+    }
+    let size = e.end - e.body
+    if size < 3 {
+        return .err(media_error.invalid_input)
+    }
+    if size > 67108864 {
+        return .err(media_error.too_large)
+    }
+    var data = core.buffer<u8>(capacity: 0)
+    if !core.try_resize_buffer(&data, count: size, fill: u8(0)) {
+        return .err(media_error.out_of_memory)
+    }
+    cursor.read_data(e, data.mutable_span())?
+    let bytes = data.span()
+    if bytes[0] != 2 {
+        return .err(media_error.invalid_input)
+    }
+    var at = 1
+    var lengths = [0; 2]
+    for i in 0..<2 {
+        while true {
+            if at == size {
+                return .err(media_error.invalid_input)
+            }
+            let part = Int(bytes[at])
+            at += 1
+            lengths[i] += part
+            if part < 255 {
+                break
+            }
+        }
+    }
+    let comment = at + lengths[0]
+    let setup = comment + lengths[1]
+    if setup >= size {
+        return .err(media_error.invalid_input)
+    }
+    let d = vorbis.create(bytes[at..<comment], bytes[comment..<setup], bytes[setup..<size])?
+    if d.channels != track.channels || f64(d.rate) != track.sample_rate {
+        return .err(media_error.invalid_input)
+    }
+    return .ok(consume d)
+}
+
+func samples(_ ns: Int, _ rate: Int) -> Result<Int, i32> {
+    guard let whole = core.checked_multiply(ns / 1000000000, rate) else {
+        return .err(media_error.too_large)
+    }
+    let fraction = (ns % 1000000000) * rate
+    guard let value = core.checked_add(
+        whole,
+        (fraction + (if fraction < 0 { -500000000 } else { 500000000 })) / 1000000000
+    ) else {
+        return .err(media_error.too_large)
+    }
+    return .ok(value)
+}
+struct Point {
+    let next: matroska.BlockPosition
+    let sample: Int
+    let previous: matroska.Packet
+    let size: Int
+    let serial: Int
+}
+public struct Audio {
+    private var codec: vorbis.Decoder
+    private var points: core.Buffer<Point>
+    private let beginning: matroska.BlockPosition
+    private var previous: Optional<matroska.Packet> = .none
+    private var previous_size: Int = 0
+    private var predicted: Optional<Int> = .none
+    private var serial: Int = 0
+    private var prime: Bool = false
+    private var target: Int = 0
+    private var first: Int = 0
+    private var end: Int = 0
+    private var block_samples: Int = 0
+    private var before: Int = 0
+    package var taken: Bool = false
+    public func pcm() -> ReadSpan<f32> from self {
+        let pcm = self.codec.pcm()
+        return pcm[(self.first * self.codec.channels)..<(self.end * self.codec.channels)]
+    }
+    public mutating func seek(_ cursor: inout matroska.Cursor, _ seconds: f64) -> Result<(), i32> {
+        let value = seconds * f64(self.codec.rate)
+        if !core.is_finite(value) || seconds < 0.0 || seconds >= 9e9 || value >=
+            f64(Int.max_value) {
+            return .err(media_error.invalid_input)
+        }
+        self.target = Int(core.floor(value + 0.5))
+        self.first = 0
+        self.end = 0
+        self.codec.reset()
+        var lo = 0
+        var hi = self.points.count()
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            if self.points.at(mid).pointee.sample <= self.target {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        if lo > 0 {
+            let p = self.points.at(lo - 1).pointee
+            cursor.restore_block(p.next)
+            self.serial = p.serial
+            self.predicted = .some(p.sample)
+            self.previous = .some(p.previous)
+            self.previous_size = p.size
+            self.prime = true
+        } else {
+            cursor.restore_block(self.beginning)
+            self.serial = 0
+            self.previous = .none
+            self.predicted = .none
+            self.previous_size = 0
+            self.prime = false
+        }
+        return .ok(())
+    }
+    package mutating func skip() {
+        self.codec.reset()
+        self.previous = .none
+        self.previous_size = 0
+        self.predicted = .none
+        self.prime = false
+        self.first = 0
+        self.end = 0
+    }
+    // Inspect each mode byte before emitting the first member of a lace so
+    // either sign of DiscardPadding can span multiple packet boundaries.
+    private mutating func lace_length(
+        _ cursor: inout matroska.Cursor,
+        _ pkt: matroska.Packet,
+        _ size: Int
+    ) -> Result<Int, i32> {
+        var total = if self.previous_size == 0 { 0 } else { (self.previous_size + size) / 4 }
+        var last = size
+        var offset = pkt.offset + pkt.size
+        for i in 1..<pkt.lace_count {
+            let prefix = [cursor.packet_prefix(offset)?]
+            let current = self.codec.block_size(core.read_span(prefix))?
+            total += (last + current) / 4
+            offset += cursor.lace_size(i)
+            last = current
+        }
+        return .ok(total)
+    }
+    public mutating func step(_ cursor: inout matroska.Cursor, _ pts: inout Int)
+        -> Result<matroska.AudioStep, i32> {
+        let boundary = cursor.block_position()
+        self.taken = false
+        guard let pkt = cursor.next_packet_header()? else {
+            return .ok(.end)
+        }
+        self.taken = true
+        if pkt.size == 0 {
+            return .err(media_error.invalid_input)
+        }
+        let prefix = [cursor.packet_prefix(pkt.offset)?]
+        let size = self.codec.block_size(core.read_span(prefix))?
+        let count = if self.previous_size == 0 { 0 } else { (self.previous_size + size) / 4 }
+        var start = self.predicted ?? 0
+        if pkt.lace_index == 0 {
+            let stamp = samples(pkt.pts, self.codec.rate)?
+            let tick = core.max(1, samples(cursor.scale, self.codec.rate)?)
+            let difference = core.checked_subtract(start, stamp)
+            if self.predicted == .none || (difference ?? Int.max_value) < -tick || (
+                difference ?? Int.max_value
+            ) > tick {
+                start = stamp
+            }
+            self.before = 0
+            self.block_samples = self.lace_length(&cursor, pkt, size)?
+            if let pos = boundary, let prev = self.previous {
+                let n = self.points.count()
+                if n == 0 || (
+                    self.serial >= self.points.at(n - 1).pointee.serial + 128 && start >=
+                        self.points.at(n - 1).pointee.sample
+                ) {
+                    if case .err(_) = self.points.try_append(
+                        Point(
+                            next: pos,
+                            sample: start,
+                            previous: prev,
+                            size: self.previous_size,
+                            serial: self.serial
+                        )
+                    ) {
+                        return .err(media_error.out_of_memory)
+                    }
+                }
+            }
+        }
+        let padding = samples(pkt.discard_padding_ns, self.codec.rate)?
+        if padding > self.block_samples || padding < -self.block_samples {
+            return .err(media_error.invalid_input)
+        }
+        let trim = core.max(0, -padding - self.before)
+        let remaining = self.block_samples - self.before - count
+        self.first = core.max(trim, core.checked_subtract(self.target, start) ?? Int.max_value)
+        self.end = count - core.max(0, padding - remaining)
+        guard let next = core.checked_add(start, count) else {
+            return .err(media_error.too_large)
+        }
+        self.predicted = if count == 0 && pkt.lace_count == 1 { .none } else { .some(next) }
+        self.before += count
+        self.serial += 1
+        if self.first >= self.end {
+            self.first = 0
+            self.end = 0
+            self.prime = true
+        } else {
+            if self.prime, let prev = self.previous {
+                self.codec.reset()
+                cursor.read_payload(prev)?
+                _ = self.codec.decode(cursor.bytes.span())?
+            }
+            cursor.read_payload(pkt)?
+            if self.codec.decode(cursor.bytes.span())? != count {
+                return .err(media_error.invalid_input)
+            }
+            self.prime = false
+            pts = start + self.first
+        }
+        self.previous = .some(pkt)
+        self.previous_size = size
+        return .ok(if self.end > self.first { .frame } else { .again })
+    }
+}
+public func open(_ d: vorbis.Decoder, _ cursor: borrowing matroska.Cursor) -> Result<Audio, i32> {
+    guard let pos = cursor.block_position() else {
+        return .err(media_error.invalid_input)
+    }
+    return .ok(
+        Audio(codec: consume d, points: core.buffer<Point>(capacity: 16), beginning: pos)
+    )
+}

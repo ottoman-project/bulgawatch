@@ -1,0 +1,12 @@
+[package]
+name = "cabac_proofs"
+version = "0.1.0"
+kind = "executable"
+yugo = "0.1"
+
+[proof]
+roots = ["step.decode_bin", "step.reserve_27", "step.reserve_41", "step.reserve_48", "scan.scan",
+    "cabac.Engine.start", "cabac.Engine.decision", "cabac.Engine.bypass", "cabac.Engine.terminate",
+    "cabac.Engine.three_flags", "cabac.Engine.flag_pair", "cabac.Engine.signed_unit", "cabac.Engine.bypass_bits",
+    "avc_cabac_scan.ResidualWindow.bypass_bit",
+    "avc_cabac_scan.open_window", "avc_cabac_scan.level_window", "avc_cabac_scan.ResidualWindow.finish"]

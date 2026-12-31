@@ -1,0 +1,117 @@
+// Adaptive multi-symbol range decoder. The window holds inverted stream bits
+// in its upper end, so bytes missing past the end of a tile read as zeros.
+unsafe module
+import core
+import raw
+import bits
+import av1_cdfs
+
+@repr("C") package struct Reader {
+    var next: *u8; var left: Int = 0
+    var window: u64 = 0; var range: u32 = 32768; var unused: u32 = 0
+    var spare: Int = -16
+    package var adapt: Bool = false
+
+    @inline(.never) mutating func refill() {
+        let have = self.spare+16
+        if self.left >= 8 {
+            let word = ~bits.from_big(raw.read_unaligned(raw.cast_const<u8,u64>(self.next)))
+            self.window |= word>>u64(truncating: have)
+            let n = (63-have)>>3
+            self.next = raw.offset_const(self.next,by: n); self.left -= n; self.spare += 8*n
+            return
+        }
+        var at = 56-have
+        while at >= 0 {
+            var byte = u64(255)
+            if self.left > 0 { byte = u64(*self.next^255); self.next = raw.offset_const(self.next,by: 1) }
+            self.left -= 1
+            self.window |= byte<<u64(truncating: at); at -= 8; self.spare += 8
+        }
+    }
+    @inline(.always) mutating func advance(_ low: u32, _ size: u32) {
+        let shift = Int(core.leading_zeros(size)) &- 16
+        self.window = (self.window &- (u64(low)<<48))<<u64(truncating: shift)
+        self.range = size<<u32(truncating: shift)
+        self.spare = self.spare &- shift
+        if self.spare < 0 { self.refill() }
+    }
+    @inline(.always) package mutating func symbol<const N: Int>(_ cdf: *mut u16) -> Int {
+        let value = u32(truncating: self.window>>48); let scale = self.range>>8
+        var high = self.range; var low = high; var s = 0
+        while true {
+            high = low
+            if s == N-1 { low = 0; break }
+            low = ((scale &* (u32(*raw.offset(cdf,by: s))>>6))>>1) &+ u32(truncating: 4 &* (N-1-s))
+            if value >= low { break }
+            s = s &+ 1
+        }
+        self.advance(low,high &- low)
+        if self.adapt {
+            let count = *raw.offset(cdf,by: N-1)
+            let rate = u16((if N == 2 { 4 } else { if N == 3 { 4 } else { 5 } }) + (if count > 15 { 1 } else { 0 }) + (if count > 31 { 1 } else { 0 }))
+            for i in 0..<(N-1) {
+                let p = raw.offset(cdf,by: i); let v = *p
+                *p = if i < s { v &+ ((u16(32768) &- v)>>rate) } else { v &- (v>>rate) }
+            }
+            if count < 32 { *raw.offset(cdf,by: N-1) = count &+ 1 }
+        }
+        return s
+    }
+    @inline(.always) package mutating func bool(_ cdf: *mut u16) -> Bool {
+        let value = u32(truncating: self.window>>48); let p = *cdf
+        let split = (((self.range>>8) &* (u32(p)>>6))>>1) &+ 4
+        let set = value < split; let rest = self.range &- split
+        self.advance(if set { 0 } else { split },if set { split } else { rest })
+        if self.adapt {
+            let at = raw.offset(cdf,by: 1); let count = *at
+            let rate = u16(4) &+ (count>>4)
+            let up = p &+ ((u16(32768) &- p)>>rate); let down = p &- (p>>rate)
+            *cdf = if set { up } else { down }
+            if count < 32 { *at = count &+ 1 }
+        }
+        return set
+    }
+    package mutating func fixed(_ inverse: Int) -> Bool {
+        let split = (((self.range>>8) &* (u32(inverse)>>6))>>1) &+ 4
+        let set = u32(truncating: self.window>>48) < split
+        if set { self.advance(0,split) } else { self.advance(split,self.range &- split) }
+        return set
+    }
+    @inline(.always) package mutating func bit() -> Int {
+        let split = ((self.range>>8)<<7) &+ 4
+        let set = u32(truncating: self.window>>48) < split; let rest = self.range &- split
+        self.advance(if set { 0 } else { split },if set { split } else { rest })
+        return if set { 1 } else { 0 }
+    }
+    package mutating func literal(_ n: Int) -> Int {
+        var v = 0
+        for _ in 0..<n { v = 2*v+self.bit() }
+        return v
+    }
+    package mutating func nonuniform(_ n: Int) -> Int {
+        var w = 0
+        while (n>>w) != 0 { w += 1 }
+        let m = (1<<w)-n; let v = self.literal(w-1)
+        return if v < m { v } else { 2*v-m+self.bit() }
+    }
+    // Reading more than 14 padding bits past the tile is invalid.
+    package func overrun() -> Bool { return 8*self.left+self.spare < -14 }
+}
+package func reader(_ b: ReadSpan<u8>, adapt: Bool) -> Reader {
+    var r = Reader(next: &b[0],left: b.count,adapt: adapt)
+    // The leading window bit stays clear because values have 15 bits.
+    r.spare = -15; r.refill()
+    return r
+}
+
+package func reset_counts(_ cdf: WriteSpan<u16>) {
+    let groups = core.read_span(av1_cdfs.layout).count/3
+    for i in 0..<groups {
+        let step = Int(av1_cdfs.layout[3*i+1])
+        var at = Int(av1_cdfs.layout[3*i])+Int(av1_cdfs.layout[3*i+2])-1
+        let end = if i+1 < groups { Int(av1_cdfs.layout[3*i+3]) } else { av1_cdfs.count }
+        while at < end { cdf[at] = 0; at += step }
+    }
+}
+package func empty() -> Reader { return Reader(next: nil) }

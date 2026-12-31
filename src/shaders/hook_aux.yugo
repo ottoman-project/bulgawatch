@@ -1,0 +1,7 @@
+@fragment
+func hook_aux_fragment(_ info: gpu.FragmentInfo, _ vertex: HookVertex,
+    _ image: gpu.TextureRead<gpu.Rgba16Float>, _ aux: gpu.TextureRead<gpu.Rgba16Float>, _ p: HookParameters) -> simd.Vector<f32, 4> {
+    var value = hook(image, aux, vertex.uv, p)
+    value[3] = 1.0
+    return value
+}

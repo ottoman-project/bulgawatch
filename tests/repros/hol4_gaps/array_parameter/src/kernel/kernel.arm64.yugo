@@ -1,0 +1,7 @@
+// `yugoc proof export --backend hol4` stops with E0408: a fixed array is not accepted as a parameter.
+func first_ref(_ table: borrowing [u64; 4]) -> u64 { return table[0] }
+@verify @reference(first_ref)
+public func first(_ table: borrowing [u64; 4]) -> u64 {
+    let rows = table[0..<4]
+    unsafe { return asm -> (value: u64) { let data: x = rows; ldr value, [data] } }
+}

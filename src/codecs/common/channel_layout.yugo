@@ -1,0 +1,68 @@
+import core
+
+public let front_left: u32 = 0x1
+public let front_right: u32 = 0x2
+public let front_center: u32 = 0x4
+public let low_frequency: u32 = 0x8
+public let back_left: u32 = 0x10
+public let back_right: u32 = 0x20
+public let front_left_center: u32 = 0x40
+public let front_right_center: u32 = 0x80
+public let back_center: u32 = 0x100
+public let side_left: u32 = 0x200
+public let side_right: u32 = 0x400
+
+public const max_channels = 8
+public struct Layout: core.Equatable {
+    public let mask: u32
+    public func channels() -> Int { return core.count_ones(self.mask) }
+    public func position(_ speaker: u32) -> Int { return core.count_ones(self.mask & (speaker-1)) }
+    public func has(_ speaker: u32) -> Bool { return (self.mask & speaker) != 0 }
+}
+public let mono: Layout = Layout(mask: 0x4)
+public let stereo: Layout = Layout(mask: 0x3)
+public func usual(_ channels: Int) -> Optional<Layout> {
+    let masks: [u32;9] = [0,0x4,0x3,0x7,0x33,0x37,0x3f,0x70f,0x63f]
+    return if channels < 1 || channels > max_channels { .none } else { .some(Layout(mask: masks[channels])) }
+}
+
+public func described(_ mask: Int, _ channels: Int) -> Optional<Layout> {
+    if mask > 0 && mask <= 0x7ff {
+        let layout = Layout(mask: u32(mask))
+        if layout.channels() == channels { return .some(layout) }
+    }
+    return usual(channels)
+}
+public func name(_ layout: Layout) -> StaticString {
+    switch layout.mask {
+    case 0x4: return "mono"
+    case 0x3: return "stereo"
+    case 0xb: return "2.1"
+    case 0x7, 0x103: return "3.0"
+    case 0xf: return "3.1"
+    case 0x33, 0x603: return "quad"
+    case 0x107: return "4.0"
+    case 0x10f: return "4.1"
+    case 0x37, 0x607: return "5.0"
+    case 0x3f, 0x60f: return "5.1"
+    case 0x13f, 0x70f: return "6.1"
+    case 0x637: return "7.0"
+    case 0x63f, 0xff, 0x6cf: return "7.1"
+    default: return "other"
+    }
+}
+
+public func vorbis_speaker(_ channels: Int, _ coded: Int) -> u32 {
+    let orders: [[u32;8];9] = [
+        [0;8],
+        [front_center,0,0,0,0,0,0,0],
+        [front_left,front_right,0,0,0,0,0,0],
+        [front_left,front_center,front_right,0,0,0,0,0],
+        [front_left,front_right,back_left,back_right,0,0,0,0],
+        [front_left,front_center,front_right,back_left,back_right,0,0,0],
+        [front_left,front_center,front_right,back_left,back_right,low_frequency,0,0],
+        [front_left,front_center,front_right,side_left,side_right,back_center,low_frequency,0],
+        [front_left,front_center,front_right,side_left,side_right,back_left,back_right,low_frequency]
+    ]
+    return orders[channels][coded]
+}

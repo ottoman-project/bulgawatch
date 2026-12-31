@@ -1,0 +1,357 @@
+import core
+import digest
+import io
+import state_folder
+import system
+
+let sample: Int = 65536
+let year: Int = 31536000
+let day: Int = 86400
+
+// Subtitles were turned off with --sid no, unlike -1 for none available.
+public let no_subtitles: Int = -2
+
+public struct Entry {
+    public var position: f64 = 0.0
+    public var duration: f64 = 0.0
+    public var engine: Int = -1
+    public var audio: Int = -1
+    public var audio_delay: Int = 0
+    public var subtitle: Int = -1
+    public var subtitle_delay: Int = 0
+    public var subtitle_visible: Bool = true
+}
+
+public func long_enough(_ duration: f64) -> Bool {
+    return core.is_finite(duration) && duration >= 300.0
+}
+
+public func worth_keeping(_ position: f64, _ duration: f64) -> Bool {
+    return long_enough(duration) && core.is_finite(position) && position >= 60.0 &&
+        position <= duration * 0.95
+}
+
+func put(_ out: inout core.Buffer<u8>, _ text: StaticString) {
+    for byte in core.string_bytes(text) {
+        out.append(byte)
+    }
+}
+
+func put_number(_ out: inout core.Buffer<u8>, _ key: StaticString, _ value: Int) {
+    put(&out, key)
+    out.append(32)
+    var rest = value
+    if rest < 0 {
+        out.append(45)
+        rest = -rest
+    }
+    var scale = 1
+    while rest / scale >= 10 {
+        scale *= 10
+    }
+    while scale > 0 {
+        out.append(u8(48 + rest / scale % 10))
+        scale /= 10
+    }
+    out.append(10)
+}
+
+public func encode(_ entry: Entry) -> core.Buffer<u8> {
+    var out = core.buffer<u8>(capacity: 256)
+    put(&out, "bulgawatch-resume 1\n")
+    put_number(&out, "position-ms", Int(entry.position * 1000.0))
+    put_number(&out, "duration-ms", Int(entry.duration * 1000.0))
+    put_number(&out, "engine", entry.engine)
+    put_number(&out, "audio", entry.audio)
+    put_number(&out, "audio-delay-ms", entry.audio_delay)
+    put_number(&out, "subtitle", entry.subtitle)
+    put_number(&out, "subtitle-delay-ms", entry.subtitle_delay)
+    put_number(&out, "subtitle-visible", if entry.subtitle_visible { 1 } else { 0 })
+    put(&out, "end\n")
+    return consume out
+}
+
+func number(_ text: ReadSpan<u8>) -> Optional<Int> {
+    let negative = text.count > 0 && text[0] == 45
+    let start = if negative { 1 } else { 0 }
+    // Fifteen digits cannot overflow and exceed every stored value.
+    if text.count <= start || text.count > start + 15 {
+        return .none
+    }
+    var value = 0
+    for i in start..<text.count {
+        if text[i] < 48 || text[i] > 57 {
+            return .none
+        }
+        value = value * 10 + Int(text[i] - 48)
+    }
+    return .some(if negative { -value } else { value })
+}
+
+func same(_ text: ReadSpan<u8>, _ literal: StaticString) -> Bool {
+    return core.bytes_equal(text, core.string_bytes(literal))
+}
+
+public func decode(_ text: ReadSpan<u8>) -> Optional<Entry> {
+    var entry = Entry()
+    var start = 0
+    var line = 0
+    for i in 0..<text.count {
+        if text[i] != 10 {
+            continue
+        }
+        let row = text[start..<i]
+        start = i + 1
+        line += 1
+        if line == 1 {
+            if !same(row, "bulgawatch-resume 1") {
+                return .none
+            }
+            continue
+        }
+        if same(row, "end") {
+            let valid = entry.position >= 0.0 && entry.audio_delay >= -10000 && entry.audio_delay <= 10000 && entry.audio >= -1 && entry.subtitle >= no_subtitles &&
+                entry.subtitle_delay >= -3600000 && entry.subtitle_delay <= 3600000
+            return if valid { .some(entry) } else { .none }
+        }
+        var space = 0
+        while space < row.count && row[space] != 32 {
+            space += 1
+        }
+        if space == row.count {
+            return .none
+        }
+        let key = row[0..<space]
+        if let value = number(row[space + 1..<row.count]) {
+            if same(key, "position-ms") {
+                entry.position = f64(value) / 1000.0
+            } else if same(key, "duration-ms") {
+                entry.duration = f64(value) / 1000.0
+            } else if same(key, "engine") {
+                entry.engine = value
+            } else if same(key, "audio") {
+                entry.audio = value
+            } else if same(key, "audio-delay-ms") {
+                entry.audio_delay = value
+            } else if same(key, "subtitle") {
+                entry.subtitle = value
+            } else if same(key, "subtitle-delay-ms") {
+                entry.subtitle_delay = value
+            } else if same(key, "subtitle-visible") {
+                entry.subtitle_visible = value != 0
+            }
+        } else {
+            return .none
+        }
+    }
+    return .none
+}
+
+public func read_full(_ file: inout system.File, _ out: WriteSpan<u8>, _ offset: Int) -> Result<Int, system.Error> {
+    var done = 0
+    while done < out.count {
+        let count = file.read_at(inout out[done..<out.count], offset: offset + done)?
+        if count == 0 {
+            break
+        }
+        done += count
+    }
+    return .ok(done)
+}
+
+func identify(_ path: ReadSpan<u8>) -> Result<core.Buffer<u8>, system.Error> uses system.Files {
+    var name = core.buffer<u8>(capacity: 48)
+    var file = system.Files.open_with(
+        path,
+        options: system.OpenOptions(nonblocking: true),
+        allocator: core.system_allocator()
+    )?
+    let info = file.info()?
+    if info.kind != .regular {
+        return .ok(consume name)
+    }
+    var hash = digest.Sha256.new()
+    var size: [u8; 8] = [0; 8]
+    for i in 0..<8 {
+        size[i] = u8(info.size >> (8 * i) & 255)
+    }
+    _ = hash.update(core.read_span(size))
+    var bytes: [u8; 65536] = [0; 65536]
+    for offset in [0, core.max(0, info.size - sample)] {
+        let count = read_full(&file, core.write_span(&bytes), offset)?
+        let view = core.read_span(bytes)
+        _ = hash.update(view[0..<count])
+    }
+    let value = hash.digest()
+    for i in 0..<16 {
+        for digit in [value[i] >> 4, value[i] & 15] {
+            name.append(if digit < 10 { 48 + digit } else { 87 + digit })
+        }
+    }
+    put(&name, ".resume")
+    return .ok(consume name)
+}
+
+public func make_directory(_ root: borrowing system.Directory, _ path: ReadSpan<u8>) -> Result<(), system.Error> {
+    if case .err(let error) = root.create_directory(path, permissions: 448, allocator: core.system_allocator()) {
+        if error.kind != .exists {
+            return .err(error)
+        }
+    }
+    return .ok(())
+}
+
+func folder() -> Result<system.Directory, system.Error> uses system.Files, system.Environment {
+    var path = state_folder.path()?
+    let root = system.Files.directory(core.string_bytes("/"), allocator: core.system_allocator())?
+    make_directory(root, path.span())?
+    put(&path, "/resume")
+    make_directory(root, path.span())?
+    return root.directory(path.span(), allocator: core.system_allocator())
+}
+
+public struct Store {
+    public var entry: Entry
+    public var found: Bool
+    public var external: Bool
+    var place: core.Buffer<system.Directory>
+    var name: core.Buffer<u8>
+    var saved: f64
+    var paused: Bool
+    var failed: Bool
+
+    public func active() -> Bool {
+        return self.place.count() > 0
+    }
+    public mutating func due(_ paused: Bool, _ time: f64) -> Bool {
+        let pausing = paused && !self.paused
+        self.paused = paused
+        return self.active() && (pausing || (!paused && time - self.saved >= 30.0))
+    }
+    public mutating func save(_ time: f64) {
+        if !self.active() {
+            return
+        }
+        self.saved = time
+        let result = if worth_keeping(self.entry.position, self.entry.duration) {
+            self.replace(time)
+        } else { self.remove() }
+        if case .err(let error) = result {
+            if !self.failed {
+                self.failed = true
+                print("Could not save the resume position (\(error.native_code))")
+            }
+        }
+    }
+    func remove() -> Result<(), system.Error> {
+        if case .err(let error) = self.place[0].remove(self.name.span(), allocator: core.system_allocator()) {
+            if error.kind != .not_found {
+                return .err(error)
+            }
+        }
+        return .ok(())
+    }
+    func replace(_ time: f64) -> Result<(), system.Error> {
+        var draft = core.buffer<u8>(capacity: 80)
+        for byte in self.name.span() {
+            draft.append(byte)
+        }
+        put_number(&draft, ".tmp", Int(time * 1000000000.0))
+        let named = draft.span()
+        let path = named[0..<named.count - 1]
+        let result = self.write(path)
+        if case .err(let error) = result {
+            _ = self.place[0].remove(path, allocator: core.system_allocator())
+            return .err(error)
+        }
+        return .ok(())
+    }
+    func write(_ draft: ReadSpan<u8>) -> Result<(), system.Error> {
+        let options = system.OpenOptions(access: .write, creation: .create_new, permissions: 384)
+        var file = self.place[0].open(draft, options: options, allocator: core.system_allocator())?
+        let encoded = encode(self.entry)
+        let text = encoded.span()
+        var done = 0
+        while done < text.count {
+            let count = file.write(text[done..<text.count])?
+            if count <= 0 {
+                return .err(system.Error(kind: .other, native_code: 0))
+            }
+            done += count
+        }
+        file.close()?
+        return self.place[0].rename(draft, to: self.name.span(), allocator: core.system_allocator())
+    }
+    public func prune(_ wall: Int) {
+        if self.active() {
+            _ = self.sweep(wall)
+        }
+    }
+    func sweep(_ wall: Int) -> Result<(), system.Error> {
+        var old = core.buffer<core.Array<u8>>(capacity: 8)
+        var entries = self.place[0].entries()?
+        while let item = entries.next(allocator: core.system_allocator())? {
+            let name = item.name.span()
+            if name.count < 39 || !same(name[32..<39], ".resume") {
+                continue
+            }
+            let info = self.place[0].info(name, allocator: core.system_allocator())?
+            if info.kind == .regular && wall - info.modified_seconds > (if name.count == 39 { year } else { day }) {
+                old.append(item.name)
+            }
+        }
+        for i in 0..<old.count() {
+            _ = self.place[0].remove(old[i].span(), allocator: core.system_allocator())
+        }
+        return .ok(())
+    }
+}
+
+func load(_ path: ReadSpan<u8>, _ store: inout Store) -> Result<(), system.Error> uses system.Files,
+    system.Environment {
+    store.name = identify(path)?
+    if store.name.count() == 0 {
+        return .ok(())
+    }
+    store.place.append(folder()?)
+    let opened = store.place[0].open(
+        store.name.span(),
+        options: system.OpenOptions(nonblocking: true),
+        allocator: core.system_allocator()
+    )
+    switch consume opened {
+        case .err(let error):
+            return if error.kind == .not_found { .ok(()) } else { .err(error) }
+        case .ok(var file):
+            var bytes: [u8; 4096] = [0; 4096]
+            let count = read_full(&file, core.write_span(&bytes), 0)?
+            let view = core.read_span(bytes)
+            if let entry = decode(view[0..<count]) {
+                store.entry = entry
+                store.found = true
+            }
+    }
+    return .ok(())
+}
+
+public func open(_ path: ReadSpan<u8>, _ duration: f64, enabled: Bool, time: f64) -> Store
+    uses system.Files, system.Environment {
+    var store = Store(
+        entry: Entry(),
+        found: false,
+        external: false,
+        place: core.buffer<system.Directory>(capacity: 1),
+        name: core.buffer<u8>(capacity: 0),
+        saved: time,
+        paused: false,
+        failed: false
+    )
+    if enabled && long_enough(duration) {
+        if case .err(let error) = load(path, &store) {
+            print("Could not read the resume position (\(error.native_code))")
+        }
+    }
+    store.found = store.found && worth_keeping(store.entry.position, duration)
+    store.entry.duration = duration
+    return consume store
+}

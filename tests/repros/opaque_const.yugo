@@ -1,0 +1,7 @@
+// Pinned raw.as_const requires Sized, but imported C AVDictionary is opaque.
+import media
+import raw
+unsafe func dictionary_const(_ pointer: *mut media.AVDictionary) -> *media.AVDictionary {
+    return raw.as_const(pointer)
+}
+func main() {}

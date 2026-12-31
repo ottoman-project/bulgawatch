@@ -1,0 +1,312 @@
+unsafe module
+import core
+import raw
+import simd
+import av1_header
+import av1_state
+import av1_tables
+import av1_lanes
+import av1_kernels
+import vp9_kernels
+import codec_row_progress
+
+typealias Block = av1_state.Block
+package struct Levels { package var values: [[[[u8;2];8];4];8] = [[[[0;2];8];4];8]; package var active: [Bool;4] = [false;4] }
+func level(_ h: *av1_header.Frame, _ segment: Int, _ i: Int, _ ref: Int, _ kind: Int, _ delta: Int) -> u8 {
+    var v = core.clamp(delta+(*h).levels[i],lower: 0,upper: 63)
+    if (*h).segmented && (*h).segments.active(segment,1+i) { v = core.clamp(v+Int((*h).segments.data[segment][1+i]),lower: 0,upper: 63) }
+    if (*h).delta_enabled {
+        let shift = v>>5; v += Int((*h).deltas.ref[ref])<<shift
+        if ref > 0 { v += Int((*h).deltas.mode[kind])<<shift }
+        v = core.clamp(v,lower: 0,upper: 63)
+    }
+    return u8(v)
+}
+package func levels(_ h: *av1_header.Frame, _ planes: Int) -> Levels {
+    var t = Levels()
+    for s in 0..<8 { for i in 0..<4 { for r in 0..<8 { for k in 0..<2 { t.values[s][i][r][k] = level(h,s,i,r,k,0) } } } }
+    let luma = (*h).levels[0] != 0 || (*h).levels[1] != 0
+    t.active = [luma,luma,luma && planes > 1 && (*h).levels[2] != 0,luma && planes > 1 && (*h).levels[3] != 0]
+    return t
+}
+@inline(.always) func strength(_ h: *av1_header.Frame, _ t: *Levels, _ b: *Block, _ i: Int) -> Int {
+    let mode = Int((*b).mode); let kind = if mode >= av1_state.nearest_mv && mode != av1_state.global_mv && mode != av1_state.global_global { 1 } else { 0 }
+    let ref = Int((*b).ref[0])
+    if (*h).delta_lf { return Int(level(h,Int((*b).segment),i,ref,kind,Int((*b).delta_lf[if (*h).delta_lf_multi { i } else { 0 }]))) }
+    return Int((*t).values[Int((*b).segment)][i][ref][kind])
+}
+typealias V = av1_lanes.V
+typealias Taps = [V;16]
+@inline(.always) func add(_ a: V, _ b: V) -> V { return av1_lanes.add(a,b) }
+@inline(.always) func sub(_ a: V, _ b: V) -> V { return av1_lanes.sub(a,b) }
+@inline(.always) func spread(_ t: borrowing Taps, _ a: Int, _ b: Int) -> V { return av1_lanes.high(av1_lanes.gap(t[7-a],t[7-b]),av1_lanes.gap(t[8+a],t[8+b])) }
+@inline(.always) func rounded(_ v: V, _ n: Int) -> V { var r = v; for i in 0..<8 { r.lanes[i] = i16(truncating: (u16(truncating: v.lanes[i]) &+ u16((1<<n)>>1))>>u16(n)) }; return r }
+
+struct Limits { var inner: V; var outer: V; var high: V; var bounds: V }
+@inline(.always) func limits<const Depth: Int>(_ levels: V, _ sharpness: Int) -> Limits {
+    var inner = levels; var outer = levels; var high = levels; let less = i16(if sharpness > 4 { 2 } else { if sharpness > 0 { 1 } else { 0 } }); let cap = i16(if sharpness > 0 { 9-sharpness } else { 63 })
+    let up = i16(Depth-8)
+    for i in 0..<8 {
+        let v = levels.lanes[i]; let n = core.max(i16(1),core.min(cap,v>>less))
+        inner.lanes[i] = if v == 0 { -1 } else { n<<up }; outer.lanes[i] = (2 &* (v &+ 2) &+ n)<<up; high.lanes[i] = (v>>4)<<up
+    }
+    return Limits(inner: inner,outer: outer,high: high,bounds: [i16(1<<(Depth-8)),i16((1<<(Depth-1))-1),i16((1<<Depth)-1),0,0,0,0,0])
+}
+@inline(.always) func smooth<const Depth: Int, const Reach: Int>(_ t: inout Taps, _ limit: borrowing Limits) -> Bool {
+    let inner = limit.inner; let outer = limit.outer; let high = limit.high
+    let step = spread(t,1,0); var worst = step
+    if Reach >= 3 { worst = av1_lanes.high(worst,spread(t,2,1)) }
+    if Reach >= 4 { worst = av1_lanes.high(worst,spread(t,3,2)) }
+    let across = add(av1_lanes.add(av1_lanes.gap(t[7],t[8]),av1_lanes.gap(t[7],t[8])),av1_lanes.shift(av1_lanes.gap(t[6],t[9]),1))
+    let mask = av1_lanes.both(av1_lanes.at_most(worst,inner),av1_lanes.at_most(across,outer))
+    if !av1_lanes.any(mask) { return false }
+    var flat = av1_lanes.splat(0); let one = av1_lanes.splat(1<<(Depth-8))
+    if Reach >= 3 {
+        var away = av1_lanes.high(step,spread(t,2,0))
+        if Reach >= 4 { away = av1_lanes.high(away,spread(t,3,0)) }
+        flat = av1_lanes.both(mask,av1_lanes.at_most(away,one))
+    }
+    let old = t; let rough = av1_lanes.without(mask,flat)
+    if av1_lanes.any(rough) {
+        let half = i16(1<<(Depth-1)); let top = i16((1<<Depth)-1)
+        let calm = av1_lanes.at_most(step,high); let slope = sub(old[8],old[7])
+        var f = av1_lanes.without(av1_lanes.clamp(sub(old[6],old[9]),-half,half-1),calm)
+        f = av1_lanes.both(av1_lanes.clamp(add(f,add(slope,add(slope,slope))),-half,half-1),rough)
+        var a = f; var b = f; var c = f
+        for i in 0..<8 {
+            a.lanes[i] = core.min(f.lanes[i] &+ 4,half-1)>>3; b.lanes[i] = core.min(f.lanes[i] &+ 3,half-1)>>3; c.lanes[i] = (a.lanes[i] &+ 1)>>1
+        }
+        a = av1_lanes.both(a,rough); b = av1_lanes.both(b,rough); c = av1_lanes.both(c,av1_lanes.both(rough,calm))
+        t[8] = av1_lanes.clamp(sub(old[8],a),0,top); t[7] = av1_lanes.clamp(add(old[7],b),0,top)
+        t[9] = av1_lanes.clamp(sub(old[9],c),0,top); t[6] = av1_lanes.clamp(add(old[6],c),0,top)
+    }
+    if Reach < 3 || !av1_lanes.any(flat) { return true }
+    if Reach == 3 {
+        let p = add(old[6],old[7]); let q = add(old[8],old[9]); let p2 = add(old[5],old[5]); let q2 = add(old[10],old[10])
+        t[6] = av1_lanes.choose(flat,rounded(add(add(p2,old[5]),add(add(p,p),old[8])),3),t[6])
+        t[7] = av1_lanes.choose(flat,rounded(add(add(old[5],add(p,p)),add(q,old[8])),3),t[7])
+        t[8] = av1_lanes.choose(flat,rounded(add(add(old[10],add(q,q)),add(p,old[7])),3),t[8])
+        t[9] = av1_lanes.choose(flat,rounded(add(add(q2,old[10]),add(add(q,q),old[7])),3),t[9])
+        return true
+    }
+    var broad = av1_lanes.splat(0)
+    if Reach == 7 { broad = refine(old,flat,one) }
+    if av1_lanes.any(av1_lanes.without(flat,broad)) {
+        let p3 = old[4]; let q3 = old[11]; let middle = add(old[7],old[8])
+        let left = add(add(p3,p3),add(old[5],old[6])); let right = add(add(q3,q3),add(old[9],old[10]))
+        t[5] = av1_lanes.choose(flat,rounded(add(add(left,p3),add(middle,old[5])),3),t[5])
+        t[6] = av1_lanes.choose(flat,rounded(add(add(left,old[6]),add(middle,old[9])),3),t[6])
+        t[7] = av1_lanes.choose(flat,rounded(add(add(sub(left,p3),middle),add(add(old[7],old[9]),old[10])),3),t[7])
+        t[8] = av1_lanes.choose(flat,rounded(add(add(sub(right,q3),middle),add(add(old[8],old[6]),old[5])),3),t[8])
+        t[9] = av1_lanes.choose(flat,rounded(add(add(right,old[9]),add(middle,old[6])),3),t[9])
+        t[10] = av1_lanes.choose(flat,rounded(add(add(right,q3),add(middle,old[10])),3),t[10])
+    }
+    if Reach == 7 && av1_lanes.any(broad) {
+        var sum = av1_lanes.splat(0)
+        const for k in 2..<14 {
+            sum = if k == 2 { first(old) } else { sub(add(sum,old[core.min(k+6,14)]),old[core.max(k-7,1)]) }
+            t[k] = av1_lanes.choose(broad,rounded(add(sum,add(old[k-1],add(old[k],old[k+1]))),4),t[k])
+        }
+    }
+    return true
+}
+@inline(.always) func refine(_ t: borrowing Taps, _ flat: V, _ one: V) -> V {
+    return av1_lanes.both(flat,av1_lanes.at_most(av1_lanes.high(spread(t,4,0),av1_lanes.high(spread(t,5,0),spread(t,6,0))),one))
+}
+
+@inline(.always) func first(_ t: borrowing Taps) -> V {
+    var sum = av1_lanes.splat(0)
+    const for j in -6...6 { sum = add(sum,t[core.max(2+j,1)]) }
+    return sum
+}
+
+const eight = av1_kernels.has_deblock && av1_kernels.deblock_lanes == 8
+const sixteen = av1_kernels.has_deblock && av1_kernels.deblock_lanes == 16
+@inline(.always) func wide<const Depth: Int, const Reach: Int, const Columns: Bool>(_ first: *mut u8, _ stride: Int, _ values: *i16, _ spare: *mut i16) {
+    const if eight { const if Depth == 8 { av1_kernels.deblock<Reach,true,Columns>(first,stride,values,spare) } else { av1_kernels.deblock<Reach,false,Columns>(first,stride,values,spare) } }
+}
+
+func column<T: core.UnsignedInteger, const Depth: Int, const Reach: Int>(_ s: *mut T, _ stride: Int, _ levels: V, _ sharpness: Int, _ spare: *mut i16) {
+    const if eight { if av1_kernels.available() {
+        let limit = limits<Depth>(levels,sharpness); let first = raw.cast<T,u8>(raw.offset(s,by: if Reach == 7 { -8 } else { -4 })); let values = raw.cast_const<Limits,i16>(&limit)
+        wide<Depth,Reach,true>(first,raw.size_of<T>() &* stride,values,spare)
+        return
+    } }
+    var t: Taps = [av1_lanes.splat(0);16]
+    if Reach == 7 {
+        for i in 0..<8 { let p = raw.offset(s,by: i &* stride); t[i] = av1_lanes.load<T>(raw.as_const(raw.offset(p,by: -8))); t[8+i] = av1_lanes.load<T>(raw.as_const(p)) }
+        let all = core.write_span(&t); vp9_kernels.vp9_transpose(inout all[0..<8]); vp9_kernels.vp9_transpose(inout all[8..<16])
+    } else {
+        for i in 0..<8 { t[4+i] = av1_lanes.load<T>(raw.as_const(raw.offset(s,by: i &* stride &- 4))) }
+        let all = core.write_span(&t); vp9_kernels.vp9_transpose(inout all[4..<12])
+    }
+    if !smooth<Depth,Reach>(&t,limits<Depth>(levels,sharpness)) { return }
+    if Reach == 7 {
+        { let all = core.write_span(&t); vp9_kernels.vp9_transpose(inout all[0..<8]); vp9_kernels.vp9_transpose(inout all[8..<16]) }
+        for i in 0..<8 { let p = raw.offset(s,by: i &* stride); av1_lanes.store<T>(raw.offset(p,by: -8),t[i]); av1_lanes.store<T>(p,t[8+i]) }
+    } else {
+        { let all = core.write_span(&t); vp9_kernels.vp9_transpose(inout all[4..<12]) }
+        for i in 0..<8 { av1_lanes.store<T>(raw.offset(s,by: i &* stride &- 4),t[4+i]) }
+    }
+}
+func line<T: core.UnsignedInteger, const Depth: Int, const Reach: Int>(_ s: *mut T, _ stride: Int, _ levels: V, _ sharpness: Int, _ spare: *mut i16) {
+    let limit = limits<Depth>(levels,sharpness)
+    const if eight { if av1_kernels.available() {
+        wide<Depth,Reach,false>(raw.cast<T,u8>(raw.offset(s,by: -Reach &* stride)),raw.size_of<T>() &* stride,raw.cast_const<Limits,i16>(&limit),spare)
+        return
+    } }
+    var t: Taps = [av1_lanes.splat(0);16]
+    const for k in (8-Reach)..<(8+Reach) { t[k] = av1_lanes.load<T>(raw.as_const(raw.offset(s,by: (k-8) &* stride))) }
+    if !smooth<Depth,Reach>(&t,limit) { return }
+    const for k in (if Reach == 2 { 6 } else { 9-Reach })..<(if Reach == 2 { 10 } else { 7+Reach }) { av1_lanes.store<T>(raw.offset(s,by: (k-8) &* stride),t[k]) }
+}
+
+func settings<const Depth: Int>(_ sharpness: Int) -> [i16;32] {
+    var t = [i16(0);32]
+    t[0] = i16(if sharpness > 0 { 9-sharpness } else { 63 }); t[1] = i16(1<<(Depth-8)); t[2] = i16((1<<(Depth-1))-1); t[3] = i16((1<<Depth)-1)
+    t[4] = i16(if sharpness > 4 { 2 } else { if sharpness > 0 { 1 } else { 0 } }); t[8] = i16(Depth-8)
+    for i in 0..<16 { t[16+i] = i16(truncating: 0x8000|(i>>2)) }
+    return t
+}
+
+func segments<T: core.UnsignedInteger, const Depth: Int, const Columns: Bool>(_ s: *mut T, _ stride: Int, _ reach: u32, _ levels: u32, _ set: *i16, _ spare: *mut i16) {
+    var left = levels
+    while left != 0 {
+        let r = (reach>>(u32(core.trailing_zeros(left))&24))&255
+        // Values stay below 128, so no byte borrows from the next one.
+        let same = (((u32(0x80808080) &- (reach ^ (r &* 0x01010101)))&0x80808080)>>7) &* 255; let now = left&same; left &= ~same
+        switch r {
+        case 2: segment<T,Depth,Columns,2>(s,stride,now,set,spare)
+        case 3: segment<T,Depth,Columns,3>(s,stride,now,set,spare)
+        case 4: segment<T,Depth,Columns,4>(s,stride,now,set,spare)
+        default: segment<T,Depth,Columns,7>(s,stride,now,set,spare)
+        }
+    }
+}
+@inline(.always) func segment<T: core.UnsignedInteger, const Depth: Int, const Columns: Bool, const Reach: Int>(_ s: *mut T, _ stride: Int, _ levels: u32, _ set: *i16, _ spare: *mut i16) {
+    const if sixteen {
+        let first = raw.cast<T,u8>(raw.offset(s,by: if Columns { if Reach == 7 { -8 } else { -4 } } else { -Reach &* stride })); let step = raw.size_of<T>() &* stride
+        const if Depth == 8 { av1_kernels.deblock_segments<Reach,true,Columns>(first,step,Int(levels),set,spare) } else { av1_kernels.deblock_segments<Reach,false,Columns>(first,step,Int(levels),set,spare) }
+    }
+}
+
+struct Area { var reach: [[u8;16];16] = [[0;16];16]; var level: [[u8;16];16] = [[0;16];16] }
+@inline(.always) func reach(_ a: Int, _ b: Int, _ plane: Int) -> u8 {
+    let n = core.min(a,b)
+    return if n == 2 { 2 } else { if plane > 0 { 3 } else { if n == 3 { 4 } else { 7 } } }
+}
+func pair<T: core.UnsignedInteger, const Depth: Int>(_ s: *mut T, _ stride: Int, _ rows: Bool, _ reach: u8, _ levels: V, _ sharpness: Int, _ spare: *mut i16) {
+    switch reach {
+    case 2: if rows { line<T,Depth,2>(s,stride,levels,sharpness,spare) } else { column<T,Depth,2>(s,stride,levels,sharpness,spare) }
+    case 3: if rows { line<T,Depth,3>(s,stride,levels,sharpness,spare) } else { column<T,Depth,3>(s,stride,levels,sharpness,spare) }
+    case 4: if rows { line<T,Depth,4>(s,stride,levels,sharpness,spare) } else { column<T,Depth,4>(s,stride,levels,sharpness,spare) }
+    default: if rows { line<T,Depth,7>(s,stride,levels,sharpness,spare) } else { column<T,Depth,7>(s,stride,levels,sharpness,spare) }
+    }
+}
+@inline(.always) func halves(_ a: u8, _ b: u8) -> V { var v = av1_lanes.splat(0); for i in 0..<4 { v.lanes[i] = i16(a); v.lanes[i+4] = i16(b) }; return v }
+
+@inline(.always) func apply<T: core.UnsignedInteger, const Depth: Int>(_ s: *mut T, _ stride: Int, _ rows: Bool, _ r0: u8, _ r1: u8, _ l0: u8, _ l1: u8, _ sharpness: Int, _ spare: *mut i16) {
+    if (l0|l1) == 0 { return }
+    if r0 == r1 || l0 == 0 || l1 == 0 { pair<T,Depth>(s,stride,rows,if l0 != 0 { r0 } else { r1 },halves(l0,l1),sharpness,spare); return }
+    pair<T,Depth>(s,stride,rows,r0,halves(l0,0),sharpness,spare); pair<T,Depth>(s,stride,rows,r1,halves(0,l1),sharpness,spare)
+}
+@inline(.always) func size(_ p: *u8, _ i: Int) -> Int { return Int(raw.read_unaligned(raw.offset_const(p,by: i))) }
+@inline(.always) func blank(_ p: *mut u8) { raw.write_unaligned(raw.cast<u8,simd.Vector<u64,2>>(p),value: [u64(0),u64(0)]) }
+
+func edges(_ f: borrowing av1_state.Frame, _ t: *Levels, _ p: Int, _ grid: *u8, _ x0: Int, _ y0: Int, _ w: Int, _ n: Int, _ sx: Int, _ sy: Int, _ across: *mut Area, _ down: *mut Area) {
+    let h = f.h; let i = if p == 0 { 0 } else { p+1 }; let k = if p == 0 { 1 } else { p+1 }; let widths: *u8 = &av1_tables.tx_width_log2[0]; let heights: *u8 = &av1_tables.tx_height_log2[0]
+    for y in 0..<n { blank(&(*across).level[y][0]); blank(&(*down).level[y][0]) }
+    for y in 0..<n {
+        let sizes = raw.offset_const(grid,by: (y0+y) &* f.stride &+ x0); let r = ((y0+y)<<sy)|sy; var x = 0
+        while x < w {
+            let tx = size(sizes,x); let lw = size(widths,tx); let lh = size(heights,tx); let here = x; x = x &+ (1<<((lw-2)&7))
+            if ((4*(y0+y))&((1<<(lh&7))-1)) != 0 { continue }
+            let c = ((x0+here)<<sx)|sx; let b = raw.as_const(f.at(r,c)); let inside = (*b).skip && (*b).ref[0] > 0
+            if x0+here > 0 && !(inside && ((x0+here)<<sx) != (Int((*b).col)& ~sx)) {
+                let own = strength(h,t,b,i)
+                for m in 0..<core.min(1<<((lh-2)&7),n-y) {
+                    var v = own
+                    if v == 0 { v = strength(h,t,raw.as_const(f.at(r+(m<<sy),c-(1<<sx))),i) }
+                    (*across).level[y+m][here] = u8(truncating: v); (*across).reach[y+m][here] = reach(lw,size(widths,size(sizes,m*f.stride+here-1)),p)
+                }
+            }
+            if y0+y > 0 && !(inside && ((y0+y)<<sy) != (Int((*b).row)& ~sy)) {
+                let own = strength(h,t,b,k)
+                for m in here..<core.min(x,w) {
+                    var v = own
+                    if v == 0 { v = strength(h,t,raw.as_const(f.at(r-(1<<sy),((x0+m)<<sx)|sx)),k) }
+                    (*down).level[y][m] = u8(truncating: v); (*down).reach[y][m] = reach(lh,size(heights,size(sizes,m-f.stride)),p)
+                }
+            }
+        }
+    }
+}
+@inline(.always) func four(_ p: *mut u8) -> u32 { return raw.read_unaligned(raw.cast_const<u8,u32>(raw.as_const(p))) }
+
+@inline(.always) func stack(_ p: *mut u8) -> u32 { return u32(*p) | (u32(*raw.offset(p,by: 16))<<8) | (u32(*raw.offset(p,by: 32))<<16) | (u32(*raw.offset(p,by: 48))<<24) }
+@inline(.always) func word(_ p: *mut u8) -> u64 { return raw.read_unaligned(raw.cast_const<u8,u64>(raw.as_const(p))) }
+// Edges between rows are filtered one area behind those between columns,
+// because the left edges of the next area still change samples of this one.
+// With gates, they also wait until the row above has finished the same area,
+// because both change the lines near the boundary.
+package func row<T: core.UnsignedInteger, const Depth: Int>(_ f: borrowing av1_state.Frame, _ t: *Levels, _ planes: borrowing [*mut u8;3], _ strides: [Int;3], _ index: Int, _ gates: *codec_row_progress.Rows) {
+    let h = f.h; let columns = ((*h).width+3)>>2; let top = 16*index; let last = core.min(top+16,((*h).height+3)>>2); let sharpness = (*h).sharpness
+    if !(*t).active[0] { return }
+    var across = Area(); var down: [Area;2] = [Area(),Area()]
+    let fast = sixteen && av1_kernels.available(); var facts = settings<Depth>(sharpness); let first: *mut i16 = &facts[0]
+    var storage = [av1_lanes.splat(0);av1_kernels.deblock_spare/8+1]; let room = raw.cast<V,i16>(&storage[0]); let spare = raw.offset(room,by: (Int(raw.address(raw.as_const(room)))&16)>>1)
+    for p in 0..<f.planes {
+        if p > 0 && !(*t).active[p+1] { continue }
+        let sx = if p > 0 { f.sub_x } else { 0 }; let sy = if p > 0 { f.sub_y } else { 0 }; let stride = strides[p]
+        let grid = raw.as_const(f.tx[if p > 0 { 1 } else { 0 }]); let x1 = (columns+sx)>>sx; let y0 = top>>sy; let n = ((last+sy)>>sy)-y0
+        let base = raw.offset(raw.cast<u8,T>(planes[p]),by: 4 &* y0 &* stride); let areas = (x1+15)>>4
+        for a in 0...areas {
+            if a < areas {
+                let w = core.min(16,x1-16*a); let at = raw.offset(base,by: 64*a)
+                edges(f,t,p,grid,16*a,y0,w,n,sx,sy,&across,&down[a&1])
+                for y in n..<((n+3)& ~3) { blank(&across.level[y][0]) }
+                var y = 0
+                while y < n {
+                    let to = raw.offset(at,by: 4 &* y &* stride)
+                    if fast {
+                        for g in 0..<2 {
+                            var set = word(&across.level[y][8*g]) | word(&across.level[y+1][8*g]) | word(&across.level[y+2][8*g]) | word(&across.level[y+3][8*g])
+                            while set != 0 {
+                                let x = 8*g+(Int(core.trailing_zeros(set))>>3); set &= ~(u64(255)<<u64((x&7)<<3))
+                                segments<T,Depth,true>(raw.offset(to,by: 4*x),stride,stack(&across.reach[y][x]),stack(&across.level[y][x]),raw.as_const(first),spare)
+                            }
+                        }
+                        y += 4; continue
+                    }
+                    for g in 0..<2 {
+                        var set = word(&across.level[y][8*g]) | word(&across.level[y+1][8*g])
+                        while set != 0 {
+                            let x = 8*g+(Int(core.trailing_zeros(set))>>3); set &= ~(u64(255)<<u64((x&7)<<3))
+                            apply<T,Depth>(raw.offset(to,by: 4*x),stride,false,across.reach[y][x],across.reach[y+1][x],across.level[y][x],across.level[y+1][x],sharpness,spare)
+                        }
+                    }
+                    y += 2
+                }
+            }
+            if a == 0 { continue }
+            let at = raw.offset(base,by: 64*(a-1)); let step = 4096*p+a; let area: *mut Area = &down[(a-1)&1]
+            if gates != nil && index > 0 { let _ = (*raw.offset_const(gates,by: index-1)).read(step) }
+            for y in 0..<n {
+                let to = raw.offset(at,by: 4 &* y &* stride)
+                if fast {
+                    var x = 0
+                    while x < 16 { let levels = four(&(*area).level[y][x]); if levels != 0 { segments<T,Depth,false>(raw.offset(to,by: 4*x),stride,four(&(*area).reach[y][x]),levels,raw.as_const(first),spare) }; x += 4 }
+                    continue
+                }
+                for g in 0..<2 {
+                    var set = word(&(*area).level[y][8*g])
+                    while set != 0 {
+                        let x = 8*g+((Int(core.trailing_zeros(set))>>4)<<1); set &= ~(u64(0xffff)<<u64((x&7)<<3))
+                        apply<T,Depth>(raw.offset(to,by: 4*x),stride,true,(*area).reach[y][x],(*area).reach[y][x+1],(*area).level[y][x],(*area).level[y][x+1],sharpness,spare)
+                    }
+                }
+            }
+            if gates != nil { (*raw.offset_const(gates,by: index)).signal(step) }
+        }
+    }
+}

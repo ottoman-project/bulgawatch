@@ -1,0 +1,361 @@
+import core
+import codec_bits
+import vvc_params
+import media_error
+
+public enum Kind: core.Equatable { case b; case p; case i }
+
+public let trail: Int = 0
+public let stsa: Int = 1
+public let radl: Int = 2
+public let rasl: Int = 3
+public let idr_radl: Int = 7
+public let idr_lone: Int = 8
+public let cra: Int = 9
+public let gdr: Int = 10
+
+public struct Layout {
+    public var width: Int = 0; public var height: Int = 0; public var cols: Int = 1; public var rows: Int = 1
+    public var col: [u16;65] = [u16(0);65]; public var row: [u16;65] = [u16(0);65]
+    public var rectangular: Bool = true; public var slice_count: Int = 1
+    public var slices: [vvc_params.Area;600] = [vvc_params.Area();600]
+    public var first: [u16;65] = [u16(0);65]; public var order: [u16;600] = [u16(0);600]
+    public var ids: [u16;64] = [u16(0);64]
+    public func tile_col(_ x: Int) -> Int { var i = 0; while i < self.cols-1 && Int(self.col[i+1]) <= x { i += 1 }; return i }
+    public func tile_row(_ y: Int) -> Int { var i = 0; while i < self.rows-1 && Int(self.row[i+1]) <= y { i += 1 }; return i }
+}
+public func layout(_ s: borrowing vvc_params.Sequence, _ p: borrowing vvc_params.Parameters, _ l: inout Layout) -> Result<(),i32> {
+    let most = core.max(8,1<<s.min_cb)
+    if p.width%most != 0 || p.height%most != 0 || p.width > s.format.coded_width || p.height > s.format.coded_height { return .err(media_error.invalid_input) }
+    if !s.resize && (p.width != s.format.coded_width || p.height != s.format.coded_height) { return .err(media_error.invalid_input) }
+    if !p.whole && p.ctb != s.ctb { return .err(media_error.invalid_input) }
+    l = Layout(); l.width = s.ctbs(p.width); l.height = s.ctbs(p.height); l.rectangular = p.rectangular
+    if p.whole { l.col[1] = u16(l.width); l.row[1] = u16(l.height) }
+    else { l.cols = p.cols; l.rows = p.rows; l.col = p.col; l.row = p.row }
+    for i in 0..<s.subpicture_count {
+        l.ids[i] = if s.explicit_ids && p.ids_present { p.ids[i] } else { s.subpictures[i].id }
+    }
+    if s.explicit_ids && p.ids_present && p.id_count != s.subpicture_count { return .err(media_error.invalid_input) }
+    if !p.rectangular { return .ok(()) }
+    if p.whole || p.by_subpicture {
+        l.slice_count = s.subpicture_count
+        for i in 0..<s.subpicture_count {
+            let q = s.subpictures[i]
+            var a = vvc_params.Area(); a.x0 = q.x; a.y0 = q.y; a.x1 = q.x+q.w; a.y1 = q.y+q.h
+            if !s.subpicture_info { a.x1 = u16(l.width); a.y1 = u16(l.height) }
+            if Int(a.x1) > l.width || Int(a.y1) > l.height { return .err(media_error.invalid_input) }
+            l.slices[i] = a
+        }
+    } else { l.slice_count = p.slice_count; l.slices = p.slices }
+    var area = 0
+    for i in 0..<l.slice_count { let a = l.slices[i]; area += Int(a.x1-a.x0)*Int(a.y1-a.y0) }
+    if area != l.width*l.height { return .err(media_error.invalid_input) }
+    var n = 0
+    for i in 0..<s.subpicture_count {
+        let q = s.subpictures[i]; l.first[i] = u16(n)
+        for j in 0..<l.slice_count {
+            let a = l.slices[j]
+            if a.x0 >= q.x && a.x0 < q.x+q.w && a.y0 >= q.y && a.y0 < q.y+q.h {
+                if n == l.slice_count { return .err(media_error.invalid_input) }
+                l.order[n] = u16(j); n += 1
+            }
+        }
+    }
+    l.first[s.subpicture_count] = u16(n)
+    return if n == l.slice_count { .ok(()) } else { .err(media_error.invalid_input) }
+}
+
+public struct References {
+    public var list: vvc_params.List = vvc_params.List()
+    public var has_cycle: Int = 0; public var cycle: [i32;29] = [i32(0);29]
+}
+public struct Weight { public var flags: Int = 0; public var w: [i16;3] = [i16(0);3]; public var o: [i16;3] = [i16(0);3] }
+public struct Weights {
+    public var luma: Int = 0; public var chroma: Int = 0; public var count: [Int;2] = [0;2]
+    public var table: [[Weight;15];2] = [[Weight();15];2]
+}
+
+public struct Adaptive {
+    public var on: Bool = false; public var count: Int = 0; public var sets: [u8;7] = [u8(0);7]
+    public var cb: Bool = false; public var cr: Bool = false; public var chroma: Int = 0; public var cross: [Int;2] = [-1;2]
+}
+public struct Picture {
+    public var valid: Bool = false; public var parameters: Int = 0
+    public var recovery: Bool = false; public var gdr: Bool = false; public var reference: Bool = true
+    public var inter: Bool = false; public var intra: Bool = true; public var lsb: Int = 0; public var recovery_count: Int = 0
+    public var msb: Int = -1; public var output: Bool = true
+    public var alf: Adaptive = Adaptive(); public var lmcs: Int = -1; public var chroma_scaling: Bool = false; public var scaling: Int = -1
+    public var lines: vvc_params.Lines = vvc_params.Lines(); public var references: [References;2] = [References();2]
+    public var split_intra: vvc_params.Split = vvc_params.Split(); public var split_chroma: vvc_params.Split = vvc_params.Split(); public var split_inter: vvc_params.Split = vvc_params.Split()
+    public var qp_depth: [Int;2] = [0;2]; public var chroma_qp_depth: [Int;2] = [0;2]
+    public var temporal: Bool = false; public var collocated_l0: Bool = true; public var collocated: Int = 0
+    public var mmvd_full: Bool = false; public var l1_zero: Bool = true
+    public var bdof: Bool = false; public var dmvr: Bool = false; public var prof: Bool = false
+    public var weights: Weights = Weights(); public var qp: Int = 0; public var joint_sign: Bool = false
+    public var sao: Bool = false; public var sao_chroma: Bool = false; public var filter: vvc_params.Offsets = vvc_params.Offsets()
+}
+func adaptive(_ b: inout vvc_params.Bits, _ s: borrowing vvc_params.Sequence) -> Result<Adaptive,i32> {
+    var a = Adaptive(); a.on = b.flag()?
+    if !a.on { return .ok(a) }
+    a.count = b.u(3)?; for i in 0..<a.count { a.sets[i] = u8(b.u(3)?) }
+    if s.chroma { a.cb = b.flag()?; a.cr = b.flag()? }
+    if a.cb || a.cr { a.chroma = b.u(3)? }
+    if s.ccalf { for c in 0..<2 { if b.flag()? { a.cross[c] = b.u(3)? } } }
+    return .ok(a)
+}
+func references(_ b: inout vvc_params.Bits, _ s: borrowing vvc_params.Sequence, _ p: borrowing vvc_params.Parameters, _ out: inout [References;2]) -> Result<(),i32> {
+    var stored = false; var index = 0
+    for i in 0..<2 {
+        let n = s.list_count[i]; let told = i == 0 || p.list1_index; var r = References()
+        if told { stored = n > 0 && b.flag()? } else if n == 0 { stored = false }
+        if stored {
+            if told { index = if n > 1 { b.u(vvc_params.bits_for(n))? } else { 0 } }
+            else if n == 1 { index = 0 }
+            if index >= n { return .err(media_error.invalid_input) }
+            r.list = s.lists[i][index]
+        } else { r.list = vvc_params.list(&b,s,false)? }
+        var cycle = 0
+        for j in 0..<r.list.count {
+            if (r.list.long>>j&1) == 0 { continue }
+            if r.list.in_header { r.list.value[j] = i32(b.u(s.poc_bits)?) }
+            if b.flag()? { r.has_cycle |= 1<<j; cycle += b.ue()? }
+            if cycle > 1<<(32-s.poc_bits) { return .err(media_error.invalid_input) }
+            r.cycle[j] = i32(core.min(cycle,2147483647))
+        }
+        out[i] = r
+    }
+    return .ok(())
+}
+func weights(_ b: inout vvc_params.Bits, _ s: borrowing vvc_params.Sequence, _ p: borrowing vvc_params.Parameters, _ n0: Int, _ n1: Int) -> Result<Weights,i32> {
+    var t = Weights(); t.luma = b.up_to(7)?; t.chroma = t.luma
+    if s.chroma { t.chroma += b.within(-7,7)?; if t.chroma < 0 || t.chroma > 7 { return .err(media_error.invalid_input) } }
+    for l in 0..<2 {
+        var n = if l == 0 { n0 } else { if p.weighted_bi { n1 } else { 0 } }
+        if p.weights_in_ph && n > 0 {
+            let sent = b.ue()?; if sent < 1 || sent > core.min(15,n) { return .err(media_error.invalid_input) }
+            n = sent
+        }
+        if n > 15 { return .err(media_error.invalid_input) }
+        t.count[l] = n
+        for i in 0..<n { if b.flag()? { t.table[l][i].flags = 1 } }
+        if s.chroma { for i in 0..<n { if b.flag()? { t.table[l][i].flags |= 2 } } }
+        for i in 0..<n {
+            var e = t.table[l][i]
+            e.w = [i16(1<<t.luma),i16(1<<t.chroma),i16(1<<t.chroma)]
+            if (e.flags&1) != 0 { e.w[0] += i16(b.within(-128,127)?); e.o[0] = i16(b.within(-128,127)?) }
+            if (e.flags&2) != 0 {
+                for c in 1..<3 {
+                    let w = (1<<t.chroma)+b.within(-128,127)?; let d = b.within(-512,508)?
+                    e.w[c] = i16(w); e.o[c] = i16(core.max(-128,core.min(127,128+d-((128*w)>>t.chroma))))
+                }
+            }
+            t.table[l][i] = e
+        }
+    }
+    return .ok(t)
+}
+func deblocking(_ b: inout vvc_params.Bits, _ p: borrowing vvc_params.Parameters, _ base: vvc_params.Offsets) -> Result<vvc_params.Offsets,i32> {
+    var o = base
+    if !b.flag()? { return .ok(o) }
+    o.disabled = !p.filter.disabled && b.flag()?
+    if !o.disabled { vvc_params.offsets(&b,p.chroma_offsets,&o)? }
+    return .ok(o)
+}
+
+public func picture_parameters(_ rbsp: ReadSpan<u8>, _ in_slice: Bool) -> Result<Int,i32> {
+    var b = vvc_params.Bits(bytes: rbsp)
+    if in_slice { _ = b.u(1)? }
+    let recovery = b.flag()?; _ = b.u(1)?
+    if recovery { _ = b.u(1)? }
+    if b.flag()? { _ = b.u(1)? }
+    return b.up_to(63)
+}
+public func picture(_ b: inout vvc_params.Bits, _ s: borrowing vvc_params.Sequence, _ p: borrowing vvc_params.Parameters, _ h: inout Picture) -> Result<(),i32> {
+    h = Picture(); h.recovery = b.flag()?; h.reference = !b.flag()?
+    if h.recovery { h.gdr = b.flag()? }
+    h.inter = b.flag()?
+    if h.inter { h.intra = b.flag()? }
+    h.parameters = b.up_to(63)?; h.lsb = b.u(s.poc_bits)?
+    if h.gdr { h.recovery_count = b.up_to(1<<s.poc_bits)? }
+    b.skip(s.extra_ph)?
+    if s.msb_bits > 0 && b.flag()? { h.msb = b.u(s.msb_bits)? }
+    if s.alf && p.alf_in_ph { h.alf = adaptive(&b,s)? }
+    if s.lmcs && b.flag()? { h.lmcs = b.u(2)?; if s.chroma { h.chroma_scaling = b.flag()? } }
+    if s.scaling && b.flag()? { h.scaling = b.u(3)? }
+    h.lines = s.lines
+    if s.boundaries && !s.boundaries_here && b.flag()? { h.lines = vvc_params.lines(&b,p.width,p.height)? }
+    if p.output && h.reference { h.output = b.flag()? }
+    if p.lists_in_ph { references(&b,s,p,&h.references)? }
+    h.split_intra = s.intra; h.split_chroma = s.intra_chroma; h.split_inter = s.inter
+    let changed = s.split_override && b.flag()?; let limit = core.min(6,s.ctb)
+    if h.intra {
+        if changed {
+            h.split_intra = vvc_params.split(&b,s.ctb,s.min_cb,if s.dual_tree { limit } else { s.ctb })?
+            if s.dual_tree { h.split_chroma = vvc_params.split(&b,s.ctb,s.min_cb,limit)? }
+        }
+        let most = 2*(s.ctb-h.split_intra.min_qt+h.split_intra.depth)
+        if p.qp_delta { h.qp_depth[0] = b.up_to(most)? }
+        if p.choices > 0 { h.chroma_qp_depth[0] = b.up_to(most)? }
+    }
+    h.bdof = s.bdof && !s.bdof_control; h.dmvr = s.dmvr && !s.dmvr_control; h.prof = s.prof
+    let n0 = h.references[0].list.count; let n1 = h.references[1].list.count
+    if h.inter {
+        if changed { h.split_inter = vvc_params.split(&b,s.ctb,s.min_cb,s.ctb)? }
+        let most = 2*(s.ctb-h.split_inter.min_qt+h.split_inter.depth)
+        if p.qp_delta { h.qp_depth[1] = b.up_to(most)? }
+        if p.choices > 0 { h.chroma_qp_depth[1] = b.up_to(most)? }
+        if s.temporal {
+            h.temporal = b.flag()?
+            if h.temporal && p.lists_in_ph {
+                if n1 > 0 { h.collocated_l0 = b.flag()? }
+                let n = if h.collocated_l0 { n0 } else { n1 }
+                if n > 1 { h.collocated = b.up_to(n-1)? }
+            }
+        }
+        if s.mmvd_full { h.mmvd_full = b.flag()? }
+        if !p.lists_in_ph || n1 > 0 {
+            h.l1_zero = b.flag()?
+            if s.bdof_control { h.bdof = !b.flag()? }
+            if s.dmvr_control { h.dmvr = !b.flag()? }
+        }
+        if s.prof_control { h.prof = !b.flag()? }
+        if (p.weighted || p.weighted_bi) && p.weights_in_ph { h.weights = weights(&b,s,p,n0,n1)? }
+    }
+    if p.qp_in_ph { h.qp = b.within(-100,100)? }
+    if s.joint_chroma { h.joint_sign = b.flag()? }
+    if s.sao && p.sao_in_ph { h.sao = b.flag()?; if s.chroma { h.sao_chroma = b.flag()? } }
+    h.filter = p.filter
+    if p.filter_in_ph { h.filter = deblocking(&b,p,p.filter)? }
+    if p.ph_extension { let n = b.up_to(256)?; b.skip(8*n)? }
+    h.valid = true
+    return .ok(())
+}
+
+public struct Slice {
+    public var kind: Kind = Kind.i; public var subpicture: Int = 0; public var discard_prior: Bool = false
+    public var area: vvc_params.Area = vvc_params.Area(); public var tile: Int = 0; public var tiles: Int = 0
+    public var address: Int = 0
+    public var alf: Adaptive = Adaptive(); public var lmcs: Bool = false; public var scaling: Bool = false
+    public var references: [References;2] = [References();2]; public var active: [Int;2] = [0;2]
+    public var cabac_init: Bool = false; public var collocated_l0: Bool = true; public var collocated: Int = 0
+    public var weights: Weights = Weights(); public var qp: Int = 26; public var chroma_qp: [Int;3] = [0;3]; public var chroma_choice: Bool = false
+    public var sao: Bool = false; public var sao_chroma: Bool = false; public var filter: vvc_params.Offsets = vvc_params.Offsets()
+    public var dependent_quant: Bool = false; public var sign_hiding: Bool = false; public var plain_skip: Bool = false
+    public var data: Int = 0
+}
+
+public func pieces(_ l: borrowing Layout, _ s: borrowing Slice, _ wavefront: Bool) -> Int {
+    var n = 0
+    if l.rectangular {
+        let x0 = l.tile_col(Int(s.area.x0)); let x1 = l.tile_col(Int(s.area.x1)-1)+1
+        let y0 = l.tile_row(Int(s.area.y0)); let y1 = l.tile_row(Int(s.area.y1)-1)+1
+        return (x1-x0)*(if wavefront { Int(s.area.y1-s.area.y0) } else { y1-y0 })
+    }
+    for t in s.tile..<(s.tile+s.tiles) { let r = t/l.cols; n += if wavefront { Int(l.row[r+1]-l.row[r]) } else { 1 } }
+    return n
+}
+
+public func slice(_ b: inout vvc_params.Bits, _ nal: Int, _ q: borrowing vvc_params.Sequence, _ p: borrowing vvc_params.Parameters,
+    _ l: borrowing Layout, _ h: borrowing Picture, _ in_slice: Bool, _ s: inout Slice, _ ends: inout core.Buffer<u32>) -> Result<(),i32> {
+    s = Slice(); ends.clear()
+    if q.subpicture_info {
+        let id = b.u(q.id_bits)?; s.subpicture = -1
+        for i in 0..<q.subpicture_count { if Int(l.ids[i]) == id { s.subpicture = i; break } }
+        if s.subpicture < 0 { return .err(media_error.invalid_input) }
+    }
+    let first = Int(l.first[s.subpicture]); let count = Int(l.first[s.subpicture+1])-first; let tiles = l.cols*l.rows
+    if l.rectangular {
+        if count > 1 { s.address = b.u(vvc_params.bits_for(count))? }
+        if s.address >= count { return .err(media_error.invalid_input) }
+        s.address = Int(l.order[first+s.address]); s.area = l.slices[s.address]
+    } else {
+        if tiles > 1 { s.address = b.u(vvc_params.bits_for(tiles))? }
+        s.tile = s.address
+    }
+    b.skip(q.extra_sh)?
+    if !l.rectangular {
+        s.tiles = 1
+        if tiles-s.tile > 1 { s.tiles = b.up_to(tiles-s.tile-1)?+1 }
+        if s.tile+s.tiles > tiles { return .err(media_error.invalid_input) }
+    }
+    if h.inter { switch b.up_to(2)? { case 0: s.kind = .b; case 1: s.kind = .p; default: s.kind = .i } }
+    if s.kind == .i && !h.intra { return .err(media_error.invalid_input) }
+    if nal >= idr_radl && nal <= gdr { s.discard_prior = b.flag()? }
+    s.alf = h.alf
+    if q.alf && !p.alf_in_ph { s.alf = adaptive(&b,q)? }
+    s.lmcs = h.lmcs >= 0 && (in_slice || b.flag()?)
+    s.scaling = h.scaling >= 0 && (in_slice || b.flag()?)
+    if p.lists_in_ph { s.references = h.references }
+    else if (nal != idr_radl && nal != idr_lone) || q.idr_lists { references(&b,q,p,&s.references)? }
+    let n = [s.references[0].list.count,s.references[1].list.count]
+    let used = [if s.kind == .i { false } else { true },s.kind == .b]; var told = true
+    if (used[0] && n[0] > 1) || (used[1] && n[1] > 1) { told = b.flag()? }
+    let sent = told && ((used[0] && n[0] > 1) || (used[1] && n[1] > 1))
+    for i in 0..<2 {
+        if !used[i] { continue }
+        s.active[i] = if told { 1 } else { core.min(n[i],p.active[i]) }
+        if sent && n[i] > 1 { s.active[i] = b.up_to(14)?+1 }
+        if n[i] < s.active[i] { return .err(media_error.invalid_input) }
+    }
+    if s.kind != .i {
+        if p.cabac_init { s.cabac_init = b.flag()? }
+        if h.temporal {
+            if p.lists_in_ph { s.collocated_l0 = s.kind == .p || h.collocated_l0; s.collocated = h.collocated }
+            else {
+                if s.kind == .b { s.collocated_l0 = b.flag()? }
+                let k = s.active[if s.collocated_l0 { 0 } else { 1 }]
+                if k > 1 { s.collocated = b.up_to(k-1)? }
+            }
+            if s.collocated >= s.active[if s.collocated_l0 { 0 } else { 1 }] { return .err(media_error.invalid_input) }
+        }
+        if (p.weighted && s.kind == .p) || (p.weighted_bi && s.kind == .b) {
+            s.weights = if p.weights_in_ph { h.weights } else { weights(&b,q,p,s.active[0],s.active[1])? }
+        }
+    }
+    let change = if p.qp_in_ph { h.qp } else { b.within(-100,100)? }; s.qp = p.qp+change
+    if s.qp < -6*(q.depth-8) || s.qp > 63 { return .err(media_error.invalid_input) }
+    if p.slice_chroma { for c in 0..<(if q.joint_chroma { 3 } else { 2 }) { s.chroma_qp[c] = b.within(-12,12)? } }
+    for c in 0..<3 {
+        s.chroma_qp[c] += Int(p.chroma_qp[c])
+        if s.chroma_qp[c] < -12 || s.chroma_qp[c] > 12 { return .err(media_error.invalid_input) }
+    }
+    if p.choices > 0 { s.chroma_choice = b.flag()? }
+    s.sao = h.sao; s.sao_chroma = h.sao_chroma
+    if q.sao && !p.sao_in_ph { s.sao = b.flag()?; if q.chroma { s.sao_chroma = b.flag()? } }
+    s.filter = h.filter
+    if p.override_filter && !p.filter_in_ph { s.filter = deblocking(&b,p,h.filter)? }
+    if q.dependent_quant { s.dependent_quant = b.flag()? }
+    if q.sign_hiding && !s.dependent_quant { s.sign_hiding = b.flag()? }
+    if q.transform_skip && !s.dependent_quant && !s.sign_hiding { s.plain_skip = b.flag()? }
+    if p.sh_extension { let k = b.up_to(256)?; b.skip(8*k)? }
+    if q.entry_points {
+        let k = pieces(l,s,q.wavefront)-1
+        if k > 0 {
+            let width = b.up_to(31)?+1
+            if k*width > 8*b.bytes.count { return .err(media_error.invalid_input) }
+            for _ in 0..<k { if case .err(_) = ends.try_append(u32(b.u(width)?)) { return .err(media_error.out_of_memory) } }
+        }
+    }
+    if b.u(1)? != 1 { return .err(media_error.invalid_input) }
+    while (b.pos&7) != 0 { if b.u(1)? != 0 { return .err(media_error.invalid_input) } }
+    s.data = b.pos>>3
+    if s.data >= b.bytes.count { return .err(media_error.invalid_input) }
+    return .ok(())
+}
+
+public func locate(_ nal: ReadSpan<u8>, _ size: Int, _ data: Int, _ ends: inout core.Buffer<u32>) -> Result<(),i32> {
+    if ends.count() == 0 { return .ok(()) }
+    var removed = 0; var zeros = 0; var k = 0; var next = -1; let list = ends.mutable_span()
+    for i in 0..<nal.count {
+        if next < 0 && i-removed == data && !(zeros >= 2 && nal[i] == 3) { next = i+Int(list[0])+1 }
+        while next >= 0 && k < list.count && i == next {
+            // next counts escaped bytes. An escape byte ends the piece before it.
+            list[k] = u32(i-removed); k += 1
+            if k < list.count { next = i+Int(list[k])+1 }
+        }
+        if zeros >= 2 && nal[i] == 3 { removed += 1; zeros = 0; continue }
+        zeros = if nal[i] == 0 { zeros+1 } else { 0 }
+    }
+    if k != list.count || nal.count-removed != size { return .err(media_error.invalid_input) }
+    return .ok(())
+}

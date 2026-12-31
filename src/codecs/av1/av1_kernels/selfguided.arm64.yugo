@@ -1,0 +1,296 @@
+asm func guided_change(lo: v, hi: v, sums: v, line: x, const plus: Bool) {
+    var s: v
+    ldr s.q, [line], #16
+    const if plus {
+        umlal lo.4s, s.4h, s.4h
+        umlal2 hi.4s, s.8h, s.8h
+        add sums.8h, sums.8h, s.8h
+    } else {
+        umlsl lo.4s, s.4h, s.4h
+        umlsl2 hi.4s, s.8h, s.8h
+        sub sums.8h, sums.8h, s.8h
+    }
+}
+asm func guided_slide(squares: x, sums: x, enter: x, enter2: x, leave: x, leave2: x, width: x, const two: Bool) {
+    var sq, su, p, p2, m, m2, left: x
+    var lo, hi, s: v
+    mov sq, squares
+    mov su, sums
+    mov p, enter
+    mov m, leave
+    const if two {
+        mov p2, enter2
+        mov m2, leave2
+    }
+    mov left, width
+next:
+    ldp lo.q, hi.q, [sq]
+    ldr s.q, [su]
+    guided_change(lo,hi,s,p,true)
+    guided_change(lo,hi,s,m,false)
+    const if two {
+        guided_change(lo,hi,s,p2,true)
+        guided_change(lo,hi,s,m2,false)
+    }
+    stp lo.q, hi.q, [sq], #32
+    str s.q, [su], #16
+    subs left, left, #8
+    b.gt next
+}
+
+package unsafe func slide<const Radius: Int>(_ squares: *mut i32, _ sums: *mut i16, _ enter: *u16, _ enter2: *u16, _ leave: *u16, _ leave2: *u16, _ width: Int) {
+    asm { guided_slide(squares,sums,enter,enter2,leave,leave2,width,Radius == 2) }
+}
+// 256*z/(z+1), rounded, but 1 for zero and 256 for 255. The quotients are far
+// enough from the next integer for single precision to be exact.
+asm func guided_ratio(out: v, z: v, ones: v, top: v, one: v) {
+    var below, full: v
+    shl out.4s, z.4s, #8
+    usra out.4s, z.4s, #1
+    sub below.4s, z.4s, ones.4s
+    cmeq full.4s, z.4s, top.4s
+    ucvtf out.4s, out.4s
+    ucvtf below.4s, below.4s
+    fdiv out.4s, out.4s, below.4s
+    fcvtzu out.4s, out.4s
+    sub out.4s, out.4s, full.4s
+    umax out.4s, out.4s, one.4s
+}
+asm func guided_level(q: v, d: v, n: v, scale: v, top: v, const upper: Bool, const deep: Bool) {
+    var e: v
+    const if deep { urshr q.4s, q.4s, #4 }
+    mul q.4s, q.4s, n.4s
+    const if upper { umull2 e.4s, d.8h, d.8h } else { umull e.4s, d.4h, d.4h }
+    uqsub q.4s, q.4s, e.4s
+    mul q.4s, q.4s, scale.4s
+    urshr q.4s, q.4s, #20
+    umin q.4s, q.4s, top.4s
+}
+asm func guided_sum(q: v, at: x, const first: Int, const five: Bool) {
+    var t: v
+    ldur q.q, [at, #first]
+    ldur t.q, [at, #(first+4)]
+    add q.4s, q.4s, t.4s
+    ldur t.q, [at, #(first+8)]
+    add q.4s, q.4s, t.4s
+    const if five {
+        ldur t.q, [at, #(first+12)]
+        add q.4s, q.4s, t.4s
+        ldur t.q, [at, #(first+16)]
+        add q.4s, q.4s, t.4s
+    }
+}
+asm func guided_boxes(squares: x, sums: x, a: x, b: x, width: x, count: x, scale: x, reciprocal: x, const five: Bool, const deep: Bool) {
+    var sq, su, ta, tb, left: x
+    var q0, q1, s, d, t, k0, k1, n, sc, rec, top, one, ones, whole: v
+    mov sq, squares
+    mov su, sums
+    mov ta, a
+    mov tb, b
+    dup n.4s, count.w
+    dup sc.4s, scale.w
+    dup rec.4s, reciprocal.w
+    movi top.4s, #255
+    movi one.4s, #1
+    movi ones.16b, #255
+    mov left, #256
+    dup whole.8h, left.w
+    mov left, width
+next:
+    const if five {
+        guided_sum(q0,sq,0,true)
+        guided_sum(q1,sq,16,true)
+        ldr s.q, [su]
+        ldur t.q, [su, #2]
+        add s.8h, s.8h, t.8h
+        ldur t.q, [su, #4]
+        add s.8h, s.8h, t.8h
+        ldur t.q, [su, #6]
+        add s.8h, s.8h, t.8h
+        ldur t.q, [su, #8]
+        add s.8h, s.8h, t.8h
+    } else {
+        guided_sum(q0,sq,4,false)
+        guided_sum(q1,sq,20,false)
+        ldur s.q, [su, #2]
+        ldur t.q, [su, #4]
+        add s.8h, s.8h, t.8h
+        ldur t.q, [su, #6]
+        add s.8h, s.8h, t.8h
+    }
+    const if deep { urshr d.8h, s.8h, #2 } else { mov d.16b, s.16b }
+    guided_level(q0,d,n,sc,top,false,deep)
+    guided_level(q1,d,n,sc,top,true,deep)
+    guided_ratio(k0,q0,ones,top,one)
+    guided_ratio(k1,q1,ones,top,one)
+    uzp1 k0.8h, k0.8h, k1.8h
+    str k0.q, [ta], #16
+    sub k0.8h, whole.8h, k0.8h
+    umull q0.4s, k0.4h, s.4h
+    umull2 q1.4s, k0.8h, s.8h
+    mul q0.4s, q0.4s, rec.4s
+    mul q1.4s, q1.4s, rec.4s
+    urshr q0.4s, q0.4s, #12
+    urshr q1.4s, q1.4s, #12
+    stp q0.q, q1.q, [tb], #32
+    add sq, sq, #32
+    add su, su, #16
+    subs left, left, #8
+    b.gt next
+}
+
+package unsafe func boxes<const Radius: Int, const Depth: Int>(_ squares: *i32, _ sums: *i16, _ a: *mut i16, _ b: *mut i32, _ width: Int, _ count: Int, _ scale: Int, _ reciprocal: Int) {
+    asm { guided_boxes(squares,sums,a,b,width,count,scale,reciprocal,Radius == 2,Depth > 8) }
+}
+asm func guided_emit(a: v, lo: v, hi: v, to: x, from: x, pitch: x, const shift: Int) {
+    var s: v
+    ldr s.q, [from]
+    add from, from, pitch
+    umlal lo.4s, a.4h, s.4h
+    umlal2 hi.4s, a.8h, s.8h
+    rshrn lo.4h, lo.4s, #shift
+    rshrn2 lo.8h, hi.4s, #shift
+    str lo.q, [to], #128
+}
+
+asm func guided_three(side: v, middle: v, at: x, const first: Int, const wide: Bool) {
+    var c: v
+    const if wide {
+        ldur side.q, [at, #(first-4)]
+        ldur c.q, [at, #(first+4)]
+        add side.4s, side.4s, c.4s
+        ldur c.q, [at, #first]
+        add c.4s, c.4s, side.4s
+        shl middle.4s, c.4s, #2
+        sub side.4s, middle.4s, side.4s
+    } else {
+        ldur side.q, [at, #-2]
+        ldur c.q, [at, #2]
+        add side.8h, side.8h, c.8h
+        ldr c.q, [at]
+        add c.8h, c.8h, side.8h
+        shl middle.8h, c.8h, #2
+        sub side.8h, middle.8h, side.8h
+    }
+}
+asm func guided_cross(dst: x, a: x, b: x, src: x, pitch: x, width: x, height: x) {
+    var to, from, pa, pb, rows, columns, first, fa, fb, target: x
+    var ga, fa1, aa, gl, fl, al, gh, fh, ah, na, nl, nh: v
+    mov columns, width
+    mov first, src
+    mov fa, a
+    mov fb, b
+    mov target, dst
+strip:
+    mov pa, fa
+    mov pb, fb
+    mov from, first
+    mov to, target
+    guided_three(ga,fa1,pa,0,false)
+    guided_three(gl,fl,pb,0,true)
+    guided_three(gh,fh,pb,16,true)
+    add pa, pa, #160
+    add pb, pb, #320
+    guided_three(na,fa1,pa,0,false)
+    guided_three(nl,fl,pb,0,true)
+    guided_three(nh,fh,pb,16,true)
+    mov rows, height
+line:
+    add aa.8h, ga.8h, fa1.8h
+    add al.4s, gl.4s, fl.4s
+    add ah.4s, gh.4s, fh.4s
+    mov ga.16b, na.16b
+    mov gl.16b, nl.16b
+    mov gh.16b, nh.16b
+    add pa, pa, #160
+    add pb, pb, #320
+    guided_three(na,fa1,pa,0,false)
+    guided_three(nl,fl,pb,0,true)
+    guided_three(nh,fh,pb,16,true)
+    add aa.8h, aa.8h, na.8h
+    add al.4s, al.4s, nl.4s
+    add ah.4s, ah.4s, nh.4s
+    guided_emit(aa,al,ah,to,from,pitch,9)
+    subs rows, rows, #1
+    b.ne line
+    add first, first, #16
+    add target, target, #16
+    add fa, fa, #16
+    add fb, fb, #32
+    subs columns, columns, #8
+    b.gt strip
+}
+
+package unsafe func cross(_ dst: *mut i16, _ a: *i16, _ b: *i32, _ src: *u16, _ pitch: Int, _ width: Int, _ height: Int) {
+    asm { guided_cross(dst,a,b,src,pitch,width,height) }
+}
+
+asm func guided_five(out: v, at: x, const first: Int, const wide: Bool) {
+    var c, s: v
+    const if wide {
+        ldur out.q, [at, #(first-4)]
+        ldur s.q, [at, #(first+4)]
+        add out.4s, out.4s, s.4s
+        ldur c.q, [at, #first]
+        add out.4s, out.4s, c.4s
+        shl s.4s, out.4s, #2
+        add out.4s, out.4s, c.4s
+        add out.4s, out.4s, s.4s
+    } else {
+        ldur out.q, [at, #-2]
+        ldur s.q, [at, #2]
+        add out.8h, out.8h, s.8h
+        ldr c.q, [at]
+        add out.8h, out.8h, c.8h
+        shl s.8h, out.8h, #2
+        add out.8h, out.8h, c.8h
+        add out.8h, out.8h, s.8h
+    }
+}
+asm func guided_pairs(dst: x, a: x, b: x, src: x, pitch: x, width: x, height: x) {
+    var to, from, pa, pb, rows, columns, first, fa, fb, target: x
+    var ga, gl, gh, na, nl, nh, aa, al, ah: v
+    mov columns, width
+    mov first, src
+    mov fa, a
+    mov fb, b
+    mov target, dst
+strip:
+    mov pa, fa
+    mov pb, fb
+    mov from, first
+    mov to, target
+    guided_five(ga,pa,0,false)
+    guided_five(gl,pb,0,true)
+    guided_five(gh,pb,16,true)
+    mov rows, height
+line:
+    add pa, pa, #320
+    add pb, pb, #640
+    guided_five(na,pa,0,false)
+    guided_five(nl,pb,0,true)
+    guided_five(nh,pb,16,true)
+    add aa.8h, ga.8h, na.8h
+    add al.4s, gl.4s, nl.4s
+    add ah.4s, gh.4s, nh.4s
+    guided_emit(aa,al,ah,to,from,pitch,9)
+    subs rows, rows, #1
+    b.eq done
+    mov ga.16b, na.16b
+    mov gl.16b, nl.16b
+    mov gh.16b, nh.16b
+    guided_emit(na,nl,nh,to,from,pitch,8)
+    subs rows, rows, #1
+    b.ne line
+done:
+    add first, first, #16
+    add target, target, #16
+    add fa, fa, #16
+    add fb, fb, #32
+    subs columns, columns, #8
+    b.gt strip
+}
+
+package unsafe func pairs(_ dst: *mut i16, _ a: *i16, _ b: *i32, _ src: *u16, _ pitch: Int, _ width: Int, _ height: Int) {
+    asm { guided_pairs(dst,a,b,src,pitch,width,height) }
+}

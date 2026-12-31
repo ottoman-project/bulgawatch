@@ -1,0 +1,117 @@
+unsafe module
+import core
+import raw
+import simd
+import scale_curve
+import scale_kernels
+import scale_stage
+
+typealias F = simd.Vector<f32,4>
+package const slack: Int = 16
+@inline(.always) func at<T: BitwiseCopyable>(_ p: *T, _ i: Int) -> T { return raw.read_unaligned(raw.offset_const(p,by: i)) }
+@inline(.always) func put<T: BitwiseCopyable>(_ p: *mut T, _ i: Int, _ v: T) { raw.write_unaligned(raw.offset(p,by: i),value: v) }
+@inline(.always) func vector(_ p: *f32, _ i: Int) -> F { return raw.read_unaligned(raw.cast_const<f32,F>(raw.offset_const(p,by: i))) }
+@inline(.always) func save(_ p: *mut f32, _ i: Int, _ v: F) { raw.write_unaligned(raw.cast<f32,F>(raw.offset(p,by: i)),value: v) }
+@inline(.always) func all(_ v: f32) -> F { return [v,v,v,v] }
+@inline(.always) func times(_ a: F, _ b: F) -> F { var r = a; for i in 0..<4 { r.lanes[i] = a.lanes[i]*b.lanes[i] }; return r }
+@inline(.always) func plus(_ a: F, _ b: F) -> F { var r = a; for i in 0..<4 { r.lanes[i] = a.lanes[i]+b.lanes[i] }; return r }
+
+package func from_codes<T: core.UnsignedInteger>(_ dst: *mut f32, _ src: *T, _ s: scale_stage.Scale, _ n: Int) {
+    var done = 0
+    const if scale_kernels.has_values { if scale_kernels.available() && n >= 8 && raw.size_of<T>() <= 2 {
+        done = n&(~7); let values = [s.scale,s.offset]; let from = raw.cast_const<T,u8>(src)
+        if raw.size_of<T>() == 1 { scale_kernels.from_codes<true>(dst,from,&values[0],done) } else { scale_kernels.from_codes<false>(dst,from,&values[0],done) }
+    } }
+    for i in done..<n { put(dst,i,f32(at(src,i))*s.scale+s.offset) }
+}
+package func from_half(_ dst: *mut f32, _ src: *f16, _ n: Int) { for i in 0..<n { put(dst,i,f32(at(src,i))) } }
+package func to_half(_ dst: *mut f16, _ src: *f32, _ n: Int) { for i in 0..<n { put(dst,i,f16(at(src,i))) } }
+
+package func to_codes<T: core.UnsignedInteger>(_ dst: *mut T, _ src: *f32, _ s: scale_stage.Scale, _ thresholds: *f32, _ high: f32, _ n: Int) {
+    var done = 0
+    const if scale_kernels.has_values { if scale_kernels.available() && n >= 8 && raw.size_of<T>() <= 2 {
+        done = n&(~7); let values = [s.scale,s.offset,high]; let to = raw.cast<T,u8>(dst)
+        if raw.size_of<T>() == 1 { scale_kernels.to_codes<true>(to,src,&values[0],thresholds,done) } else { scale_kernels.to_codes<false>(to,src,&values[0],thresholds,done) }
+    } }
+    for i in done..<n {
+        let v = at(src,i)*s.scale+s.offset+at(thresholds,i&7)
+        // The comparison is false for values that are not numbers.
+        let low: f32 = if v > 0.0 { v } else { 0.0 }; let kept: f32 = if low < high { low } else { high }
+        put(dst,i,T(truncating: i32(kept)))
+    }
+}
+
+package func across(_ dst: *mut f32, _ src: *f32, _ first: *i32, _ weights: *f32, _ taps: Int, _ n: Int) {
+    if taps == 1 { for i in 0..<n { put(dst,i,at(src,Int(at(first,i)))) }; return }
+    var done = 0
+    const if scale_kernels.has_scale {
+        done = if taps&3 == 0 && scale_kernels.available() { n&(~3) } else { 0 }
+        if done > 0 { scale_kernels.across_real(dst,src,first,weights,taps,done) }
+    }
+    let whole = taps&(~3)
+    for i in done..<n {
+        let from = raw.offset_const(src,by: Int(at(first,i))); let w = raw.offset_const(weights,by: i*taps); var sum = if whole > 0 { times(vector(from,0),vector(w,0)) } else { all(0.0) }; var k = 4
+        while k < whole { sum = plus(sum,times(vector(from,k),vector(w,k))); k += 4 }
+        for j in whole..<taps { sum.lanes[j&3] = sum.lanes[j&3]+at(from,j)*at(w,j) }
+        put(dst,i,(sum.lanes[0]+sum.lanes[1])+(sum.lanes[2]+sum.lanes[3]))
+    }
+}
+package func down(_ dst: *mut f32, _ rows: *(*f32), _ weights: *f32, _ taps: Int, _ n: Int) {
+    const if scale_kernels.has_values { if scale_kernels.available() && n > 0 { scale_kernels.down_real(dst,rows,weights,taps,n); return } }
+    var i = 0
+    while i < n {
+        var a = all(0.0); var b = a; var c = a; var d = a
+        for k in 0..<taps {
+            let row = raw.offset_const(at(rows,k),by: i); let w = all(at(weights,k))
+            a = plus(a,times(vector(row,0),w)); b = plus(b,times(vector(row,4),w)); c = plus(c,times(vector(row,8),w)); d = plus(d,times(vector(row,12),w))
+        }
+        save(dst,i,a); save(dst,i+4,b); save(dst,i+8,c); save(dst,i+12,d); i += 16
+    }
+}
+
+@inline(.always) func look(_ table: *f32, _ x: f32) -> f32 {
+    let bits = i32(truncating: core.bit_pattern32(x)); let index = core.clamp(Int(bits>>13)-95*scale_curve.steps+2,lower: 0,upper: scale_curve.entries+2)
+    let a = at(table,index); let b = at(table,index+1)
+    return a+(b-a)*(f32(bits&8191)*0.0001220703125)
+}
+package func curve(_ row: *mut f32, _ table: *f32, _ n: Int) {
+    var done = 0
+    const if scale_kernels.has_scale {
+        done = if scale_kernels.available() { n&(~7) } else { 0 }
+        if done > 0 { scale_kernels.curve(row,table,95*scale_curve.steps-2,scale_curve.entries+2,done) }
+    }
+    for i in done..<n { put(row,i,look(table,at(raw.as_const(row),i))) }
+}
+package func apply(_ s: scale_stage.Step, _ table: *f32, _ r: *mut f32, _ g: *mut f32, _ b: *mut f32, _ n: Int) {
+    let w = s.weights
+    switch s.kind {
+    case .matrix:
+        const if scale_kernels.has_values { if scale_kernels.available() && n > 0 { scale_kernels.matrix(r,g,b,&w[0],n); return } }
+        var i = 0
+        while i < n {
+            let x = vector(raw.as_const(r),i); let y = vector(raw.as_const(g),i); let z = vector(raw.as_const(b),i)
+            save(r,i,plus(plus(times(x,all(w[0])),times(y,all(w[1]))),times(z,all(w[2]))))
+            save(g,i,plus(plus(times(x,all(w[3])),times(y,all(w[4]))),times(z,all(w[5]))))
+            save(b,i,plus(plus(times(x,all(w[6])),times(y,all(w[7]))),times(z,all(w[8])))); i += 4
+        }
+    case .curve:
+        curve(r,table,n)
+        curve(g,table,n)
+        curve(b,table,n)
+    case .gain:
+        for i in 0..<n {
+            let x = at(raw.as_const(r),i); let y = at(raw.as_const(g),i); let z = at(raw.as_const(b),i); let f = look(table,x*w[0]+y*w[1]+z*w[2])
+            put(r,i,x*f); put(g,i,y*f); put(b,i,z*f)
+        }
+    case .compress:
+        for i in 0..<n {
+            let v = [at(raw.as_const(r),i),at(raw.as_const(g),i),at(raw.as_const(b),i)]; let y = v[0]*w[0]+v[1]*w[1]+v[2]*w[2]
+            let gray: f32 = if y > 0.0 { if y < 1.0 { y } else { 1.0 } } else { 0.0 }; var f: f32 = 1.0
+            for c in 0..<3 {
+                let d = v[c]-gray
+                if d > 0.0 { f = core.min(f,(1.0-gray)/d) } else if d < 0.0 { f = core.min(f,(0.0-gray)/d) }
+            }
+            put(r,i,gray+(v[0]-gray)*f); put(g,i,gray+(v[1]-gray)*f); put(b,i,gray+(v[2]-gray)*f)
+        }
+    }
+}

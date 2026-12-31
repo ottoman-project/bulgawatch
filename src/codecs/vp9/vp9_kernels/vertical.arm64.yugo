@@ -1,0 +1,78 @@
+asm func vertical_load(row: v, src: x, pitch: x, const eight: Bool) {
+    const if eight { ldr row.d, [src] } else { ldr row.s, [src] }
+    uxtl row.8h, row.8b
+    add src, src, pitch
+}
+asm func vertical_pixel_row(a: v, b: v, c: v, d: v, e: v, f: v, g: v, h: v,
+    weights: v, sign: v, dst: x, stride: x, average: x, const eight: Bool) {
+    var even, odd, result, old: v
+    // Center the Q7 sum by 128*128. Every VP9 filter sums to 128 and its
+    // absolute weights sum to at most 236, so the centered sum fits i16.
+    movi even.8h, #192, lsl #8
+    mul odd.8h, b.8h, weights.h[1]
+    mla even.8h, a.8h, weights.h[0]
+    mla odd.8h, d.8h, weights.h[3]
+    mla even.8h, c.8h, weights.h[2]
+    mla odd.8h, f.8h, weights.h[5]
+    mla even.8h, e.8h, weights.h[4]
+    mla odd.8h, h.8h, weights.h[7]
+    mla even.8h, g.8h, weights.h[6]
+    add even.8h, even.8h, odd.8h
+    sqrshrn result.8b, even.8h, #7
+    eor result.8b, result.8b, sign.8b
+    cbz average, store
+    const if eight { ldr old.d, [dst] } else { ldr old.s, [dst] }
+    urhadd result.8b, result.8b, old.8b
+store:
+    const if eight { str result.d, [dst] } else { str result.s, [dst] }
+    add dst, dst, stride
+}
+asm func vertical_four_rows(a: v, b: v, c: v, d: v, e: v, f: v, g: v, h: v,
+    weights: v, sign: v, src: x, pitch: x, dst: x, stride: x, average: x, const eight: Bool) {
+    vertical_load(h,src,pitch,eight)
+    vertical_pixel_row(a,b,c,d,e,f,g,h,weights,sign,dst,stride,average,eight)
+    vertical_load(a,src,pitch,eight)
+    vertical_pixel_row(b,c,d,e,f,g,h,a,weights,sign,dst,stride,average,eight)
+    vertical_load(b,src,pitch,eight)
+    vertical_pixel_row(c,d,e,f,g,h,a,b,weights,sign,dst,stride,average,eight)
+    vertical_load(c,src,pitch,eight)
+    vertical_pixel_row(d,e,f,g,h,a,b,c,weights,sign,dst,stride,average,eight)
+}
+asm func vertical_strip(src: x, pitch: x, dst: x, stride: x, width: x, rows: x, weights: x, average: x, const eight: Bool) {
+    // Indexed halfword multiplies require a coefficient register in v0..v15.
+    var coeff,sign,a,b,c,d,e,f,g,h: v
+    var x,y,p,q: x
+    ldr coeff.q, [weights]
+    movi sign.8b, #128
+    mov x, #0
+column:
+    add p, src, x
+    add q, dst, x
+    mov y, rows
+    vertical_load(a,p,pitch,eight)
+    vertical_load(b,p,pitch,eight)
+    vertical_load(c,p,pitch,eight)
+    vertical_load(d,p,pitch,eight)
+    vertical_load(e,p,pitch,eight)
+    vertical_load(f,p,pitch,eight)
+    vertical_load(g,p,pitch,eight)
+rows_loop:
+    vertical_four_rows(a,b,c,d,e,f,g,h,coeff,sign,p,pitch,q,stride,average,eight)
+    subs y, y, #4
+    b.eq next_column
+    vertical_four_rows(e,f,g,h,a,b,c,d,coeff,sign,p,pitch,q,stride,average,eight)
+    subs y, y, #4
+    b.ne rows_loop
+next_column:
+    const if eight { add x, x, #8 } else { add x, x, #4 }
+    cmp x, width
+    b.lo column
+}
+package unsafe func vertical_eight_taps(_ src: ReadSpan<u8>, _ pitch: Int, _ dst: *mut u8, _ stride: Int,
+    _ width: Int, _ rows: Int, _ weights: ReadSpan<i16>, _ average: Bool) {
+    if (width&7) == 0 {
+        asm { vertical_strip(src,pitch,dst,stride,width,rows,weights,average,true) }
+    } else {
+        asm { vertical_strip(src,pitch,dst,stride,width,rows,weights,average,false) }
+    }
+}

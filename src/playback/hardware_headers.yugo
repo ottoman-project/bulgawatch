@@ -1,0 +1,341 @@
+unsafe module
+import avc
+import avc_tables
+import codec_picture
+import core
+import hevc
+import hevc_lists
+import hevc_tiles
+import media
+import media_error
+import raw
+import vp9_header
+import vp9_plan
+
+public enum Codec: core.Equatable {
+    case h264
+    case hevc
+    case vp9
+    public func number() -> i32 {
+        return switch self { case .h264: 0; case .hevc: 1; case .vp9: 2 }
+    }
+}
+
+public struct Reader {
+    private var avc_: Optional<avc.Decoder> = .none
+    private var hevc_: Optional<hevc.Decoder> = .none
+    private var vp9_: Optional<vp9_plan.Follower> = .none
+    public var picture: media.BWPicture
+
+    public mutating func flush() {
+        if case .some(let d) = inout self.avc_ { d.pointee.flush() }
+        if case .some(let d) = inout self.hevc_ { d.pointee.flush() }
+        if case .some(let d) = inout self.vp9_ { d.pointee.flush() }
+    }
+
+    public func format() -> Optional<codec_picture.Format> {
+        if case .some(let d) = borrow self.avc_ { return d.pointee.plain_format() }
+        if case .some(let d) = borrow self.hevc_ { return d.pointee.plain_format() }
+        return .none
+    }
+
+    public func references() -> Int {
+        if case .some(let d) = borrow self.avc_ { return d.pointee.reference_limit() }
+        if case .some(let d) = borrow self.hevc_ { return d.pointee.reference_limit() }
+        if case .some(_) = borrow self.vp9_ { return 8 }
+        return 0
+    }
+
+    public mutating func read_frame(_ frame: ReadSpan<u8>) -> Result<codec_picture.Format, i32> {
+        guard case .some(let d) = inout self.vp9_ else {
+            return .err(media_error.unsupported)
+        }
+        let plan = d.pointee.read(frame)?
+        if plan.header.intra && plan.header.reset == 2 && plan.header.context != 0 {
+            return .err(media_error.unsupported)
+        }
+        describe_vp9(plan, &self.picture)
+        return .ok(plan.header.format)
+    }
+
+    public mutating func read(_ packet: ReadSpan<u8>) -> Result<(), i32> {
+        if case .some(let d) = inout self.avc_ {
+            let plan = d.pointee.read_headers(packet)?
+            describe_avc(plan, &self.picture)
+            return .ok(())
+        }
+        if case .some(let d) = inout self.hevc_ {
+            let plan = d.pointee.read_headers(packet)?
+            return describe_hevc(plan, d.pointee.sets(plan.pps.sps), &self.picture)
+        }
+        return .err(media_error.unsupported)
+    }
+}
+
+public func open(_ config: ReadSpan<u8>, _ codec: Codec) -> Result<Reader, i32> {
+    var reader = Reader(picture: raw.assume_init<media.BWPicture>(raw.zeroed<media.BWPicture>()))
+    reader.picture.again = -1
+    switch codec {
+        case .h264: reader.avc_ = .some(avc.create(config)?)
+        case .hevc: reader.hevc_ = .some(hevc.create(config)?)
+        case .vp9: reader.vp9_ = .some(vp9_plan.follower())
+    }
+    return .ok(consume reader)
+}
+
+func number(_ value: Bool) -> i32 {
+    return if value { 1 } else { 0 }
+}
+
+func show(_ f: borrowing codec_picture.Format, _ to: inout media.BWPicture) {
+    to.area = [i32(f.left), i32(f.top), i32(f.width), i32(f.height)]
+}
+
+func describe_avc(_ from: borrowing avc.Plan, _ to: inout media.BWPicture) {
+    let s = borrow from.sps
+    let p = borrow from.pps
+    show(s.pointee.format, &to)
+    to.place = i32(from.slot)
+    to.order = i32(from.poc)
+    to.number = i32(from.frame)
+    to.idr = number(from.idr_id >= 0)
+    to.idr_id = i32(core.max(0, from.idr_id))
+    to.intra = number(from.intra)
+    to.count = 0
+    for i in 0..<16 {
+        if from.before.numbers[i] < 0 { continue }
+        let lasting = from.before.long_term[i] >= 0
+        to.references[Int(to.count)] = media.BWReference(
+            place: i32(i),
+            order: i32(from.before.poc[i]),
+            number: i32(if lasting { from.before.long_term[i] } else { from.before.numbers[i] }),
+            lasting: number(lasting)
+        )
+        to.count += 1
+    }
+    to.avc.sequence = i32(p.pointee.sequence)
+    to.avc.profile = i32(s.pointee.profile)
+    to.avc.level = i32(s.pointee.level)
+    to.avc.columns = i32(s.pointee.cols)
+    to.avc.rows = i32(s.pointee.rows)
+    to.avc.references = i32(s.pointee.max_refs)
+    to.avc.frame_bits = i32(s.pointee.frame_bits)
+    to.avc.order_kind = i32(s.pointee.poc_type)
+    to.avc.order_bits = i32(s.pointee.poc_bits)
+    to.avc.order_zero = number(s.pointee.cycle.zero)
+    to.avc.order_outside = i32(s.pointee.cycle.non_ref)
+    to.avc.order_bottom = i32(s.pointee.cycle.bottom)
+    to.avc.cycles = i32(s.pointee.cycle.count)
+    for i in 0..<255 {
+        to.avc.cycle[i] = i32(if i < s.pointee.cycle.count { s.pointee.cycle.prefix[i + 1] - s.pointee.cycle.prefix[i] } else { 0 })
+    }
+    to.avc.direct8 = number(s.pointee.direct8)
+    to.avc.parameters = i32(from.id)
+    to.avc.cabac = number(p.pointee.cabac)
+    to.avc.order_present = number(p.pointee.bottom_delta)
+    to.avc.active = [i32(p.pointee.refs), i32(p.pointee.backward)]
+    to.avc.weighted = number(p.pointee.weighted)
+    to.avc.bipred = i32(p.pointee.bipred)
+    to.avc.qp = i32(p.pointee.init_qp)
+    to.avc.chroma = [i32(p.pointee.chroma[0]), i32(p.pointee.chroma[1])]
+    to.avc.deblock = number(p.pointee.deblock)
+    to.avc.constrained = number(p.pointee.constrained)
+    to.avc.redundant = number(p.pointee.redundant)
+    to.avc.transform8 = number(p.pointee.transform8)
+    for i in 0..<96 { to.avc.scaling[i] = from.scaling.values[i / 16 * 16 + Int(avc_tables.scan4[i % 16])] }
+    for i in 0..<128 { to.avc.scaling[96 + i] = from.scaling.values[96 + i / 64 * 64 + Int(avc_tables.scan8[i % 64])] }
+}
+
+func describe_hevc(_ from: borrowing hevc.Plan, _ sets: ReadSpan<hevc.RefSet>, _ to: inout media.BWPicture) -> Result<(), i32> {
+    let s = borrow from.sps
+    let p = borrow from.pps
+    if p.pointee.tiled() {
+        // The main profiles allow no smaller tiles. Hardware can decode them wrong without an error.
+        let size = 1 << s.pointee.ctb
+        let columns = (s.pointee.format.coded_width + size - 1) / size
+        let rows = (s.pointee.format.coded_height + size - 1) / size
+        let grid = hevc_tiles.grid(p.pointee, columns, rows)?
+        for i in 0..<grid.columns {
+            if (grid.x[i + 1] - grid.x[i]) * size < 256 { return .err(media_error.unsupported) }
+        }
+        for i in 0..<grid.rows {
+            if (grid.y[i + 1] - grid.y[i]) * size < 64 { return .err(media_error.unsupported) }
+        }
+    }
+    show(s.pointee.format, &to)
+    to.place = i32(from.slot)
+    to.order = i32(from.poc)
+    to.access = number(from.kind >= 16)
+    to.idr = number(from.kind == 19 || from.kind == 20)
+    to.count = 0
+    for i in 0..<16 {
+        if from.refs.keep & (1 << i) == 0 { continue }
+        to.references[Int(to.count)] = media.BWReference(
+            place: i32(i),
+            order: i32(from.before.poc(i)),
+            number: 0,
+            lasting: number(from.refs.long_slots & (1 << i) != 0)
+        )
+        to.count += 1
+    }
+    let ends = [0, from.refs.before, from.refs.shorts, from.refs.count]
+    for kind in 0..<3 {
+        if ends[kind + 1] - ends[kind] > 8 { return .err(media_error.unsupported) }
+        for i in 0..<8 {
+            let at = ends[kind] + i
+            to.lists[kind][i] = i32(if at < ends[kind + 1] { from.refs.slot[at] } else { -1 })
+        }
+    }
+    to.set_known = number(from.known)
+    to.set_bits = i32(from.set_bits)
+    to.set_prior = i32(from.prior)
+    to.hevc.video = i32(s.pointee.vps)
+    to.hevc.sequence = i32(p.pointee.sps)
+    to.hevc.profile = if s.pointee.format.depth > 8 { 2 } else { 1 }
+    to.hevc.level = i32(s.pointee.level)
+    to.hevc.layers = i32(s.pointee.max_tid + 1)
+    to.hevc.width = i32(s.pointee.format.coded_width)
+    to.hevc.height = i32(s.pointee.format.coded_height)
+    to.hevc.depth = i32(s.pointee.format.depth)
+    to.hevc.references = i32(s.pointee.max_refs[s.pointee.max_tid])
+    to.hevc.order_bits = i32(s.pointee.poc_bits)
+    to.hevc.min_block = i32(s.pointee.min_cb)
+    to.hevc.block = i32(s.pointee.ctb)
+    to.hevc.min_transform = i32(s.pointee.min_tb)
+    to.hevc.max_transform = i32(s.pointee.max_tb)
+    to.hevc.inter_depth = i32(s.pointee.inter_depth)
+    to.hevc.intra_depth = i32(s.pointee.depth)
+    to.hevc.amp = number(s.pointee.amp)
+    to.hevc.sao = number(s.pointee.sao)
+    to.hevc.temporal = number(s.pointee.temporal)
+    to.hevc.smoothing = number(s.pointee.smoothing)
+    to.hevc.set_count = i32(sets.count)
+    for i in 0..<sets.count {
+        var before = 0
+        for j in 0..<16 {
+            let delta = if j < sets[i].count { sets[i].delta[j] } else { 0 }
+            to.hevc.set_delta[16 * i + j] = delta
+            if delta < 0 { before += 1 }
+        }
+        to.hevc.set_size[i] = i32(sets[i].count)
+        to.hevc.set_before[i] = i32(before)
+        to.hevc.set_used[i] = i32(sets[i].used)
+    }
+    to.hevc.long_term = number(s.pointee.long_term)
+    to.hevc.long_count = i32(s.pointee.long_count)
+    for i in 0..<32 { to.hevc.long_order[i] = i32(s.pointee.long_lsb[i]) }
+    to.hevc.long_used = i32(truncating: s.pointee.long_used)
+    to.hevc.parameters = i32(from.id)
+    to.hevc.dependent = number(p.pointee.dependent)
+    to.hevc.extra_bits = i32(p.pointee.extra)
+    to.hevc.hiding = number(p.pointee.hiding)
+    to.hevc.cabac_init = number(p.pointee.cabac_init)
+    to.hevc.active = [i32(p.pointee.l0), i32(p.pointee.l1)]
+    to.hevc.qp = i32(p.pointee.qp)
+    to.hevc.constrained = number(p.pointee.constrained)
+    to.hevc.transform_skip = number(p.pointee.transform_skip)
+    to.hevc.qp_depth = i32(p.pointee.qp_depth)
+    to.hevc.chroma = [i32(p.pointee.cb), i32(p.pointee.cr)]
+    to.hevc.slice_chroma = number(p.pointee.slice_chroma)
+    to.hevc.weighted = number(p.pointee.weighted)
+    to.hevc.weighted_bi = number(p.pointee.weighted_bi)
+    to.hevc.bypass = number(p.pointee.bypass)
+    to.hevc.rows = number(p.pointee.wpp)
+    to.hevc.across = number(p.pointee.across)
+    to.hevc.override_filter = number(p.pointee.override_filter)
+    to.hevc.filter_off = number(p.pointee.disabled)
+    to.hevc.beta = i32(p.pointee.beta)
+    to.hevc.tc = i32(p.pointee.tc)
+    to.hevc.list_change = number(p.pointee.list_mod)
+    to.hevc.merge_level = i32(p.pointee.merge_level)
+    to.hevc.header_extension = number(p.pointee.header_extension)
+    to.hevc.columns = i32(p.pointee.columns)
+    to.hevc.rows_of_tiles = i32(p.pointee.rows)
+    to.hevc.uniform = number(p.pointee.uniform)
+    to.hevc.across_tiles = number(p.pointee.across_tiles)
+    for i in 0..<20 { to.hevc.widths[i] = i32(p.pointee.widths[i]) }
+    for i in 0..<22 { to.hevc.heights[i] = i32(p.pointee.heights[i]) }
+    to.hevc.pcm_min = i32(s.pointee.pcm_min)
+    to.hevc.pcm_max = i32(s.pointee.pcm_max)
+    to.hevc.pcm_luma = i32(s.pointee.pcm_luma)
+    to.hevc.pcm_chroma = i32(s.pointee.pcm_chroma)
+    to.hevc.pcm_kept = number(s.pointee.pcm_kept)
+    to.hevc.scaled = number(s.pointee.scaled)
+    let lists = if p.pointee.listed { borrow p.pointee.lists } else { borrow s.pointee.lists }
+    for log in 2..<6 {
+        for m in 0..<6 {
+            if log == 5 && m % 3 != 0 { continue }
+            for i in 0..<(if log == 2 { 16 } else { 64 }) {
+                to.hevc.lists[hevc_lists.offset(log, m) + i] = lists.pointee.coded(log, m, i)
+            }
+        }
+    }
+    for i in 0..<8 { to.hevc.lists[992 + i] = lists.pointee.dc[i] }
+    return .ok(())
+}
+
+func describe_vp9(_ from: borrowing vp9_plan.Plan, _ to: inout media.BWPicture) {
+    let h = borrow from.header
+    let f = h.pointee.format
+    to.area = [0, 0, i32(f.width), i32(f.height)]
+    to.place = i32(from.place)
+    to.again = i32(from.again)
+    to.hidden = number(from.again < 0 && !h.pointee.tag.show)
+    to.count = 0
+    for i in 0..<16 {
+        if from.kept & (1 << i) == 0 { continue }
+        to.references[Int(to.count)] = media.BWReference(place: i32(i), order: 0, number: 0, lasting: 0)
+        to.count += 1
+    }
+    to.vp9.width = i32(f.width)
+    to.vp9.height = i32(f.height)
+    to.vp9.depth = i32(f.depth)
+    to.vp9.profile = i32(h.pointee.tag.profile)
+    to.vp9.key = number(h.pointee.tag.key)
+    to.vp9.intra = number(h.pointee.intra)
+    to.vp9.resilient = number(h.pointee.tag.resilient)
+    to.vp9.shown = number(h.pointee.tag.show)
+    to.vp9.motion = number(from.motion)
+    to.vp9.high_motion = number(h.pointee.high_mv)
+    to.vp9.save = number(h.pointee.save)
+    to.vp9.parallel = number(h.pointee.frame_parallel)
+    to.vp9.context = i32(if h.pointee.intra || h.pointee.tag.resilient { 0 } else { h.pointee.context })
+    to.vp9.reset = i32(h.pointee.reset)
+    to.vp9.refresh = i32(h.pointee.refresh)
+    to.vp9.bias = 0
+    for i in 1..<4 { to.vp9.bias |= i32(h.pointee.bias[i] << i) }
+    to.vp9.filter = i32(h.pointee.filter)
+    to.vp9.quant = i32(h.pointee.quant)
+    for i in 0..<3 { to.vp9.delta[i] = i32(h.pointee.delta[i]) }
+    to.vp9.tile_columns = i32(h.pointee.tile_x)
+    to.vp9.tile_rows = i32(h.pointee.tile_y)
+    to.vp9.space = switch f.matrix { case 5: 1; case 1: 2; case 6: 3; case 7: 4; case 9: 5; case 0: 7; default: 0 }
+    to.vp9.full = number(f.full)
+    to.vp9.level = i32(h.pointee.level)
+    to.vp9.sharp = i32(h.pointee.sharp)
+    to.vp9.adjust = number(h.pointee.adjust)
+    to.vp9.changes = number(h.pointee.changes)
+    to.vp9.ref_changes = i32(h.pointee.ref_changes)
+    to.vp9.mode_changes = i32(h.pointee.mode_changes)
+    for i in 0..<4 { to.vp9.ref_delta[i] = i32(from.features.ref_delta[i]) }
+    for i in 0..<2 { to.vp9.mode_delta[i] = i32(from.features.mode_delta[i]) }
+    to.vp9.segmented = number(h.pointee.segmented)
+    to.vp9.map = number(h.pointee.map)
+    to.vp9.temporal = number(h.pointee.temporal)
+    to.vp9.data = number(h.pointee.data)
+    to.vp9.absolute = number(from.features.absolute)
+    for i in 0..<8 {
+        to.vp9.enabled[i] = 0
+        for k in 0..<4 {
+            if from.features.enabled[4 * i + k] { to.vp9.enabled[i] |= i32(1 << k) }
+            to.vp9.value[4 * i + k] = i32(from.features.value[4 * i + k])
+        }
+    }
+    for i in 0..<7 { to.vp9.tree[i] = h.pointee.seg_prob[i] }
+    for i in 0..<3 {
+        to.vp9.predicted[i] = h.pointee.seg_prob[7 + i]
+        to.vp9.names[i] = i32(from.names[i])
+    }
+    to.vp9.second = i32(h.pointee.raw_end)
+    to.vp9.tiles = i32(h.pointee.compressed_end)
+}

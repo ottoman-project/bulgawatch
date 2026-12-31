@@ -1,0 +1,208 @@
+import raw
+
+asm func load_at(s: ymm, s_x: xmm, at: r, const offset: Int, const wide: Bool) {
+    const if wide { vmovdqu s, [at + #(offset)] } else { vmovdqu s_x, [at + #(offset)] }
+}
+asm func flow_slope(out: ymm, s: ymm, s_x: xmm, c: r, const offset: Int, const wide: Bool) {
+    load_at(s,s_x,c,offset,wide)
+    vpsraw out, s, #6
+    load_at(s,s_x,c,0-offset,wide)
+    vpsraw s, s, #6
+    vpsubw out, out, s
+}
+asm func flow_repeat(to: r, from: r, s: ymm) {
+    const for i in 0..<5 {
+        vmovdqu s, [from + #(32*i)]
+        vmovdqu [to + #(32*i)], s
+    }
+}
+@target_features(.avx2)
+unsafe func flow_rows<const Wide: Bool>(_ a: *i16, _ b: *i16, _ height: Int, _ keep: *mut i16, _ sums: *mut i16) {
+    asm {
+        var s: ymm("ymm15")
+        var s_x: xmm("xmm15")
+        var ax, ay, bx, by, d: ymm
+        var p: r = a
+        var q: r = b
+        var slopes: r = keep
+        var to: r = sums
+        var left: r = height
+        var before: r
+        add to, #160
+    line:
+        flow_slope(ax,s,s_x,p,2,Wide)
+        flow_slope(ay,s,s_x,p,row_bytes,Wide)
+        flow_slope(bx,s,s_x,q,2,Wide)
+        flow_slope(by,s,s_x,q,row_bytes,Wide)
+        vpsubw s, ax, bx
+        vmovdqu [slopes], s
+        vpsubw s, ay, by
+        vmovdqu [slopes + 32], s
+        vpaddw ax, ax, bx
+        vpaddw ay, ay, by
+        vpsraw ax, ax, #1
+        vpsraw ay, ay, #1
+        load_at(s,s_x,p,0,Wide)
+        vpsraw bx, s, #4
+        load_at(s,s_x,q,0,Wide)
+        vpsraw d, s, #4
+        vpsubw d, d, bx
+        vpabsw s, ax
+        vmovdqu [to], s
+        vpabsw s, ay
+        vmovdqu [to + 32], s
+        vpsignw s, ax, ay
+        vmovdqu [to + 64], s
+        vpsignw s, d, ax
+        vmovdqu [to + 96], s
+        vpsignw s, d, ay
+        vmovdqu [to + 128], s
+        add p, #row_bytes
+        add q, #row_bytes
+        add slopes, #64
+        add to, #160
+        sub left, #1
+        jne line
+        lea before, [to - 160]
+        flow_repeat(to,before,s)
+        lea before, [sums + 160]
+        flow_repeat(sums,before,s)
+    }
+}
+
+asm func flow_window(sum: ymm, l: ymm, r_: ymm, turned: ymm, ones: ymm, at: r, const first: Int, const wide: Bool) {
+    vmovdqu sum, [at + #(first)]
+    const for i in 1..<6 { vpaddw sum, sum, [at + #(first+160*i)] }
+    // The outermost columns repeat, so their blocks take both ends themselves.
+    vpshuflw turned, sum, #0x1b
+    vpshufhw turned, turned, #0x1b
+    vpermq l, sum, #0x90
+    vpblendd l, l, turned, #0x03
+    vpermq r_, sum, #0xf9
+    vpblendd r_, r_, turned, #(if wide { 0xc0 } else { 0x0c })
+    vpsrad l, l, #16
+    vpslld r_, r_, #16
+    vpsrad r_, r_, #16
+    vpblendd l, r_, l, #0xaa
+    vpmaddwd sum, sum, ones
+    vpaddd sum, sum, l
+    vpshufd l, sum, #0xb1
+    vpaddd sum, sum, l
+}
+
+let bit_counts: [u8;32] = [0,1,2,2,3,3,3,3,4,4,4,4,4,4,4,4,0,5,6,6,7,7,7,7,8,8,8,8,8,8,8,8]
+asm func flow_vector(v: ymm, sum: ymm, t: ymm, u: ymm, w: ymm, low: ymm, most: ymm, bits: r) {
+    vpsrld t, sum, #8
+    vpxor u, u, u
+    vpcmpgtd u, t, u
+    vpblendvb w, sum, t, u
+    vpsrld u, u, #31
+    vpslld u, u, #3
+    vpsrld t, w, #4
+    vpslld w, w, #28
+    vpsrld w, w, #28
+    vbroadcasti128 low, [bits]
+    vpshufb w, low, w
+    vbroadcasti128 low, [bits + 16]
+    vpshufb t, low, t
+    vpmaxsd t, t, w
+    vpaddd t, t, u
+    vpcmpeqd u, u, u
+    vpaddd t, t, u
+    vpsravd v, v, t
+    vpminsd v, v, most
+    vpxor u, u, u
+    vpsubd t, u, most
+    vpmaxsd v, v, t
+    vpcmpgtd t, sum, u
+    vpand v, v, t
+}
+asm func flow_half(out: ymm, a: ymm, b: ymm, gx: ymm, gy: ymm, v: ymm, ones: ymm, round: ymm, t: ymm, const high: Bool, const shift: Int) {
+    const if high {
+        vpunpckhwd out, a, b
+        vpunpckhwd t, gx, gy
+    } else {
+        vpunpcklwd out, a, b
+        vpunpcklwd t, gx, gy
+    }
+    vpmaddwd out, out, ones
+    vpmaddwd t, t, v
+    vpaddd out, out, round
+    vpaddd out, out, t
+    vpsrad out, out, #shift
+}
+@target_features(.avx2)
+unsafe func flow_bands<const Wide: Bool, const Bytes: Bool>(_ dst: *mut u8, _ stride: Int, _ a: *i16, _ b: *i16, _ height: Int, _ keep: *mut i16, _ sums: *mut i16) {
+    const Shift = if Bytes { 7 } else { 5 }; let bits: *u8 = &bit_counts[0]
+    asm {
+        var s: ymm("ymm15")
+        var s_x: xmm("xmm15")
+        var t: ymm("ymm14")
+        var t_x: xmm("xmm14")
+        var xx, yy, vx, vy, xy, w0, w1, w2, w3, w4, ones: ymm
+        var to: r = dst
+        var p: r = a
+        var q: r = b
+        var slopes: r = keep
+        var at: r = sums
+        var left: r = height
+        var n: r
+        vpcmpeqd ones, ones, ones
+        vpsrlw ones, ones, #15
+    band:
+        flow_window(xx,w0,w1,w2,ones,at,0,Wide)
+        flow_window(vx,w0,w1,w2,ones,at,96,Wide)
+        flow_window(yy,w0,w1,w2,ones,at,32,Wide)
+        flow_window(xy,w0,w1,w2,ones,at,64,Wide)
+        flow_window(vy,w0,w1,w2,ones,at,128,Wide)
+        vpsrld w2, ones, #16
+        vpslld w1, w2, #4
+        vpsubd w2, w1, w2
+        vpslld vx, vx, #2
+        vpslld vy, vy, #2
+        flow_vector(vx,xx,w0,w1,w3,w4,w2,bits)
+        vpmulld xy, xy, vx
+        vpsrad xy, xy, #1
+        vpsubd vy, vy, xy
+        flow_vector(vy,yy,w0,w1,w3,w4,w2,bits)
+        vpslld vy, vy, #16
+        vpblendw vx, vx, vy, #0xaa
+        vpunpckhqdq vy, vx, vx
+        vpunpcklqdq vx, vx, vx
+        vpsrld w2, ones, #16
+        vpslld w2, w2, #(Shift-1)
+        mov n.d, #4
+    line:
+        load_at(s,s_x,p,0,Wide)
+        load_at(t,t_x,q,0,Wide)
+        vmovdqu xx, [slopes]
+        vmovdqu yy, [slopes + 32]
+        flow_half(w0,s,t,xx,yy,vx,ones,w2,xy,false,Shift)
+        flow_half(w1,s,t,xx,yy,vy,ones,w2,xy,true,Shift)
+        vpackusdw s, w0, w1
+        vpcmpeqd t, t, t
+        vpsrlw t, t, #6
+        vpminuw s, s, t
+        const if Bytes {
+            const if Wide { vextracti128 t_x, s, #1 }
+            vpackuswb s_x, s_x, t_x
+            const if Wide { vmovdqu [to], s_x } else { vmovq [to], s_x }
+        } else { const if Wide { vmovdqu [to], s } else { vmovdqu [to], s_x } }
+        add p, #row_bytes
+        add q, #row_bytes
+        add slopes, #64
+        add to, stride
+        sub n, #1
+        jne line
+        add at, #640
+        sub left, #4
+        jne band
+        vzeroupper
+    }
+}
+
+@target_features(.avx2) @inline(.never)
+package unsafe func flow<const Wide: Bool, const Bytes: Bool>(_ dst: *mut u8, _ stride: Int, _ a: *i16, _ b: *i16, _ height: Int, _ keep: *mut i16, _ sums: *mut i16) {
+    flow_rows<Wide>(a,b,height,keep,sums)
+    flow_bands<Wide,Bytes>(dst,stride,a,b,height,keep,sums)
+}

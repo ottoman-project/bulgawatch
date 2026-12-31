@@ -1,0 +1,42 @@
+import codec_picture
+import core
+import media_error
+import vp9_header
+
+let empty: codec_picture.Format = codec_picture.Format(width: 0,height: 0)
+
+package struct Plan {
+    package let header: vp9_header.Header; package let features: vp9_header.Features
+    package let place: Int
+    package let again: Int
+    package let names: [Int;3]
+    package let kept: Int
+    package let motion: Bool
+}
+
+package struct Follower {
+    private var formats: [codec_picture.Format;8]; private var places: [Int;8] = [-1;8]
+    private var previous: codec_picture.Format; private var previous_inter_show: Bool = false
+    private var features: vp9_header.Features = vp9_header.Features()
+
+    package mutating func flush() {
+        self.formats = [empty;8]; self.places = [-1;8]; self.previous = empty; self.previous_inter_show = false
+        self.features = vp9_header.Features()
+    }
+    package mutating func read(_ frame: ReadSpan<u8>) -> Result<Plan,i32> {
+        var features = self.features; let h = vp9_header.parse(frame,self.formats,self.previous,&features)?
+        if h.tag.existing >= 0 {
+            return .ok(Plan(header: h,features: features,place: -1,again: self.places[h.tag.existing],names: [-1;3],kept: 0,motion: false))
+        }
+        var used = 0; var names = [-1;3]
+        for i in 0..<8 { if self.places[i] >= 0 && (h.refresh>>i)&1 == 0 { used |= 1<<self.places[i] } }
+        if !h.intra { for i in 0..<3 { names[i] = self.places[h.refs[i]]; used |= 1<<names[i] } }
+        var place = -1
+        if h.refresh != 0 { place = 0; while (used>>place)&1 != 0 { place += 1 } }
+        let motion = self.previous_inter_show && !h.tag.resilient && h.format.width == self.previous.width && h.format.height == self.previous.height
+        for i in 0..<8 { if (h.refresh>>i)&1 != 0 { self.places[i] = place; self.formats[i] = h.format } }
+        self.features = features; self.previous = h.format; self.previous_inter_show = !h.intra && h.tag.show
+        return .ok(Plan(header: h,features: features,place: place,again: -1,names: names,kept: used,motion: motion))
+    }
+}
+package func follower() -> Follower { return Follower(formats: [empty;8],previous: empty) }

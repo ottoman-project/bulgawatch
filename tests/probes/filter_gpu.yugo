@@ -1,0 +1,52 @@
+import render_plan
+import render_config
+
+unsafe func filter_probe(_ width: Int, _ height: Int, _ ow: Int, _ oh: Int, _ staged: Bool, _ antiring: f32,
+    _ source: ReadSpan<simd.Vector<f32, 4>>, _ expected: ReadSpan<simd.Vector<f32, 4>>) -> Result<Bool, gpu.Error> {
+    var settings = render_config.settings(); settings.scaler = .lanczos3; settings.antiring = antiring
+    if staged { settings.downscale = .staged }
+    let plan = render_plan.build(settings, width, height, ow, oh)
+    let device = gpu.Device.system()?
+    var table = device.buffer<simd.Vector<f32, 4>>(count: core.max(1, plan.weights.count() / 4))?
+    let groups = table.write()
+    for i in 0..<(plan.weights.count() / 4) {
+        groups[i] = [plan.weights[4 * i], plan.weights[4 * i + 1], plan.weights[4 * i + 2], plan.weights[4 * i + 3]]
+    }
+    var input_width = width; var input_height = height
+    var pixels = device.buffer<simd.Vector<f16, 4>>(count: source.count)?
+    let upload = pixels.write()
+    for i in 0..<source.count { let p = source[i]; upload[i] = [f16(p[0]), f16(p[1]), f16(p[2]), f16(p[3])] }
+    var image = render.texture<render.Rgba16Float>(device, width: width, height: height)?
+    render.upload_and_wait(device, from: pixels.read(), into: image.write())?
+    let pipeline = render.pipeline(device, vertex: video_corner, fragment: video_filter, format: render.Rgba16Float(), state: render.State.triangle_strip())?
+    let compact = render.pipeline(device, vertex: video_corner, fragment: video_filter2, format: render.Rgba16Float(), state: render.State.triangle_strip())?
+    for pass in plan.passes.span() {
+        var output = render.texture<render.Rgba16Float>(device, width: Int(pass.width), height: Int(pass.height))?
+        let p = FilterParameters(axis: u32(pass.axis), size: u32(if pass.axis == 0 { input_width } else { input_height }),
+            output_size: u32(if pass.axis == 0 { pass.width } else { pass.height }), row: u32(pass.row_offset / 4),
+            taps: u32(pass.taps), antiring: pass.antiring, sigmoid: 0)
+        input_width = Int(pass.width); input_height = Int(pass.height)
+        if pass.kind == 6 {
+            var taps: [f32; 12] = [0.0; 12]
+            for i in 0..<12 { taps[i] = plan.weights[Int(pass.row_offset) + i] }
+            render.draw_and_wait(device, compact, into: render.clear(output.write(), to: [0.0, 0.0, 0.0, 0.0]),
+                vertices: 4, instances: 1, (), (image.read(), taps, p))?
+        } else {
+            assert(pass.kind == 1)
+            render.draw_and_wait(device, pipeline, into: render.clear(output.write(), to: [0.0, 0.0, 0.0, 0.0]),
+                vertices: 4, instances: 1, (), (image.read(), table.read(), p))?
+        }
+        image = consume output
+    }
+    var result = device.buffer<simd.Vector<f16, 4>>(count: expected.count)?
+    render.download_and_wait(device, from: image.read(), into: result.write())?
+    let actual = result.read()
+    for i in 0..<expected.count {
+        for c in 0..<4 {
+            if !core.is_finite(f32(actual[i][c])) || core.abs(f32(actual[i][c]) - expected[i][c]) > 0.002 {
+                print("Filter mismatch: pixel/channel/actual/reference"); print(i); print(c); print(f32(actual[i][c])); print(expected[i][c]); return .ok(false)
+            }
+        }
+    }
+    return .ok(true)
+}

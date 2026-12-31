@@ -1,0 +1,73 @@
+import core
+import media_file
+import media_error
+public typealias File = media_file.File
+public unsafe func open(_ path: ReadSpan<u8>) -> Result<File, i32> {
+    return media_file.open(path)
+}
+
+public struct Packet {
+    public let pts: Int
+    public let duration: Int = 0
+    public let invisible: Bool = false
+}
+
+public func le(_ b: ReadSpan<u8>, _ at: Int, _ width: Int) -> Int {
+    var v = 0
+    for i in 0..<width {
+        v |= Int(b[at + i]) << (8 * i)
+    }
+    return v
+}
+
+public struct IVF {
+    private var file_: File
+    private var pos_: Int
+    public let rate: Int
+    public let scale: Int
+    public var bytes: core.Buffer<u8>
+    public mutating func next() -> Result<Optional<Packet>, i32> {
+        if self.pos_ == self.file_.size {
+            return .ok(.none)
+        }
+        var frame = [u8(0); 12]
+        self.file_.read(self.pos_, core.write_span(&frame))?
+        let b = core.read_span(frame)
+        let size = le(b, 0, 4)
+        if frame[11] >= 128 {
+            return .err(media_error.too_large)
+        }
+        self.file_.packet(self.pos_ + 12, size, &self.bytes)?
+        self.pos_ += 12 + size
+        return .ok(.some(Packet(pts: le(b, 4, 8))))
+    }
+}
+
+public unsafe func ivf(_ path: ReadSpan<u8>, _ fourcc: StaticString = "VP80") -> Result<IVF, i32> {
+    var file = open(path)?
+    var header = [u8(0); 32]
+    file.read(0, core.write_span(&header))?
+    let b = core.read_span(header)
+    if !core.bytes_equal(b[0..<4], core.string_bytes("DKIF")) || le(b, 4, 2) != 0 {
+        return .err(media_error.invalid_input)
+    }
+    if !core.bytes_equal(b[8..<12], core.string_bytes(fourcc)) {
+        return .err(media_error.unsupported)
+    }
+    let start = le(b, 6, 2)
+    let rate = le(b, 16, 4)
+    let scale = le(b, 20, 4)
+    if start < 32 || start > file.size || rate == 0 || scale == 0 || le(b, 12, 2) == 0 ||
+        le(b, 14, 2) == 0 {
+        return .err(media_error.invalid_input)
+    }
+    return .ok(
+        IVF(
+            file_: consume file,
+            pos_: start,
+            rate: rate,
+            scale: scale,
+            bytes: core.buffer<u8>(capacity: 0)
+        )
+    )
+}

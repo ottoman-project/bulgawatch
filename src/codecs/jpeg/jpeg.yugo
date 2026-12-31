@@ -1,0 +1,363 @@
+// Baseline and progressive JPEG with 8-bit samples (ITU T.81). A decoder keeps
+// its tables between pictures, because Motion JPEG can leave them out.
+import codec_image
+import codec_picture
+import core
+import exif
+import jpeg_huffman
+import jpeg_transform
+import media_error
+
+struct Component {
+    var id: Int = 0; var h: Int = 1; var v: Int = 1; var quantizer: Int = 0
+    var across: Int = 0; var down: Int = 0; var stored: Int = 0
+    var plane: Int = 0; var stride: Int = 0; var first: Int = 0
+    var average: Int = 0; var dc: Int = 0; var ac: Int = 0
+}
+struct Scan {
+    var parts: [Int;4] = [0;4]; var count: Int = 0
+    var start: Int = 0; var end: Int = 63; var high: Int = 0; var low: Int = 0
+}
+let zigzag: [u8;64] = [
+    0,1,8,16,9,2,3,10,17,24,32,25,18,11,4,5,12,19,26,33,40,48,41,34,27,20,13,6,7,14,21,28,
+    35,42,49,56,57,50,43,36,29,22,15,23,30,37,44,51,58,59,52,45,38,31,39,46,53,60,61,54,47,55,62,63]
+const max_scans: Int = 256
+
+public func matches(_ b: ReadSpan<u8>) -> Bool { return b.count >= 3 && b[0] == 255 && b[1] == 0xd8 && b[2] == 255 }
+func pair(_ b: ReadSpan<u8>, _ at: Int) -> Int { return Int(b[at])<<8 | Int(b[at+1]) }
+
+func marker(_ b: ReadSpan<u8>, _ start: Int) -> Int {
+    var at = start
+    while at < b.count-1 { if b[at] == 255 && b[at+1] != 0 && b[at+1] != 255 { return at }; at += 1 }
+    return b.count
+}
+
+@inline(.always) func baseline(_ r: inout jpeg_huffman.Reader, _ b: ReadSpan<u8>, _ dc: borrowing jpeg_huffman.Table, _ ac: borrowing jpeg_huffman.Table,
+    _ average: inout Int, _ out: inout [i16;64]) -> Int {
+    r.fill(b)
+    let size = r.symbol(dc)
+    if size < 0 || size > 15 { return -1 }
+    average += r.value(size); out[0] = i16(truncating: average)
+    var k = 1; var last = 1
+    while k < 64 {
+        r.fill(b)
+        let s = r.symbol(ac)
+        if s < 0 { return -1 }
+        if s&15 == 0 { if s != 0xf0 { break }; k += 16; continue }
+        k += s>>4
+        if k > 63 { return -1 }
+        out[Int(zigzag[k])] = i16(truncating: r.value(s&15)); k += 1; last = k
+    }
+    return if r.count >= 0 { last } else { -1 }
+}
+
+func refine(_ r: inout jpeg_huffman.Reader, _ b: ReadSpan<u8>, _ t: borrowing jpeg_huffman.Table, _ s: Scan, _ average: inout Int,
+    _ run: inout Int, _ out: WriteSpan<i16>) -> Bool {
+    r.fill(b)
+    if s.start == 0 {
+        if s.high == 0 {
+            let size = r.symbol(t)
+            if size < 0 || size > 15 { return false }
+            average += r.value(size); out[0] = i16(truncating: average<<s.low)
+        } else if r.take(1) != 0 { out[0] |= i16(truncating: 1<<s.low) }
+        return r.count >= 0
+    }
+    var k = s.start
+    if s.high == 0 {
+        if run > 0 { run -= 1; return true }
+        while k <= s.end {
+            r.fill(b)
+            let e = r.symbol(t)
+            if e < 0 { return false }
+            if e&15 == 0 {
+                if e>>4 < 15 { run = (1<<(e>>4))+r.take(e>>4)-1; break }
+                k += 16; continue
+            }
+            k += e>>4
+            if k > s.end { return false }
+            out[Int(zigzag[k])] = i16(truncating: r.value(e&15)<<s.low); k += 1
+        }
+        return r.count >= 0
+    }
+    let one = i16(truncating: 1<<s.low)
+    if run == 0 {
+        while k <= s.end {
+            r.fill(b)
+            let e = r.symbol(t)
+            if e < 0 { return false }
+            var zeros = e>>4; var value = i16(0)
+            if e&15 == 0 { if zeros < 15 { run = (1<<zeros)+r.take(zeros); break } }
+            else if e&15 == 1 { value = if r.take(1) != 0 { one } else { -one } }
+            else { return false }
+            while k <= s.end {
+                let at = Int(zigzag[k])
+                if out[at] != 0 { correct(&r,b,inout out[at..<(at+1)],one) }
+                else { if zeros == 0 { if value != 0 { out[at] = value }; k += 1; break }; zeros -= 1 }
+                k += 1
+            }
+            if r.count < 0 { return false }
+        }
+    }
+    if run > 0 {
+        while k <= s.end { let at = Int(zigzag[k]); if out[at] != 0 { correct(&r,b,inout out[at..<(at+1)],one) }; k += 1 }
+        run -= 1
+    }
+    return r.count >= 0
+}
+@inline(.always) func correct(_ r: inout jpeg_huffman.Reader, _ b: ReadSpan<u8>, _ out: WriteSpan<i16>, _ one: i16) {
+    r.fill(b)
+    if r.take(1) != 0 && out[0] & one == 0 { out[0] = if out[0] > 0 { out[0] &+ one } else { out[0] &- one } }
+}
+public struct Decoder {
+    public var format: codec_picture.Format = codec_picture.Format(width: 0,height: 0)
+    public var orientation: Int = 1
+    public var end: Int = 0
+    private var quantizers: [[u16;64];4] = [[1;64];4]
+    private var tables: core.Buffer<jpeg_huffman.Table>
+    private var parts: [Component;4] = [Component();4]
+    private var count: Int = 0
+    private var width: Int = 0; private var height: Int = 0
+    private var h: Int = 1; private var v: Int = 1
+    private var units_x: Int = 0; private var units_y: Int = 0
+    private var progressive: Bool = false; private var restart: Int = 0
+    private var adobe: Int = -1
+    private var planes: core.Buffer<u8>; private var coefficients: core.Buffer<i16>
+    private var converted: core.Buffer<u8>; private var direct: Bool = true
+
+    public func pixels() -> ReadSpan<u8> from self { return if self.direct { self.planes.span() } else { self.converted.span() } }
+    public mutating func take() -> core.Buffer<u8> {
+        let empty = core.buffer<u8>(capacity: 0)
+        return if self.direct { core.replace(&self.planes,consume empty) } else { core.replace(&self.converted,consume empty) }
+    }
+    mutating func quantizer(_ d: ReadSpan<u8>) -> Result<(),i32> {
+        var at = 0
+        while at < d.count {
+            let wide = Int(d[at]>>4); let index = Int(d[at]&15); at += 1
+            if wide > 1 || index > 3 || at+64*(wide+1) > d.count { return .err(media_error.invalid_input) }
+            for i in 0..<64 {
+                self.quantizers[index][Int(zigzag[i])] = u16(if wide == 1 { pair(d,at) } else { Int(d[at]) })
+                at += wide+1
+            }
+        }
+        return .ok(())
+    }
+    mutating func huffman(_ d: ReadSpan<u8>) -> Result<(),i32> {
+        var at = 0
+        while at < d.count {
+            if at+17 > d.count || d[at] & 0xec != 0 { return .err(media_error.invalid_input) }
+            let index = Int(d[at]>>4)*4+Int(d[at]&3)
+            var total = 0
+            for i in 1..<17 { total += Int(d[at+i]) }
+            if at+17+total > d.count { return .err(media_error.invalid_input) }
+            self.tables.at_mut(index).pointee = jpeg_huffman.build(d[(at+1)..<(at+17)],d[(at+17)..<(at+17+total)])?
+            at += 17+total
+        }
+        return .ok(())
+    }
+    mutating func frame(_ d: ReadSpan<u8>) -> Result<(),i32> {
+        if self.count != 0 || d.count < 6 { return .err(media_error.invalid_input) }
+        let n = Int(d[5])
+        if d[0] != 8 { return .err(media_error.unsupported) }
+        if n != 1 && n != 3 && n != 4 { return .err(media_error.unsupported) }
+        if d.count != 6+3*n { return .err(media_error.invalid_input) }
+        self.height = pair(d,1); self.width = pair(d,3); self.h = 1; self.v = 1
+        if self.height == 0 { return .err(media_error.unsupported) }
+        codec_image.check(self.width,self.height,core.max(3,n))?
+        for i in 0..<n {
+            let at = 6+3*i
+            var c = Component(id: Int(d[at]),h: Int(d[at+1]>>4),v: Int(d[at+1]&15),quantizer: Int(d[at+2]))
+            if c.h < 1 || c.h > 4 || c.v < 1 || c.v > 4 || c.quantizer > 3 { return .err(media_error.invalid_input) }
+            if n == 1 { c.h = 1; c.v = 1 }
+            self.h = core.max(self.h,c.h); self.v = core.max(self.v,c.v)
+            self.parts[i] = c
+        }
+        self.units_x = (self.width+8*self.h-1)/(8*self.h); self.units_y = (self.height+8*self.v-1)/(8*self.v)
+        var samples = 0
+        for i in 0..<n {
+            var c = self.parts[i]
+            c.across = ((self.width*c.h+self.h-1)/self.h+7)/8; c.down = ((self.height*c.v+self.v-1)/self.v+7)/8
+            c.stored = self.units_x*c.h; c.stride = 8*c.stored
+            c.plane = samples; c.first = samples; samples += c.stride*8*self.units_y*c.v
+            self.parts[i] = c
+        }
+        self.count = n
+        if !core.try_resize_buffer(&self.planes,count: samples,fill: u8(128)) { return .err(media_error.out_of_memory) }
+        self.coefficients.clear()
+        if self.progressive && !core.try_resize_buffer(&self.coefficients,count: samples,fill: i16(0)) { return .err(media_error.out_of_memory) }
+        return .ok(())
+    }
+    mutating func scan(_ b: ReadSpan<u8>, _ start: Int, _ size: Int, _ good: inout Int) -> Result<Int,i32> {
+        let d = b[start..<(start+size)]; var s = Scan()
+        if self.count == 0 || size < 1 || Int(d[0]) < 1 || Int(d[0]) > 4 || size != 4+2*Int(d[0]) { return .err(media_error.invalid_input) }
+        s.count = Int(d[0]); s.start = Int(d[size-3]); s.end = Int(d[size-2]); s.high = Int(d[size-1]>>4); s.low = Int(d[size-1]&15)
+        var blocks = 0
+        for i in 0..<s.count {
+            var at = -1
+            for j in 0..<self.count { if self.parts[j].id == Int(d[1+2*i]) { at = j } }
+            for j in 0..<i { if s.parts[j] == at { at = -1 } }
+            let codes = Int(d[2+2*i])
+            if at < 0 || codes&0xcc != 0 { return .err(media_error.invalid_input) }
+            s.parts[i] = at; self.parts[at].dc = codes>>4; self.parts[at].ac = 4+(codes&15); self.parts[at].average = 0
+            blocks += self.parts[at].h*self.parts[at].v
+            let needs_dc = if self.progressive { s.start == 0 && s.high == 0 } else { true }
+            let needs_ac = if self.progressive { s.start > 0 } else { true }
+            if (needs_dc && !self.tables.at(codes>>4).pointee.ready) || (needs_ac && !self.tables.at(4+(codes&15)).pointee.ready) { return .err(media_error.invalid_input) }
+        }
+        if self.progressive {
+            if s.end > 63 || s.start > s.end || (s.start == 0 && s.end != 0) || (s.start > 0 && s.count != 1) || s.low > 13 || (s.high != 0 && s.high != s.low+1) { return .err(media_error.invalid_input) }
+        } else if s.start != 0 || s.end != 63 { return .err(media_error.invalid_input) }
+        if s.count > 1 && blocks > 10 { return .err(media_error.invalid_input) }
+        let single = s.count == 1; let only = self.parts[s.parts[0]]
+        let wide = if single { only.across } else { self.units_x }
+        let total = wide*(if single { only.down } else { self.units_y })
+        var r = jpeg_huffman.reader(start+size); var run = 0; var unit = 0; var expected = 0
+        while unit < total {
+            if self.restart > 0 && unit > 0 && unit%self.restart == 0 {
+                let at = marker(b,r.at)
+                if at >= b.count || b[at+1] & 0xf8 != 0xd0 { r.at = at; break }
+                // A few lost intervals are skipped, so what follows is in place.
+                let lost = (Int(b[at+1]&7)-expected)&7
+                if lost < 4 { unit += lost*self.restart; expected += lost }
+                expected += 1; r = jpeg_huffman.reader(at+2); run = 0
+                for i in 0..<s.count { self.parts[s.parts[i]].average = 0 }
+                if unit >= total { break }
+            }
+            if self.unit(&r,b,s,unit%wide,unit/wide,single,&run) { good += 1; unit += 1; continue }
+            if self.restart == 0 { break }
+            unit = (unit/self.restart+1)*self.restart
+        }
+        return .ok(marker(b,r.at))
+    }
+    mutating func unit(_ r: inout jpeg_huffman.Reader, _ b: ReadSpan<u8>, _ s: Scan, _ x: Int, _ y: Int, _ single: Bool, _ run: inout Int) -> Bool {
+        for i in 0..<s.count {
+            let c = self.parts[s.parts[i]]
+            let h = if single { 1 } else { c.h }; let v = if single { 1 } else { c.v }
+            for j in 0..<v { for k in 0..<h {
+                let row = y*v+j; let column = x*h+k; var average = self.parts[s.parts[i]].average
+                if self.progressive {
+                    let at = c.first+64*(row*c.stored+column); let all = self.coefficients.mutable_span()
+                    let table = self.tables.at(if s.start == 0 { c.dc } else { c.ac })
+                    if !refine(&r,b,table.pointee,s,&average,&run,inout all[at..<(at+64)]) { return false }
+                } else {
+                    var values = [i16(0);64]
+                    let last = baseline(&r,b,self.tables.at(c.dc).pointee,self.tables.at(c.ac).pointee,&average,&values)
+                    if last < 0 { return false }
+                    let at = c.plane+8*row*c.stride+8*column
+                    if last == 1 { jpeg_transform.flat(Int(values[0]),Int(self.quantizers[c.quantizer][0]),self.planes.mutable_span(),at,c.stride) }
+                    else { jpeg_transform.block(core.read_span(values),core.read_span(self.quantizers[c.quantizer]),self.planes.mutable_span(),at,c.stride) }
+                }
+                self.parts[s.parts[i]].average = average
+            } }
+        }
+        return true
+    }
+    public mutating func decode(_ b: ReadSpan<u8>) -> Result<codec_picture.Decoded,i32> {
+        if !matches(b) { return .err(media_error.invalid_input) }
+        self.count = 0; self.restart = 0; self.adobe = -1; self.orientation = 1
+        var at = 2; var good = 0; var scans = 0
+        while true {
+            at = marker(b,at)
+            if at > b.count-4 { if at < b.count && b[at+1] == 0xd9 { at += 2 }; break }
+            let kind = Int(b[at+1])
+            if kind == 0xd9 { at += 2; break }
+            if kind == 1 || (kind >= 0xd0 && kind < 0xd9) { at += 2; continue }
+            let size = pair(b,at+2)-2; let from = at+4
+            var state: Result<(),i32> = .ok(())
+            if size < 0 || size > b.count-from { state = .err(media_error.invalid_input) }
+            else {
+                let d = b[from..<(from+size)]; at = from+size
+                if kind == 0xdb { state = self.quantizer(d) }
+                else if kind == 0xc4 { state = self.huffman(d) }
+                else if kind == 0xc0 || kind == 0xc1 || kind == 0xc2 { self.progressive = kind == 0xc2; state = self.frame(d) }
+                else if kind > 0xc2 && kind < 0xd0 { state = .err(media_error.unsupported) }
+                else if kind == 0xdd { if size == 2 { self.restart = pair(d,0) } else { state = .err(media_error.invalid_input) } }
+                else if kind == 0xee && size >= 12 && core.bytes_equal(d[0..<5],core.string_bytes("Adobe")) { self.adobe = Int(d[11]) }
+                else if kind == 0xe1 && size > 6 && core.bytes_equal(d[0..<4],core.string_bytes("Exif")) { self.orientation = exif.orientation(d[6..<size]) }
+                else if kind == 0xda {
+                    scans += 1
+                    if scans > max_scans { break }
+                    switch self.scan(b,from,size,&good) { case .ok(let next): at = next; case .err(let e): state = .err(e) }
+                }
+            }
+            if case .err(let e) = state { if good == 0 { return .err(e) }; break }
+        }
+        if good == 0 { return .err(media_error.invalid_input) }
+        self.end = core.min(at,b.count)
+        if self.progressive { self.transform() }
+        self.finish()?
+        return .ok(codec_picture.Decoded(format: self.format))
+    }
+    mutating func transform() {
+        let all = self.coefficients.span()
+        for i in 0..<self.count {
+            let c = self.parts[i]
+            for y in 0..<c.down { for x in 0..<c.across {
+                let at = c.first+64*(y*c.stored+x)
+                jpeg_transform.block(all[at..<(at+64)],core.read_span(self.quantizers[c.quantizer]),self.planes.mutable_span(),c.plane+8*y*c.stride+8*x,c.stride)
+            } }
+        }
+    }
+    mutating func finish() -> Result<(),i32> {
+        let a = self.parts[0]; let b = self.parts[1]; let c = self.parts[2]
+        let coded_width = 8*self.h*self.units_x; let coded_height = 8*self.v*self.units_y
+        var f = codec_picture.Format(width: self.width,height: self.height,full: true,primaries: 1,transfer: 13,matrix: 5,chroma: 2)
+        let letters = a.id == 82 && b.id == 71 && c.id == 66
+        let rgb = self.count == 3 && (self.adobe == 0 || (self.adobe < 0 && letters))
+        self.direct = self.count == 3 && !rgb && b.h == c.h && b.v == c.v && a.h == self.h && a.v == self.v &&
+            (b.h == self.h || 2*b.h == self.h) && (b.v == self.v || 2*b.v == self.v) && (b.v == self.v || b.h != self.h)
+        if self.direct {
+            f.coded_width = coded_width; f.coded_height = coded_height; f.sub_x = self.h/b.h; f.sub_y = self.v/b.v
+            self.format = f
+            return .ok(())
+        }
+        let w = self.width; let h = self.height
+        if self.count == 1 {
+            f.coded_width = w; f.coded_height = h
+            let half = f.plane(1); let size = w*h
+            if !core.try_resize_buffer(&self.converted,count: size+2*half.stride*half.rows,fill: u8(128)) { return .err(media_error.out_of_memory) }
+            let out = self.converted.mutable_span(); let source = self.planes.span()
+            for y in 0..<h { _ = core.copy_bytes(inout out[(y*w)..<(y*w+w)],from: source[(y*a.stride)..<(y*a.stride+w)]) }
+            for i in size..<out.count { out[i] = 128 }
+            self.format = f
+            return .ok(())
+        }
+        if rgb || self.count == 4 { f = codec_image.rgb(w,h,8) } else { f.coded_width = w; f.coded_height = h; f.sub_x = 1; f.sub_y = 1 }
+        if !core.try_resize_buffer(&self.converted,count: 3*w*h,fill: u8(0)) { return .err(media_error.out_of_memory) }
+        let out = self.converted.mutable_span(); let source = self.planes.span()
+        let from = if rgb { [1,2,0] } else { [0,1,2] }
+        for i in 0..<3 {
+            let p = self.parts[from[i]]
+            for y in 0..<h {
+                let line = p.plane+(y*p.v/self.v)*p.stride; let to = (i*h+y)*w
+                for x in 0..<w { out[to+x] = source[line+x*p.h/self.h] }
+            }
+        }
+        if self.count == 4 { self.ink(w,h) }
+        self.format = f
+        return .ok(())
+    }
+    // The APP14 color transform determines whether the ink values are already inverted.
+    mutating func ink(_ w: Int, _ h: Int) {
+        let p = self.parts[3]; let size = w*h
+        let out = self.converted.mutable_span(); let source = self.planes.span()
+        for y in 0..<h { for x in 0..<w {
+            let at = y*w+x
+            var r = Int(out[at]); var g = Int(out[at+size]); var b = Int(out[at+2*size])
+            var black = Int(source[p.plane+(y*p.v/self.v)*p.stride+x*p.h/self.h])
+            if self.adobe == 2 {
+                let cb = g-128; let cr = b-128; let light = r
+                r = core.clamp(light+((91881*cr+32768)>>16),lower: 0,upper: 255)
+                g = core.clamp(light-((22554*cb+46802*cr+32768)>>16),lower: 0,upper: 255)
+                b = core.clamp(light+((116130*cb+32768)>>16),lower: 0,upper: 255)
+                r = 255-r; g = 255-g; b = 255-b
+            }
+            if self.adobe < 0 { r = 255-r; g = 255-g; b = 255-b; black = 255-black }
+            out[at] = u8((g*black+127)/255); out[at+size] = u8((b*black+127)/255); out[at+2*size] = u8((r*black+127)/255)
+        } }
+    }
+}
+public func create() -> Result<Decoder,i32> {
+    var tables = core.buffer<jpeg_huffman.Table>(capacity: 0)
+    for i in 0..<8 { if case .err(_) = tables.try_append(jpeg_huffman.standard(i)?) { return .err(media_error.out_of_memory) } }
+    return .ok(Decoder(tables: consume tables,planes: core.buffer<u8>(capacity: 0),coefficients: core.buffer<i16>(capacity: 0),converted: core.buffer<u8>(capacity: 0)))
+}

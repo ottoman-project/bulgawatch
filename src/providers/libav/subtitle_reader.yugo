@@ -1,0 +1,494 @@
+unsafe module
+import audio_tracks
+import core
+import media
+import media_cancel
+import provider_interrupt
+import media_tracks
+import raw
+import media_error
+
+import subtitle_data
+
+public typealias Event = subtitle_data.Event
+public typealias Font = subtitle_data.Font
+public typealias Step = subtitle_data.Step
+
+let external_file: Int = subtitle_data.external_file
+let by_language: Int = subtitle_data.by_language
+func after(_ index: Int) -> Int { return subtitle_data.after(index) }
+
+struct Input {
+    var cancel: provider_interrupt.Interrupt
+    var format: *mut media.AVFormatContext
+    var codec: *mut media.AVCodecContext
+    var packet: *mut media.AVPacket
+    var origin_ms: Int
+    deinit {
+        unsafe {
+            media.av_packet_free(&self.packet)
+            media.avcodec_free_context(&self.codec)
+            media.avformat_close_input(&self.format)
+        }
+    }
+}
+
+func equals(_ value: *i8, _ literal: StaticString) -> Bool {
+    if value == nil {
+        return false
+    }
+    let text = raw.c_string(literal)
+    for i in 0..<raw.string_count(literal) {
+        if value[i] != i8(text[i]) {
+            return false
+        }
+    }
+    return value[raw.string_count(literal)] == 0
+}
+
+func length(_ value: *i8) -> Int {
+    if value == nil {
+        return -1
+    }
+    for i in 0..<1048576 {
+        if value[i] == 0 {
+            return i
+        }
+    }
+    return -1
+}
+
+func append_packet(
+    _ input: borrowing Input,
+    _ events: inout core.Buffer<Event>,
+    _ total: inout Int
+) -> Result<Bool, i32> {
+    var subtitle = media.AVSubtitle(
+        format: 0,
+        start_display_time: 0,
+        end_display_time: 0,
+        num_rects: 0,
+        rects: nil,
+        pts: media.AV_NOPTS_VALUE
+    )
+    defer {
+        media.avsubtitle_free(&subtitle)
+    }
+    var got: i32 = 0
+    let consumed = media.avcodec_decode_subtitle2(
+        input.codec,
+        &subtitle,
+        &got,
+        raw.as_const(input.packet)
+    )
+    if consumed < 0 {
+        return .err(consumed)
+    }
+    // MOV_TEXT returns zero bytes for its two-byte empty/end-of-cue marker.
+    // Cue duration already carries the end time; the marker has no ASS event.
+    if consumed == 0 && got == 0 && input.codec.pointee.codec_id == media.AV_CODEC_ID_MOV_TEXT &&
+        input.packet.pointee.size == 2 && input.packet.pointee.data != nil &&
+        input.packet.pointee.data[0] == 0 && input.packet.pointee.data[1] == 0 {
+        return .ok(false)
+    }
+    if input.packet.pointee.size > 0 && consumed != input.packet.pointee.size {
+        return .err(media_error.unsupported)
+    }
+    if got == 0 {
+        return .ok(false)
+    }
+    if subtitle.num_rects > 4096 || subtitle.pts == media.AV_NOPTS_VALUE ||
+        subtitle.end_display_time < subtitle.start_display_time {
+        return .err(media_error.invalid_input)
+    }
+    let start = subtitle.pts / 1000 + Int(subtitle.start_display_time) - input.origin_ms
+    let duration = Int(subtitle.end_display_time - subtitle.start_display_time)
+    for i in 0..<Int(subtitle.num_rects) {
+        let rect = subtitle.rects[i]
+        if rect == nil || rect.pointee.type_c != media.SUBTITLE_ASS {
+            return .err(media_error.unsupported)
+        }
+        let text = raw.as_const(rect.pointee.ass)
+        let count = length(text)
+        if count < 0 {
+            return .err(media_error.invalid_input)
+        }
+        total += count
+        if total > 16777216 {
+            return .err(media_error.limit_exceeded)
+        }
+        if events.count() >= 100000 {
+            return .err(media_error.limit_exceeded)
+        }
+        var bytes = core.buffer<u8>(capacity: count)
+        if !core.try_append_bytes(
+            &bytes,
+            raw.read_span(raw.cast_const<i8, u8>(text), count: count)
+        ) {
+            return .err(media_error.out_of_memory)
+        }
+        events.append(Event(text: consume bytes, start: start, duration: duration))
+    }
+    return .ok(true)
+}
+
+let last: Int = 9223372036854775807
+
+struct Range {
+    var first_ms: Int
+    var last_ms: Int
+    var first_position: Int
+    var last_position: Int
+}
+
+func range(_ milliseconds: Int) -> Range {
+    return Range(first_ms: milliseconds, last_ms: milliseconds, first_position: last, last_position: -1)
+}
+
+let font_limit: Int = 268435456
+
+func font_name(_ value: *i8) -> Bool {
+    let count = if value == nil { 0 } else { length(value) }
+    if count < 5 {
+        return false
+    }
+    let bytes = raw.read_span(raw.cast_const<i8, u8>(value), count: count)
+    for kind in [".ttf", ".otf", ".ttc", ".otc"] {
+        var same = true
+        let wanted = core.string_bytes(kind)
+        for i in 0..<4 {
+            let byte = bytes[count - 4 + i]
+            same = same && (if byte >= 65 && byte <= 90 { byte + 32 } else { byte }) == wanted[i]
+        }
+        if same {
+            return true
+        }
+    }
+    return false
+}
+
+public struct Reader {
+    var input: Input
+    let index: Int
+    public let external: Bool
+    public let label: audio_tracks.Track
+    var guide: Int
+    var ranges: core.Buffer<Range>
+    var current: Int
+    var total: Int
+    var packets: Int
+    public func stream() -> Int {
+        return self.index
+    }
+    public func header() -> Result<core.Buffer<u8>, i32> {
+        let header = self.input.codec.pointee.subtitle_header
+        let size = Int(self.input.codec.pointee.subtitle_header_size)
+        var bytes = core.buffer<u8>(capacity: size)
+        if !core.try_append_bytes(&bytes, raw.read_span(raw.as_const(header), count: size)) {
+            return .err(media_error.out_of_memory)
+        }
+        return .ok(consume bytes)
+    }
+    public func fonts() -> Result<core.Buffer<Font>, i32> {
+        var fonts = core.buffer<Font>(capacity: 4)
+        var total = 0
+        for i in 0..<Int(self.input.format.pointee.nb_streams) {
+            let stream = self.input.format.pointee.streams[i]
+            let p = stream.pointee.codecpar
+            if p.pointee.codec_type != media.AVMEDIA_TYPE_ATTACHMENT || fonts.count() >= 1000 {
+                continue
+            }
+            let name = media_tracks.tag(raw.as_const(stream), "filename")
+            if p.pointee.codec_id != media.AV_CODEC_ID_TTF && p.pointee.codec_id != media.AV_CODEC_ID_OTF &&
+                !font_name(name) {
+                continue
+            }
+            let size = Int(p.pointee.extradata_size)
+            if p.pointee.extradata == nil || size <= 0 || size > font_limit - total {
+                continue
+            }
+            total += size
+            var title = core.buffer<u8>(capacity: 64)
+            var data = core.buffer<u8>(capacity: 0)
+            let count = if name == nil { 0 } else { core.max(0, length(name)) }
+            if (count > 0 && !core.try_append_bytes(
+                &title,
+                raw.read_span(raw.cast_const<i8, u8>(name), count: count)
+            )) || !core.try_append_bytes(&data, raw.read_span(raw.as_const(p.pointee.extradata), count: size)) {
+                return .err(media_error.out_of_memory)
+            }
+            title.append(0)
+            fonts.append(Font(name: consume title, data: consume data))
+        }
+        return .ok(consume fonts)
+    }
+    mutating func jump(_ milliseconds: Int) -> Result<(), i32> {
+        let base = self.input.format.pointee.streams[self.guide].pointee.time_base
+        let seconds = f64(milliseconds + self.input.origin_ms) / 1000.0
+        let target = Int(seconds * f64(base.den) / f64(base.num))
+        let result = media.avformat_seek_file(
+            self.input.format,
+            i32(self.guide),
+            -9223372036854775808,
+            target,
+            if milliseconds <= 0 { last } else { target },
+            0
+        )
+        if result >= 0 {
+            return .ok(())
+        }
+        if self.packets > 0 || milliseconds <= 0 {
+            return .err(result)
+        }
+        self.jump(0)?
+        self.guide = -1
+        return .ok(())
+    }
+    public mutating func request(_ seconds: f64) -> Result<(), i32> {
+        if self.guide < 0 || !core.is_finite(seconds) || core.abs(seconds) > 9000000000.0 {
+            return .ok(())
+        }
+        let target = core.max(0, Int(seconds * 1000.0) - 10000)
+        for i in 0..<self.ranges.count() {
+            let slack = if i == self.current { 30000 } else { 0 }
+            if target >= self.ranges[i].first_ms && target - slack <= self.ranges[i].last_ms {
+                return .ok(())
+            }
+        }
+        if self.ranges.count() >= 1000 {
+            return .ok(())
+        }
+        self.ranges.append(range(target))
+        self.current = self.ranges.count() - 1
+        return self.jump(target)
+    }
+    mutating func fill() -> Result<Step, i32> {
+        for i in 0..<self.ranges.count() {
+            if self.ranges[i].first_ms <= 0 {
+                if self.ranges[i].last_ms == last {
+                    return .ok(.finished)
+                }
+                self.current = i
+                self.jump(self.ranges[i].last_ms)?
+                return .ok(.skipped)
+            }
+        }
+        self.ranges.append(range(0))
+        self.current = self.ranges.count() - 1
+        self.jump(0)?
+        return .ok(.skipped)
+    }
+    mutating func merge(_ other: Int) -> Result<Step, i32> {
+        let reached = self.ranges[self.current]
+        self.ranges[other].first_ms = core.min(self.ranges[other].first_ms, reached.first_ms)
+        self.ranges[other].first_position = core.min(self.ranges[other].first_position, reached.first_position)
+        let end = self.ranges.count() - 1
+        self.ranges[self.current] = self.ranges[end]
+        self.ranges.truncate(count: end)
+        if other != end {
+            self.current = other
+        }
+        let next = self.ranges[self.current].last_ms
+        if next == last {
+            return self.fill()
+        }
+        self.jump(next)?
+        return .ok(.skipped)
+    }
+    public mutating func read() -> Result<Step, i32> {
+        media.av_packet_unref(self.input.packet)
+        let received = media.av_read_frame(self.input.format, self.input.packet)
+        if received == media.AVERROR_EOF {
+            media.av_packet_unref(self.input.packet)
+            if self.guide < 0 {
+                return .ok(.finished)
+            }
+            self.ranges[self.current].last_ms = last
+            self.ranges[self.current].last_position = last
+            return self.fill()
+        }
+        if received < 0 {
+            return .err(received)
+        }
+        if Int(self.input.packet.pointee.stream_index) != self.index {
+            return .ok(.skipped)
+        }
+        if self.guide >= 0 {
+            let position = self.input.packet.pointee.pos
+            for i in 0..<self.ranges.count() {
+                if position >= self.ranges[i].first_position && position <= self.ranges[i].last_position {
+                    return if i == self.current { .ok(.skipped) } else { self.merge(i) }
+                }
+            }
+            let base = self.input.codec.pointee.pkt_timebase
+            if self.input.packet.pointee.pts != media.AV_NOPTS_VALUE {
+                let seconds = f64(self.input.packet.pointee.pts) * f64(base.num) / f64(base.den)
+                self.ranges[self.current].last_ms = core.max(
+                    self.ranges[self.current].last_ms,
+                    Int(seconds * 1000.0) - self.input.origin_ms
+                )
+            }
+            self.ranges[self.current].first_position = core.min(self.ranges[self.current].first_position, position)
+            self.ranges[self.current].last_position = position
+        }
+        self.packets += 1
+        return if self.packets > 100000 { .err(media_error.limit_exceeded) } else { .ok(.packet) }
+    }
+    public mutating func decode(_ step: Step, _ events: inout core.Buffer<Event>) -> Result<(), i32> {
+        if step == .packet {
+            let _ = append_packet(self.input, &events, &self.total)?
+        }
+        if step != .finished {
+            return .ok(())
+        }
+        media.av_packet_unref(self.input.packet)
+        for _ in 0..<1024 {
+            if !append_packet(self.input, &events, &self.total)? {
+                return .ok(())
+            }
+        }
+        return .err(media_error.limit_exceeded)
+    }
+}
+
+func following(_ format: *media.AVFormatContext, _ index: Int) -> Int {
+    for i in index + 1..<Int(format.pointee.nb_streams) {
+        let p = format.pointee.streams[i].pointee.codecpar
+        if p.pointee.codec_type == media.AVMEDIA_TYPE_SUBTITLE &&
+            media_tracks.supported_subtitle(p.pointee.codec_id) {
+            return i
+        }
+    }
+    return -1
+}
+
+public func open(
+    _ path: *i8,
+    cancel: media_cancel.Token,
+    stream_index: Int,
+    origin: f64,
+    languages: Optional<ReadSpan<u8>> = .none
+) -> Result<Reader, i32> {
+    if stream_index < after(4096) || stream_index > 2147483647 || !core.is_finite(origin) ||
+        core.abs(origin) > 9000000000.0 {
+        return .err(media_error.invalid_input)
+    }
+    let external = stream_index == external_file
+    var input = Input(
+        cancel: provider_interrupt.interrupt(cancel, generation: 0),
+        format: nil,
+        codec: nil,
+        packet: nil,
+        origin_ms: if external { 0 } else { Int(core.floor(origin * 1000.0 + 0.5)) }
+    )
+    if cancel.stopped() {
+        return .err(media.AVERROR_EXIT)
+    }
+    input.format = media.avformat_alloc_context()
+    if input.format == nil {
+        return .err(media_error.out_of_memory)
+    }
+    input.format.pointee.interrupt_callback = input.cancel.callback()
+    let opened = media.avformat_open_input(&input.format, path, nil, nil)
+    if opened < 0 {
+        return .err(opened)
+    }
+    let name = input.format.pointee.iformat.pointee.name
+    if external && !equals(name, "ass") && !equals(name, "srt") {
+        return .err(media_error.unsupported)
+    }
+    let found = media.avformat_find_stream_info(input.format, nil)
+    if found < 0 {
+        return .err(found)
+    }
+    if input.format.pointee.nb_streams > 4096 {
+        return .err(media_error.limit_exceeded)
+    }
+    var index = stream_index
+    if external {
+        index = Int(media.av_find_best_stream(input.format, media.AVMEDIA_TYPE_SUBTITLE, -1, -1, nil, 0))
+        if index < 0 {
+            return .err(i32(index))
+        }
+    } else if stream_index < 0 {
+        if stream_index != by_language {
+            index = following(raw.as_const(input.format), after(stream_index))
+        } else if let list = languages {
+            index = media_tracks.preferred_subtitle(raw.as_const(input.format), list)
+        }
+        if index < 0 {
+            return .err(media.AVERROR_STREAM_NOT_FOUND)
+        }
+    }
+    if index >= Int(input.format.pointee.nb_streams) {
+        return .err(media_error.invalid_input)
+    }
+    let stream = input.format.pointee.streams[index]
+    let parameters = stream.pointee.codecpar
+    if parameters.pointee.codec_type != media.AVMEDIA_TYPE_SUBTITLE {
+        return .err(media_error.invalid_input)
+    }
+    if !media_tracks.supported_subtitle(parameters.pointee.codec_id) {
+        return .err(media_error.unsupported)
+    }
+    let codec = media.avcodec_find_decoder(parameters.pointee.codec_id)
+    input.codec = media.avcodec_alloc_context3(codec)
+    input.packet = media.av_packet_alloc()
+    if input.codec == nil || input.packet == nil {
+        return .err(media_error.out_of_memory)
+    }
+    let positions = equals(name, "matroska,webm") || equals(name, "mov,mp4,m4a,3gp,3g2,mj2")
+    var guide = -1
+    if positions && !external {
+        guide = core.max(-1, Int(media.av_find_best_stream(input.format, media.AVMEDIA_TYPE_VIDEO, -1, -1, nil, 0)))
+    }
+    if guide >= 0 {
+        let base = input.format.pointee.streams[guide].pointee.time_base
+        if base.num <= 0 || base.den <= 0 {
+            guide = -1
+        }
+    }
+    for i in 0..<Int(input.format.pointee.nb_streams) {
+        if i != index {
+            input.format.pointee.streams[i].pointee.discard = media.AVDISCARD_ALL
+        }
+    }
+    let copied = media.avcodec_parameters_to_context(input.codec, raw.as_const(parameters))
+    if copied < 0 {
+        return .err(copied)
+    }
+    let base = stream.pointee.time_base
+    if base.num <= 0 || base.den <= 0 {
+        return .err(media_error.invalid_input)
+    }
+    input.codec.pointee.pkt_timebase = base
+    let ready = media.avcodec_open2(input.codec, codec, nil)
+    if ready < 0 {
+        return .err(ready)
+    }
+    let size = input.codec.pointee.subtitle_header_size
+    if input.codec.pointee.subtitle_header == nil || size <= 0 || size > 1048576 {
+        return .err(media_error.unsupported)
+    }
+    let label = audio_tracks.named(
+        index,
+        media_tracks.tag(raw.as_const(stream), "language"),
+        media_tracks.tag(raw.as_const(stream), "title"),
+        media.avcodec_get_name(parameters.pointee.codec_id)
+    )
+    var ranges = core.buffer<Range>(capacity: 4)
+    ranges.append(range(0))
+    return .ok(
+        Reader(
+            input: consume input,
+            index: index,
+            external: external,
+            label: label,
+            guide: guide,
+            ranges: consume ranges,
+            current: 0,
+            total: Int(size),
+            packets: 0
+        )
+    )
+}

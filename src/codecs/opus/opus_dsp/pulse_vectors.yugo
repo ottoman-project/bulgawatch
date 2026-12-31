@@ -1,0 +1,178 @@
+unsafe module
+import core
+import math
+import opus_pulse_plan
+import raw
+
+func normalize_band(_ x: *mut f32, _ n: Int, _ target: f32) {
+    var sum: f32 = 1e-30
+    for j in 0..<n { sum += x[j]*x[j] }
+    let factor = target/core.sqrt(sum)
+    for j in 0..<n { x[j] *= factor }
+}
+struct PulsePair { let x: Int; let y: Int }
+
+@inline(.always) func pulse_pair(_ rank: u32, _ k: Int) -> PulsePair {
+    let negative = Int(rank) > 2*k
+    let offset = Int(rank)-(if negative { 2*k+1 } else { 0 })
+    let y = (offset+1)/2
+    let x = k-y
+    return PulsePair(x: if negative { -x } else { x },
+        y: if offset > 0 && (offset&1) == 0 { -y } else { y })
+}
+
+func unrank(_ rank_value: u32, _ x: *mut f32, _ n: Int, _ pulses: Int, _ blocks: Int, _ gain: f32) -> Int {
+    if n == 2 {
+        let pair = pulse_pair(rank_value,pulses)
+        let scale = gain/core.sqrt(f32(pair.x*pair.x+pair.y*pair.y))
+        x[0] = f32(pair.x)*scale
+        x[1] = f32(pair.y)*scale
+        return if blocks == 1 { 1 } else { (if pair.x != 0 { 1 } else { 0 })|(if pair.y != 0 { 2 } else { 0 }) }
+    }
+    var k = pulses
+    var rank = rank_value
+    var mask = 0
+    var norm = 0
+    var j = 0
+    let width = n/blocks
+    while j < n {
+        let dim = n-j
+        if k <= 1 {
+            for i in j..<n { x[i] = 0 }
+            if k == 1 {
+                let positive = Int(rank) < dim
+                let at = j+(if positive { Int(rank) } else { 2*dim-1-Int(rank) })
+                x[at] = if positive { 1 } else { -1 }
+                mask |= 1<<(at/width)
+                norm += 1
+            }
+            break
+        }
+        if dim == 2 {
+            let pair = pulse_pair(rank,k)
+            x[j] = f32(pair.x)
+            x[j+1] = f32(pair.y)
+            if pair.x != 0 { mask |= 1<<(j/width) }
+            if pair.y != 0 { mask |= 1<<((j+1)/width) }
+            norm += pair.x*pair.x+pair.y*pair.y
+            break
+        }
+        let row = &opus_pulse_plan.counts.values[Int(opus_pulse_plan.counts.offsets[dim])]
+        let pivot = row[k+1]
+        let negative = rank >= pivot
+        if negative { rank -= pivot }
+        let before = k
+        if k > 12 && dim < 15 && row[k] > rank {
+            if rank == 0 { k = 0 }
+            else {
+                let shift = u32(core.leading_zeros(rank))
+                let bucket = ((31-shift)<<3)|(((rank<<shift)>>28)&7)
+                k = Int(opus_pulse_plan.counts.inverse[dim][Int(bucket)])
+                while row[k+1] <= rank { k += 1 }
+            }
+        } else { while row[k] > rank { k -= 1 } }
+        rank -= row[k]
+        let magnitude = before-k
+        if magnitude > 0 { mask |= 1<<(j/width) }
+        norm += magnitude*magnitude
+        x[j] = f32(if negative { -magnitude } else { magnitude })
+        j += 1
+    }
+    let scale = gain/core.sqrt(f32(norm))
+    for j in 0..<n { x[j] *= scale }
+    return mask
+}
+func spin(_ x: *mut f32, _ n: Int, _ step: Int, _ c: f32, _ s: f32) {
+    for lane in 0..<step {
+        var i = lane
+        var carry = x[i]
+        while i+step < n {
+            let b = x[i+step]
+            x[i] = c*carry-s*b
+            carry = s*carry+c*b
+            i += step
+        }
+        x[i] = carry
+        i -= step
+        if i >= step {
+            carry = x[i]
+            while i >= step {
+                let a = x[i-step]
+                x[i] = s*a+c*carry
+                carry = c*a-s*carry
+                i -= step
+            }
+            x[i] = carry
+        }
+    }
+}
+func spread_pulses(_ x: *mut f32, _ n: Int, _ k: Int, _ blocks: Int, _ spread: Int) {
+    if spread == 0 || 2*k >= n { return }
+    let g = f32(n)/f32(n+(20-5*spread)*k)
+    let angle = f32(0.7853981633974483)*g*g
+    let c = math.cos(angle)
+    let s = math.sin(angle)
+    let size = n/blocks
+    var stride = 1
+    if size >= 8 { while (stride*stride+stride)*blocks+(blocks/4) < n { stride += 1 } }
+    for b in 0..<blocks {
+        let block = raw.offset(x,by: b*size)
+        if size >= 8 { spin(block,size,stride,s,c) }
+        spin(block,size,1,c,s)
+    }
+}
+struct Split {
+    var angle: Int = 0
+    var mid: f32 = 1
+    var side: f32 = 0
+    var delta: Int = -16384
+    var cost: Int = 0
+    var invert: Bool = false
+}
+
+func angle_symbol(_ r: *mut RangeReader, _ q: Int, _ joint: Bool, _ n: Int, _ blocks: Int) -> Int {
+    let half = q/2
+    if joint && n > 2 {
+        let heavy = 3*(half+1)
+        let total = u32(heavy+half)
+        let t = Int(range_coordinate(r,total))
+        let weight = if t < heavy { 3 } else { 1 }
+        let k = if t < heavy { t/3 } else { half+1+t-heavy }
+        let left = if t < heavy { k*3 } else { t }
+        range_interval(r,u32(left),u32(left+weight),total)
+        return k
+    }
+    if joint || blocks > 1 { return Int(uniform_symbol(r,u32(q+1))) }
+    let total = (half+1)*(half+1)
+    let t = Int(range_coordinate(r,u32(total)))
+    let mirror = t >= (half+1)*(half+2)/2
+    let lower = if mirror { total-1-t } else { t }
+    let k = (Int(core.sqrt(f64(8*lower+1)))-1)/2
+    let width = k+1
+    let left = if mirror { total-width*(width+1)/2 } else { k*width/2 }
+    range_interval(r,u32(left),u32(left+width),u32(total))
+    return if mirror { q-k } else { k }
+}
+func haar(_ x: *mut f32, _ n: Int, _ stride: Int) {
+    for row in 0..<(n/(2*stride)) {
+        for j in 0..<stride {
+            let p = 2*row*stride+j
+            let a = x[p]*f32(0.7071067811865476)
+            let b = x[p+stride]*f32(0.7071067811865476)
+            x[p] = a+b
+            x[p+stride] = a-b
+        }
+    }
+}
+func transpose_band<const UNPACK: Bool>(_ src: *f32, _ dst: *mut f32, _ n: Int, _ stride: Int, _ ordered: Bool) {
+    let permutations: [Int;30] = [1,0,3,0,2,1,7,0,4,3,6,1,5,2,15,0,8,7,12,3,11,4,14,1,9,6,13,2,10,5]
+    let rows = n/stride
+    for j in 0..<stride {
+        let bin = if ordered { permutations[stride-2+j] } else { j }
+        for i in 0..<rows {
+            let a = i*stride+j
+            let b = bin*rows+i
+            const if UNPACK { dst[a] = src[b] } else { dst[b] = src[a] }
+        }
+    }
+}

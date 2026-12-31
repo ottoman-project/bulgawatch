@@ -1,0 +1,58 @@
+unsafe module
+import core
+import raw
+import vvc_kernels
+
+struct Random { var state: u64 = 0x9e3779b97f4a7c15 }
+extension Random {
+    mutating func next(_ n: Int) -> Int { self.state ^= self.state<<13; self.state ^= self.state>>7; self.state ^= self.state<<17; return Int((self.state>>20)%u64(n)) }
+}
+typealias Words = core.Buffer<i16>
+func words(_ r: inout Random, _ count: Int, _ span: Int) -> Words {
+    var out = core.buffer<i16>(capacity: 0); _ = core.try_resize_buffer(&out,count: count,fill: 0)
+    let p: *mut i16 = &out.mutable_span()[0]; for i in 0..<count { *raw.offset(p,by: i) = i16(switch r.next(8) { case 0: span-1; case 1: -span; default: r.next(2*span)-span }) }
+    return consume out
+}
+func at(_ b: inout Words) -> *mut i16 { return &b.mutable_span()[0] }
+func clip(_ v: Int) -> Int { return core.clamp(v,lower: -32768,upper: 32767) }
+func transforms(_ r: inout Random) -> Bool {
+    let n = 1<<(1+r.next(6)); let count = 1+r.next(core.min(n,32)); let shift = 7+r.next(8); let pitch = [4,8,16,32,64][r.next(5)]; let columns = core.min(4*(1+r.next(8)),pitch)
+    // Large values with a full matrix would leave 32 bits, as no stream does.
+    let span = if r.next(2) == 0 { 1<<15 } else { 1<<9 }; let used = if span > 512 { core.min(count,6) } else { count }
+    var m = words(&r,used*n+(if n == 2 { 2 } else { 0 }),90); let w = raw.as_const(at(&m)); let half = (1<<shift)>>1
+    var a = words(&r,(used-1)*pitch+columns,span); var out = words(&r,(n-1)*pitch+columns,99); let s = at(&a); let d = at(&out)
+    vvc_kernels.down(d,raw.as_const(s),pitch,columns,used,w,n,shift)
+    for y in 0..<n { for x in 0..<columns {
+        var sum = half; for k in 0..<used { sum += Int(*raw.offset(s,by: k*pitch+x))*Int(*raw.offset_const(w,by: k*n+y)) }
+        if Int(*raw.offset(d,by: y*pitch+x)) != clip(sum>>shift) { return false }
+    } }
+    let rows = 1+r.next(8); let line = core.max(core.max(4,n),used); var b = words(&r,(rows-1)*line+used,span); var wide = words(&r,(rows-1)*line+core.max(4,n),99); let from = at(&b); let to = at(&wide)
+    vvc_kernels.across(to,raw.as_const(from),line,rows,used,w,n,shift)
+    for y in 0..<rows { for x in 0..<n {
+        var sum = half; for k in 0..<used { sum += Int(*raw.offset(from,by: y*line+k))*Int(*raw.offset_const(w,by: k*n+x)) }
+        if Int(*raw.offset(to,by: y*line+x)) != clip(sum>>shift) { return false }
+    } }
+    return true
+}
+func sums<const Bytes: Bool>(_ r: inout Random) -> Bool {
+    let w = 4<<r.next(5); let h = 1+r.next(5); let pitch = w+r.next(9); let n = if Bytes { 1 } else { 2 }; let top = if Bytes { 255 } else { 1023 }; let count = (h-1)*pitch+w
+    let span = if r.next(2) == 0 { 1<<15 } else { 1<<9 }; var a = words(&r,w*h,span); var data = core.buffer<u8>(capacity: 0); if !core.try_resize_buffer(&data,count: count*n,fill: 0) { return false }; let p: *mut u8 = &data.mutable_span()[0]; var old = [0;400]
+    for i in 0..<count { old[i] = r.next(top+1); if Bytes { *raw.offset(p,by: i) = u8(old[i]) } else { raw.write_unaligned(raw.cast<u8,u16>(raw.offset(p,by: 2*i)),value: u16(old[i])) } }
+    let s = at(&a); vvc_kernels.add<Bytes>(p,pitch*n,raw.as_const(s),w,h,top)
+    for i in 0..<count {
+        let x = i%pitch; let want = if x < w { core.clamp(old[i]+Int(*raw.offset(s,by: i/pitch*w+x)),lower: 0,upper: top) } else { old[i] }
+        let got = if Bytes { Int(*raw.offset(p,by: i)) } else { Int(raw.read_unaligned(raw.cast_const<u8,u16>(raw.as_const(raw.offset(p,by: 2*i))))) }; if got != want { return false }
+    }
+    return true
+}
+
+const transform_mismatch = 1
+const sum_mismatch = 2
+
+func main() -> Int {
+    const if vvc_kernels.has_transform {
+        if !vvc_kernels.available() { return 0 }
+        var r = Random(); for _ in 0..<300 { if !transforms(&r) { return transform_mismatch }; if !sums<true>(&r) || !sums<false>(&r) { return sum_mismatch } }
+    }
+    return 0
+}

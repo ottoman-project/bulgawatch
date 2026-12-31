@@ -1,0 +1,35 @@
+func osd_oracle(_ visible_video: Bool, _ opacity: f32, _ ordered: u32,
+                _ low: ReadSpan<simd.Vector<u8, 4>>, _ high: ReadSpan<simd.Vector<u8, 4>>) -> Result<Bool, gpu.Error> {
+    let device = gpu.Device.system()?
+    var input = device.buffer<simd.Vector<f16, 4>>(count: 32 * 24)?
+    let pixels = input.write()
+    for y in 0..<24 {
+        for x in 0..<32 {
+            pixels[y * 32 + x] = if visible_video && x >= 4 && x < 28 && y >= 6 && y < 18 {
+                [0.25, 0.0625, 0.75, 1.0]
+            } else { [0.0, 0.0, 0.0, 1.0] }
+        }
+    }
+    var canvas = render.texture<render.Rgba16Float>(device, width: 32, height: 24)?
+    render.upload_and_wait(device, from: input.read(), into: canvas.write())?
+    let shapes = render.pipeline(device, vertex: osd_corner, fragment: osd_color,
+        format: render.Rgba16Float(), state: render.State.triangle_strip().blend(.alpha))?
+    for i in 0..<5 {
+        let p = if i == 0 { OsdParameters(x: 1.0, y: 18.0, width: 30.0, height: 5.0, canvas_width: 32.0, canvas_height: 24.0, radius: 2.0, kind: 0, color: 0x20304040) }
+        else { if i == 1 { OsdParameters(x: 2.0, y: 1.0, width: 8.0, height: 6.0, canvas_width: 32.0, canvas_height: 24.0, radius: 0.0, kind: 1, color: 0xffffff00) }
+        else { if i == 2 { OsdParameters(x: 20.0, y: 1.0, width: 6.0, height: 6.0, canvas_width: 32.0, canvas_height: 24.0, radius: 0.0, kind: 2, color: 0x43b6ff00) }
+        else { if i == 3 { OsdParameters(x: 10.0, y: 2.0, width: 6.0, height: 5.0, canvas_width: 32.0, canvas_height: 24.0, radius: 0.0, kind: 3, color: 0xff908000) }
+        else { OsdParameters(x: 0.0, y: 8.0, width: 32.0, height: 8.0, canvas_width: 32.0, canvas_height: 24.0, radius: 0.0, kind: 4, color: 0x00000033) } } } }
+        render.draw_and_wait(device, shapes, into: render.keep(canvas.write()),
+            vertices: 4, instances: 1, p, (p, opacity))?
+    }
+    let text = render.pipeline(device, vertex: subtitle_corner, fragment: osd_text_color,
+        format: render.Rgba16Float(), state: render.State.triangle_strip().blend(.alpha))?
+    var mask = device.buffer<u8>(count: 16)?
+    let coverage = mask.write()
+    for i in 0..<16 { coverage[i] = if i % 3 == 0 { 0 } else { if i % 3 == 1 { 128 } else { 255 } } }
+    let p = OverlayParameters(width: 8, height: 2, canvas_width: 32, canvas_height: 24, x: 8, y: 20, color: 0xffffff20)
+    render.draw_and_wait(device, text, into: render.keep(canvas.write()),
+        vertices: 4, instances: 1, p, (mask.read(), p, opacity))?
+    return verify_output(device, canvas, ordered, low, high)
+}

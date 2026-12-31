@@ -1,0 +1,8 @@
+/build/
+/docs/
+/private/
+AGENTS.md
+.DS_Store
+__pycache__/
+.yugo/
+/yugo.local.toml

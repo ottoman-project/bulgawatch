@@ -1,0 +1,11 @@
+// The Vulkan profile rejects half floats that are only read from a buffer.
+import gpu
+import simd
+
+@kernel
+func widen(_ t: gpu.ThreadInfo, _ pixels: ReadSpan<simd.Vector<f16, 4>>, _ out: gpu.GridWrite<f32>) {
+    let i = Int(t.global_index.value)
+    out.write(t.global_index, f32(pixels[i][0]))
+}
+
+func main() -> Int { return 0 }

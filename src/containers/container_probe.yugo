@@ -1,0 +1,49 @@
+import annexb_file
+import avi_file
+import core
+import flac_file
+import frame_file
+import image
+import matroska
+import media_file
+import mp3_file
+import mpeg_file
+import mpegts
+import ogg_file
+import sync_file
+import wav_file
+
+public enum Container: core.Equatable {
+    case mp4; case matroska; case mpeg; case mp3
+    case frames; case wav; case ivf; case obu; case ogg; case mpegts; case annexb; case flac; case avi
+    case image
+}
+
+public unsafe func detect(_ path: ReadSpan<u8>) -> Result<Container,i32> {
+    if matroska.matches(path)? { return .ok(.matroska) }
+    if mpeg_file.matches(path)? { return .ok(.mpeg) }
+    var f = media_file.open(path)?
+    if image.matches(&f)? != .none { return .ok(.image) }
+    if movie(&f)? { return .ok(.mp4) }
+    if flac_file.matches(&f)? { return .ok(.flac) }
+    if ogg_file.matches(&f)? { return .ok(.ogg) }
+    if avi_file.matches(&f)? { return .ok(.avi) }
+    if wav_file.matches(&f)? { return .ok(.wav) }
+    if frame_file.is_ivf(&f)? { return .ok(.ivf) }
+    if frame_file.is_obu(&f)? { return .ok(.obu) }
+    if mpegts.matches(&f)? { return .ok(.mpegts) }
+    if annexb_file.matches(&f)? { return .ok(.annexb) }
+    if sync_file.matches(&f)? { return .ok(.frames) }
+    if mp3_file.matches(path) { return .ok(.mp3) }
+    return .ok(.mp4)
+}
+func movie(_ f: inout media_file.File) -> Result<Bool,i32> {
+    if f.size < 8 { return .ok(false) }
+    var head = [u8(0);8]
+    f.read(0,core.write_span(&head))?
+    let b = core.read_span(head); let kind = b[4..<8]
+    for name in ["ftyp","styp","moov","mdat","moof","free","skip","wide"] {
+        if core.bytes_equal(kind,core.string_bytes(name)) { return .ok(true) }
+    }
+    return .ok(false)
+}

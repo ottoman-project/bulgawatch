@@ -1,0 +1,15 @@
+// An address that assembly loads from memory loses its allocation in the
+// interpreter, so the second load is refused. Natively this returns 0.
+unsafe module
+func go(_ out: *mut u8, _ rows: *(*u8)) { asm {
+    var from: x
+    var s: v
+    ldr from, [rows]
+    ldr s.q, [from]
+    str s.q, [out]
+} }
+safe func main() -> i32 {
+    let source = [u8(5);16]; var out = [u8(0);16]
+    unsafe { let rows: [*u8;1] = [&source[0]]; go(&out[0],&rows[0]) }
+    return i32(out[3])-5
+}

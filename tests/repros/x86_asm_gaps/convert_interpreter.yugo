@@ -1,0 +1,15 @@
+unsafe module
+import raw
+
+// Compiles, but the interpreter does not know vcvtdq2ps.
+@target_features(.avx2) @inline(.never)
+unsafe func convert(_ p: *i32, _ q: *mut f32) {
+    asm {
+        var a: ymm
+        vmovdqu a, [p]
+        vcvtdq2ps a, a
+        vmovdqu [q], a
+        vzeroupper
+    }
+}
+func main() -> Int { let v = [i32(3);8]; var w = [f32(0);8]; convert(&v[0],&w[0]); return if w[7] == 3 { 0 } else { 1 } }

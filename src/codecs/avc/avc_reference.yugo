@@ -1,0 +1,231 @@
+import core
+import codec_bits
+import media_error
+
+public struct State {
+    public var numbers: [Int; 16] = [-1; 16]
+    public var long_term: [Int; 16] = [-1; 16]
+    public var poc: [Int;16] = [0;16]
+    public var identity: [Int;16] = [0;16]
+    public var serial: Int = 0
+    public var prev_msb: Int = 0; public var prev_lsb: Int = 0
+    public var prev_frame: Int = 0; public var frame_offset: Int = 0
+    public var max_long: Int = -1
+    // Decoding began at a recovery point, so later pictures can name frames
+    // from before it. Those must stay unused until the next IDR picture.
+    public var partial: Bool = false
+    func empty() -> Bool {
+        for i in 0..<16 { if self.numbers[i] >= 0 { return false } }
+        return true
+    }
+    func find(_ number: Int, _ long: Bool) -> Int {
+        for i in 0..<16 {
+            if self.numbers[i] >= 0 && (if long { self.long_term[i] == number } else {
+                self.long_term[i] == -1 && self.numbers[i] == number }) { return i }
+        }
+        return -1
+    }
+    mutating func discard_long(_ number: Int) {
+        let i = self.find(number, true)
+        if i >= 0 { self.numbers[i] = -1; self.long_term[i] = -1 }
+    }
+    func key(_ i: Int, _ current: Int, _ modulus: Int) -> Int {
+        if self.long_term[i] >= 0 { return modulus + self.long_term[i] }
+        return -(if self.numbers[i] <= current { self.numbers[i] } else { self.numbers[i] - modulus })
+    }
+}
+public struct Order { public let poc: Int; public let top: Int; public let msb: Int; public let lsb: Int; public let frame_offset: Int }
+public struct Cycle {
+    public var count: Int = 0; public var prefix: [Int;256] = [0;256]
+    public var non_ref: Int = 0; public var bottom: Int = 0; public var zero: Bool = false
+}
+public func order(_ state: borrowing State, _ idr: Bool, _ ref: Bool, _ frame: Int, _ modulus: Int,
+    _ kind: Int, _ poc_modulus: Int, _ lsb: Int, _ delta: Int, _ cycle: borrowing Cycle) -> Result<Order,i32> {
+    let frame_offset = if idr { 0 } else { state.frame_offset + (if state.prev_frame > frame { modulus } else { 0 }) }
+    if frame_offset > 2147483647 { return .err(media_error.invalid_input) }
+    var msb = if idr { 0 } else { state.prev_msb }
+    var top = 2*(frame_offset+frame)-(if ref { 0 } else { 1 })
+    var bottom_delta = delta
+    if kind == 0 {
+        let prev = if idr { 0 } else { state.prev_lsb }
+        if prev-lsb >= poc_modulus/2 { msb += poc_modulus }
+        else if lsb-prev > poc_modulus/2 { msb -= poc_modulus }
+        top = msb+lsb
+    } else if kind == 1 {
+        let absolute = frame_offset+frame-(if ref { 0 } else { 1 })
+        top = lsb+(if ref { 0 } else { cycle.non_ref })
+        if absolute > 0 && cycle.count > 0 {
+            let index = (absolute-1)%cycle.count+1
+            let n = (absolute-1)/cycle.count
+            if let base = core.checked_multiply(n,cycle.prefix[cycle.count]) {
+                if let value = core.checked_add(base,top+cycle.prefix[index]) { top = value } else { return .err(media_error.invalid_input) }
+            } else { return .err(media_error.invalid_input) }
+        }
+        bottom_delta += cycle.bottom
+    }
+    if msb < -2147483648 || msb > 2147483647 || top < -2147483648 || top > 2147483647 || top+bottom_delta < -2147483648 || top+bottom_delta > 2147483647 { return .err(media_error.invalid_input) }
+    return .ok(Order(poc: core.min(top,top+bottom_delta),top: top,msb: msb,lsb: lsb,frame_offset: frame_offset))
+}
+public struct Weight {
+    public var scale: [Int; 3] = [1; 3]
+    public var offset: [Int; 3] = [0; 3]
+}
+public struct List {
+    public var slots: [Int; 32] = [-1; 32]
+    public var count: Int = 0
+    public var shift: [Int; 3] = [0; 3]
+    public var weights: [Weight; 32] = [Weight(); 32]
+    public func is_weighted(_ index: Int) -> Bool {
+        let weight = self.weights[index]
+        for plane in 0..<3 {
+            if weight.offset[plane] != 0 || weight.scale[plane] != (1<<self.shift[plane]) { return true }
+        }
+        return false
+    }
+}
+func before(_ state: borrowing State, _ a: Int, _ b: Int, _ frame: Int, _ modulus: Int, _ poc: Int, _ list: Int) -> Bool {
+    if list < 0 || state.long_term[a] >= 0 || state.long_term[b] >= 0 {
+        return state.key(a,frame,modulus) < state.key(b,frame,modulus)
+    }
+    let x = state.poc[a]; let y = state.poc[b]
+    let first_x = if list == 0 { x < poc } else { x > poc }
+    let first_y = if list == 0 { y < poc } else { y > poc }
+    if first_x != first_y { return first_x }
+    return if first_x == (list == 0) { x > y } else { x < y }
+}
+public func initial(_ state: borrowing State, _ frame: Int, _ modulus: Int, _ poc: Int, _ list: Int) -> List {
+    var out = List()
+    for i in 0..<16 {
+        if state.numbers[i] < 0 { continue }
+        var j = out.count
+        while j > 0 && before(state,i,out.slots[j-1],frame,modulus,poc,list) {
+            out.slots[j] = out.slots[j-1]; j -= 1
+        }
+        out.slots[j] = i; out.count += 1
+    }
+    return out
+}
+public func distinct_lists(_ l0: borrowing List, _ l1: inout List) {
+    if l1.count < 2 { return }
+    for i in 0..<l0.count { if l0.slots[i] != l1.slots[i] { return } }
+    let first = l1.slots[0]; l1.slots[0] = l1.slots[1]; l1.slots[1] = first
+}
+public func modify(_ bits: ReadSpan<u8>, _ p: inout Int, _ state: borrowing State, _ current: Int,
+    _ modulus: Int, _ count: Int, _ out: inout List) -> Result<(), i32> {
+    if count < 1 || count > 32 { return .err(media_error.invalid_input) }
+    out.count = count
+    if codec_bits.read(bits, &p, 1)? != 0 {
+        var pred = current; var at = 0
+        while true {
+            let id = codec_bits.ue(bits, &p)?
+            if id == 3 { break }
+            if id > 2 || at == count { return .err(media_error.invalid_input) }
+            let arg = codec_bits.ue(bits, &p)?
+            var slot = -1
+            if id == 2 { slot = state.find(arg, true) }
+            else {
+                if arg >= modulus { return .err(media_error.invalid_input) }
+                pred = (pred + (if id == 0 { -arg-1 } else { arg+1 })) & (modulus-1)
+                slot = state.find(pred, false)
+            }
+            if slot < 0 && !state.partial { return .err(media_error.invalid_input) }
+            // Earlier, explicitly listed slots may be repeated. Remove duplicates only from the tail.
+            var carry = slot
+            for j in at..<count {
+                let displaced = out.slots[j]; out.slots[j] = carry; carry = displaced
+                if displaced == slot { break }
+            }
+            at += 1
+        }
+    }
+    return .ok(())
+}
+public func weights(_ bits: ReadSpan<u8>, _ p: inout Int, _ refs: inout List, _ shifts: [Int;3]) -> Result<(), i32> {
+    let y = shifts[0]; let c = shifts[1]; refs.shift = shifts
+    for i in 0..<refs.count {
+        var w = Weight(scale: [1<<y,1<<c,1<<c], offset: [0; 3])
+        for group in 0..<2 {
+            if codec_bits.read(bits, &p, 1)? == 0 { continue }
+            for plane in group..<(if group == 0 { 1 } else { 3 }) {
+                let scale = codec_bits.se(bits, &p)?; let offset = codec_bits.se(bits, &p)?
+                if scale < -128 || scale > 127 || offset < -128 || offset > 127 { return .err(media_error.invalid_input) }
+                w.scale[plane] = scale; w.offset[plane] = offset
+            }
+        }
+        refs.weights[i] = w
+    }
+    return .ok(())
+}
+public struct Marking { public let state: State; public let slot: Int }
+public func same(_ a: borrowing Marking, _ b: borrowing Marking) -> Bool {
+    if a.slot != b.slot || a.state.max_long != b.state.max_long { return false }
+    for i in 0..<16 {
+        if a.state.numbers[i] != b.state.numbers[i] || a.state.long_term[i] != b.state.long_term[i] { return false }
+    }
+    return true
+}
+public func mark(_ bits: ReadSpan<u8>, _ p: inout Int, _ before: State, _ current: Int, _ modulus: Int,
+    _ capacity: Int, _ nal: Int, _ order: Order) -> Result<Marking, i32> {
+    var next = before
+    next.frame_offset = order.frame_offset; next.prev_frame = current
+    if (nal & 31) != 5 && before.empty() { next.partial = true }
+    if (nal & 96) == 0 { return .ok(Marking(state: next, slot: -1)) }
+    var reset = false; var number = current; var long_index = -1
+    if (nal & 31) == 5 {
+        if current != 0 { return .err(media_error.invalid_input) }
+        _ = codec_bits.read(bits, &p, 1)?
+        next = State()
+        if codec_bits.read(bits, &p, 1)? != 0 { long_index = 0; next.max_long = 0 }
+    } else if codec_bits.read(bits, &p, 1)? != 0 {
+        while true {
+            let op = codec_bits.ue(bits, &p)?
+            if op == 0 { break }
+            if op == 1 || op == 3 {
+                let diff = codec_bits.ue(bits, &p)? + 1
+                if diff > modulus { return .err(media_error.invalid_input) }
+                let slot = next.find((current-diff) & (modulus-1), false)
+                if slot < 0 && !next.partial { return .err(media_error.invalid_input) }
+                if op == 1 { if slot >= 0 { next.numbers[slot] = -1 } }
+                else {
+                    let index = codec_bits.ue(bits, &p)?
+                    if slot < 0 { continue }
+                    if index > next.max_long { return .err(media_error.invalid_input) }
+                    next.discard_long(index); next.long_term[slot] = index
+                }
+            } else if op == 2 {
+                let index = codec_bits.ue(bits, &p)?
+                if next.find(index, true) < 0 && !next.partial { return .err(media_error.invalid_input) }; next.discard_long(index)
+            } else if op == 4 {
+                next.max_long = codec_bits.ue(bits, &p)? - 1
+                if next.max_long >= capacity { return .err(media_error.invalid_input) }
+                for i in 0..<16 {
+                    if next.long_term[i] > next.max_long { next.numbers[i] = -1; next.long_term[i] = -1 }
+                }
+            } else if op == 5 { next = State(); number = 0; reset = true }
+            else if op == 6 {
+                long_index = codec_bits.ue(bits, &p)?
+                if long_index > next.max_long { return .err(media_error.invalid_input) }; next.discard_long(long_index)
+            } else { return .err(media_error.invalid_input) }
+        }
+    } else {
+        var count = 0; var oldest = -1
+        for i in 0..<16 {
+            if next.numbers[i] < 0 { continue }; count += 1
+            if next.long_term[i] < 0 && (oldest < 0 || next.key(i,current,modulus) > next.key(oldest,current,modulus)) { oldest = i }
+        }
+        if count == capacity {
+            if oldest < 0 { return .err(media_error.invalid_input) }; next.numbers[oldest] = -1
+        }
+    }
+    var count = 0; var slot = -1
+    for i in 0..<16 {
+        if next.numbers[i] >= 0 { count += 1 } else if slot < 0 { slot = i }
+    }
+    if slot < 0 || count >= capacity { return .err(media_error.invalid_input) }
+    next.serial = before.serial+1; next.identity[slot] = next.serial
+    next.poc[slot] = if reset { 0 } else { order.poc }
+    next.prev_msb = if reset { 0 } else { order.msb }
+    next.prev_lsb = if reset { order.top-order.poc } else { order.lsb }
+    next.numbers[slot] = number; next.long_term[slot] = long_index
+    return .ok(Marking(state: next, slot: slot))
+}

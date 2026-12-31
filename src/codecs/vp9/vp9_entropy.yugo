@@ -1,0 +1,105 @@
+import core
+import vp8_bits
+import vp9_header
+import vp9_tables
+import media_error
+
+public typealias Probs = [u8;vp9_tables.prob_count]
+public typealias Counts = [[u32;2];vp9_tables.prob_count]
+public struct Coding {
+    public var tx: Int = 0; public var reference: Int = 0
+    public var fixed: Int = 1; public var variable: [Int;2] = [2,3]
+}
+func recenter(_ v: Int, _ m: Int) -> Int {
+    if v > 2*m { return v }
+    return if (v&1) == 0 { m+(v>>1) } else { m-((v+1)>>1) }
+}
+func update(_ r: inout vp8_bits.Reader, _ b: ReadSpan<u8>, _ probs: inout Probs, _ at: Int, _ n: Int) {
+    for i in at..<(at+n) {
+        if r.bit(b,252) == 0 { continue }
+        var coded = 0
+        if r.half(b) == 0 { coded = r.literal(b,4) }
+        else if r.half(b) == 0 { coded = 16+r.literal(b,4) }
+        else if r.half(b) == 0 { coded = 32+r.literal(b,5) }
+        else {
+            let low = r.literal(b,7)
+            coded = if low < 65 { low+64 } else { 2*low-1+r.half(b) }
+        }
+        let v = Int(vp9_tables.inv_map_table[coded]); let m = Int(probs[i])-1
+        probs[i] = u8(if m <= 127 { 1+recenter(v,m) } else { 255-recenter(v,254-m) })
+    }
+}
+func mv(_ r: inout vp8_bits.Reader, _ b: ReadSpan<u8>, _ probs: inout Probs, _ at: Int, _ n: Int) {
+    for i in at..<(at+n) { if r.bit(b,252) != 0 { probs[i] = u8(2*r.literal(b,7)+1) } }
+}
+public func parse(_ b: ReadSpan<u8>, _ h: borrowing vp9_header.Header, _ probs: inout Probs) -> Result<Coding,i32> {
+    var r = vp8_bits.reader(b,h.raw_end,h.compressed_end); var c = Coding()
+    if r.half(b) != 0 { return .err(media_error.invalid_input) }
+    if !h.lossless { c.tx = r.literal(b,2); if c.tx == 3 { c.tx += r.half(b) } }
+    if c.tx == 4 { for tx in 1..<4 { for ctx in 0..<2 { update(&r,b,&probs,6*tx+3*ctx,tx) } } }
+    for tx in 0..<(core.min(3,c.tx)+1) {
+        if r.half(b) != 0 { for group in 0..<4 { for band in 0..<6 {
+            update(&r,b,&probs,vp9_tables.coef_probs+18*(band+6*(group+4*tx)),if band == 0 { 9 } else { 18 })
+        } } }
+    }
+    update(&r,b,&probs,vp9_tables.skip_prob,3)
+    if !h.intra {
+        update(&r,b,&probs,vp9_tables.inter_mode_probs,21)
+        if h.filter == 4 { update(&r,b,&probs,vp9_tables.interp_filter_probs,8) }
+        update(&r,b,&probs,vp9_tables.is_inter_prob,4)
+        if (h.bias[1] != h.bias[2] || h.bias[1] != h.bias[3]) && r.half(b) != 0 { c.reference = 1+r.half(b) }
+        if h.bias[1] == h.bias[2] { c.fixed = 3; c.variable = [1,2] }
+        else if h.bias[1] == h.bias[3] { c.fixed = 2; c.variable = [1,3] }
+        if c.reference == 2 { update(&r,b,&probs,vp9_tables.comp_mode_prob,5) }
+        if c.reference != 1 { update(&r,b,&probs,vp9_tables.single_ref_prob,10) }
+        if c.reference != 0 { update(&r,b,&probs,vp9_tables.comp_ref_prob,5) }
+        update(&r,b,&probs,vp9_tables.y_mode_probs,36)
+        update(&r,b,&probs,vp9_tables.partition_probs,48)
+        mv(&r,b,&probs,vp9_tables.mv_joint_probs,3)
+        for i in 0..<2 {
+            mv(&r,b,&probs,vp9_tables.mv_sign_prob+i,1); mv(&r,b,&probs,vp9_tables.mv_class_probs+10*i,10)
+            mv(&r,b,&probs,vp9_tables.mv_class0_bit_prob+i,1); mv(&r,b,&probs,vp9_tables.mv_bits_prob+10*i,10)
+        }
+        for i in 0..<2 {
+            mv(&r,b,&probs,vp9_tables.mv_class0_fr_probs+6*i,6); mv(&r,b,&probs,vp9_tables.mv_fr_probs+3*i,3)
+        }
+        if h.high_mv { for i in 0..<2 {
+            mv(&r,b,&probs,vp9_tables.mv_class0_hp_prob+i,1); mv(&r,b,&probs,vp9_tables.mv_hp_prob+i,1)
+        } }
+    }
+    return if r.valid() { .ok(c) } else { .err(media_error.invalid_input) }
+}
+public func adapt(_ old: borrowing Probs, _ forward: borrowing Probs, _ counts: borrowing Counts, _ intra: Bool, _ after_key: Bool, _ high_mv: Bool) -> Probs {
+    var out = old
+    for i in 0..<vp9_tables.prob_count {
+        let coeff = i >= vp9_tables.coef_probs && i < vp9_tables.skip_prob
+        if (intra && !coeff) || (!high_mv && i >= vp9_tables.mv_class0_hp_prob) { out[i] = forward[i]; continue }
+        let zero = Int(counts[i][0]); let total = zero+Int(counts[i][1])
+        if total == 0 { continue }
+        let sample = core.clamp((256*zero+(total>>1))/total,lower: 1,upper: 255)
+        let sat = if coeff { 24 } else { 20 }
+        let max_factor = if coeff { if !intra && after_key { 128 } else { 112 } } else { 128 }
+        let factor = max_factor*core.min(sat,total)/sat
+        out[i] = u8(((256-factor)*Int(old[i])+factor*sample+128)>>8)
+    }
+    return out
+}
+
+public struct Tile {
+    public var r: vp8_bits.Reader
+    public var counts: Counts = [[u32(0);2];vp9_tables.prob_count]
+    public var adapting: Bool
+    @inline(.always) public mutating func decision(_ b: ReadSpan<u8>, _ p: borrowing Probs, _ at: Int) -> Int {
+        let v = self.r.bit(b,p[at])
+        if self.adapting { self.counts[at][v] &+= 1 }
+        return v
+    }
+    public mutating func tree(_ b: ReadSpan<u8>, _ p: borrowing Probs, _ at: Int, _ tree: ReadSpan<i8>) -> Int {
+        var i = 0
+        while true {
+            let v = self.decision(b,p,at+(i>>1)); i = Int(tree[i+v])
+            if i <= 0 { return -i }
+        }
+    }
+}
+public let intra_tree: [i8;18] = [0,2,-9,4,-1,6,8,12,-2,10,-4,-5,-3,14,-8,16,-6,-7]

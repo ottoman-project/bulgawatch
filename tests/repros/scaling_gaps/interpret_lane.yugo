@@ -1,0 +1,14 @@
+// The interpreter has no model for multiplication by one lane. Natively this returns 0.
+unsafe module
+func go(_ out: *mut u8) { asm {
+    var a, b: v
+    movi a.4s, #7
+    movi b.4s, #3
+    smull a.4s, a.4h, b.h[0]
+    str a.q, [out]
+} }
+safe func main() -> i32 {
+    var out = [u8(0);16]
+    unsafe { go(&out[0]) }
+    return i32(out[0])-21
+}

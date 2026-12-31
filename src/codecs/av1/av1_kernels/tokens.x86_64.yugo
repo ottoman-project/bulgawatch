@@ -1,0 +1,335 @@
+import raw
+
+@repr("C") struct TokenTable { var half: [u16;8]; var steps: [u16;8]; var full: [u16;8] }
+let token_table: TokenTable = TokenTable(half: [32768;8],steps: [12,8,4,0,0,0,0,0],full: [0,0,0,32,0,0,0,0])
+asm func token_refill(reader: r, window: r, spare: r, count: r, t: r, u: r) {
+    lea count, [spare + 16]
+    mov t, [reader + 8]
+    cmp t, #8
+    jl tail
+    mov t, [reader]
+    mov t, [t]
+    bswap t
+    not t
+    shr t, count.b
+    or window, t
+    mov t.d, #63
+    sub t, count
+    shr t, #3
+    add [reader], t
+    sub [reader + 8], t
+    lea spare, [spare + t*8]
+    jmp ready
+tail:
+    mov u.d, #56
+    sub u, count
+byte:
+    // Bytes missing past the end read as zeros, which are ones here.
+    mov t.d, #255
+    mov count, [reader + 8]
+    sub count, #1
+    mov [reader + 8], count
+    js missing
+    mov count, [reader]
+    movzx t.d, [count].b
+    xor t.d, #255
+    add count, #1
+    mov [reader], count
+missing:
+    mov count, u
+    shl t, count.b
+    or window, t
+    add spare, #8
+    sub u, #8
+    jns byte
+ready:
+}
+
+asm func token_advance(reader: r, window: r, range: r, spare: r, size: r, count: r, t: r) {
+    bsr count.d, size.d
+    xor count.d, #15
+    shl window, count.b
+    shl size.d, count.b
+    mov range.d, size.d
+    sub spare, count
+    jns enough
+    token_refill(reader,window,spare,count,t,size)
+enough:
+}
+
+asm func token_symbol(s: r, cdf: r, work: r, reader: r, window: r, range: r, spare: r, count: r, t: r,
+    half: xmm, steps: xmm, full: xmm, zero: xmm, v: xmm, a: xmm, b: xmm, c: xmm, d: xmm) {
+    vmovq v, [cdf]
+    vmovd a, range.d
+    mov [work + 64], range.w
+    vpshuflw a, a, #0
+    vpsrlw a, a, #8
+    vpsllw a, a, #8
+    vpsrlw b, v, #6
+    vpsllw b, b, #7
+    vpmulhuw b, b, a
+    vpaddw b, b, steps
+    vmovq [work + 66], b
+    mov t, window
+    shr t, #48
+    vmovd a, t.d
+    vpshuflw a, a, #0
+    vpsubusw a, b, a
+    vpcmpeqw a, a, zero
+    vpmovmskb s.d, a
+    bsf s.d, s.d
+    movzx t.d, [cdf + 6].w
+    shr t.d, #4
+    add t.d, #5
+    vmovd c, t.d
+    vpsubw d, half, v
+    vpsrlw d, d, c
+    vpaddw d, d, v
+    vpsrlw b, v, c
+    vpsubw b, v, b
+    vpblendvb d, d, b, a
+    vpcmpgtw b, full, v
+    vpsubw d, d, b
+    vmovq [cdf], d
+    movzx t.d, [work + s + 66].w
+    movzx cdf.d, [work + s + 64].w
+    sub cdf.d, t.d
+    shl t, #48
+    sub window, t
+    token_advance(reader,window,range,spare,cdf,count,t)
+    shr s.d, #1
+}
+
+@repr("C") package struct Levels {
+    package var reader: *mut u8; package var map: *mut u8; package var scan: *u16; package var base: *mut u16
+    package var count: Int; package var bwl: Int; package var more: *mut u16; package var offsets: *u8
+    package var bounds: [u64;2] = [0;2]
+    package var marks: *mut u32
+}
+@target_features(.avx2) @inline(.never)
+package unsafe func levels<const Class: Int>(_ first: *mut Levels) {
+    let table: *TokenTable = &token_table
+    asm {
+        var work: r = first
+        var reader, window, range, spare, n, pos, at, near, s, t, cdf: r
+        var pitch: r = table
+        var count: r("rcx")
+        var half, steps, full, zero, v, a, b, c, d: xmm
+        vmovdqu half, [pitch]
+        vmovdqu steps, [pitch + 16]
+        vmovdqu full, [pitch + 32]
+        vpxor zero, zero, zero
+        mov reader, [work]
+        mov window, [reader + 16]
+        mov range.d, [reader + 24]
+        mov spare, [reader + 32]
+        mov n, [work + 32]
+        mov count, [work + 40]
+        mov pitch.d, #1
+        shl pitch, count.b
+        add pitch, #4
+    position:
+        sub n, #1
+        mov t, [work + 16]
+        movzx pos.d, [t + n*2].w
+        mov count, [work + 40]
+        mov t, pos
+        shr t, count.b
+        mov at, [work + 8]
+        add at, pos
+        lea at, [at + t*4]
+        lea count, [pitch - 5]
+        and count, pos
+        movzx near.d, [at + 1].b
+        movzx s.d, [at + pitch].b
+        add near.d, s.d
+        const if Class == 0 { movzx s.d, [at + pitch + 1].b }
+        const if Class == 1 { movzx s.d, [at + pitch*2].b }
+        const if Class == 2 { movzx s.d, [at + 2].b }
+        add near.d, s.d
+        const if Class == 0 {
+            movzx s.d, [at + 2].b
+            movzx cdf.d, [at + pitch*2].b
+        }
+        const if Class == 1 {
+            movzx s.d, [at + pitch*4].b
+            add at, pitch
+            movzx cdf.d, [at + pitch*2].b
+            sub at, pitch
+        }
+        const if Class == 2 {
+            movzx s.d, [at + 3].b
+            movzx cdf.d, [at + 4].b
+        }
+        add s.d, cdf.d
+        lea s, [s + near + 64]
+        shr s.d, #7
+        mov cdf.d, #4
+        cmp s, cdf
+        cmova s, cdf
+        const if Class == 0 {
+            cmp t, cdf
+            cmova t, cdf
+            cmp count, cdf
+            cmova count, cdf
+            lea t, [t + t*4]
+            add t, count
+            mov cdf, [work + 56]
+            movzx t.d, [cdf + t].b
+            add s, t
+            test pos, pos
+            cmove s, pos
+        } else {
+            const if Class == 2 { mov t, count }
+            mov cdf.d, #2
+            cmp t, cdf
+            cmova t, cdf
+            lea t, [t + t*4]
+            lea s, [s + t + 26]
+        }
+        mov cdf, [work + 24]
+        lea cdf, [cdf + s*8]
+        mov t, [work + 80]
+        mov [t], pos.w
+        token_symbol(s,cdf,work,reader,window,range,spare,count,t,half,steps,full,zero,v,a,b,c,d)
+        cmp s.d, #3
+        je large
+        mov t, [work + 80]
+        mov [t + 2], s.w
+        cmp s.d, #1
+        sbb cdf, cdf
+        lea t, [t + cdf*4 + 4]
+        mov [work + 80], t
+        mov t.d, s.d
+        shl t.d, #6
+        or s.d, t.d
+        mov [at], s.b
+        test n, n
+        jne position
+        jmp done
+    large:
+        and near.d, #63
+        add near.d, #1
+        shr near.d, #1
+        mov t.d, #6
+        cmp near.d, t.d
+        cmova near.d, t.d
+        test pos, pos
+        je first_position
+        add near.d, #7
+        mov count, [work + 40]
+        mov t, pos
+        shr t, count.b
+        const if Class == 0 {
+            lea count, [pitch - 5]
+            and count, pos
+            or t, count
+            cmp t, #2
+            jb first_position
+        }
+        const if Class == 1 {
+            test t, t
+            je first_position
+        }
+        const if Class == 2 {
+            lea count, [pitch - 5]
+            test count, pos
+            je first_position
+        }
+        add near.d, #7
+    first_position:
+        mov pos, [work + 48]
+        lea pos, [pos + near*8]
+        mov near.d, #0
+    again:
+        mov cdf, pos
+        token_symbol(s,cdf,work,reader,window,range,spare,count,t,half,steps,full,zero,v,a,b,c,d)
+        add near.d, s.d
+        cmp s.d, #3
+        jne enough
+        cmp near.d, #12
+        jne again
+    enough:
+        add near.d, #3
+        mov t, [work + 80]
+        mov [t + 2], near.w
+        add t, #4
+        mov [work + 80], t
+        add near.d, #192
+        mov [at], near.b
+        test n, n
+        jne position
+    done:
+        mov [reader + 16], window
+        mov [reader + 24], range.d
+        mov [reader + 32], spare
+    }
+}
+
+@repr("C") package struct Signs {
+    package var marks: *u32; package var out: *mut u32; package var at: Int; package var scale: Int; package var shift: Int
+    package var most: Int; package var sum: Int
+}
+
+@inline(.never) package unsafe func signs(_ first: *mut u8, _ second: *mut Signs) {
+    asm {
+        var reader: r = first
+        var work: r = second
+        var window, range, spare, to, from, pos, v, low, rest, sum, t: r
+        var count: r("rcx")
+        mov window, [reader + 16]
+        mov range.d, [reader + 24]
+        mov spare, [reader + 32]
+        mov to, [work + 8]
+        mov from, [work + 16]
+        shl from, #2
+        add from, [work]
+        mov sum, [work + 48]
+    position:
+        movzx v.d, [from - 2].w
+        cmp v.d, #14
+        ja done
+        movzx pos.d, [from - 4].w
+        sub from, #4
+        add sum, v
+        imul v, [work + 24]
+        and v.d, #0xffffff
+        mov count, [work + 32]
+        shr v.d, count.b
+        mov t.d, range.d
+        shr t.d, #8
+        shl t.d, #7
+        add t.d, #4
+        mov rest.d, range.d
+        sub rest.d, t.d
+        mov low, t
+        shl low, #48
+        mov count, window
+        sub count, low
+        cmovae window, count
+        cmovae t, rest
+        sbb rest, rest
+        token_advance(reader,window,range,spare,t,count,low)
+        mov t, [work + 40]
+        sub t, rest
+        cmp v, t
+        cmova v, t
+        xor v.d, rest.d
+        sub v.d, rest.d
+        shl v.d, #12
+        or pos.d, v.d
+        mov [to], pos.d
+        add to, #4
+        cmp from, [work]
+        ja position
+    done:
+        sub from, [work]
+        shr from, #2
+        mov [work + 16], from
+        mov [work + 8], to
+        mov [work + 48], sum
+        mov [reader + 16], window
+        mov [reader + 24], range.d
+        mov [reader + 32], spare
+    }
+}

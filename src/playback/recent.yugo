@@ -1,0 +1,192 @@
+unsafe module
+import core
+import io
+import native_io
+import platform
+import raw
+import resume
+import state_folder
+import system
+
+const most: Int = 10
+
+public struct Item {
+    let path: core.Array<u8>
+    let position: Int
+    let duration: Int
+}
+
+func put(_ out: inout core.Buffer<u8>, _ text: StaticString) {
+    let _ = core.try_append_bytes(&out, core.string_bytes(text))
+}
+
+func put_number(_ out: inout core.Buffer<u8>, _ value: Int) {
+    var scale = 1
+    while value / scale >= 10 {
+        scale *= 10
+    }
+    while scale > 0 {
+        out.append(u8(48 + value / scale % 10))
+        scale /= 10
+    }
+    out.append(32)
+}
+
+func decode(_ row: ReadSpan<u8>) -> Optional<Item> {
+    var values: [Int; 2] = [0; 2]
+    var at = 0
+    for field in 0..<2 {
+        let from = at
+        while at < row.count && row[at] >= 48 && row[at] <= 57 && at - from < 12 {
+            values[field] = values[field] * 10 + Int(row[at] - 48)
+            at += 1
+        }
+        if at == from || at >= row.count || row[at] != 32 {
+            return .none
+        }
+        at += 1
+    }
+    if at >= row.count || row[at] != 47 {
+        return .none
+    }
+    var path = core.buffer<u8>(capacity: row.count - at)
+    let _ = core.try_append_bytes(&path, row[at..<row.count])
+    return .some(Item(path: core.freeze(consume path), position: values[0], duration: values[1]))
+}
+
+func folder() -> Result<system.Directory, system.Error> uses system.Files, system.Environment {
+    let path = state_folder.path()?
+    let root = system.Files.directory(core.string_bytes("/"), allocator: core.system_allocator())?
+    resume.make_directory(root, path.span())?
+    return root.directory(path.span(), allocator: core.system_allocator())
+}
+
+func read(_ place: borrowing system.Directory) -> Result<core.Buffer<Item>, system.Error> {
+    var items = core.buffer<Item>(capacity: most)
+    let options = system.OpenOptions(nonblocking: true)
+    var file = place.open(core.string_bytes("recent"), options: options, allocator: core.system_allocator())?
+    var bytes: [u8; 32768] = [0; 32768]
+    let count = resume.read_full(&file, core.write_span(&bytes), 0)?
+    let view = core.read_span(bytes)
+    var start = 0
+    for i in 0..<count {
+        if view[i] == 10 {
+            if let item = decode(view[start..<i]) {
+                if items.count() < most {
+                    items.append(item)
+                }
+            }
+            start = i + 1
+        }
+    }
+    return .ok(consume items)
+}
+
+func write(_ place: borrowing system.Directory, _ items: borrowing core.Buffer<Item>) -> Result<(), system.Error> {
+    var text = core.buffer<u8>(capacity: 1024)
+    for i in 0..<items.count() {
+        put_number(&text, items[i].position)
+        put_number(&text, items[i].duration)
+        let _ = core.try_append_bytes(&text, items[i].path.span())
+        text.append(10)
+    }
+    var draft = core.buffer<u8>(capacity: 32)
+    put(&draft, "recent.tmp")
+    put_number(&draft, Int(native_io.getpid()))
+    let named = draft.span()
+    let name = named[0..<named.count - 1]
+    let options = system.OpenOptions(access: .write, creation: .create, truncate: true, permissions: 384)
+    var file = place.open(name, options: options, allocator: core.system_allocator())?
+    let whole = text.span()
+    var done = 0
+    while done < whole.count {
+        done += file.write(whole[done..<whole.count])?
+    }
+    file.close()?
+    return place.rename(name, to: core.string_bytes("recent"), allocator: core.system_allocator())
+}
+
+func absolute(_ path: ReadSpan<u8>) -> core.Buffer<u8> {
+    var out = core.buffer<u8>(capacity: path.count + 256)
+    var from = 0
+    if path[0] != 47 {
+        var place: [i8; 4096] = [0; 4096]
+        if native_io.getcwd(&place[0], 4096) == nil {
+            return consume out
+        }
+        var i = 0
+        while place[i] != 0 {
+            out.append(u8(truncating: place[i]))
+            i += 1
+        }
+        out.append(47)
+        while path.count > from + 2 && path[from] == 46 && path[from + 1] == 47 {
+            from += 2
+        }
+    }
+    let _ = core.try_append_bytes(&out, path[from..<path.count])
+    for byte in path {
+        if byte == 10 || byte == 0 {
+            out.clear()
+            break
+        }
+    }
+    return consume out
+}
+
+func show(_ items: borrowing core.Buffer<Item>, _ window: *mut platform.BWWindow) {
+    platform.bw_window_recent(window, 0, nil, 0)
+    for i in 0..<items.count() {
+        var path = core.buffer<u8>(capacity: items[i].path.count() + 1)
+        let _ = core.try_append_bytes(&path, items[i].path.span())
+        path.append(0)
+        let bytes = path.span()
+        let percent = if items[i].duration > 0 {
+            core.min(100, items[i].position * 100 / items[i].duration)
+        } else { 0 }
+        platform.bw_window_recent(window, i32(i), raw.cast_const<u8, i8>(&bytes[0]), i32(percent))
+    }
+}
+
+func add(_ path: ReadSpan<u8>, _ position: f64, _ duration: f64, _ window: *mut platform.BWWindow)
+    -> Result<(), system.Error> uses system.Files, system.Environment {
+    let place = folder()?
+    var items = core.buffer<Item>(capacity: most)
+    let full = absolute(path)
+    if full.count() > 0 {
+        var own = core.buffer<u8>(capacity: full.count())
+        let _ = core.try_append_bytes(&own, full.span())
+        let known = core.is_finite(position) && core.is_finite(duration) && duration > 0.0 && duration < 1000000000.0
+        items.append(
+            Item(
+                path: core.freeze(consume own),
+                position: if known { Int(core.max(0.0, core.min(position, duration))) } else { 0 },
+                duration: if known { Int(duration) } else { 0 }
+            )
+        )
+    }
+    // Another player may have added files, so read the list each time.
+    if case .ok(let old) = read(place) {
+        for i in 0..<old.count() {
+            if items.count() < most && !core.bytes_equal(old[i].path.span(), full.span()) {
+                items.append(old[i])
+            }
+        }
+    }
+    show(items, window)
+    return write(place, items)
+}
+
+public func note(_ path: ReadSpan<u8>, _ position: f64, _ duration: f64, _ window: *mut platform.BWWindow)
+    uses system.Files, system.Environment {
+    if case .err(let error) = add(path, position, duration, window) {
+        print("Could not save the recent files (\(error.native_code))")
+    }
+}
+
+public func clear(_ window: *mut platform.BWWindow) uses system.Files, system.Environment {
+    platform.bw_window_recent(window, 0, nil, 0)
+    if case .ok(let place) = folder() {
+        let _ = place.remove(core.string_bytes("recent"), allocator: core.system_allocator())
+    }
+}

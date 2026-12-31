@@ -1,0 +1,77 @@
+asm func recursive_term(lo: v, hi: v, taps: v, s: v, const lane: Int) {
+    smlal lo.4s, taps.4h, s.h[lane]
+    smlal2 hi.4s, taps.8h, s.h[lane]
+}
+asm func recursive_block(dst: x, stride: x, width: x, height: x, above: x, left: x, weights: x, most: x, const bytes: Bool) {
+    var to, line, below, side, rows, columns, scale: x
+    var corner, top, out: v
+    var w0, w1, w2, w3, w4, w5, w6, lo, hi, limit: v
+    mov scale, weights
+    ldp w0.q, w1.q, [scale], #32
+    ldp w2.q, w3.q, [scale], #32
+    ldp w4.q, w5.q, [scale], #32
+    ldr w6.q, [scale]
+    dup limit.8h, most.w
+    mov to, dst
+    mov line, above
+    mov side, left
+    mov rows, height
+    const if bytes { ldurb columns.w, [line, #-1] } else { ldurh columns.w, [line, #-2] }
+    dup corner.8h, columns.w
+row:
+    const if bytes {
+        ldrb columns.w, [side], #1
+        dup out.4h, columns.w
+        ldrb columns.w, [side], #1
+    } else {
+        ldrh columns.w, [side], #2
+        dup out.4h, columns.w
+        ldrh columns.w, [side], #2
+    }
+    ins out.h[7], columns.w
+    mov columns, width
+    add below, to, stride
+unit:
+    const if bytes {
+        ldr top.s, [line], #4
+        uxtl top.8h, top.8b
+    } else { ldr top.d, [line], #8 }
+    smull lo.4s, w0.4h, corner.h[3]
+    smull2 hi.4s, w0.8h, corner.h[3]
+    recursive_term(lo,hi,w1,top,0)
+    recursive_term(lo,hi,w2,top,1)
+    recursive_term(lo,hi,w3,top,2)
+    recursive_term(lo,hi,w4,top,3)
+    recursive_term(lo,hi,w5,out,3)
+    recursive_term(lo,hi,w6,out,7)
+    mov corner.16b, top.16b
+    // Halves of negative sums round away from zero, but end at zero anyway.
+    sqrshrun out.4h, lo.4s, #4
+    sqrshrun2 out.8h, hi.4s, #4
+    umin out.8h, out.8h, limit.8h
+    const if bytes {
+        xtn lo.8b, out.8h
+        str lo.s, [to], #4
+        st1 {lo.s}[1], [below], #4
+    } else {
+        str out.d, [to], #8
+        st1 {out.d}[1], [below], #8
+    }
+    subs columns, columns, #4
+    b.gt unit
+    const if bytes {
+        ldurb columns.w, [side, #-1]
+        sub line, below, width
+        add to, line, stride
+    } else {
+        ldurh columns.w, [side, #-2]
+        sub line, below, width, lsl #1
+        add to, line, stride
+    }
+    dup corner.8h, columns.w
+    subs rows, rows, #2
+    b.gt row
+}
+package unsafe func recursive<const Bytes: Bool>(_ dst: *mut u8, _ stride: Int, _ w: Int, _ h: Int, _ above: *u8, _ left: *u8, _ weights: *i16, _ most: Int) {
+    asm { recursive_block(dst,stride,w,h,above,left,weights,most,Bytes) }
+}

@@ -1,0 +1,40 @@
+// One CABAC decision. The range is aligned to bit 63 like the gap, so CLZ gives
+// the renormalization shift directly. `model` is the row of the context's
+// probability state (cabac_models). `picked` receives the row rotated to the
+// chosen transition: its low byte is the next state and bit 16 the decoded bin.
+package asm func decode_bin(range: x, gap: x, used: x, index: x, model: x, states: x, picked: x) {
+    var shift, lps, narrowed, offset: x
+    lsr shift, range, #58
+    and shift, shift, #24
+    ror lps, model, shift
+    and lps, lps, #0x7f80000000000000
+    sub narrowed, range, lps
+    subs offset, gap, lps
+    csel narrowed, narrowed, lps, hs
+    csel offset, offset, gap, hs
+    ror shift, model, #23
+    ror lps, model, #31
+    csel picked, shift, lps, hs
+    strb picked.w, [states, index]
+    clz shift, narrowed
+    lsl range, narrowed, shift
+    lsl gap, offset, shift
+    add used, used, shift
+}
+
+package asm func reserve_bits(gap: x, used: x, cursor: x, bytes: x, const limit: Int) {
+    var at, word: x
+    cmp used, #limit
+    b.ls enough
+    add cursor, cursor, used
+    lsr at, cursor, #3
+    ldr word, [bytes, at]
+    rev word, word
+    and at, cursor, #7
+    lsl word, word, at
+    mvn word, word
+    and gap, gap, #0xff80000000000000
+    orr gap, gap, word, lsr #9
+    mov used, #0
+enough:
+}

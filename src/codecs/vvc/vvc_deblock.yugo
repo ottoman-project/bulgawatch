@@ -1,0 +1,235 @@
+unsafe module
+import core
+import raw
+import vvc_grids
+import vvc_kernels
+import vvc_motion
+import vvc_params
+
+package struct Rules {
+    package var depth: Int = 10; package var chroma: Bool = true; package var offsets: vvc_params.Offsets = vvc_params.Offsets()
+    package var levels: Int = 0; package var level_offset: [i8;5] = [i8(0);5]; package var level_bound: [i16;5] = [i16(0);5]
+}
+let betas: [u8;64] = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,6,7,8,9,10,11,12,13,14,15,16,17,18,20,22,24,26,28,30,32,34,36,38,40,42,44,46,48,50,52,54,56,58,60,62,64,66,68,70,72,74,76,78,80,82,84,86,88]
+let limits: [u16;66] = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,3,4,4,4,4,5,5,5,5,7,7,8,9,10,10,11,13,14,15,17,19,21,24,25,29,33,36,41,45,51,57,64,71,80,89,100,112,125,141,157,177,198,222,250,280,314,352,395]
+let weights: [[u8;7];3] = [[53,32,11,0,0,0,0],[58,45,32,19,6,0,0],[59,50,41,32,23,14,5]]
+let ranges: [[u8;7];3] = [[6,4,2,0,0,0,0],[6,5,4,3,2,0,0],[6,5,4,3,2,1,1]]
+
+func beta(_ q: Int, _ depth: Int) -> Int { return Int(betas[core.clamp(q,lower: 0,upper: 63)])<<(depth-8) }
+func limit(_ q: Int, _ depth: Int) -> Int { let t = Int(limits[core.clamp(q,lower: 0,upper: 65)]); return if depth < 10 { (t+(1<<(9-depth)))>>(10-depth) } else { t<<(depth-10) } }
+@inline(.always) func at<T: core.UnsignedInteger>(_ p: *mut T, _ i: Int) -> Int { return Int(raw.read_unaligned(raw.as_const(raw.offset(p,by: i)))) }
+@inline(.always) func put<T: core.UnsignedInteger>(_ p: *mut T, _ i: Int, _ v: Int) { raw.write_unaligned(raw.offset(p,by: i),value: T(truncating: v)) }
+@inline(.always) func near(_ v: Int, _ to: Int, _ by: Int) -> Int { return core.clamp(v,lower: to &- by,upper: to &+ by) }
+@inline(.always) func gap(_ a: Int, _ b: Int) -> Int { return if a > b { a &- b } else { b &- a } }
+
+@inline(.always) func bend<T: core.UnsignedInteger>(_ s: *mut T, _ d: Int, _ i: Int) -> Int { return gap(at<T>(s,(i &+ 2) &* d) &+ at<T>(s,i &* d),2 &* at<T>(s,(i &+ 1) &* d)) }
+
+func far(_ a: vvc_motion.Vector, _ b: vvc_motion.Vector) -> Bool { return gap(Int(a.x),Int(b.x)) >= 8 || gap(Int(a.y),Int(b.y)) >= 8 }
+
+package func moved(_ a: *vvc_motion.Field, _ b: *vvc_motion.Field) -> Bool {
+    let va = raw.cast_const<vvc_motion.Vector,u64>(&(*a).mv[0]); let vb = raw.cast_const<vvc_motion.Vector,u64>(&(*b).mv[0])
+    let pictures = raw.read_unaligned(raw.cast_const<i8,u16>(&(*a).picture[0]))^raw.read_unaligned(raw.cast_const<i8,u16>(&(*b).picture[0]))
+    let change = (raw.read_unaligned(va)^raw.read_unaligned(vb))|(raw.read_unaligned(raw.offset_const(va,by: 1))^raw.read_unaligned(raw.offset_const(vb,by: 1)))|u64(pictures)
+    if change == 0 && (*a).copy == (*b).copy { return false }
+    let copied_a = (*a).copy; if copied_a != (*b).copy { return true }
+    if copied_a { return far((*a).mv[0],(*b).mv[0]) }
+    let a0 = (*a).picture[0]; let a1 = (*a).picture[1]; let b0 = (*b).picture[0]; let b1 = (*b).picture[1]
+    if !((a0 == b0 && a1 == b1) || (a0 == b1 && a1 == b0)) { return true }
+    if a0 < 0 || a1 < 0 {
+        let p = (*a).mv[if a0 < 0 { 1 } else { 0 }]; return far(p,(*b).mv[if b0 < 0 { 1 } else { 0 }])
+    }
+    let straight = far((*a).mv[0],(*b).mv[0]) || far((*a).mv[1],(*b).mv[1]); let crossed = far((*a).mv[0],(*b).mv[1]) || far((*a).mv[1],(*b).mv[0])
+    if a0 == a1 { return straight && crossed }
+    return if a0 == b0 { straight } else { crossed }
+}
+
+func strength(_ p: u16, _ q: u16, _ coded: u16) -> Int {
+    if p&q&vvc_grids.bdpcm != 0 { return 0 }
+    if (p|q)&(vvc_grids.intra|vvc_grids.ciip) != 0 { return 2 }
+    return if (p|q)&coded != 0 { 1 } else { 0 }
+}
+
+func long<T: core.UnsignedInteger>(_ s: *mut T, _ a: Int, _ b: Int, _ lp: Int, _ lq: Int, _ tc: Int) {
+    const if vvc_kernels.has_deblock { if vvc_kernels.available() {
+        let n = raw.size_of<T>(); let to = raw.cast<T,u8>(s)
+        if a == 1 { if n == 1 { vvc_kernels.long<false,true>(to,b,lp,lq,tc) } else { vvc_kernels.long<false,false>(to,2*b,lp,lq,tc) } }
+        else { if n == 1 { vvc_kernels.long<true,true>(to,a,lp,lq,tc) } else { vvc_kernels.long<true,false>(to,2*a,lp,lq,tc) } }
+        return
+    } }
+    let p = raw.offset(s,by: 0-a); let kp = (lp-3)>>1; let kq = (lq-3)>>1
+    for k in 0..<4 {
+        let q0 = raw.offset(s,by: k*b); let p0 = raw.offset(p,by: k*b); var sum = 0
+        if lp == lq && lp == 5 { for i in 0..<5 { sum += (at<T>(p0,-i*a)+at<T>(q0,i*a))*(if i < 3 { 2 } else { 1 }) }; sum = (sum+8)>>4 }
+        else if lp == lq { for i in 0..<7 { sum += (at<T>(p0,-i*a)+at<T>(q0,i*a))*(if i < 1 { 2 } else { 1 }) }; sum = (sum+8)>>4 }
+        else if lp+lq == 12 { for i in 0..<6 { sum += (at<T>(p0,-i*a)+at<T>(q0,i*a))*(if i < 2 { 2 } else { 1 }) }; sum = (sum+8)>>4 }
+        else if lp+lq == 8 { for i in 0..<4 { sum += at<T>(p0,-i*a)+at<T>(q0,i*a) }; sum = (sum+4)>>3 }
+        else {
+            let far = if lq == 7 { q0 } else { p0 }; let close = if lq == 7 { p0 } else { q0 }; let df = if lq == 7 { a } else { -a }
+            for i in 1..<7 { sum += at<T>(far,i*df) }
+            sum += 2*at<T>(far,0)+3*at<T>(close,0)+3*at<T>(close,-df)+2*at<T>(close,-2*df); sum = (sum+8)>>4
+        }
+        let rp = (at<T>(p0,-lp*a)+at<T>(p0,(1-lp)*a)+1)>>1; let rq = (at<T>(q0,lq*a)+at<T>(q0,(lq-1)*a)+1)>>1
+        for i in 0..<lp { let f = Int(weights[kp][i]); let v = at<T>(p0,-i*a); put<T>(p0,-i*a,near((sum*f+rp*(64-f)+32)>>6,v,(tc*Int(ranges[kp][i]))>>1)) }
+        for i in 0..<lq { let f = Int(weights[kq][i]); let v = at<T>(q0,i*a); put<T>(q0,i*a,near((sum*f+rq*(64-f)+32)>>6,v,(tc*Int(ranges[kq][i]))>>1)) }
+    }
+}
+
+@inline(.always) func short<T: core.UnsignedInteger>(_ s: *mut T, _ a: Int, _ b: Int, _ tc: Int, _ beta: Int, _ lp: Int, _ lq: Int, _ depth: Int) -> Bool {
+    const if vvc_kernels.has_deblock { if vvc_kernels.available() {
+        let n = raw.size_of<T>(); let to = raw.cast<T,u8>(s); if n == 2 && depth != 10 { return false }
+        let sides = (if lp > 2 && lq > 2 { 1 } else { 0 })|(if lp > 1 && lq > 1 { 2 } else { 0 })
+        if a == 1 { if n == 1 { vvc_kernels.short<false,true>(to,b,tc,beta,sides) } else { vvc_kernels.short<false,false>(to,2*b,tc,beta,sides) } }
+        else { if n == 1 { vvc_kernels.short<true,true>(to,a,tc,beta,sides) } else { vvc_kernels.short<true,false>(to,2*a,tc,beta,sides) } }
+        return true
+    } }
+    return false
+}
+
+func luma<T: core.UnsignedInteger>(_ s: *mut T, _ a: Int, _ b: Int, _ bs: Int, _ longest_p: Int, _ longest_q: Int, _ border: Bool, _ r: *Rules, _ qp_sum: Int) {
+    var lp = longest_p; let lq = longest_q; let depth = (*r).depth; let p = raw.offset(s,by: 0 &- a); let p3 = raw.offset(p,by: 3 &* b); let q3 = raw.offset(s,by: 3 &* b); var qp = (qp_sum &+ 1)>>1
+    if (*r).levels > 0 {
+        let level = (at<T>(p,0) &+ at<T>(p3,0) &+ at<T>(s,0) &+ at<T>(q3,0))>>2; var i = 0
+        while i &+ 1 < (*r).levels && level > Int((*r).level_bound[i &+ 1]) { i += 1 }
+        qp += Int((*r).level_offset[i])
+    }
+    let limit_b = beta(qp &+ Int((*r).offsets.beta[0]),depth); let tc = limit(qp &+ 2 &* (bs &- 1) &+ Int((*r).offsets.tc[0]),depth)
+    let large_p = lp > 3 && !border; let large_q = lq > 3
+    if !large_p && !large_q { if short<T>(s,a,b,tc,limit_b,lp,lq,depth) { return } }
+    let dp0 = bend<T>(p,-a,0); let dp3 = bend<T>(p3,-a,0); let dq0 = bend<T>(s,a,0); let dq3 = bend<T>(q3,a,0); let near_limit = (5 &* tc &+ 1)>>1
+    if large_p || large_q {
+        if !large_p { lp = core.min(lp,3) }
+        var strong = lp >= 3 && lq >= 3; let d0 = (if large_p { (dp0 &+ bend<T>(p,-a,3) &+ 1)>>1 } else { dp0 }) &+ (if large_q { (dq0 &+ bend<T>(s,a,3) &+ 1)>>1 } else { dq0 })
+        let d3 = (if large_p { (dp3 &+ bend<T>(p3,-a,3) &+ 1)>>1 } else { dp3 }) &+ (if large_q { (dq3 &+ bend<T>(q3,a,3) &+ 1)>>1 } else { dq3 })
+        if strong {
+            // How far the conditions are from being met. Samples decide them
+            // almost at random, so there is only one branch.
+            var over = d0 &+ d3 &- limit_b
+            for k in 0..<2 {
+                let pk = if k == 0 { p } else { p3 }; let qk = if k == 0 { s } else { q3 }; let d = if k == 0 { d0 } else { d3 }
+                var sp = gap(at<T>(pk,-3 &* a),at<T>(pk,0)); var sq = gap(at<T>(qk,3 &* a),at<T>(qk,0))
+                if lp == 7 { sp += gap(at<T>(pk,-7 &* a) &+ at<T>(pk,-4 &* a),at<T>(pk,-6 &* a) &+ at<T>(pk,-5 &* a)) }
+                if lq == 7 { sq += gap(at<T>(qk,7 &* a) &+ at<T>(qk,4 &* a),at<T>(qk,6 &* a) &+ at<T>(qk,5 &* a)) }
+                if large_p { sp = (sp &+ gap(at<T>(pk,-3 &* a),at<T>(pk,-lp &* a)) &+ 1)>>1 }
+                if large_q { sq = (sq &+ gap(at<T>(qk,3 &* a),at<T>(qk,lq &* a)) &+ 1)>>1 }
+                over = core.max(core.max(over,2 &* d &- (limit_b>>4)),core.max(sp &+ sq &- ((3 &* limit_b)>>5),gap(at<T>(pk,0),at<T>(qk,0)) &- near_limit))
+            }
+            strong = over < 0
+            if strong { long<T>(s,a,b,lp,lq,tc); return }
+        }
+        if short<T>(s,a,b,tc,limit_b,lp,lq,depth) { return }
+    }
+    let dp = dp0 &+ dp3; let dq = dq0 &+ dq3; if dp &+ dq >= limit_b { return }
+    let top = (1<<depth) &- 1
+    if lp > 2 && lq > 2 {
+        var strong = true
+        for k in 0..<2 {
+            let pk = if k == 0 { p } else { p3 }; let qk = if k == 0 { s } else { q3 }; let d = if k == 0 { dp0 &+ dq0 } else { dp3 &+ dq3 }
+            if 2 &* d >= limit_b>>2 || gap(at<T>(pk,-3 &* a),at<T>(pk,0)) &+ gap(at<T>(qk,3 &* a),at<T>(qk,0)) >= limit_b>>3 || gap(at<T>(pk,0),at<T>(qk,0)) >= near_limit { strong = false }
+        }
+        if strong {
+            for k in 0..<4 {
+                let q = raw.offset(s,by: k &* b); let q0 = at<T>(q,0); let q1 = at<T>(q,a); let q2 = at<T>(q,2 &* a); let p0 = at<T>(q,-a); let p1 = at<T>(q,-2 &* a); let p2 = at<T>(q,-3 &* a)
+                put<T>(q,-a,near((p2 &+ 2 &* p1 &+ 2 &* p0 &+ 2 &* q0 &+ q1 &+ 4)>>3,p0,3 &* tc)); put<T>(q,-2 &* a,near((p2 &+ p1 &+ p0 &+ q0 &+ 2)>>2,p1,2 &* tc)); put<T>(q,-3 &* a,near((2 &* at<T>(q,-4 &* a) &+ 3 &* p2 &+ p1 &+ p0 &+ q0 &+ 4)>>3,p2,tc))
+                put<T>(q,0,near((p1 &+ 2 &* p0 &+ 2 &* q0 &+ 2 &* q1 &+ q2 &+ 4)>>3,q0,3 &* tc)); put<T>(q,a,near((p0 &+ q0 &+ q1 &+ q2 &+ 2)>>2,q1,2 &* tc)); put<T>(q,2 &* a,near((p0 &+ q0 &+ q1 &+ 3 &* q2 &+ 2 &* at<T>(q,3 &* a) &+ 4)>>3,q2,tc))
+            }
+            return
+        }
+    }
+    let side = (limit_b &+ (limit_b>>1))>>3; let both = lp > 1 && lq > 1; let more_p = both && dp < side; let more_q = both && dq < side
+    for k in 0..<4 {
+        let q = raw.offset(s,by: k &* b); let q0 = at<T>(q,0); let q1 = at<T>(q,a); let p0 = at<T>(q,-a); let p1 = at<T>(q,-2 &* a); var d = (9 &* (q0 &- p0) &- 3 &* (q1 &- p1) &+ 8)>>4
+        if gap(d,0) >= tc &* 10 { continue }
+        d = near(d,0,tc); put<T>(q,-a,core.clamp(p0 &+ d,lower: 0,upper: top)); put<T>(q,0,core.clamp(q0 &- d,lower: 0,upper: top))
+        if more_p { put<T>(q,-2 &* a,core.clamp(p1 &+ near((((at<T>(q,-3 &* a) &+ p0 &+ 1)>>1) &- p1 &+ d)>>1,0,tc>>1),lower: 0,upper: top)) }
+        if more_q { put<T>(q,a,core.clamp(q1 &+ near((((at<T>(q,2 &* a) &+ q0 &+ 1)>>1) &- q1 &- d)>>1,0,tc>>1),lower: 0,upper: top)) }
+    }
+}
+
+func chroma<T: core.UnsignedInteger>(_ s: *mut T, _ a: Int, _ b: Int, _ bs: Int, _ large: Bool, _ border: Bool, _ r: *Rules, _ c: Int, _ qp: Int) {
+    let depth = (*r).depth; let tc = limit(qp &+ 2 &* (bs &- 1) &+ Int((*r).offsets.tc[c]),depth); let top = (1<<depth) &- 1; var strong = large
+    if !large && bs != 2 { return }
+    if large {
+        let limit_b = beta(qp &+ Int((*r).offsets.beta[c]),depth); var d = [0;2]; let near_limit = (5 &* tc &+ 1)>>1
+        for k in 0..<2 {
+            let q = raw.offset(s,by: k &* b); let p1 = at<T>(q,-2 &* a); let p2 = if border { p1 } else { at<T>(q,-3 &* a) }; let p3 = if border { p1 } else { at<T>(q,-4 &* a) }; let p0 = at<T>(q,-a); let q0 = at<T>(q,0)
+            d[k] = gap(p2 &+ p0,2 &* p1) &+ gap(at<T>(q,2 &* a) &+ q0,2 &* at<T>(q,a))
+            if 2 &* d[k] >= limit_b>>2 || gap(p3,p0) &+ gap(q0,at<T>(q,3 &* a)) >= limit_b>>3 || gap(p0,q0) >= near_limit { strong = false }
+        }
+        if d[0] &+ d[1] >= limit_b { strong = false }
+    }
+    for k in 0..<2 {
+        let q = raw.offset(s,by: k &* b); let q0 = at<T>(q,0); let q1 = at<T>(q,a); let p0 = at<T>(q,-a); let p1 = at<T>(q,-2 &* a)
+        if !strong { let d = near((((q0 &- p0)<<2) &+ p1 &- q1 &+ 4)>>3,0,tc); put<T>(q,-a,core.clamp(p0 &+ d,lower: 0,upper: top)); put<T>(q,0,core.clamp(q0 &- d,lower: 0,upper: top)); continue }
+        let q2 = at<T>(q,2 &* a); let q3 = at<T>(q,3 &* a)
+        if border { put<T>(q,-a,near((3 &* p1 &+ 2 &* p0 &+ q0 &+ q1 &+ q2 &+ 4)>>3,p0,tc)); put<T>(q,0,near((2 &* p1 &+ p0 &+ 2 &* q0 &+ q1 &+ q2 &+ q3 &+ 4)>>3,q0,tc)) }
+        else {
+            let p2 = at<T>(q,-3 &* a); let p3 = at<T>(q,-4 &* a)
+            put<T>(q,-a,near((p3 &+ p2 &+ p1 &+ 2 &* p0 &+ q0 &+ q1 &+ q2 &+ 4)>>3,p0,tc)); put<T>(q,-2 &* a,near((2 &* p3 &+ p2 &+ 2 &* p1 &+ p0 &+ q0 &+ q1 &+ 4)>>3,p1,tc)); put<T>(q,-3 &* a,near((3 &* p3 &+ 2 &* p2 &+ p1 &+ p0 &+ q0 &+ 4)>>3,p2,tc))
+            put<T>(q,0,near((p2 &+ p1 &+ p0 &+ 2 &* q0 &+ q1 &+ q2 &+ q3 &+ 4)>>3,q0,tc))
+        }
+        put<T>(q,a,near((p1 &+ p0 &+ q0 &+ 2 &* q1 &+ q2 &+ 2 &* q3 &+ 4)>>3,q1,tc)); put<T>(q,2 &* a,near((p0 &+ q0 &+ q1 &+ 2 &* q2 &+ 3 &* q3 &+ 4)>>3,q2,tc))
+    }
+}
+func reach(_ size: Int, _ other: Int) -> Int { return if size <= 2 || other <= 2 { 1 } else { if size >= 5 { 7 } else { 3 } } }
+
+package func ctu<T: core.UnsignedInteger>(_ g: *Grids, _ planes: *[*mut u8;3], _ strides: *[Int;3], _ r: *Rules, _ rx: Int, _ ry: Int, _ cols: Int, _ rows: Int, _ horizontal: Bool) {
+    if (*r).offsets.disabled { return }
+    let ctb = (*g).ctb; let x0 = rx<<(ctb-2); let y0 = ry<<(ctb-2); let x1 = core.min(cols,x0+(1<<(ctb-2))); let y1 = core.min(rows,y0+(1<<(ctb-2))); let here = ry*(*g).wide+rx
+    let open = if horizontal { ry > 0 && vvc_grids.joined(g,here,here-(*g).wide,true) } else { rx > 0 && vvc_grids.joined(g,here,here-1,true) }
+    let back = if horizontal { (*g).stride } else { 1 }; let starts = if horizontal { vvc_grids.top } else { vvc_grids.left }; let inner = if horizontal { vvc_grids.inner_top } else { vvc_grids.inner_left }; let k = u16(if horizontal { 3 } else { 0 })
+    let lines = if horizontal { (*g).lines.ny } else { (*g).lines.nx }
+    let stride = (*strides)[0]; let a = if horizontal { stride } else { 1 }; let b = if horizontal { 1 } else { stride }; let base = raw.cast<u8,T>((*planes)[0])
+    let wanted = u64(starts|inner)*0x0001000100010001
+    let width = (*g).stride; let grid = raw.as_const((*g).luma); let fields = (*g).fields; let qps = (*g).qps
+    for y in y0..<y1 { let first = y &* width; var group = x0; while group < x1 {
+        let here = raw.offset_const(grid,by: first &+ group); var found = u64(0)
+        if group+4 <= x1 { found = raw.read_unaligned(raw.cast_const<u16,u64>(here)) } else { for i in 0..<(x1-group) { found = found|(u64(*raw.offset_const(here,by: i))<<u64(16*i)) } }
+        found = found&wanted
+        while found != 0 {
+        let part = Int(core.trailing_zeros(found))>>4; found = found&(~(u64(0xffff)<<u64(16 &* part))); let x = group &+ part
+        let cell = first &+ x; let q = *raw.offset_const(grid,by: cell)
+        let place = if horizontal { y } else { x }; let border = place == (if horizontal { y0 } else { x0 })
+        if border && !open { continue }
+        if lines > 0 && blocked(g,horizontal,lines,4*place) { continue }
+        let p = *raw.offset_const(grid,by: cell &- back); var bs = strength(p,q,if q&starts != 0 { vvc_grids.coded } else { 0 })
+        if bs == 0 && q&inner != 0 && p&q&vvc_grids.bdpcm == 0 && moved(raw.offset_const(fields,by: cell &- back),raw.offset_const(fields,by: cell)) { bs = 1 }
+        if bs == 0 { continue }
+        let sp = Int((p>>k)&7); let sq = Int((q>>k)&7); var lp = reach(sp,sq); var lq = reach(sq,sp)
+        if (p|q)&vvc_grids.subblock != 0 { inside(g,cell,back,place,q&starts != 0,p,q,k,&lp,&lq) }
+        luma<T>(raw.offset(base,by: 4 &* (y &* stride &+ x)),a,b,bs,lp,lq,horizontal && border,r,Int(*raw.offset_const(qps,by: cell &- back))+Int(*raw.offset_const(qps,by: cell)))
+        }
+        group = group &+ 4
+    } }
+    if !(*r).chroma { return }
+    let pitch = (*strides)[1]; let ca = if horizontal { pitch } else { 1 }; let cb = if horizontal { 1 } else { pitch }
+    let sx = if horizontal { 1 } else { 4 }; let sy = if horizontal { 4 } else { 1 }; var y = y0; let edges = u64(starts)*0x0001000100010001
+    while y < y1 {
+        var x = x0
+        while x < x1 {
+            if horizontal && x+4 <= x1 && raw.read_unaligned(raw.cast_const<u16,u64>(raw.as_const(raw.offset((*g).chroma,by: y &* (*g).stride &+ x))))&edges == 0 { x += 4; continue }
+            let cell = y &* (*g).stride &+ x; let q = *raw.offset((*g).chroma,by: cell); let place = if horizontal { y } else { x }; let border = place == (if horizontal { y0 } else { x0 })
+            if q&starts != 0 && !(border && !open) && !(lines > 0 && blocked(g,horizontal,lines,4*place)) {
+                let p = *raw.offset((*g).chroma,by: cell-back); let large = (p>>k)&7 >= 3 && (q>>k)&7 >= 3; let qp = *raw.offset((*g).chroma_qp,by: cell); let pp = *raw.offset((*g).chroma_qp,by: cell-back)
+                for c in 1..<3 {
+                    let bs = strength(p,q,if c == 1 { vvc_grids.coded } else { vvc_grids.coded_cr }); if bs == 0 { continue }
+                    let shift = u16(8*(c-1)); let mean = (Int((qp>>shift)&255)+Int((pp>>shift)&255)-128+1)>>1
+                    chroma<T>(raw.offset(raw.cast<u8,T>((*planes)[c]),by: 2 &* (y &* pitch &+ x)),ca,cb,bs,large,horizontal && border,r,c,mean)
+                }
+            }
+            x += sx
+        }
+        y += sy
+    }
+}
+typealias Grids = vvc_grids.Grids
+func blocked(_ g: *Grids, _ horizontal: Bool, _ n: Int, _ at: Int) -> Bool {
+    for i in 0..<n { if (if horizontal { (*g).lines.y[i] } else { (*g).lines.x[i] }) == at { return true } }
+    return false
+}
+
+func inside(_ g: *Grids, _ cell: Int, _ back: Int, _ place: Int, _ starts: Bool, _ p: u16, _ q: u16, _ k: u16, _ lp: inout Int, _ lq: inout Int) {
+    if starts { if q&vvc_grids.subblock != 0 { lq = core.min(lq,5) }; if p&vvc_grids.subblock != 0 { lp = core.min(lp,5) }; return }
+    let mark = if back == 1 { vvc_grids.left } else { vvc_grids.top }; let size = 1<<((*g).ctb-2); let grid = (*g).luma; let after = (place+2)&(size-1) == 0
+    if *raw.offset(grid,by: cell-back)&mark != 0 || *raw.offset(grid,by: cell+back)&mark != 0 { lp = 1; lq = 1; return }
+    lp = if after || place+2 >= (if back == 1 { (*g).stride } else { (*g).rows }) || *raw.offset(grid,by: cell-2*back)&mark != 0 || *raw.offset(grid,by: cell+2*back)&mark != 0 { 2 } else { 3 }; lq = lp
+}

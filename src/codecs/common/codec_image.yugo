@@ -1,0 +1,26 @@
+import codec_picture
+import core
+import media_error
+
+public const max_side: Int = 16384
+public const max_bytes: Int = 536870912
+
+public struct Image {
+    public var format: codec_picture.Format
+    public var pixels: core.Buffer<u8>
+}
+public func check(_ width: Int, _ height: Int, _ bytes_per_pixel: Int) -> Result<(),i32> {
+    if width <= 0 || height <= 0 { return .err(media_error.invalid_input) }
+    if width > max_side || height > max_side || width*height*bytes_per_pixel > max_bytes { return .err(media_error.too_large) }
+    return .ok(())
+}
+public func zeroed(_ count: Int) -> Result<core.Buffer<u8>,i32> {
+    var out = core.buffer<u8>(capacity: 0)
+    if !core.try_resize_buffer(&out,count: count,fill: u8(0)) { return .err(media_error.out_of_memory) }
+    return .ok(consume out)
+}
+
+public func rgb(_ width: Int, _ height: Int, _ depth: Int) -> codec_picture.Format {
+    return codec_picture.Format(width: width,height: height,coded_width: width,coded_height: height,depth: depth,
+        sub_x: 1,sub_y: 1,gbr: true,full: true,primaries: 1,transfer: 13,matrix: 0,chroma: 0)
+}

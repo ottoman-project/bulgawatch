@@ -1,0 +1,32 @@
+import avc_kernels
+import raw
+
+public func normal(_ tile: WriteSpan<u8>, _ stride: Int, _ vertical: Bool, _ chroma: Bool,
+    _ alpha: Int, _ beta: Int, _ limits: u64) {
+    filter(consume tile,stride,vertical,chroma,alpha,beta,limits,false)
+}
+
+package func strong(_ tile: WriteSpan<u8>, _ stride: Int, _ vertical: Bool, _ chroma: Bool, _ alpha: Int, _ beta: Int) {
+    filter(consume tile,stride,vertical,chroma,alpha,beta,0,true)
+}
+func filter(_ tile: WriteSpan<u8>, _ stride: Int, _ vertical: Bool, _ chroma: Bool,
+    _ alpha: Int, _ beta: Int, _ limits: u64, _ strong: Bool) {
+    assert(stride >= 8 && tile.count >= 7*stride+8)
+    unsafe { avc_kernels.deblock8(consume tile,stride,vertical,chroma,alpha,beta,limits,strong) }
+}
+
+package unsafe func filter_at(_ tile: *mut u8, _ stride: Int, _ vertical: Bool, _ chroma: Bool,
+    _ alpha: Int, _ beta: Int, _ limits: u64, _ strong: Bool) {
+    avc_kernels.deblock8(raw.write_span(tile,count: 7*stride+8),stride,vertical,chroma,alpha,beta,limits,strong)
+}
+
+package func normal_horizontal_luma(_ tile: WriteSpan<u8>, _ stride: Int, _ alpha: Int,
+    _ beta: Int, _ low: u64, _ high: u64) {
+    assert(stride >= 16 && tile.count >= 7*stride+16)
+    unsafe { avc_kernels.deblock16(consume tile,stride,alpha,beta,low,high) }
+}
+
+package unsafe func normal_horizontal_at(_ tile: *mut u8, _ stride: Int, _ alpha: Int,
+    _ beta: Int, _ low: u64, _ high: u64) {
+    avc_kernels.deblock16(raw.write_span(tile,count: 7*stride+16),stride,alpha,beta,low,high)
+}

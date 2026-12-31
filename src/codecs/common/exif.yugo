@@ -1,0 +1,24 @@
+import core
+
+func number(_ b: ReadSpan<u8>, _ at: Int, _ width: Int, _ little: Bool) -> Int {
+    if at < 0 || at > b.count-width { return 0 }
+    var value = 0
+    for i in 0..<width { value = value<<8 | Int(b[at+(if little { width-1-i } else { i })]) }
+    return value
+}
+
+public func orientation(_ b: ReadSpan<u8>) -> Int {
+    if b.count < 8 { return 1 }
+    let little = b[0] == 73
+    if number(b,2,2,little) != 42 { return 1 }
+    let start = number(b,4,4,little)
+    for i in 0..<number(b,start,2,little) {
+        let at = start+2+12*i
+        if at > b.count-12 { return 1 }
+        if number(b,at,2,little) == 0x112 {
+            let value = number(b,at+8,2,little)
+            return if value >= 1 && value <= 8 { value } else { 1 }
+        }
+    }
+    return 1
+}

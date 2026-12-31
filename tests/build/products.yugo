@@ -1,0 +1,122 @@
+import build
+import text
+
+public let media_libraries: [StaticString; 4] = ["avformat", "avcodec", "avfilter", "avutil"]
+
+public struct Mac {
+    public let root: text.String
+    public let ass: text.String
+    public let report: build.Target
+    public let media: build.Target
+    public let audio: build.Target
+    public let platform: build.Target
+    public let subtitles: build.Target
+    public let glue: build.Target
+    public let helpers: build.Target
+    public let window: build.Target
+    public let sound: build.Target
+    public let api: build.Target
+    public let code: build.Target
+    public let hook: build.Target
+
+    func modules(_ spec: build.Program) -> build.Program {
+        return spec.bindings(self.media).bindings(self.audio).bindings(self.platform).bindings(self.subtitles)
+    }
+
+    func provider(_ spec: build.Program) -> build.Program {
+        var result = self.modules(spec).depends_on(self.report).link_file(self.glue).link(self.helpers)
+        for lib in media_libraries {
+            result = result.link_file("\(self.root)/lib/lib\(lib).dylib")
+        }
+        return result
+    }
+
+    public func player(_ name: StaticString) -> build.Program {
+        return self.provider(build.program(name, "src/main.yugo")).link_file("\(self.ass)/lib/libass.dylib").publish()
+    }
+
+    func native(_ spec: build.Native) -> build.Native {
+        return spec.include("native").includes([self.api.directory(), self.code.directory(), self.hook.directory()])
+            .flags(["-Wall", "-Wextra", "-UNDEBUG"]).manual()
+    }
+}
+
+func tool(_ name: StaticString, _ level: Int) -> build.Program {
+    return build.program("\(name)_O\(level)", "tests/probes/\(name).yugo").optimization(level)
+        .module_root("tests/probes").manual().publish()
+}
+
+public func mac_tests(_ b: inout build.Builder, _ mac: borrowing Mac, _ python: borrowing text.String,
+                      _ compiler: borrowing text.String) {
+    let audio = b.add(build.native_library("fake-audio").sources(["tests/audio_fake.c", "native/audio_ring.c"])
+        .include("native").standard("c11").manual())
+    let window = b.add(mac.native(build.native_library("fake-window").source("tests/window_fake.c")))
+    let slow = b.add(build.native_object("slow-decode", "tests/decode_slow.c").include("\(mac.root)/include").manual())
+    let _ = b.add(mac.player("bulgawatch_headless").links([window, audio]).manual().optimization(2))
+    let _ = b.add(mac.player("bulgawatch_recovery").links([window, audio]).link_file(slow).manual().optimization(2))
+    let bench = b.add(mac.native(build.native_library("benchmark-window").source("tests/playback_benchmark_window.m"))
+        .flag("-fobjc-arc").interface_frameworks(["AppKit", "Metal", "QuartzCore"]))
+    let _ = b.add(mac.player("playback_benchmark").links([bench, mac.sound]).manual().optimization(2))
+    let renderer = b.add(mac.native(build.native_library("fake-renderer").source("tests/renderer_fake.c")))
+    let _ = b.add(mac.modules(build.program("render_benchmark_headless", "tests/probes/render_benchmark.yugo"))
+        .module_root("tests/probes").link(renderer).optimization(2).manual().publish())
+    let _ = b.add(mac.modules(build.program("render_benchmark", "tests/probes/render_benchmark.yugo"))
+        .module_root("tests/probes").link(mac.window).optimization(2).manual().publish())
+    let compare = b.add(mac.native(build.native_library("compare-renderers").source("tests/renderer_comparison.m"))
+        .flag("-fobjc-arc").includes(["/opt/homebrew/opt/libplacebo/include", "/opt/homebrew/opt/vulkan-headers/include"])
+        .interface_frameworks(["AppKit", "Metal", "QuartzCore"]))
+    let _ = b.add(build.program("renderer_comparison", "tests/probes/renderer_comparison.yugo")
+        .bindings(mac.platform).module_root("tests/probes").optimization(2).link(compare)
+        .link_file("/opt/homebrew/opt/libplacebo/lib/libplacebo.dylib")
+        .link_file("/opt/homebrew/opt/vulkan-loader/lib/libvulkan.dylib").manual().publish())
+    let _ = b.add(mac.provider(build.program("frame_copy_benchmark", "tests/probes/frame_copy_benchmark.yugo"))
+        .module_root("tests/probes").optimization(2).manual().publish())
+    let _ = b.add(build.native_program("coreaudio_probe").source("tests/probes/coreaudio.c")
+        .frameworks(["AudioToolbox"]).manual().publish())
+
+    for level in [0, 2] {
+        for name in ["media_versions", "media_decode", "decoder_seek", "hardware_decode", "audio_decode",
+                     "stream_seek", "high_depth_decode", "video_session", "subtitle_stream"] {
+            let _ = b.add(mac.provider(tool(name, level)))
+        }
+        for name in ["video_metadata", "video_frame"] {
+            let probe = b.add(mac.provider(tool(name, level)))
+            b.add_test(build.test(probe.name(), probe))
+        }
+        for name in ["audio_session", "audio_tracks", "playback_speed", "responsiveness", "diagnostics"] {
+            let _ = b.add(mac.provider(tool(name, level)).link(audio))
+        }
+        b.add_test(build.test("diagnostics_O\(level)", "{artifact:diagnostics_O\(level)}"))
+        let ass = "\(mac.ass)/lib/libass.dylib"
+        let _ = b.add(mac.provider(tool("embedded_subtitles", level)).link_file(ass))
+        let subtitles = b.add(mac.provider(tool("subtitles", level)).link_file(ass))
+        b.add_test(build.test(subtitles.name(), subtitles))
+        let osd = b.add(mac.modules(tool("osd", level)).link(window).link_file(ass))
+        b.add_test(build.test(osd.name(), osd))
+        let plan = b.add(mac.modules(tool("render_plan", level)).link(window))
+        b.add_test(build.test(plan.name(), plan))
+    }
+    let _ = b.add(mac.provider(tool("native_hardware", 2)))
+    for name in ["audio_ring", "audio_layout", "video_plane", "render_profile"] {
+        var spec = mac.native(build.native_program("\(name)_test").source("tests/\(name).c"))
+        if text.equal(text.literal(name), text.literal("audio_ring")) { spec = spec.source("native/audio_ring.c") }
+        let _ = b.add(spec)
+    }
+    b.add_test(build.test("audio_ring", "{artifact:audio_ring_test}"))
+    b.add_test(build.test("audio_layout", "{artifact:audio_layout_test}"))
+    b.add_test(build.test("video_plane_copy", "{artifact:video_plane_test}"))
+    b.add_test(build.test("render_profile_math", "{artifact:render_profile_test}"))
+    for name in ["async_renderer", "display_feedback", "quality_renderer", "surface_renderer", "shader_hooks",
+                 "hdr_adaptive", "lut_renderer", "menu_bar", "screenshot", "now_playing", "drawable_retry"] {
+        let target = if text.equal(text.literal(name), text.literal("drawable_retry")) {
+            build.text_of(name)
+        } else { build.text_of("\(name)_test") }
+        let _ = b.add(mac.native(build.native_program(target).source("tests/\(name).m"))
+            .flag("-fobjc-arc").frameworks(["AppKit", "QuartzCore", "Metal", "CoreVideo", "MediaPlayer", "AVFoundation"])
+            .publish())
+    }
+    for name in ["async_renderer", "display_feedback", "quality_renderer", "surface_renderer", "hdr_adaptive", "lut_renderer"] {
+        b.add_test(build.test(name, "{artifact:\(name)_test}").label("rendering"))
+    }
+    playback(&b, mac, python, compiler)
+}

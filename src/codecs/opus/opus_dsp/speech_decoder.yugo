@@ -1,0 +1,166 @@
+unsafe module
+import core
+import simd
+import raw
+
+struct Interpolator {
+    var history: [f32;128] = [f32(0);128]
+    var head: Int = 0
+
+    mutating func emit<const M: Int>(_ value: f32, _ bank: borrowing [[f32;64];M], _ out: *mut f32, _ stride: Int) {
+        self.head = (self.head-1)&63
+        self.history[self.head] = value
+        self.history[self.head+64] = value
+        let signal = raw.read_span(raw.as_const(&self.history[self.head]),count: 64)
+        const for phase in 0..<M {
+            let row = bank[phase][0..<64]
+            var a = Float4(lanes: [f32(0);4])
+            var b = a
+            var c = a
+            var d = a
+            const for t in 0..<4 {
+                const k = 16*t
+                a = core.fma(simd.load<f32,4>(signal,at: k),simd.load<f32,4>(row,at: k),a)
+                b = core.fma(simd.load<f32,4>(signal,at: k+4),simd.load<f32,4>(row,at: k+4),b)
+                c = core.fma(simd.load<f32,4>(signal,at: k+8),simd.load<f32,4>(row,at: k+8),c)
+                d = core.fma(simd.load<f32,4>(signal,at: k+12),simd.load<f32,4>(row,at: k+12),d)
+            }
+            out[phase*stride] = limit_sample(simd.sum_lanes((a+b)+(c+d)))
+        }
+    }
+}
+
+func stereo_weights(_ r: *mut RangeReader) -> [i32;2] {
+    let pair = Int(range_symbol(r,&stereo0[0],8))
+    var weights = [i32(0);2]
+    for k in 0..<2 {
+        let group = if k == 0 { pair/5 } else { pair%5 }
+        let index = 3*group+Int(range_symbol(r,&stereo1[0],8))
+        let fine = range_symbol(r,&stereo2[0],8)
+        let left = i32(stereo_grid[index])
+        let step = ((i32(stereo_grid[index+1])-left)*6554)>>16
+        weights[k] = left+step*(2*fine+1)
+    }
+    weights[0] -= weights[1]
+    return weights
+}
+
+struct SpeechDecoder {
+    var channels: [SpeechChannel;2] = [SpeechChannel();2]
+    var fir: [Interpolator;2] = [Interpolator();2]
+    var last_weights: [i32;2] = [i32(0);2]
+    var mid: [f32;2] = [f32(0);2]
+    var side: f32 = 0
+    var stereo: Bool = false
+    var side_coded: Bool = false
+    var shared_filter: Bool = true
+    var rate: Int = 0
+
+    mutating func render(_ mid_pcm: *f32, _ side_pcm: *f32, _ weights: [i32;2], _ count: Int, _ outputs: Int, _ out: *mut f32) {
+        let factor = 48/self.rate
+        let ramp = 8*self.rate
+        // After 64 identical inputs the two polyphase histories agree.
+        // The next stereo frame copies the active history when it opens.
+        let separate = if self.stereo || outputs == 1 { count } else { if self.shared_filter { 0 } else { 64 } }
+        var weights_now = self.last_weights
+        var increments = [i32(0);2]
+        let inverse_ramp = 65536/i32(ramp)
+        for k in 0..<2 { increments[k] = ((weights[k]-weights_now[k])*inverse_ramp+32768)>>16 }
+        for i in 0..<count {
+            let m = self.mid[1]
+            let lowpass = (self.mid[0]+2*m+mid_pcm[i])*0.25
+            self.mid[0] = m
+            self.mid[1] = mid_pcm[i]
+            var left = m
+            var right = m
+            if self.stereo && outputs == 2 {
+                if i < ramp { weights_now[0] += increments[0]; weights_now[1] += increments[1] }
+                else { weights_now = weights }
+                let low = i64(lowpass*131072)
+                let mid = i64(m*32768)
+                let prediction = (low*i64(weights_now[0])>>7)+(mid*i64(weights_now[1])>>5)
+                let side = i64(self.side*32768)+((prediction+128)>>8)
+                let difference = f32(i32(signed_sample(side)))/32768
+                left = limit_sample(m+difference)
+                right = limit_sample(m-difference)
+            }
+            self.side = side_pcm[i]
+            let filters = if i < separate { outputs } else { 1 }
+            for c in 0..<filters {
+                let sample = if c == 0 { left } else { right }
+                let dst = raw.offset(out,by: i*factor*outputs+c)
+                switch factor {
+                case 6: self.fir[c].emit<6>(sample,fir6,dst,outputs)
+                case 4: self.fir[c].emit<4>(sample,fir4,dst,outputs)
+                default: self.fir[c].emit<3>(sample,fir3,dst,outputs)
+                }
+            }
+            if filters < outputs {
+                let first = i*factor*outputs
+                for phase in 0..<factor { out[first+2*phase+1] = out[first+2*phase] }
+            }
+        }
+        self.shared_filter = !self.stereo
+        self.last_weights = weights
+    }
+
+    mutating func decode(_ r: *mut RangeReader, _ input_channels: Int, _ outputs: Int,
+        _ rate: Int, _ samples: Int, _ out: *mut f32) {
+        if self.rate != rate { self = SpeechDecoder(); self.rate = rate }
+        if input_channels == 2 && !self.stereo {
+            self.channels[1] = SpeechChannel()
+            self.last_weights = [i32(0);2]
+            self.side = 0
+            self.side_coded = false
+            self.fir[1] = self.fir[0]
+        }
+        self.stereo = input_channels == 2
+        let groups = core.max(1,samples/960)
+        let subframes = if samples == 480 { 2 } else { 4 }
+        let length = subframes*5*rate
+        var activity = [[false;3];2]
+        var repair = [0;2]
+        for c in 0..<input_channels {
+            for g in 0..<groups { activity[c][g] = range_flag(r,1) != 0 }
+            repair[c] = Int(range_flag(r,1))
+        }
+        for c in 0..<input_channels {
+            if repair[c] != 0 && groups > 1 {
+                repair[c] = 1+Int(range_symbol(r,if groups == 2 { &repair0[0] } else { &repair1[0] },8))
+            }
+        }
+        var skipped = [SpeechChannel();2]
+        for g in 0..<groups {
+            for c in 0..<input_channels {
+                if repair[c]&(1<<g) == 0 { continue }
+                if c == 0 && self.stereo {
+                    _ = stereo_weights(r)
+                    if repair[1]&(1<<g) == 0 { _ = weighted_bit(r,64) }
+                }
+                let relative = g > 0 && repair[c]&(1<<(g-1)) != 0
+                _ = speech_parameters(r,&skipped[c],rate,subframes,true,relative,!relative)
+            }
+        }
+        for g in 0..<groups {
+            var weights = [i32(0);2]
+            var has_side = self.stereo
+            if self.stereo {
+                weights = stereo_weights(r)
+                if !activity[1][g] { has_side = weighted_bit(r,64) == 0 }
+            }
+            var decoded = [[f32(0);320];2]
+            for c in 0..<(if has_side { 2 } else { 1 }) {
+                if c == 1 && !self.side_coded { self.channels[1] = SpeechChannel() }
+                let relative = g > 0 && (c == 0 || self.side_coded)
+                let frame = speech_parameters(r,&self.channels[c],rate,subframes,activity[c][g],relative,g == 0)
+                if c == 0 || outputs == 2 {
+                    if rate == 16 { reconstruct<16>(&self.channels[c],frame,subframes,5*rate,&decoded[c][0]) }
+                    else { reconstruct<10>(&self.channels[c],frame,subframes,5*rate,&decoded[c][0]) }
+                }
+            }
+            self.side_coded = has_side
+            self.render(raw.as_const(&decoded[0][0]),raw.as_const(&decoded[1][0]),weights,length,outputs,
+                raw.offset(out,by: g*length*(48/rate)*outputs))
+        }
+    }
+}

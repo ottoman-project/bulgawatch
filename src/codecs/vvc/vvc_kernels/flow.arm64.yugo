@@ -1,0 +1,221 @@
+import raw
+
+let flow_sides: [[u8;16];3] = [
+    [0,1,8,9,6,7,14,15,255,255,255,255,255,255,255,255],
+    [0,1,8,9,6,7,255,255,14,15,255,255,255,255,255,255],
+    [255,255,255,255,255,255,0,1,255,255,8,9,6,7,14,15]]
+asm func flow_slopes(c: x, up: x, gx: v, gy: v, mid: v, const at: Int) {
+    var l, u: v
+    ldur gx.q, [c, #(at+2)]
+    ldur l.q, [c, #(at-2)]
+    ldr gy.q, [c, #(at+row_bytes)]
+    ldr u.q, [up, #at]
+    ldr mid.q, [c, #at]
+    sshr gx.8h, gx.8h, #6
+    sshr l.8h, l.8h, #6
+    sshr gy.8h, gy.8h, #6
+    sshr u.8h, u.8h, #6
+    sshr mid.8h, mid.8h, #4
+    sub gx.8h, gx.8h, l.8h
+    sub gy.8h, gy.8h, u.8h
+}
+
+asm func flow_signed(out: v, a: v, sign: v, some: v) {
+    eor out.16b, a.16b, sign.16b
+    sub out.8h, out.8h, sign.8h
+    and out.16b, out.16b, some.16b
+}
+
+asm func flow_products(p: x, q: x, over: x, under: x, keep: x, xx: v, yy: v, xy: v, xd: v, yd: v, const at: Int) {
+    var ax, ay, a, bx, by, b, sign, some: v
+    flow_slopes(p,over,ax,ay,a,at)
+    flow_slopes(q,under,bx,by,b,at)
+    sub xx.8h, ax.8h, bx.8h
+    sub yy.8h, ay.8h, by.8h
+    str xx.q, [keep, #at]
+    str yy.q, [keep, #(at+32)]
+    shadd ax.8h, ax.8h, bx.8h
+    shadd ay.8h, ay.8h, by.8h
+    sub a.8h, a.8h, b.8h
+    abs xx.8h, ax.8h
+    abs yy.8h, ay.8h
+    sshr sign.8h, ax.8h, #15
+    cmtst some.8h, ax.8h, ax.8h
+    flow_signed(xd,a,sign,some)
+    sshr sign.8h, ay.8h, #15
+    cmtst some.8h, ay.8h, ay.8h
+    flow_signed(yd,a,sign,some)
+    flow_signed(xy,ax,sign,some)
+}
+
+asm func flow_sum(lo: v, hi: v, sides0: v, sides1: v, const wide: Bool) {
+    var s: v
+    tbl s.16b, {lo.16b}, sides0.16b
+    const if wide {
+        var t: v
+        tbl t.16b, {hi.16b}, sides1.16b
+        orr s.16b, s.16b, t.16b
+        addp lo.8h, lo.8h, hi.8h
+    } else { addp lo.8h, lo.8h, lo.8h }
+    addp lo.8h, lo.8h, s.8h
+}
+asm func flow_store(a: v, b: v, c: v, d: v, e: v, to: x) {
+    stp a.q, b.q, [to]
+    stp c.q, d.q, [to, #32]
+    str e.q, [to, #64]
+}
+asm func flow_rows(a: x, b: x, height: x, keep: x, sums: x, table: x, const wide: Bool) {
+    var p, q, over, under, slopes, to, left: x
+    var sides0, sides1, xx, yy, xy, xd, yd: v
+    mov p, a
+    mov q, b
+    mov slopes, keep
+    add to, sums, #80
+    mov left, height
+    const if wide { ldp sides0.q, sides1.q, [table, #16] } else { ldr sides0.q, [table] }
+line:
+    sub over, p, #row_bytes
+    sub under, q, #row_bytes
+    flow_products(p,q,over,under,slopes,xx,yy,xy,xd,yd,0)
+    const if wide {
+        var xx1, yy1, xy1, xd1, yd1: v
+        flow_products(p,q,over,under,slopes,xx1,yy1,xy1,xd1,yd1,16)
+        flow_sum(xx,xx1,sides0,sides1,true)
+        flow_sum(yy,yy1,sides0,sides1,true)
+        flow_sum(xy,xy1,sides0,sides1,true)
+        flow_sum(xd,xd1,sides0,sides1,true)
+        flow_sum(yd,yd1,sides0,sides1,true)
+    } else {
+        flow_sum(xx,xx,sides0,sides0,false)
+        flow_sum(yy,yy,sides0,sides0,false)
+        flow_sum(xy,xy,sides0,sides0,false)
+        flow_sum(xd,xd,sides0,sides0,false)
+        flow_sum(yd,yd,sides0,sides0,false)
+    }
+    cmp left, height
+    b.ne inner
+    flow_store(xx,yy,xy,xd,yd,sums)
+inner:
+    flow_store(xx,yy,xy,xd,yd,to)
+    add to, to, #80
+    add p, p, #row_bytes
+    add q, q, #row_bytes
+    add slopes, slopes, #64
+    subs left, left, #1
+    b.ne line
+    flow_store(xx,yy,xy,xd,yd,to)
+}
+asm func flow_window(sum: v, at: x, const first: Int, const wide: Bool) {
+    // Slopes of six rows fit halfwords. Differences do not.
+    var s, t: v
+    const if wide {
+        ldr s.q, [at, #first]
+        ldr t.q, [at, #(first+80)]
+        saddl sum.4s, s.4h, t.4h
+        saddl2 s.4s, s.8h, t.8h
+        add sum.4s, sum.4s, s.4s
+        const for i in 2..<6 {
+            ldr s.q, [at, #(first+80*i)]
+            saddw sum.4s, sum.4s, s.4h
+            saddw2 sum.4s, sum.4s, s.8h
+        }
+    } else {
+        ldr s.q, [at, #first]
+        const for i in 1..<6 {
+            ldr t.q, [at, #(first+80*i)]
+            add s.8h, s.8h, t.8h
+        }
+        saddl2 sum.4s, s.8h, s.8h
+        saddl t.4s, s.4h, s.4h
+        add sum.4s, sum.4s, t.4s
+        sshr sum.4s, sum.4s, #1
+    }
+}
+asm func flow_vector(v: v, sum: v, least: v, most: v) {
+    var by, some, k: v
+    clz by.4s, sum.4s
+    movi k.4s, #31
+    sub by.4s, by.4s, k.4s
+    sshl v.4s, v.4s, by.4s
+    smin v.4s, v.4s, most.4s
+    smax v.4s, v.4s, least.4s
+    cmtst some.4s, sum.4s, sum.4s
+    and v.16b, v.16b, some.16b
+}
+asm func flow_blend(p: x, q: x, slopes: x, to: x, vx: v, vy: v, top: v, const at: Int, const bytes: Bool, const shift: Int) {
+    var a, b, gx, gy, lo, hi: v
+    ldr a.q, [p, #at]
+    ldr b.q, [q, #at]
+    ldr gx.q, [slopes, #at]
+    ldr gy.q, [slopes, #(at+32)]
+    saddl lo.4s, a.4h, b.4h
+    saddl2 hi.4s, a.8h, b.8h
+    smlal lo.4s, gx.4h, vx.4h
+    smlal2 hi.4s, gx.8h, vx.8h
+    smlal lo.4s, gy.4h, vy.4h
+    smlal2 hi.4s, gy.8h, vy.8h
+    sqrshrun lo.4h, lo.4s, #shift
+    sqrshrun2 lo.8h, hi.4s, #shift
+    const if bytes {
+        uqxtn lo.8b, lo.8h
+        str lo.d, [to, #(at/2)]
+    } else {
+        umin lo.8h, lo.8h, top.8h
+        str lo.q, [to, #at]
+    }
+}
+asm func flow_block(dst: x, stride: x, a: x, b: x, height: x, keep: x, sums: x, table: x, const wide: Bool, const bytes: Bool, const shift: Int) {
+    flow_rows(a,b,height,keep,sums,table,wide)
+    var to, p, q, slopes, at, left, n: x
+    var least, most, top: v
+    mov to, dst
+    mov p, a
+    mov q, b
+    mov slopes, keep
+    mov at, sums
+    mov left, height
+    movi most.4s, #15
+    neg least.4s, most.4s
+    mvni top.8h, #252, lsl #8
+band:
+    var xx, yy, xy, vx, vy, t: v
+    flow_window(xx,at,0,false)
+    flow_window(yy,at,16,false)
+    flow_window(xy,at,32,false)
+    flow_window(vx,at,48,true)
+    flow_window(vy,at,64,true)
+    neg vx.4s, vx.4s
+    neg vy.4s, vy.4s
+    shl vx.4s, vx.4s, #2
+    shl vy.4s, vy.4s, #2
+    flow_vector(vx,xx,least,most)
+    mul t.4s, vx.4s, xy.4s
+    sshr t.4s, t.4s, #1
+    sub vy.4s, vy.4s, t.4s
+    flow_vector(vy,yy,least,most)
+    var vx1, vy1: v
+    trn1 vx.8h, vx.8h, vx.8h
+    trn1 vy.8h, vy.8h, vy.8h
+    zip2 vx1.4s, vx.4s, vx.4s
+    zip2 vy1.4s, vy.4s, vy.4s
+    zip1 vx.4s, vx.4s, vx.4s
+    zip1 vy.4s, vy.4s, vy.4s
+    mov n, #4
+line:
+    flow_blend(p,q,slopes,to,vx,vy,top,0,bytes,shift)
+    const if wide { flow_blend(p,q,slopes,to,vx1,vy1,top,16,bytes,shift) }
+    add p, p, #row_bytes
+    add q, q, #row_bytes
+    add slopes, slopes, #64
+    add to, to, stride
+    subs n, n, #1
+    b.ne line
+    add at, at, #320
+    subs left, left, #4
+    b.ne band
+}
+
+package unsafe func flow<const Wide: Bool, const Bytes: Bool>(_ dst: *mut u8, _ stride: Int, _ a: *i16, _ b: *i16, _ height: Int, _ keep: *mut i16, _ sums: *mut i16) {
+    let table: *u8 = &flow_sides[0][0]
+    asm { flow_block(dst,stride,a,b,height,keep,sums,table,Wide,Bytes,if Bytes { 7 } else { 5 }) }
+}

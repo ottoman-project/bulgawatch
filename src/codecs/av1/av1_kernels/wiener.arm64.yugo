@@ -1,0 +1,93 @@
+asm func wiener_pair(lo: v, hi: v, src: x, taps: v, const distance: Int, const lane: Int, const first: Bool) {
+    var a, b: v
+    ldur a.q, [src, #(0-distance)]
+    ldur b.q, [src, #distance]
+    add a.8h, a.8h, b.8h
+    const if first {
+        smull lo.4s, a.4h, taps.h[lane]
+        smull2 hi.4s, a.8h, taps.h[lane]
+    } else {
+        smlal lo.4s, a.4h, taps.h[lane]
+        smlal2 hi.4s, a.8h, taps.h[lane]
+    }
+}
+asm func wiener_row(out: v, src: x, pitch: x, taps: v, least: v, most: v, const outer: Bool) {
+    var lo, hi, a: v
+    const if outer { wiener_pair(lo,hi,src,taps,6,0,true) }
+    wiener_pair(lo,hi,src,taps,4,1,!outer)
+    wiener_pair(lo,hi,src,taps,2,2,false)
+    ldr a.q, [src]
+    smlal lo.4s, a.4h, taps.h[3]
+    smlal2 hi.4s, a.8h, taps.h[3]
+    sqrshrn out.4h, lo.4s, #3
+    sqrshrn2 out.8h, hi.4s, #3
+    smax out.8h, out.8h, least.8h
+    smin out.8h, out.8h, most.8h
+    add src, src, pitch
+}
+asm func wiener_term(lo: v, hi: v, s: v, taps: v, const lane: Int) {
+    smlal lo.4s, s.4h, taps.h[lane]
+    smlal2 hi.4s, s.8h, taps.h[lane]
+}
+asm func wiener_block(dst: x, stride: x, src: x, pitch: x, width: x, height: x, across: x, down: x, limits: x,
+    const outer: Bool, const tall: Bool, const bytes: Bool) {
+    var from, to, rows, columns, first, target: x
+    var hf, vf, least, most, top, r0, r1, r2, r3, r4, r5, s, lo, hi: v
+    mov first, src
+    mov target, dst
+    mov columns, width
+    sub first, first, pitch, lsl #1
+    const if tall { sub first, first, pitch }
+    ldr hf.q, [across]
+    ldr vf.q, [down]
+    ldr s.q, [limits]
+    dup least.8h, s.h[0]
+    dup most.8h, s.h[1]
+    dup top.8h, s.h[2]
+strip:
+    mov from, first
+    mov to, target
+    const if tall { add rows, height, #6 } else { add rows, height, #4 }
+line:
+    wiener_row(s,from,pitch,hf,least,most,outer)
+    cmp rows, height
+    b.gt next
+    smull lo.4s, r1.4h, vf.h[1]
+    smull2 hi.4s, r1.8h, vf.h[1]
+    wiener_term(lo,hi,r2,vf,2)
+    wiener_term(lo,hi,r3,vf,3)
+    wiener_term(lo,hi,r4,vf,4)
+    const if tall {
+        wiener_term(lo,hi,r0,vf,0)
+        wiener_term(lo,hi,r5,vf,5)
+        wiener_term(lo,hi,s,vf,6)
+    } else { wiener_term(lo,hi,s,vf,5) }
+    sqrshrun lo.4h, lo.4s, #11
+    sqrshrun2 lo.8h, hi.4s, #11
+    umin lo.8h, lo.8h, top.8h
+    const if bytes {
+        xtn lo.8b, lo.8h
+        str lo.d, [to]
+    } else { str lo.q, [to] }
+    add to, to, stride
+next:
+    const if tall { mov r0.16b, r1.16b }
+    mov r1.16b, r2.16b
+    mov r2.16b, r3.16b
+    mov r3.16b, r4.16b
+    const if tall {
+        mov r4.16b, r5.16b
+        mov r5.16b, s.16b
+    } else { mov r4.16b, s.16b }
+    subs rows, rows, #1
+    b.ne line
+    add first, first, #16
+    const if bytes { add target, target, #8 } else { add target, target, #16 }
+    subs columns, columns, #8
+    b.gt strip
+}
+
+package unsafe func wiener<const Outer: Bool, const Tall: Bool, const Bytes: Bool>(
+    _ dst: *mut u8, _ stride: Int, _ src: *u8, _ pitch: Int, _ w: Int, _ h: Int, _ across: *i16, _ down: *i16, _ limits: *i16, _ middle: *mut i16) {
+    asm { wiener_block(dst,stride,src,pitch,w,h,across,down,limits,Outer,Tall,Bytes) }
+}

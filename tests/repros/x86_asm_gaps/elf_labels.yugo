@@ -1,0 +1,13 @@
+// On ELF targets the labels of an asm block become symbols of the object file
+// (`L_yugo_...`), since only names that start with `.L` are local there.
+unsafe module
+
+@inline(.never) func count_down(_ n: Int) -> Int {
+    return asm -> (left: Int) {
+        mov left, n
+    again:
+        sub left, #1
+        jne again
+    }
+}
+func main() -> Int { return count_down(5) }

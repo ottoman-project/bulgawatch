@@ -1,0 +1,280 @@
+import raw
+
+asm func pair_x(lo: xmm, hi: xmm, a: xmm, b: xmm, weights: xmm, const deep: Bool, const both: Bool) {
+    const if deep {
+        const if both { vpunpckhwd hi, a, b; vpmaddwd hi, hi, weights }
+        vpunpcklwd lo, a, b
+        vpmaddwd lo, lo, weights
+    } else {
+        const if both { vpunpckhbw hi, a, b; vpmaddubsw hi, hi, weights }
+        vpunpcklbw lo, a, b
+        vpmaddubsw lo, lo, weights
+    }
+}
+asm func pair_y(lo: ymm, hi: ymm, a: ymm, b: ymm, weights: ymm, const deep: Bool) {
+    const if deep {
+        vpunpckhwd hi, a, b
+        vpunpcklwd lo, a, b
+        vpmaddwd hi, hi, weights
+        vpmaddwd lo, lo, weights
+    } else {
+        vpunpckhbw hi, a, b
+        vpunpcklbw lo, a, b
+        vpmaddubsw hi, hi, weights
+        vpmaddubsw lo, lo, weights
+    }
+}
+// Of 8-bit sums, the outer pairs are small. The larger middle pair comes last, so the total
+// saturates only where the sample clips.
+asm func total_x(sum: xmm, near: xmm, far: xmm, const deep: Bool) {
+    const if deep {
+        vpaddd sum, sum, near
+        vpaddd sum, sum, far
+    } else {
+        var t: xmm
+        vpminsw t, near, far
+        vpmaxsw near, near, far
+        vpaddsw sum, sum, t
+        vpaddsw sum, sum, near
+    }
+}
+asm func total_y(sum: ymm, near: ymm, far: ymm, const deep: Bool) {
+    const if deep {
+        vpaddd sum, sum, near
+        vpaddd sum, sum, far
+    } else {
+        var t: ymm
+        vpminsw t, near, far
+        vpmaxsw near, near, far
+        vpaddsw sum, sum, t
+        vpaddsw sum, sum, near
+    }
+}
+
+asm func narrow_x(lo: xmm, hi: xmm, round: xmm, maximum: xmm, const deep: Bool, const both: Bool) {
+    const if deep {
+        vpaddd lo, lo, round
+        vpsrad lo, lo, #7
+        const if both { vpaddd hi, hi, round; vpsrad hi, hi, #7; vpackusdw lo, lo, hi } else { vpackusdw lo, lo, lo }
+        vpminuw lo, lo, maximum
+    } else {
+        vpmulhrsw lo, lo, round
+        const if both { vpmulhrsw hi, hi, round; vpackuswb lo, lo, hi } else { vpackuswb lo, lo, lo }
+    }
+}
+asm func narrow_y(lo: ymm, hi: ymm, round: ymm, maximum: ymm, const deep: Bool) {
+    const if deep {
+        vpaddd lo, lo, round
+        vpaddd hi, hi, round
+        vpsrad lo, lo, #7
+        vpsrad hi, hi, #7
+        vpackusdw lo, lo, hi
+        vpminuw lo, lo, maximum
+    } else {
+        vpmulhrsw lo, lo, round
+        vpmulhrsw hi, hi, round
+        vpackuswb lo, lo, hi
+    }
+}
+asm func load_x(v: xmm, at: r, step: r, const scale: Int, const size: Int) {
+    const if size == 16 {
+        const if scale == 0 { vmovdqu v, [at] }
+        const if scale == 1 { vmovdqu v, [at + step] }
+        const if scale == 2 { vmovdqu v, [at + step*2] }
+    }
+    const if size == 8 {
+        const if scale == 0 { vmovq v, [at] }
+        const if scale == 1 { vmovq v, [at + step] }
+        const if scale == 2 { vmovq v, [at + step*2] }
+    }
+    const if size == 4 {
+        const if scale == 0 { vmovd v, [at] }
+        const if scale == 1 { vmovd v, [at + step] }
+        const if scale == 2 { vmovd v, [at + step*2] }
+    }
+}
+
+asm func group_x(at: r, low: r, step: r, step3: r, to: r, c01: xmm, c23: xmm, c45: xmm, c67: xmm, round: xmm, maximum: xmm,
+    const size: Int, const deep: Bool, const two: Bool, const average: Bool) {
+    var a, b, lo, hi: xmm
+    const if two {
+        load_x(a,at,step3,1,size)
+        load_x(b,low,step,0,size)
+        pair_x(lo,hi,a,b,c45,deep,size == 16)
+    } else {
+        var near_lo, near_hi, far_lo, far_hi: xmm
+        load_x(a,at,step,0,size)
+        load_x(b,at,step,1,size)
+        pair_x(lo,hi,a,b,c01,deep,size == 16)
+        load_x(a,low,step,2,size)
+        load_x(b,low,step3,1,size)
+        pair_x(near_lo,near_hi,a,b,c67,deep,size == 16)
+        const if deep {
+            vpaddd lo, lo, near_lo
+            const if size == 16 { vpaddd hi, hi, near_hi }
+        } else {
+            vpaddsw lo, lo, near_lo
+            const if size == 16 { vpaddsw hi, hi, near_hi }
+        }
+        load_x(a,at,step,2,size)
+        load_x(b,at,step3,1,size)
+        pair_x(near_lo,near_hi,a,b,c23,deep,size == 16)
+        load_x(a,low,step,0,size)
+        load_x(b,low,step,1,size)
+        pair_x(far_lo,far_hi,a,b,c45,deep,size == 16)
+        total_x(lo,near_lo,far_lo,deep)
+        const if size == 16 { total_x(hi,near_hi,far_hi,deep) }
+    }
+    narrow_x(lo,hi,round,maximum,deep,size == 16)
+    const if average {
+        load_x(a,to,step,0,size)
+        const if deep { vpavgw lo, lo, a } else { vpavgb lo, lo, a }
+    }
+    const if size == 16 { vmovdqu [to], lo }
+    const if size == 8 { vmovq [to], lo }
+    const if size == 4 { vmovd [to], lo }
+}
+asm func group_y(at: r, low: r, step: r, step3: r, to: r, c01: ymm, c23: ymm, c45: ymm, c67: ymm, round: ymm, maximum: ymm,
+    const deep: Bool, const two: Bool, const average: Bool) {
+    var a, b, lo, hi: ymm
+    const if two {
+        vmovdqu a, [at + step3]
+        vmovdqu b, [low]
+        pair_y(lo,hi,a,b,c45,deep)
+    } else {
+        var near_lo, near_hi, far_lo, far_hi: ymm
+        vmovdqu a, [at]
+        vmovdqu b, [at + step]
+        pair_y(lo,hi,a,b,c01,deep)
+        vmovdqu a, [low + step*2]
+        vmovdqu b, [low + step3]
+        pair_y(near_lo,near_hi,a,b,c67,deep)
+        const if deep {
+            vpaddd lo, lo, near_lo
+            vpaddd hi, hi, near_hi
+        } else {
+            vpaddsw lo, lo, near_lo
+            vpaddsw hi, hi, near_hi
+        }
+        vmovdqu a, [at + step*2]
+        vmovdqu b, [at + step3]
+        pair_y(near_lo,near_hi,a,b,c23,deep)
+        vmovdqu a, [low]
+        vmovdqu b, [low + step]
+        pair_y(far_lo,far_hi,a,b,c45,deep)
+        total_y(lo,near_lo,far_lo,deep)
+        total_y(hi,near_hi,far_hi,deep)
+    }
+    narrow_y(lo,hi,round,maximum,deep)
+    const if average {
+        const if deep { vpavgw lo, lo, [to] } else { vpavgb lo, lo, [to] }
+    }
+    vmovdqu [to], lo
+}
+
+@target_features(.avx2) @inline(.never)
+unsafe func strip_x<const Size: Int, const Deep: Bool, const Two: Bool, const Average: Bool>(_ src: *u8, _ pitch: Int, _ step: Int,
+    _ dst: *mut u8, _ out_pitch: Int, _ rows: Int, _ weights: *u32, _ cap: Int) {
+    asm {
+        var c01, c23, c45, c67, round, maximum: xmm
+        var at, low, step3, count, to: r
+        vpbroadcastd c45, [weights + 8]
+        const if !Two {
+            vpbroadcastd c01, [weights]
+            vpbroadcastd c23, [weights + 4]
+            vpbroadcastd c67, [weights + 12]
+        }
+        const if Deep {
+            mov at.d, #64
+            vmovd maximum, cap.d
+            vpbroadcastw maximum, maximum
+        } else { mov at.d, #0x01000100 }
+        vmovd round, at.d
+        vpbroadcastd round, round
+        lea step3, [step + step*2]
+        mov at, src
+        lea low, [at + step*4]
+        mov to, dst
+        mov count, rows
+    line:
+        group_x(at,low,step,step3,to,c01,c23,c45,c67,round,maximum,Size,Deep,Two,Average)
+        add at, pitch
+        add low, pitch
+        add to, out_pitch
+        sub count, #1
+        jne line
+    }
+}
+@target_features(.avx2) @inline(.never)
+unsafe func strip_y<const Deep: Bool, const Two: Bool, const Average: Bool>(_ src: *u8, _ pitch: Int, _ step: Int,
+    _ dst: *mut u8, _ out_pitch: Int, _ rows: Int, _ weights: *u32, _ cap: Int) {
+    asm {
+        var c01, c23, c45, c67, round, maximum: ymm
+        var spare: xmm
+        var at, low, step3, count, to: r
+        vpbroadcastd c45, [weights + 8]
+        const if !Two {
+            vpbroadcastd c01, [weights]
+            vpbroadcastd c23, [weights + 4]
+            vpbroadcastd c67, [weights + 12]
+        }
+        const if Deep {
+            mov at.d, #64
+            vmovd spare, cap.d
+            vpbroadcastw maximum, spare
+        } else { mov at.d, #0x01000100 }
+        vmovd spare, at.d
+        vpbroadcastd round, spare
+        lea step3, [step + step*2]
+        mov at, src
+        lea low, [at + step*4]
+        mov to, dst
+        mov count, rows
+    line:
+        group_y(at,low,step,step3,to,c01,c23,c45,c67,round,maximum,Deep,Two,Average)
+        add at, pitch
+        add low, pitch
+        add to, out_pitch
+        sub count, #1
+        jne line
+        vzeroupper
+    }
+}
+@inline(.always) unsafe func filter_block<const Deep: Bool, const Two: Bool, const Average: Bool>(_ src: *u8, _ pitch: Int, _ step: Int,
+    _ dst: *mut u8, _ out_pitch: Int, _ bytes: Int, _ rows: Int, _ weights: *u32, _ cap: Int) {
+    var x = 0
+    while x+32 <= bytes { strip_y<Deep,Two,Average>(raw.offset_const(src,by: x),pitch,step,raw.offset(dst,by: x),out_pitch,rows,weights,cap); x += 32 }
+    if (bytes&16) != 0 { strip_x<16,Deep,Two,Average>(raw.offset_const(src,by: x),pitch,step,raw.offset(dst,by: x),out_pitch,rows,weights,cap); x += 16 }
+    if (bytes&8) != 0 { strip_x<8,Deep,Two,Average>(raw.offset_const(src,by: x),pitch,step,raw.offset(dst,by: x),out_pitch,rows,weights,cap); x += 8 }
+    if (bytes&4) != 0 { strip_x<4,Deep,Two,Average>(raw.offset_const(src,by: x),pitch,step,raw.offset(dst,by: x),out_pitch,rows,weights,cap) }
+}
+package unsafe func vp9_axis_avx2(_ src: ReadSpan<u8>, _ pitch: Int, _ step: Int,
+    _ dst: *mut u8, _ out_pitch: Int, _ width: Int, _ rows: Int, _ weights: ReadSpan<i16>, _ depth: Int, _ average: Bool) {
+    if rows <= 0 { return }
+    let deep = depth != 8
+    if !deep && (weights[3] == 128 || weights[4] == 128) {
+        // A whole-sample weight does not fit a signed byte.
+        vp9_axis_portable(src,pitch,step,dst,out_pitch,width,rows,weights,depth,average)
+        return
+    }
+    let two = (weights[0]|weights[1]|weights[2]|weights[5]|weights[6]|weights[7]) == 0
+    var pairs = [u32(0);4]
+    for k in 0..<4 {
+        let first = if two { 3 } else { 2*k }
+        let a = Int(weights[first]); let b = Int(weights[first+1])
+        pairs[k] = if deep { u32(a&65535)|(u32(b&65535)<<16) } else { u32((a&255)|((b&255)<<8))*0x10001 }
+    }
+    let bytes = if deep { 2*width } else { width }; let cap = (1<<depth)-1
+    let from = &src[0]; let table = raw.as_const(&pairs[0])
+    if deep {
+        if two {
+            if average { filter_block<true,true,true>(from,pitch,step,dst,out_pitch,bytes,rows,table,cap) }
+            else { filter_block<true,true,false>(from,pitch,step,dst,out_pitch,bytes,rows,table,cap) }
+        } else if average { filter_block<true,false,true>(from,pitch,step,dst,out_pitch,bytes,rows,table,cap) }
+        else { filter_block<true,false,false>(from,pitch,step,dst,out_pitch,bytes,rows,table,cap) }
+    } else if two {
+        if average { filter_block<false,true,true>(from,pitch,step,dst,out_pitch,bytes,rows,table,cap) }
+        else { filter_block<false,true,false>(from,pitch,step,dst,out_pitch,bytes,rows,table,cap) }
+    } else if average { filter_block<false,false,true>(from,pitch,step,dst,out_pitch,bytes,rows,table,cap) }
+    else { filter_block<false,false,false>(from,pitch,step,dst,out_pitch,bytes,rows,table,cap) }
+}

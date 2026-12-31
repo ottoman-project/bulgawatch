@@ -1,0 +1,185 @@
+unsafe module
+import core
+import media_error
+
+struct Residue {
+    var kind: Int
+    var begin: Int
+    var end: Int
+    var size: Int
+    var classes: Int
+    var phrase: Int
+    var books: [Int; 512] = [-1; 512]
+}
+struct Mapping {
+    var count: Int
+    var steps: Int = 0
+    var magnitude: [u8; 256] = [u8(0); 256]
+    var angle: [u8; 256] = [u8(0); 256]
+    var mux: [Int; 8] = [0; 8]
+    var floor: [Int; 16] = [0; 16]
+    var residue: [Int; 16] = [0; 16]
+}
+struct Mode {
+    let long: Bool
+    let map: Int
+}
+struct Setup {
+    var books: core.Buffer<Book>
+    var floors: core.Buffer<Floor>
+    var residues: core.Buffer<Residue>
+    var mappings: core.Buffer<Mapping>
+    var modes: core.Buffer<Mode>
+}
+func header_type(_ data: ReadSpan<u8>, _ kind: u8) -> Bool {
+    return data.count >= 7 && data[0] == kind &&
+        core.bytes_equal(data[1..<7], core.string_bytes("vorbis"))
+}
+func comments(_ data: ReadSpan<u8>) -> Bool {
+    if !header_type(data, 3) {
+        return false
+    }
+    var r = reader(data)
+    r.pos = 56
+    let vendor = r.take(32)
+    if vendor > (data.count * 8 - r.pos) / 8 {
+        return false
+    }
+    r.pos += vendor * 8
+    let count = r.take(32)
+    if count > (data.count * 8 - r.pos) / 32 {
+        return false
+    }
+    for _ in 0..<count {
+        let size = r.take(32)
+        if size > (data.count * 8 - r.pos) / 8 {
+            return false
+        }
+        r.pos += size * 8
+    }
+    return r.take(1) == 1 && !r.failed
+}
+func read_residue(_ r: inout Reader, _ books: borrowing core.Buffer<Book>) -> Result<Residue, i32> {
+    var res = Residue(
+        kind: r.take(16),
+        begin: r.take(24),
+        end: r.take(24),
+        size: r.take(24) + 1,
+        classes: r.take(6) + 1,
+        phrase: r.take(8)
+    )
+    if res.kind > 2 || res.phrase >= books.count() || res.end < res.begin {
+        return .err(media_error.invalid_input)
+    }
+    var masks = [Int(0); 64]
+    for c in 0..<res.classes {
+        masks[c] = r.take(3)
+        if r.take(1) != 0 {
+            masks[c] |= r.take(5) << 3
+        }
+    }
+    for c in 0..<res.classes {
+        for pass in 0..<8 {
+            if (masks[c] & (1 << pass)) != 0 {
+                let b = r.take(8)
+                if b >= books.count() || books.at(b).pointee.values.count() == 0 {
+                    return .err(media_error.invalid_input)
+                }
+                res.books[8 * c + pass] = b
+            }
+        }
+    }
+    return .ok(res)
+}
+func read_mapping(_ r: inout Reader, _ channels: Int, _ floors: Int, _ residues: Int)
+    -> Result<Mapping, i32> {
+    if r.take(16) != 0 {
+        return .err(media_error.invalid_input)
+    }
+    var map = Mapping(count: if r.take(1) != 0 { r.take(4) + 1 } else { 1 })
+    if r.take(1) != 0 {
+        map.steps = r.take(8) + 1
+        for i in 0..<map.steps {
+            let m = r.take(ilog(channels - 1))
+            let a = r.take(ilog(channels - 1))
+            if m == a || m >= channels || a >= channels {
+                return .err(media_error.invalid_input)
+            }
+            map.magnitude[i] = u8(m)
+            map.angle[i] = u8(a)
+        }
+    }
+    if r.take(2) != 0 {
+        return .err(media_error.invalid_input)
+    }
+    if map.count > 1 {
+        for i in 0..<channels {
+            map.mux[i] = r.take(4)
+            if map.mux[i] >= map.count {
+                return .err(media_error.invalid_input)
+            }
+        }
+    }
+    for i in 0..<map.count {
+        _ = r.take(8)
+        map.floor[i] = r.take(8)
+        map.residue[i] = r.take(8)
+        if map.floor[i] >= floors || map.residue[i] >= residues {
+            return .err(media_error.invalid_input)
+        }
+    }
+    return .ok(map)
+}
+func setup(_ data: ReadSpan<u8>, _ channels: Int, _ short: Int, _ long: Int) -> Result<Setup, i32> {
+    if !header_type(data, 5) {
+        return .err(media_error.invalid_input)
+    }
+    var r = reader(data)
+    r.pos = 56
+    var budget = 64 * 1024 * 1024
+    let n = r.take(8) + 1
+    var s = Setup(
+        books: core.buffer<Book>(capacity: n),
+        floors: core.buffer<Floor>(capacity: 0),
+        residues: core.buffer<Residue>(capacity: 0),
+        mappings: core.buffer<Mapping>(capacity: 0),
+        modes: core.buffer<Mode>(capacity: 0)
+    )
+    for _ in 0..<n {
+        s.books.append(read_book(&r, &budget)?)
+    }
+    let times = r.take(6) + 1
+    for _ in 0..<times {
+        if r.take(16) != 0 {
+            return .err(media_error.invalid_input)
+        }
+    }
+    let floors = r.take(6) + 1
+    for _ in 0..<floors {
+        s.floors.append(read_floor(&r, s.books, short, long)?)
+    }
+    let residues = r.take(6) + 1
+    for _ in 0..<residues {
+        s.residues.append(read_residue(&r, s.books)?)
+    }
+    let mappings = r.take(6) + 1
+    for _ in 0..<mappings {
+        s.mappings.append(read_mapping(&r, channels, floors, residues)?)
+    }
+    let modes = r.take(6) + 1
+    for _ in 0..<modes {
+        let large = r.take(1) != 0
+        if r.take(16) != 0 || r.take(16) != 0 {
+            return .err(media_error.invalid_input)
+        }
+        let map = r.take(8)
+        if map >= mappings {
+            return .err(media_error.invalid_input)
+        }
+        s.modes.append(Mode(long: large, map: map))
+    }
+    if r.take(1) != 1 || r.failed {
+        return .err(media_error.invalid_input)
+    }
+    return .ok(consume s)
+}

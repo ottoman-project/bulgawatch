@@ -1,0 +1,25 @@
+import audio_transform
+import core
+import float_lanes
+import math
+
+func check<const F: Int>(_ t: borrowing audio_transform.Tables) {
+    const N = 2*F; var input = [f32(7); 1024]; var out = [f32(0); 2*F]; var seed = u32(1)
+    for k in 0..<N { seed = seed &* 1664525 &+ 1013904223; input[k] = f32(Int(seed>>16))/65536-0.5 }
+    audio_transform.dct4<F>(input[0..<N], &out, 0.25, t)
+    for n in 0..<N {
+        var sum = 0.0
+        for k in 0..<N { sum += f64(input[k])*math.cos(3.14159265358979323846/f64(N)*(f64(n)+0.5)*(f64(k)+0.5)) }
+        assert(core.abs(f64(out[n])-0.25*sum) < 0.00002)
+    }
+}
+func main() {
+    let t = audio_transform.tables()
+    check<32>(t); check<64>(t); check<128>(t); check<512>(t)
+    var planes = [f32(0); 128]; for i in 0..<128 { planes[i] = f32(i) }
+    for channels in 1..<9 {
+        var out = [f32(-1); 128]
+        float_lanes.interleave(core.read_span(planes), 16, channels, 12, inout out[0..<(12*channels)])
+        for i in 0..<128 { assert(out[i] == (if i < 12*channels { f32(16*(i%channels)+i/channels) } else { -1 })) }
+    }
+}

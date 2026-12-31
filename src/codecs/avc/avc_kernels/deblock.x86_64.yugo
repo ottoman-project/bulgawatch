@@ -1,0 +1,237 @@
+import codec_kernels
+import core
+import raw
+import simd
+
+asm func reject(bad: xmm, a: xmm, bound: xmm) {
+    vpmaxub bound, bound, a
+    vpcmpeqb bound, bound, a
+    vpor bad, bad, bound
+}
+
+asm func adjust_side(use: xmm, x2: xmm, x1: xmm, middle: xmm, tc: xmm, spare: r) {
+    var v, t: xmm
+    // The average rounds down: take the carry of the rounding back.
+    vpavgb v, x2, middle
+    vpxor t, x2, middle
+    var one: xmm
+    codec_kernels.splat(one,spare,0x01010101)
+    vpand t, t, one
+    vpsubb v, v, t
+    vpsubusb t, x1, tc
+    vpmaxub v, v, t
+    vpaddusb t, x1, tc
+    vpminub v, v, t
+    vpblendvb use, x1, v, use
+}
+@target_features(.avx2) @inline(.never)
+package unsafe func deblock_normal<const Wide: Bool, const Vertical: Bool, const Chroma: Bool>(_ tile: WriteSpan<u8>, _ stride: Int,
+    _ alpha: Int, _ beta: Int, _ low: u64, _ high: u64) {
+    asm {
+        var p3: xmm("xmm0")
+        var p2: xmm("xmm4")
+        var p1: xmm("xmm1")
+        var p0: xmm("xmm5")
+        var q0: xmm("xmm2")
+        var q1: xmm("xmm6")
+        var q2: xmm("xmm3")
+        var q3: xmm("xmm7")
+        var stride3, spare: r
+        lea stride3, [stride + stride*2]
+        const if Vertical { codec_kernels.load_columns8(p3,p2,p1,p0,q0,q1,q2,q3,tile,stride,stride3) }
+        else { codec_kernels.load_rows(p3,p2,p1,p0,q0,q1,q2,q3,tile,stride,Wide) }
+        var limit, tc, ap, aq: xmm
+        vmovq tc, low
+        const if Wide { vpinsrq tc, tc, high, #1 }
+        vpxor limit, limit, limit
+        vpcmpgtb limit, limit, tc
+        var a, bound, t: xmm
+        codec_kernels.difference(a,p0,q0,t)
+        codec_kernels.splat_byte(bound,alpha)
+        reject(limit,a,bound)
+        codec_kernels.difference(a,p1,p0,t)
+        codec_kernels.splat_byte(bound,beta)
+        reject(limit,a,bound)
+        codec_kernels.difference(a,q1,q0,t)
+        codec_kernels.splat_byte(bound,beta)
+        reject(limit,a,bound)
+        vpmovmskb spare.d, limit
+        const if Wide { cmp spare.d, #0xffff } else {
+            and spare.d, #0xff
+            cmp spare.d, #0xff
+        }
+        je done
+        const if Chroma {
+            vpcmpeqb t, t, t
+            vpsubb a, tc, t
+            vpandn limit, limit, a
+        } else {
+            vmovdqu ap, limit
+            codec_kernels.difference(a,p2,p0,t)
+            codec_kernels.splat_byte(bound,beta)
+            reject(ap,a,bound)
+            vmovdqu aq, limit
+            codec_kernels.difference(a,q2,q0,t)
+            codec_kernels.splat_byte(bound,beta)
+            reject(aq,a,bound)
+            vpcmpeqb t, t, t
+            vpxor ap, ap, t
+            vpxor aq, aq, t
+            vpsubb a, tc, ap
+            vpsubb a, a, aq
+            vpandn limit, limit, a
+            vpavgb a, p0, q0
+            adjust_side(ap,p2,p1,a,tc,spare)
+            adjust_side(aq,q2,q1,a,tc,spare)
+        }
+        var lo, hi, u, k: xmm
+        codec_kernels.splat(k,spare,0xfc04fc04)
+        vpunpcklbw lo, q0, p0
+        vpmaddubsw lo, lo, k
+        const if Wide {
+            vpunpckhbw hi, q0, p0
+            vpmaddubsw hi, hi, k
+        }
+        codec_kernels.splat(k,spare,0xff01ff01)
+        vpunpcklbw u, p1, q1
+        vpmaddubsw u, u, k
+        vpaddw lo, lo, u
+        const if Wide {
+            vpunpckhbw u, p1, q1
+            vpmaddubsw u, u, k
+            vpaddw hi, hi, u
+        }
+        codec_kernels.splat(k,spare,0x00040004)
+        vpaddw lo, lo, k
+        vpsraw lo, lo, #3
+        vpxor k, k, k
+        const if Wide {
+            codec_kernels.splat(u,spare,0x00040004)
+            vpaddw hi, hi, u
+            vpsraw hi, hi, #3
+            vpackuswb u, lo, hi
+            vpsubw hi, k, hi
+            vpsubw lo, k, lo
+            vpackuswb lo, lo, hi
+        } else {
+            vpackuswb u, lo, lo
+            vpsubw lo, k, lo
+            vpackuswb lo, lo, lo
+        }
+        vpminub u, u, limit
+        vpminub lo, lo, limit
+        vpaddusb p0, p0, u
+        vpsubusb p0, p0, lo
+        vpsubusb q0, q0, u
+        vpaddusb q0, q0, lo
+        const if !Chroma {
+            vmovdqu p1, ap
+            vmovdqu q1, aq
+        }
+        const if Vertical { codec_kernels.store_columns8(p3,p2,p1,p0,q0,q1,q2,q3,tile,stride,stride3) }
+        else { codec_kernels.store_rows(p2,p1,p0,q0,q1,q2,tile,stride,Wide) }
+    done:
+    }
+}
+
+@target_features(.avx2) @inline(.never)
+package unsafe func flip_tile(_ to: *mut u8, _ to_stride: Int, _ from: *u8, _ from_stride: Int) {
+    asm {
+        var s0: xmm("xmm0")
+        var s1: xmm("xmm4")
+        var s2: xmm("xmm1")
+        var s3: xmm("xmm5")
+        var s4: xmm("xmm2")
+        var s5: xmm("xmm6")
+        var s6: xmm("xmm3")
+        var s7: xmm("xmm7")
+        var stride3, row: r
+        lea stride3, [from_stride + from_stride*2]
+        codec_kernels.load_columns8(s0,s1,s2,s3,s4,s5,s6,s7,from,from_stride,stride3)
+        mov row, to
+        vmovq [row], s0
+        add row, to_stride
+        vmovq [row], s1
+        add row, to_stride
+        vmovq [row], s2
+        add row, to_stride
+        vmovq [row], s3
+        add row, to_stride
+        vmovq [row], s4
+        add row, to_stride
+        vmovq [row], s5
+        add row, to_stride
+        vmovq [row], s6
+        add row, to_stride
+        vmovq [row], s7
+    }
+}
+typealias Lanes = simd.Vector<i16,8>
+@inline(.always) unsafe func lanes(_ p: *u8) -> Lanes {
+    let v = raw.read_unaligned(raw.cast_const<u8,simd.Vector<u8,8>>(p)); var out: Lanes = [0,0,0,0,0,0,0,0]
+    for i in 0..<8 { out.lanes[i] = i16(v.lanes[i]) }
+    return out
+}
+@inline(.always) unsafe func put(_ p: *mut u8, _ v: Lanes) {
+    var out: simd.Vector<u8,8> = [0,0,0,0,0,0,0,0]
+    for i in 0..<8 { out.lanes[i] = u8(truncating: v.lanes[i]) }
+    raw.write_unaligned(raw.cast<u8,simd.Vector<u8,8>>(p),value: out)
+}
+
+@target_features(.avx2) @inline(.never)
+package unsafe func deblock_strong<const Chroma: Bool>(_ tile: *mut u8, _ stride: Int, _ alpha: Int, _ beta: Int) {
+    let at = raw.as_const(tile)
+    let p3 = lanes(at); let p2 = lanes(raw.offset_const(at,by: stride)); let p1 = lanes(raw.offset_const(at,by: 2*stride)); let p0 = lanes(raw.offset_const(at,by: 3*stride))
+    let q0 = lanes(raw.offset_const(at,by: 4*stride)); let q1 = lanes(raw.offset_const(at,by: 5*stride)); let q2 = lanes(raw.offset_const(at,by: 6*stride)); let q3 = lanes(raw.offset_const(at,by: 7*stride))
+    let a = i16(alpha); let b = i16(beta); let close = i16((alpha>>2)+2)
+    var n0 = p0; var n1 = p1; var n2 = p2; var m0 = q0; var m1 = q1; var m2 = q2
+    for i in 0..<8 {
+        let edge = distance16(p0.lanes[i],q0.lanes[i])
+        let on = (edge < a) && (distance16(p1.lanes[i],p0.lanes[i]) < b) && (distance16(q1.lanes[i],q0.lanes[i]) < b)
+        let sum = p1.lanes[i] &+ p0.lanes[i] &+ q0.lanes[i]; let other = q1.lanes[i] &+ q0.lanes[i] &+ p0.lanes[i]
+        let short0 = (2 &* p1.lanes[i] &+ p0.lanes[i] &+ q1.lanes[i] &+ 2)>>2
+        let short1 = (2 &* q1.lanes[i] &+ q0.lanes[i] &+ p1.lanes[i] &+ 2)>>2
+        if Chroma {
+            n0.lanes[i] = if on { short0 } else { p0.lanes[i] }
+            m0.lanes[i] = if on { short1 } else { q0.lanes[i] }
+        } else {
+            let ap = on && (edge < close) && (distance16(p2.lanes[i],p0.lanes[i]) < b)
+            let aq = on && (edge < close) && (distance16(q2.lanes[i],q0.lanes[i]) < b)
+            n0.lanes[i] = if ap { (p2.lanes[i] &+ 2 &* sum &+ q1.lanes[i] &+ 4)>>3 } else { if on { short0 } else { p0.lanes[i] } }
+            n1.lanes[i] = if ap { (p2.lanes[i] &+ sum &+ 2)>>2 } else { p1.lanes[i] }
+            n2.lanes[i] = if ap { (2 &* p3.lanes[i] &+ 3 &* p2.lanes[i] &+ sum &+ 4)>>3 } else { p2.lanes[i] }
+            m0.lanes[i] = if aq { (q2.lanes[i] &+ 2 &* other &+ p1.lanes[i] &+ 4)>>3 } else { if on { short1 } else { q0.lanes[i] } }
+            m1.lanes[i] = if aq { (q2.lanes[i] &+ other &+ 2)>>2 } else { q1.lanes[i] }
+            m2.lanes[i] = if aq { (2 &* q3.lanes[i] &+ 3 &* q2.lanes[i] &+ other &+ 4)>>3 } else { q2.lanes[i] }
+        }
+    }
+    put(raw.offset(tile,by: 3*stride),n0); put(raw.offset(tile,by: 4*stride),m0)
+    if !Chroma {
+        put(raw.offset(tile,by: stride),n2); put(raw.offset(tile,by: 2*stride),n1)
+        put(raw.offset(tile,by: 5*stride),m1); put(raw.offset(tile,by: 6*stride),m2)
+    }
+}
+@inline(.always) func distance16(_ a: i16, _ b: i16) -> i16 { let d = a &- b; return if d < 0 { 0 &- d } else { d } }
+package unsafe func deblock8_avx2(_ tile: WriteSpan<u8>, _ stride: Int, _ vertical: Bool, _ chroma: Bool,
+    _ alpha: Int, _ beta: Int, _ limits: u64, _ strong: Bool) {
+    if !strong {
+        if vertical {
+            if chroma { deblock_normal<false,true,true>(consume tile,stride,alpha,beta,limits,0) }
+            else { deblock_normal<false,true,false>(consume tile,stride,alpha,beta,limits,0) }
+        } else if chroma { deblock_normal<false,false,true>(consume tile,stride,alpha,beta,limits,0) }
+        else { deblock_normal<false,false,false>(consume tile,stride,alpha,beta,limits,0) }
+        return
+    }
+    let at = &tile[0]
+    if !vertical {
+        if chroma { deblock_strong<true>(at,stride,alpha,beta) } else { deblock_strong<false>(at,stride,alpha,beta) }
+        return
+    }
+    var turned = [u8(0);64]; let rows = &turned[0]
+    flip_tile(rows,8,raw.as_const(at),stride)
+    if chroma { deblock_strong<true>(rows,8,alpha,beta) } else { deblock_strong<false>(rows,8,alpha,beta) }
+    flip_tile(at,stride,raw.as_const(rows),8)
+}
+package unsafe func deblock16_avx2(_ tile: WriteSpan<u8>, _ stride: Int, _ alpha: Int, _ beta: Int, _ low: u64, _ high: u64) {
+    deblock_normal<true,false,false>(consume tile,stride,alpha,beta,low,high)
+}

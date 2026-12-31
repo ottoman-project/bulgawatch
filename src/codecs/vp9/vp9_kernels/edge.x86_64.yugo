@@ -1,0 +1,316 @@
+asm func distance_words(out: xmm, a: xmm, b: xmm, spare: xmm) {
+    movdqa out, a
+    psubusw out, b
+    movdqa spare, b
+    psubusw spare, a
+    por out, spare
+}
+asm func distance_bytes(out: xmm, a: xmm, b: xmm, spare: xmm) {
+    movdqa out, a
+    psubusb out, b
+    movdqa spare, b
+    psubusb spare, a
+    por out, spare
+}
+asm func fill_words(v: xmm, value: r) {
+    movd v, value.d
+    pshuflw v, v, #0
+    punpcklqdq v, v
+}
+
+@inline(.always) package unsafe func narrow_words(_ out: *mut u8, _ gradients: *u8, _ lanes: *u8, _ depth: Int, _ threshold: Int) {
+    let half = 1<<(depth-1); let high = half-1; let low = -half; let maximum = 2*half-1
+    asm {
+        var p1, p0, q0, q1, hev, lo, hi, f, d, a, b, c, t: xmm
+        var one: r
+        movdqu p1, [out]
+        movdqu p0, [out + 16]
+        movdqu q0, [out + 32]
+        movdqu q1, [out + 48]
+        movdqu hev, [gradients]
+        fill_words(t,threshold)
+        pcmpgtw hev, t
+        fill_words(lo,low)
+        fill_words(hi,high)
+        movdqa f, p1
+        psubw f, q1
+        pmaxsw f, lo
+        pminsw f, hi
+        pand f, hev
+        movdqa d, q0
+        psubw d, p0
+        paddw f, d
+        paddw d, d
+        paddw f, d
+        pmaxsw f, lo
+        pminsw f, hi
+        mov one.d, #4
+        fill_words(a,one)
+        paddw a, f
+        mov one.d, #3
+        fill_words(b,one)
+        paddw b, f
+        pminsw a, hi
+        pminsw b, hi
+        psraw a, #3
+        psraw b, #3
+        movdqu t, [lanes]
+        pand a, t
+        pand b, t
+        movdqa c, a
+        pcmpeqw t, t
+        psubw c, t
+        psraw c, #1
+        pandn hev, c
+        paddw p1, hev
+        paddw p0, b
+        psubw q0, a
+        psubw q1, hev
+        pxor t, t
+        pmaxsw p1, t
+        pmaxsw p0, t
+        pmaxsw q0, t
+        pmaxsw q1, t
+        fill_words(t,maximum)
+        pminsw p1, t
+        pminsw p0, t
+        pminsw q0, t
+        pminsw q1, t
+        movdqu [out], p1
+        movdqu [out + 16], p0
+        movdqu [out + 32], q0
+        movdqu [out + 48], q1
+    }
+}
+
+@inline(.always) package unsafe func classify_words(_ src: *u8, _ limit: Int, _ bound: Int, _ gradients: *mut u8, _ lanes: *mut u8) {
+    asm {
+        var x, y, near, inner, mask, t, u: xmm
+        movdqu x, [src + 48]
+        movdqu y, [src + 64]
+        distance_words(mask,x,y,t)
+        paddw mask, mask
+        movdqu u, [src + 32]
+        distance_words(near,u,x,t)
+        movdqu x, [src + 80]
+        distance_words(inner,x,y,t)
+        pmaxsw near, inner
+        movdqu [gradients], near
+        distance_words(inner,u,x,t)
+        psrlw inner, #1
+        paddw mask, inner
+        movdqu y, [src + 16]
+        distance_words(inner,y,u,t)
+        pmaxsw near, inner
+        movdqu u, [src]
+        distance_words(inner,u,y,t)
+        pmaxsw near, inner
+        movdqu y, [src + 96]
+        distance_words(inner,y,x,t)
+        pmaxsw near, inner
+        movdqu x, [src + 112]
+        distance_words(inner,x,y,t)
+        pmaxsw near, inner
+        fill_words(t,limit)
+        pcmpgtw near, t
+        fill_words(t,bound)
+        pcmpgtw mask, t
+        por mask, near
+        pcmpeqw t, t
+        pxor mask, t
+        movdqu [lanes], mask
+    }
+}
+
+@inline(.always) package unsafe func classify_bytes(_ src: *u8, _ limit: Int, _ bound: Int, _ gradients: *mut u8, _ lanes: *mut u8) {
+    asm {
+        var x, y, near, inner, mask, t, u, zero: xmm
+        pxor zero, zero
+        movdqu x, [src + 48]
+        movdqu y, [src + 64]
+        distance_bytes(mask,x,y,t)
+        // The largest legal 8-bit boundary limit is 193, so saturation is harmless.
+        paddusb mask, mask
+        movdqu u, [src + 32]
+        distance_bytes(near,u,x,t)
+        movdqu x, [src + 80]
+        distance_bytes(inner,x,y,t)
+        pmaxub near, inner
+        movdqa inner, near
+        punpcklbw inner, zero
+        movdqu [gradients], inner
+        movdqa inner, near
+        punpckhbw inner, zero
+        movdqu [gradients + 16], inner
+        distance_bytes(inner,u,x,t)
+        pcmpeqb t, t
+        paddb t, t
+        pand inner, t
+        psrlw inner, #1
+        paddusb mask, inner
+        movdqu y, [src + 16]
+        distance_bytes(inner,y,u,t)
+        pmaxub near, inner
+        movdqu u, [src]
+        distance_bytes(inner,u,y,t)
+        pmaxub near, inner
+        movdqu y, [src + 96]
+        distance_bytes(inner,y,x,t)
+        pmaxub near, inner
+        movdqu x, [src + 112]
+        distance_bytes(inner,x,y,t)
+        pmaxub near, inner
+        fill_words(t,limit)
+        packuswb t, t
+        psubusb near, t
+        fill_words(t,bound)
+        packuswb t, t
+        psubusb mask, t
+        por mask, near
+        pcmpeqb mask, zero
+        movdqa t, mask
+        punpcklbw t, t
+        punpckhbw mask, mask
+        movdqu [lanes], t
+        movdqu [lanes + 16], mask
+    }
+}
+
+asm func activity_rows(at: r, pitch: r, total: xmm, first: xmm, const vertical: Bool) {
+    var a, b: xmm
+    var left: r
+    mov left, #8
+row:
+    movdqu a, [at]
+    const if vertical {
+        movdqa b, a
+        pslldq b, #1
+        pxor a, b
+    } else { pxor a, first }
+    por total, a
+    add at, pitch
+    sub left, #1
+    jne row
+}
+@inline(.always) package unsafe func pair_activity_x64<const Vertical: Bool>(_ window: *u8, _ pitch: Int) -> Int {
+    return asm -> (flags: Int) {
+        var top, bottom, first, zero: xmm
+        var at, other: r
+        mov at, window
+        pxor top, top
+        pxor bottom, bottom
+        pxor zero, zero
+        const if !Vertical { movdqu first, [window] }
+        activity_rows(at,pitch,top,first,Vertical)
+        activity_rows(at,pitch,bottom,first,Vertical)
+        const if Vertical {
+            psrldq top, #1
+            psrldq bottom, #1
+            pcmpeqb top, zero
+            pcmpeqb bottom, zero
+            pmovmskb flags.d, top
+            pmovmskb other.d, bottom
+            xor flags.d, #0xffff
+            xor other.d, #0xffff
+        } else {
+            por top, bottom
+            pcmpeqb top, zero
+            pmovmskb flags.d, top
+            xor flags.d, #0xffff
+            mov other.d, flags.d
+            and flags.d, #0xff
+            shr other.d, #8
+        }
+        neg flags.d
+        sbb flags.d, flags.d
+        and flags.d, #1
+        neg other.d
+        sbb other.d, other.d
+        and other.d, #2
+        or flags.d, other.d
+    }
+}
+// Add a transformed block, or its constant, to the prediction. Packing saturates a
+// coefficient to a halfword; a sum it changes clips to the same sample.
+@inline(.never) package unsafe func add_block<const N: Int, const Constant: Bool, const Deep: Bool>(_ dst: *mut u8, _ pitch: Int,
+    _ values: *u8, _ constant: Int, _ maximum: Int) {
+    asm {
+        var at, from, rows: r
+        var delta, down, zero, cap, a, b, c: xmm
+        mov at, dst
+        mov from, values
+        mov rows, #N
+        pxor zero, zero
+        const if Constant {
+            fill_words(delta,constant)
+            const if !Deep {
+                pxor down, down
+                psubw down, delta
+                packuswb delta, delta
+                packuswb down, down
+            }
+        }
+        const if Deep { fill_words(cap,maximum) }
+    row:
+        const if Constant && !Deep {
+            const if N == 4 {
+                movd a, [at]
+                paddusb a, delta
+                psubusb a, down
+                movd [at], a
+            } else { const if N == 8 {
+                movq a, [at]
+                paddusb a, delta
+                psubusb a, down
+                movq [at], a
+            } else { const for k in 0..<(N/16) {
+                movdqu a, [at + #(16*k)]
+                paddusb a, delta
+                psubusb a, down
+                movdqu [at + #(16*k)], a
+            } } }
+        } else { const if N == 4 {
+            const if Deep { movq a, [at] } else {
+                movd a, [at]
+                punpcklbw a, zero
+            }
+            const if Constant { paddsw a, delta } else {
+                movdqu b, [from]
+                packssdw b, b
+                paddsw a, b
+            }
+            const if Deep {
+                pmaxsw a, zero
+                pminsw a, cap
+                movq [at], a
+            } else {
+                packuswb a, a
+                movd [at], a
+            }
+        } else { const if Deep { const for k in 0..<(N/8) {
+            movdqu a, [at + #(16*k)]
+            const if Constant { paddsw a, delta } else {
+                movdqu b, [from + #(32*k)]
+                movdqu c, [from + #(32*k + 16)]
+                packssdw b, c
+                paddsw a, b
+            }
+            pmaxsw a, zero
+            pminsw a, cap
+            movdqu [at + #(16*k)], a
+        } } else { const for k in 0..<(N/8) {
+            movq a, [at + #(8*k)]
+            punpcklbw a, zero
+            movdqu b, [from + #(32*k)]
+            movdqu c, [from + #(32*k + 16)]
+            packssdw b, c
+            paddsw a, b
+            packuswb a, a
+            movq [at + #(8*k)], a
+        } } } }
+        const if !Constant { add from, #(4*N) }
+        add at, pitch
+        sub rows, #1
+        jne row
+    }
+}

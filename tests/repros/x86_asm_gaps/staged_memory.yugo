@@ -1,0 +1,8 @@
+// Unrolled loops share one memory budget for the whole program.
+@inline(.never) func mix<const N: Int, const S: Int>(_ v: inout [i32;64]) {
+    const for i in 0..<N { v[(i*S)&63] = v[(i*S)&63] &+ v[(i+S)&63] &* i32(i+S) }
+}
+@inline(.never) func all<const S: Int>(_ v: inout [i32;64]) {
+    const for n in 1..<200 { mix<n,S>(&v) }
+}
+func main() -> Int { var v = [i32(1);64]; all<1>(&v); all<3>(&v); all<5>(&v); return Int(v[5]&127) }

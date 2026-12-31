@@ -1,0 +1,19 @@
+func hook(_ image: gpu.TextureRead<gpu.Rgba16Float>, _ uv: simd.Vector<f32, 2>,
+          _ p: HookParameters) -> simd.Vector<f32, 4> {
+    let center = image.sample(gpu.LinearClampToEdge(), at: uv)
+    let dx = 1.0 / f32(image.width()); let dy = 1.0 / f32(image.height())
+    let a = image.sample(gpu.LinearClampToEdge(), at: [uv[0] - dx, uv[1]])
+    let b = image.sample(gpu.LinearClampToEdge(), at: [uv[0] + dx, uv[1]])
+    let c = image.sample(gpu.LinearClampToEdge(), at: [uv[0], uv[1] - dy])
+    let d = image.sample(gpu.LinearClampToEdge(), at: [uv[0], uv[1] + dy])
+    var output = center
+    let clamp = core.max<f32>(0.0, core.min<f32>(1.0, p.p1))
+    for i in 0..<3 {
+        let average = (a[i] + b[i] + c[i] + d[i]) * 0.25
+        let sharp = center[i] + p.p0 * (center[i] - average)
+        let low = core.min(center[i], core.min(core.min(a[i], b[i]), core.min(c[i], d[i])))
+        let high = core.max(center[i], core.max(core.max(a[i], b[i]), core.max(c[i], d[i])))
+        output[i] = sharp * (1.0 - clamp) + core.max(low, core.min(high, sharp)) * clamp
+    }
+    return output
+}

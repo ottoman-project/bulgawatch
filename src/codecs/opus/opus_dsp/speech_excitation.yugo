@@ -1,0 +1,72 @@
+unsafe module
+import core
+import raw
+
+struct ShellBlock { var total: i32 = 0; var extra: Int = 0; var occupied: u32 = 0 }
+
+@inline(.always) func weighted_bit(_ r: *mut RangeReader, _ one_mass: u32) -> i32 {
+    return binary_interval(r,(r.pointee.width>>8)*one_mass)
+}
+
+@inline(.always) func split_shell<const LEVEL: Int>(_ reader: *mut RangeReader, _ pulses: *mut i16, _ total: i32) -> u32 {
+    if total == 0 { return 0 }
+    if total == 1 {
+        var position = 0
+        const for i in 0...LEVEL {
+            let left = weighted_bit(reader,u32(partition_model[LEVEL-i][0]))
+            position = 2*position+1-Int(left)
+        }
+        pulses[position] = 1
+        return u32(1)<<u32(position)
+    }
+    let start = (Int(total)-1)*(Int(total)+2)/2
+    let left = range_symbol(reader,&partition_model[LEVEL][start],8)
+    let right = total-left
+    const if LEVEL == 0 {
+        pulses[0] = i16(left)
+        pulses[1] = i16(right)
+        return (if left > 0 { u32(1) } else { 0 })|(if right > 0 { u32(2) } else { 0 })
+    } else {
+        const half = 1<<LEVEL
+        let lo = split_shell<LEVEL-1>(reader,pulses,left)
+        let hi = split_shell<LEVEL-1>(reader,raw.offset(pulses,by: half),right)
+        return lo|(hi<<u32(half))
+    }
+}
+
+func read_excitation(_ reader: *mut RangeReader, _ pulses: *mut i16, _ signal: i32, _ offset: i32, _ samples: i32) {
+    let count = (Int(samples)+15)/16
+    let rate = Int(range_symbol(reader,&rate_model[Int(signal/2)][0],8))
+    var blocks = [ShellBlock();20]
+    for i in 0..<count {
+        var total = range_symbol(reader,&count_model[rate][0],8)
+        while total == 17 {
+            blocks[i].extra += 1
+            let model = if blocks[i].extra == 10 { 10 } else { 9 }
+            total = range_symbol(reader,&count_model[model][0],8)
+        }
+        blocks[i].total = total
+    }
+    for i in 0..<count { blocks[i].occupied = split_shell<3>(reader,raw.offset(pulses,by: 16*i),blocks[i].total) }
+    for i in 0..<count {
+        let bits = blocks[i].extra
+        if bits > 0 {
+            for j in (16*i)..<(16*i+16) {
+                var magnitude = i32(pulses[j])
+                for _ in 0..<bits { magnitude = 2*magnitude+weighted_bit(reader,120) }
+                pulses[j] = i16(magnitude)
+                if magnitude != 0 { blocks[i].occupied |= u32(1)<<u32(j&15) }
+            }
+        }
+    }
+    for i in 0..<count {
+        if blocks[i].total == 0 && blocks[i].extra == 0 { continue }
+        let mass = u32(positive_mass[Int(2*signal+offset)][Int(core.min(blocks[i].total,6))])
+        var occupied = blocks[i].occupied
+        while occupied != 0 {
+            let j = 16*i+Int(core.trailing_zeros(occupied))
+            if weighted_bit(reader,mass) == 0 { pulses[j] = -pulses[j] }
+            occupied &= occupied-1
+        }
+    }
+}

@@ -1,0 +1,527 @@
+unsafe module
+import core
+import raw
+import simd
+import av1_header
+import av1_state
+import av1_tables
+import av1_motion
+import av1_intra
+import av1_lanes
+import av1_kernels
+
+typealias Block = av1_state.Block
+typealias Mv = av1_state.Mv
+typealias V = av1_lanes.V
+typealias W = av1_lanes.W
+// Lines of intermediates have room for eight-sample reads past the block.
+package const row_width = 144
+const border_width = 288
+package struct Source {
+    package var planes: [*u8;3]; package var strides: [Int;3] = [0;3]
+    package var width: Int = 0; package var height: Int = 0
+    package var scale_x: Int = 16384; package var scale_y: Int = 16384
+    @inline(.always) func scaled() -> Bool { return self.scale_x != 16384 || self.scale_y != 16384 }
+}
+package func source() -> Source { return Source(planes: [nil,nil,nil]) }
+
+package struct Scratch {
+    var first: core.Buffer<i16>; var second: core.Buffer<i16>; var middle: core.Buffer<i16>
+    var pixels: core.Buffer<u16>; var border: core.Buffer<u16>; var mask: core.Buffer<u8>
+}
+package func scratch() -> Scratch {
+    let n = row_width*130
+    return Scratch(first: core.buffer_repeating(i16(0),count: n),second: core.buffer_repeating(i16(0),count: n),middle: core.buffer_repeating(i16(0),count: row_width*280),
+        pixels: core.buffer_repeating(u16(0),count: n),border: core.buffer_repeating(u16(0),count: border_width*border_width),mask: core.buffer_repeating(u8(0),count: n))
+}
+@inline(.always) func clip<T: core.UnsignedInteger, const Depth: Int>(_ v: i32) -> T { return T(truncating: core.clamp(v,lower: 0,upper: i32((1<<Depth)-1))) }
+
+struct Window<T: core.UnsignedInteger> { var start: *T; var stride: Int = 0 }
+
+@inline(.always) func window<T: core.UnsignedInteger>(_ r: *Source, _ p: Int, _ sx: Int, _ sy: Int, _ x: Int, _ y: Int, _ w: Int, _ h: Int, _ s: *mut Scratch, _ place: Int) -> Window<T> {
+    let last_x = (((*r).width+sx)>>sx)-1; let last_y = (((*r).height+sy)>>sy)-1; let stride = (*r).strides[p]
+    let base = raw.cast_const<u8,T>((*r).planes[p])
+    if x >= 0 && y >= 0 && x+w <= last_x+1 && y+h <= last_y+1 { return Window<T>(start: raw.offset_const(base,by: y &* stride &+ x),stride: stride) }
+    return border<T>(base,stride,last_x,last_y,x,y,w,h,s,place)
+}
+@inline(.never) func border<T: core.UnsignedInteger>(_ base: *T, _ stride: Int, _ last_x: Int, _ last_y: Int, _ x: Int, _ y: Int, _ w: Int, _ h: Int, _ s: *mut Scratch, _ place: Int) -> Window<T> {
+    let out = raw.offset(raw.cast<u16,T>(&(*s).border.mutable_span()[0]),by: place); let left = core.clamp(-x,lower: 0,upper: w); let end = core.clamp(last_x+1-x,lower: left,upper: w)
+    let top = core.clamp(-y,lower: 0,upper: h-1); let bottom = core.clamp(last_y+1-y,lower: top+1,upper: h)
+    for j in top..<bottom {
+        let line = raw.offset_const(base,by: core.clamp(y+j,lower: 0,upper: last_y) &* stride); let to = raw.offset(out,by: j &* border_width)
+        // Lines have room for vectors that run past the block, and so has the picture.
+        spread<T>(to,0,left,raw.read_unaligned(line))
+        vectors<T>(raw.offset(to,by: left),raw.offset_const(line,by: x &+ left),end &- left)
+        spread<T>(to,end,w,raw.read_unaligned(raw.offset_const(line,by: last_x)))
+    }
+    for j in 0..<top { vectors<T>(raw.offset(out,by: j &* border_width),raw.as_const(raw.offset(out,by: top &* border_width)),w) }
+    for j in bottom..<h { vectors<T>(raw.offset(out,by: j &* border_width),raw.as_const(raw.offset(out,by: (bottom &- 1) &* border_width)),w) }
+    return Window<T>(start: raw.as_const(out),stride: border_width)
+}
+
+@inline(.always) func vectors<T: core.UnsignedInteger>(_ to: *mut T, _ from: *T, _ n: Int) {
+    let p = raw.cast<T,u8>(to); let q = raw.cast_const<T,u8>(from); let bytes = n &* raw.size_of<T>(); var i = 0
+    while i < bytes { move<simd.Vector<u8,16>>(raw.offset(p,by: i),raw.offset_const(q,by: i)); i = i &+ 16 }
+}
+@inline(.always) func spread<T: core.UnsignedInteger>(_ to: *mut T, _ start: Int, _ end: Int, _ v: T) {
+    let word = u64(v) &* (if raw.size_of<T>() == 1 { u64(0x0101010101010101) } else { u64(0x0001000100010001) }); let pair: simd.Vector<u64,2> = [word,word]; var i = start
+    while i < end { raw.write_unaligned(raw.cast<T,simd.Vector<u64,2>>(raw.offset(to,by: i)),value: pair); i = i &+ 16/Int(raw.size_of<T>()) }
+}
+
+@inline(.always) func copy<T: core.UnsignedInteger>(_ dst: *mut T, _ stride: Int, _ src: *T, _ pitch: Int, _ w: Int, _ h: Int) {
+    let bytes = w &* raw.size_of<T>()
+    const if av1_kernels.has_widen { if bytes >= 32 && av1_kernels.available() { av1_kernels.copy_lines(raw.cast<T,u8>(dst),raw.size_of<T>() &* stride,raw.cast_const<T,u8>(src),raw.size_of<T>() &* pitch,bytes,h); return } }
+    for y in 0..<h {
+        let to = raw.cast<T,u8>(raw.offset(dst,by: y &* stride)); let from = raw.cast_const<T,u8>(raw.offset_const(src,by: y &* pitch))
+        if bytes >= 16 { var x = 0; while x < bytes { move<simd.Vector<u8,16>>(raw.offset(to,by: x),raw.offset_const(from,by: x)); x = x &+ 16 } }
+        else if bytes == 8 { move<u64>(to,from) } else if bytes == 4 { move<u32>(to,from) } else { move<u16>(to,from) }
+    }
+}
+@inline(.always) func move<U: BitwiseCopyable>(_ to: *mut u8, _ from: *u8) { raw.write_unaligned(raw.cast<u8,U>(to),value: raw.read_unaligned(raw.cast_const<u8,U>(from))) }
+func taps(_ kind: Int, _ length: Int, _ fraction: Int) -> *i16 {
+    var k = kind
+    if length <= 4 { if k == 0 || k == 2 { k = 4 } else if k == 1 { k = 5 } }
+    return &av1_tables.subpel_filters[8*(16*k+fraction)]
+}
+@inline(.always) func convolve<T: core.Integer>(_ p: *T, _ step: Int, _ f: *i16) -> i32 {
+    var s = i32(0)
+    for i in 0..<8 { s = s &+ i32(*raw.offset_const(f,by: i)) &* i32(truncating: *raw.offset_const(p,by: (i-3) &* step)) }
+    return s
+}
+// Filter a block along step with taps From..<To. Results are clipped to
+// Depth bits unless it is zero. Reads up to eight samples per position.
+func apply<S: core.Integer, D: core.Integer, const From: Int, const To: Int, const Shift: Int, const Round: Int, const Depth: Int>(_ dst: *mut D, _ stride: Int, _ src: *S, _ pitch: Int, _ step: Int, _ w: Int, _ h: Int, _ f: *i16) {
+    let base = raw.offset_const(src,by: -3 &* step); let half = i32(Round); let g = av1_lanes.load<i16>(f)
+    for y in 0..<h {
+        let to = raw.offset(dst,by: y &* stride); let from = raw.offset_const(base,by: y &* pitch); var x = 0
+        while x < w {
+            var lo = av1_lanes.wide(half); var hi = lo; let at = raw.offset_const(from,by: x)
+            if w >= 8 {
+                const for k in From..<To { av1_lanes.accumulate<true>(&lo,&hi,av1_lanes.load<S>(raw.offset_const(at,by: k &* step)),g.lanes[k]) }
+                av1_lanes.store<D>(raw.offset(to,by: x),av1_lanes.narrow<Shift,Depth>(lo,hi))
+            } else {
+                const for k in From..<To { av1_lanes.accumulate<false>(&lo,&hi,av1_lanes.load<S>(raw.offset_const(at,by: k &* step)),g.lanes[k]) }
+                av1_lanes.store_part<D>(raw.offset(to,by: x),av1_lanes.narrow<Shift,Depth>(lo,lo),w)
+            }
+            x = x &+ 8
+        }
+    }
+}
+func passes<S: core.Integer, D: core.Integer, const To8: Bool>(_ dst: *mut D, _ stride: Int, _ src: *S, _ pitch: Int, _ step: Int, _ w: Int, _ h: Int, _ f: *i16, _ shift: Int, _ round: Int, _ depth: Int) {
+    const if av1_kernels.has_passes {
+        if raw.size_of<S>() == 1 { pass<true,To8>(raw.cast<D,u8>(dst),raw.size_of<D>() &* stride,raw.cast_const<S,u8>(src),pitch,step,w,h,f,shift,round,depth) }
+        else { pass<false,To8>(raw.cast<D,u8>(dst),raw.size_of<D>() &* stride,raw.cast_const<S,u8>(src),2 &* pitch,2 &* step,w,h,f,shift,round,depth) }
+    }
+}
+func pass<const From8: Bool, const To8: Bool>(_ dst: *mut u8, _ stride: Int, _ src: *u8, _ pitch: Int, _ step: Int, _ w: Int, _ h: Int, _ f: *i16, _ shift: Int, _ round: Int, _ depth: Int) {
+    const if av1_kernels.has_passes {
+        let top = if depth == 0 { 0 } else { (1<<depth)-1 }
+        switch unread(f) {
+        case 0: av1_kernels.subpel<4,From8,To8>(dst,stride,src,pitch,step,w,h,f,shift,round,top)
+        case 1: av1_kernels.subpel<3,From8,To8>(dst,stride,src,pitch,step,w,h,f,shift,round,top)
+        default: av1_kernels.subpel<2,From8,To8>(dst,stride,src,pitch,step,w,h,f,shift,round,top)
+        }
+    }
+}
+// Most filters have six taps, and short blocks use four. The step stays a
+// runtime value: with a constant step of one, LLVM merges the overlapping
+// loads into shuffles and the loop doubles in size.
+@inline(.never) func filter<S: core.Integer, D: core.Integer, const Shift: Int, const Round: Int, const Depth: Int>(_ dst: *mut D, _ stride: Int, _ src: *S, _ pitch: Int, _ step: Int, _ w: Int, _ h: Int, _ f: *i16) {
+    const if av1_kernels.has_passes { if av1_kernels.available() {
+        const if Depth == 8 { passes<S,D,true>(dst,stride,src,pitch,step,w,h,f,Shift,Round,Depth) } else { passes<S,D,false>(dst,stride,src,pitch,step,w,h,f,Shift,Round,Depth) }
+        return
+    } }
+    if (*f | *raw.offset_const(f,by: 7)) != 0 { apply<S,D,0,8,Shift,Round,Depth>(dst,stride,src,pitch,step,w,h,f) }
+    else if (*raw.offset_const(f,by: 1) | *raw.offset_const(f,by: 6)) != 0 { apply<S,D,1,7,Shift,Round,Depth>(dst,stride,src,pitch,step,w,h,f) }
+    else { apply<S,D,2,6,Shift,Round,Depth>(dst,stride,src,pitch,step,w,h,f) }
+}
+
+@inline(.always) func unread(_ f: *i16) -> Int {
+    if (*f | *raw.offset_const(f,by: 7)) != 0 { return 0 }
+    return if (*raw.offset_const(f,by: 1) | *raw.offset_const(f,by: 6)) != 0 { 1 } else { 2 }
+}
+
+func combined<T: core.UnsignedInteger, const Depth: Int, const Pixels: Bool, const Wide: Bool, const Near: Int>(_ dst: *mut u8, _ stride: Int, _ src: *T, _ pitch: Int, _ w: Int, _ h: Int, _ fx: Int, _ fy: Int, _ hf: *i16, _ vf: *i16) {
+    const if av1_kernels.has_av1 {
+        let from = raw.cast_const<T,u8>(src); let step = raw.size_of<T>()*pitch; let top = (1<<Depth)-1
+        let tall = (*vf | *raw.offset_const(vf,by: 7)) != 0
+        if fy == 0 { av1_kernels.subpel<Near,0,Depth,Pixels,Wide>(dst,stride,from,step,w,h,hf,vf,top) }
+        else if fx == 0 {
+            if tall { av1_kernels.subpel<0,4,Depth,Pixels,Wide>(dst,stride,from,step,w,h,hf,vf,top) } else { av1_kernels.subpel<0,3,Depth,Pixels,Wide>(dst,stride,from,step,w,h,hf,vf,top) }
+        }
+        else if tall { av1_kernels.subpel<Near,4,Depth,Pixels,Wide>(dst,stride,from,step,w,h,hf,vf,top) }
+        else { av1_kernels.subpel<Near,3,Depth,Pixels,Wide>(dst,stride,from,step,w,h,hf,vf,top) }
+    }
+}
+@inline(.never) func kernel<T: core.UnsignedInteger, const Depth: Int, const Pixels: Bool>(_ dst: *mut u8, _ stride: Int, _ src: *T, _ pitch: Int, _ w: Int, _ h: Int, _ fx: Int, _ fy: Int, _ hf: *i16, _ vf: *i16) {
+    if w >= 8 {
+        if (*hf | *raw.offset_const(hf,by: 7)) != 0 { combined<T,Depth,Pixels,true,4>(dst,stride,src,pitch,w,h,fx,fy,hf,vf) } else { combined<T,Depth,Pixels,true,3>(dst,stride,src,pitch,w,h,fx,fy,hf,vf) }
+    }
+    else { combined<T,Depth,Pixels,false,2>(dst,stride,src,pitch,w,h,fx,fy,hf,vf) }
+}
+
+func put<T: core.UnsignedInteger, const Depth: Int>(_ dst: *mut T, _ stride: Int, _ src: *T, _ pitch: Int, _ w: Int, _ h: Int, _ fx: Int, _ fy: Int, _ hf: *i16, _ vf: *i16, _ middle: *mut i16) {
+    if fx == 0 && fy == 0 { copy<T>(dst,stride,src,pitch,w,h) }
+    else if av1_kernels.has_av1 { kernel<T,Depth,true>(raw.cast<T,u8>(dst),raw.size_of<T>()*stride,src,pitch,w,h,fx,fy,hf,vf) }
+    // Rounding by 3 and then by 4 bits equals adding 68 before one shift.
+    else if fy == 0 { filter<T,T,7,68,Depth>(dst,stride,src,pitch,1,w,h,hf) }
+    else if fx == 0 { filter<T,T,7,64,Depth>(dst,stride,src,pitch,pitch,w,h,vf) }
+    else {
+        let skip = unread(vf)
+        filter<T,i16,3,4,0>(raw.offset(middle,by: skip*row_width),row_width,raw.offset_const(src,by: (skip-3) &* pitch),pitch,1,w,h+7-2*skip,hf)
+        filter<i16,T,11,1024,Depth>(dst,stride,raw.as_const(raw.offset(middle,by: 3*row_width)),row_width,row_width,w,h,vf)
+    }
+}
+
+func prepare<T: core.UnsignedInteger, const Depth: Int>(_ dst: *mut i16, _ src: *T, _ pitch: Int, _ w: Int, _ h: Int, _ fx: Int, _ fy: Int, _ hf: *i16, _ vf: *i16, _ middle: *mut i16) {
+    if av1_kernels.has_av1 && (fx != 0 || fy != 0) { kernel<T,Depth,false>(raw.cast<i16,u8>(dst),2*row_width,src,pitch,w,h,fx,fy,hf,vf) }
+    else if fx != 0 && fy != 0 {
+        let skip = unread(vf)
+        filter<T,i16,3,4,0>(raw.offset(middle,by: skip*row_width),row_width,raw.offset_const(src,by: (skip-3) &* pitch),pitch,1,w,h+7-2*skip,hf)
+        filter<i16,i16,7,64,0>(dst,row_width,raw.as_const(raw.offset(middle,by: 3*row_width)),row_width,row_width,w,h,vf)
+    }
+    else if fx != 0 { filter<T,i16,3,4,0>(dst,row_width,src,pitch,1,w,h,hf) }
+    else if fy != 0 { filter<T,i16,3,4,0>(dst,row_width,src,pitch,pitch,w,h,vf) }
+    else {
+        const if av1_kernels.has_widen { if av1_kernels.available() {
+            let from = raw.cast_const<T,u8>(src)
+            if raw.size_of<T>() == 1 { av1_kernels.raise<true>(dst,2*row_width,from,pitch,w,h) } else { av1_kernels.raise<false>(dst,2*row_width,from,2 &* pitch,w,h) }
+            return
+        } }
+        for y in 0..<h { let to = raw.offset(dst,by: y &* row_width); let from = raw.offset_const(src,by: y &* pitch)
+            var x = 0
+            while x < w { av1_lanes.store_part<i16>(raw.offset(to,by: x),av1_lanes.mul(av1_lanes.load<T>(raw.offset_const(from,by: x)),av1_lanes.splat(16)),w); x = x &+ 8 } }
+    }
+}
+
+struct Target<T: core.UnsignedInteger> { var pixels: *mut T; var stride: Int = 0; var wide: *mut i16 }
+
+func resample<T: core.UnsignedInteger, const Depth: Int>(_ to: borrowing Target<T>, _ r: *Source, _ p: Int, _ sx: Int, _ sy: Int, _ x: Int, _ y: Int, _ w: Int, _ h: Int, _ mv: Mv, _ filter: [u8;2], _ s: *mut Scratch) {
+    let px = av1_motion.round_signed(((x<<4)+((2*Int(mv.col))>>sx)+8)*(*r).scale_x-(8<<14),8)+32
+    let py = av1_motion.round_signed(((y<<4)+((2*Int(mv.row))>>sy)+8)*(*r).scale_y-(8<<14),8)+32
+    let dx = av1_motion.round_signed((*r).scale_x,4); let dy = av1_motion.round_signed((*r).scale_y,4)
+    let rows = (((h-1)*dy+(py&1023))>>10)+8; let cols = (((w-1)*dx+(px&1023))>>10)+8
+    let v = window<T>(r,p,sx,sy,(px>>10)-3,(py>>10)-3,cols,rows,s,0); let middle: *mut i16 = &(*s).middle.mutable_span()[0]
+    for c in 0..<w {
+        let at = (px&1023)+dx*c; let f = taps(Int(filter[1]),w,(at>>6)&15); let from = raw.offset_const(v.start,by: (at>>10)+3)
+        for i in 0..<rows { *raw.offset(middle,by: i &* row_width &+ c) = i16(truncating: (convolve<T>(raw.offset_const(from,by: i &* v.stride),1,f) &+ 4)>>3) }
+    }
+    for i in 0..<h {
+        let at = (py&1023)+dy*i; let f = taps(Int(filter[0]),h,(at>>6)&15); let from = raw.as_const(raw.offset(middle,by: ((at>>10)+3) &* row_width))
+        if to.wide != nil { for c in 0..<w { *raw.offset(to.wide,by: i &* row_width &+ c) = i16(truncating: (convolve<i16>(raw.offset_const(from,by: c),row_width,f) &+ 64)>>7) } }
+        else { for c in 0..<w { *raw.offset(to.pixels,by: i &* to.stride &+ c) = clip<T,Depth>((convolve<i16>(raw.offset_const(from,by: c),row_width,f) &+ 1024)>>11) } }
+    }
+}
+func predict<T: core.UnsignedInteger, const Depth: Int>(_ to: borrowing Target<T>, _ r: *Source, _ p: Int, _ sx: Int, _ sy: Int, _ x: Int, _ y: Int, _ w: Int, _ h: Int, _ mv: Mv, _ filter: [u8;2], _ s: *mut Scratch) {
+    if (*r).scaled() { resample<T,Depth>(to,r,p,sx,sy,x,y,w,h,mv,filter,s); return }
+    let px = (x<<4)+((2*Int(mv.col))>>sx); let py = (y<<4)+((2*Int(mv.row))>>sy); let fx = px&15; let fy = py&15
+    let left = if fx != 0 { 3 } else { 0 }; let top = if fy != 0 { 3 } else { 0 }
+    let v = window<T>(r,p,sx,sy,(px>>4)-left,(py>>4)-top,if fx != 0 { w+7 } else { w },if fy != 0 { h+7 } else { h },s,0)
+    let src = raw.offset_const(v.start,by: top*v.stride+left); let hf = taps(Int(filter[1]),w,fx); let vf = taps(Int(filter[0]),h,fy)
+    let middle: *mut i16 = &(*s).middle.mutable_span()[0]
+    if to.wide != nil { prepare<T,Depth>(to.wide,src,v.stride,w,h,fx,fy,hf,vf,middle) }
+    else { put<T,Depth>(to.pixels,to.stride,src,v.stride,w,h,fx,fy,hf,vf,middle) }
+}
+func warp<T: core.UnsignedInteger, const Depth: Int>(_ to: borrowing Target<T>, _ r: *Source, _ p: Int, _ sx: Int, _ sy: Int, _ x: Int, _ y: Int, _ w: Int, _ h: Int, _ m: av1_header.Warp, _ s: *mut Scratch) {
+    let shear = av1_motion.shear(m); var middle = [i16(0);128]
+    var v8 = 0
+    while v8 < h {
+        var u8x = 0
+        while u8x < w {
+            let cx = (x+u8x+4)<<sx; let cy = (y+v8+4)<<sy
+            let tx = (Int(m[2])*cx+Int(m[3])*cy+Int(m[0]))>>sx; let ty = (Int(m[4])*cx+Int(m[5])*cy+Int(m[1]))>>sy
+            let win = window<T>(r,p,sx,sy,(tx>>16)-7,(ty>>16)-7,15,15,s,0)
+            var line = (tx&65535)-4*shear.alpha-7*shear.beta+512
+            for j in 0..<15 {
+                var at = line; let from = raw.offset_const(win.start,by: j &* win.stride)
+                for i in 0..<8 {
+                    let f = av1_lanes.load<i16>(&av1_tables.warped_filters[8*((at>>10)+64)])
+                    *raw.offset(&middle[0],by: 16*i+j) = i16(truncating: (av1_lanes.dot(f,av1_lanes.load<T>(raw.offset_const(from,by: i))) &+ 4)>>3); at = at &+ shear.alpha
+                }
+                line = line &+ shear.beta
+            }
+            line = (ty&65535)-4*shear.gamma-4*shear.delta+512
+            for j in 0..<8 {
+                var at = line; var v = [i32(0);8]
+                for i in 0..<8 {
+                    let f = av1_lanes.load<i16>(&av1_tables.warped_filters[8*((at>>10)+64)])
+                    v[i] = av1_lanes.dot(f,av1_lanes.load<i16>(raw.as_const(raw.offset(&middle[0],by: 16*i+j)))); at = at &+ shear.gamma
+                }
+                line = line &+ shear.delta
+                if to.wide != nil { let q = raw.offset(to.wide,by: (v8+j)*row_width+u8x); for i in 0..<8 { *raw.offset(q,by: i) = i16(truncating: (v[i] &+ 64)>>7) } }
+                else { let q = raw.offset(to.pixels,by: (v8+j)*to.stride+u8x); for i in 0..<8 { *raw.offset(q,by: i) = clip<T,Depth>((v[i] &+ 1024)>>11) } }
+            }
+            u8x += 8
+        }
+        v8 += 8
+    }
+}
+
+package struct Wedges { var bytes: core.Buffer<u8>; var start: [Int;22] = [0;22] }
+package func wedges() -> Wedges {
+    var master = core.buffer_repeating(u8(0),count: 6*4096)
+    for i in 0..<64 { for j in 0..<64 {
+        let shift = 16-(i>>1); let odd = (i&1) != 0
+        let v = if odd { av1_tables.wedge_master_oblique_odd[core.clamp(j-shift+1,lower: 0,upper: 63)] } else { av1_tables.wedge_master_oblique_even[core.clamp(j-shift,lower: 0,upper: 63)] }
+        let line = av1_tables.wedge_master_vertical[j]
+        master.at_mut(3*4096+64*i+j).pointee = v; master.at_mut(2*4096+64*j+i).pointee = v
+        master.at_mut(4*4096+64*i+63-j).pointee = 64-v; master.at_mut(5*4096+64*(63-j)+i).pointee = 64-v
+        master.at_mut(4096+64*i+j).pointee = line; master.at_mut(64*j+i).pointee = line
+    } }
+    var w = Wedges(bytes: core.buffer_repeating(u8(0),count: 32*3136)); var at = 0
+    for size in 3..<22 {
+        if av1_tables.wedge_bits[size] == 0 { continue }
+        w.start[size] = at; let bw = 4*av1_state.block_width4(size); let bh = 4*av1_state.block_height4(size)
+        let shape = if bh > bw { 0 } else { if bh < bw { 1 } else { 2 } }
+        for index in 0..<16 {
+            let code = 3*(16*shape+index); let from = 4096*Int(av1_tables.wedge_codebook[code])
+            let x = 32-((Int(av1_tables.wedge_codebook[code+1])*bw)>>3); let y = 32-((Int(av1_tables.wedge_codebook[code+2])*bh)>>3)
+            var sum = 0
+            for i in 0..<bw { sum += Int(master[from+64*y+x+i]) }
+            for i in 1..<bh { sum += Int(master[from+64*(y+i)+x]) }
+            let flip = if (sum+(bw+bh-1)/2)/(bw+bh-1) < 32 { 1 } else { 0 }
+            for i in 0..<bh { for j in 0..<bw {
+                let v = master[from+64*(y+i)+x+j]; let offset = bw*bh*index+i*bw+j
+                w.bytes.at_mut(at+flip*16*bw*bh+offset).pointee = v; w.bytes.at_mut(at+(1-flip)*16*bw*bh+offset).pointee = 64-v
+            } }
+        }
+        at += 32*bw*bh
+    }
+    return consume w
+}
+let obmc: [u8;72] = [0,0,45,64,39,50,59,64,36,42,48,53,57,61,64,64,34,37,40,43,46,49,52,54,56,58,60,61,64,64,64,64,
+    33,35,36,38,40,41,43,44,45,47,48,50,51,52,53,55,56,57,58,59,60,60,61,62,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64,64]
+
+package struct View {
+    package var f: *av1_state.Frame; package var sources: *Source; package var wedges: *Wedges
+}
+func overlapped<T: core.UnsignedInteger, const Depth: Int>(_ v: borrowing View, _ s: *mut Scratch, _ b: *Block, _ p: Int, _ dst: *mut T, _ stride: Int, _ up: Bool, _ side: Bool) {
+    let f = v.f; let sx = if p > 0 { (*f).sub_x } else { 0 }; let sy = if p > 0 { (*f).sub_y } else { 0 }
+    let size = Int((*b).size); let row = Int((*b).row); let col = Int((*b).col); let w4 = av1_state.block_width4(size); let h4 = av1_state.block_height4(size)
+    let w = (4*w4)>>sx; let h = (4*h4)>>sy; let pixels = raw.cast<u16,T>(&(*s).pixels.mutable_span()[0])
+    let target = Target<T>(pixels: pixels,stride: row_width,wide: nil)
+    if up && (if p == 0 { size } else { Int(av1_tables.subsampled_size[4*size+2*sx+sy]) }) >= 3 {
+        var count = 0; var x4 = col
+        while count < core.min(4,Int(av1_tables.mi_width_log2[size])) && x4 < core.min((*(*f).h).mi_cols,col+w4) {
+            let c = raw.as_const((*f).at(row-1,x4|1)); let step = core.clamp(av1_state.block_width4(Int((*c).size)),lower: 2,upper: 16)
+            if (*c).ref[0] > 0 {
+                count += 1; let pw = core.min(w,(4*step)>>sx); let ph = core.min(h>>1,32>>sy); let x = (4*x4)>>sx
+                predict<T,Depth>(target,raw.offset_const(v.sources,by: Int((*c).ref[0])),p,sx,sy,x,(4*row)>>sy,pw,ph,(*c).mv[0],(*c).filter,s)
+                let at = raw.offset(dst,by: x-((4*col)>>sx))
+                for y in 0..<ph { let m = [obmc[ph+y];72]; let to = raw.offset(at,by: y &* stride); blend_line<T>(to,raw.as_const(to),raw.as_const(raw.offset(pixels,by: y &* row_width)),&m[0],pw) }
+            }
+            x4 += step
+        }
+    }
+    if side {
+        var count = 0; var y4 = row
+        while count < core.min(4,Int(av1_tables.mi_height_log2[size])) && y4 < core.min((*(*f).h).mi_rows,row+h4) {
+            let c = raw.as_const((*f).at(y4|1,col-1)); let step = core.clamp(av1_state.block_height4(Int((*c).size)),lower: 2,upper: 16)
+            if (*c).ref[0] > 0 {
+                count += 1; let pw = core.min(w>>1,32>>sx); let ph = core.min(h,(4*step)>>sy); let y0 = (4*y4)>>sy
+                predict<T,Depth>(target,raw.offset_const(v.sources,by: Int((*c).ref[0])),p,sx,sy,(4*col)>>sx,y0,pw,ph,(*c).mv[0],(*c).filter,s)
+                let at = raw.offset(dst,by: (y0-((4*row)>>sy)) &* stride)
+                for y in 0..<ph { let to = raw.offset(at,by: y &* stride); blend_line<T>(to,raw.as_const(to),raw.as_const(raw.offset(pixels,by: y &* row_width)),&obmc[pw],pw) }
+            }
+            y4 += step
+        }
+    }
+}
+func distance_weights(_ f: *av1_state.Frame, _ b: *Block) -> (i32,i32) {
+    let h = (*f).h; let s = (*f).s
+    let d1 = core.min(31,av1_state.abs((*s).distance((*h).hints[Int((*b).ref[0])],(*h).hint))); let d0 = core.min(31,av1_state.abs((*s).distance((*h).hints[Int((*b).ref[1])],(*h).hint)))
+    let order = if d0 <= d1 { 1 } else { 0 }; var i = 3
+    if d0 != 0 && d1 != 0 {
+        i = 0
+        while i < 3 {
+            let a = d0*Int(av1_tables.quant_dist_weight[2*i+order]); let c = d1*Int(av1_tables.quant_dist_weight[2*i+1-order])
+            if if order == 1 { a > c } else { a < c } { break }
+            i += 1
+        }
+    }
+    return (i32(av1_tables.quant_dist_lookup[2*i+order]),i32(av1_tables.quant_dist_lookup[2*i+1-order]))
+}
+func difference_mask<const Depth: Int>(_ mask: *mut u8, _ a: *i16, _ b: *i16, _ w: Int, _ h: Int, _ inverse: Bool) {
+    let half = u16(1<<(Depth-5)); let shift = u16(Depth-4)
+    for y in 0..<h {
+        var x = 0
+        while x < w {
+            let at = y &* row_width &+ x; let p = av1_lanes.load<i16>(raw.offset_const(a,by: at)); let q = av1_lanes.load<i16>(raw.offset_const(b,by: at)); var v = av1_lanes.gap(p,q)
+            for i in 0..<8 { let r = (u16(truncating: v.lanes[i]) &+ half)>>shift; v.lanes[i] = i16(truncating: core.min(38 &+ (r>>4),u16(64))) }
+            if inverse { v = av1_lanes.sub(av1_lanes.splat(64),v) }
+            av1_lanes.store<u8>(raw.offset(mask,by: at),v); x = x &+ 8
+        }
+    }
+}
+
+func weigh<T: core.UnsignedInteger, const Depth: Int>(_ dst: *mut T, _ stride: Int, _ a: *i16, _ b: *i16, _ w: Int, _ h: Int, _ first: i32, _ second: i32) {
+    const if av1_kernels.has_blend { if av1_kernels.available() {
+        let to = raw.cast<T,u8>(dst); let step = raw.size_of<T>() &* stride; let weights = [i16(truncating: first),i16(truncating: second)]; let top = (1<<Depth)-1
+        const if Depth == 8 { if first == second { av1_kernels.average<true>(to,step,a,b,2*row_width,w,h,top) } else { av1_kernels.weigh<true>(to,step,a,b,2*row_width,w,h,&weights[0],top) } }
+        else { if first == second { av1_kernels.average<false>(to,step,a,b,2*row_width,w,h,top) } else { av1_kernels.weigh<false>(to,step,a,b,2*row_width,w,h,&weights[0],top) } }
+        return
+    } }
+    for y in 0..<h {
+        let to = raw.offset(dst,by: y &* stride); var x = 0
+        while x < w {
+            let at = y &* row_width &+ x; let p = av1_lanes.load<i16>(raw.offset_const(a,by: at)); let q = av1_lanes.load<i16>(raw.offset_const(b,by: at)); var v = p
+            if first == second {
+                for i in 0..<8 { let m = i16(truncating: (i32(p.lanes[i]) &+ i32(q.lanes[i]))>>1); v.lanes[i] = core.clamp((m &+ 8)>>4,lower: 0,upper: i16((1<<Depth)-1)) }
+            } else {
+                var lo = av1_lanes.wide(128); var hi = lo
+                av1_lanes.accumulate<true>(&lo,&hi,p,i16(truncating: first)); av1_lanes.accumulate<true>(&lo,&hi,q,i16(truncating: second))
+                v = av1_lanes.narrow<8,Depth>(lo,hi)
+            }
+            av1_lanes.store_part<T>(raw.offset(to,by: x),v,w); x = x &+ 8
+        }
+    }
+}
+@inline(.always) func masked(_ p: V, _ q: V, _ m: V, _ lo: inout W, _ hi: inout W) {
+    for i in 0..<4 {
+        lo.lanes[i] = lo.lanes[i] &+ i32(m.lanes[i]) &* i32(p.lanes[i]) &+ i32(64 &- m.lanes[i]) &* i32(q.lanes[i])
+        hi.lanes[i] = hi.lanes[i] &+ i32(m.lanes[i+4]) &* i32(p.lanes[i+4]) &+ i32(64 &- m.lanes[i+4]) &* i32(q.lanes[i+4])
+    }
+}
+@inline(.always) func mask_kernel<T: core.UnsignedInteger, const Depth: Int>(_ dst: *mut T, _ stride: Int, _ a: *i16, _ b: *i16, _ w: Int, _ h: Int, _ mask: *u8, _ pitch: Int, _ halved: Bool) {
+    const if av1_kernels.has_blend {
+        let to = raw.cast<T,u8>(dst); let step = raw.size_of<T>() &* stride; let top = (1<<Depth)-1
+        const if Depth == 8 { if halved { av1_kernels.mask_blend<true,true>(to,step,a,b,2*row_width,w,h,mask,pitch,top) } else { av1_kernels.mask_blend<false,true>(to,step,a,b,2*row_width,w,h,mask,pitch,top) } }
+        else { if halved { av1_kernels.mask_blend<true,false>(to,step,a,b,2*row_width,w,h,mask,pitch,top) } else { av1_kernels.mask_blend<false,false>(to,step,a,b,2*row_width,w,h,mask,pitch,top) } }
+    }
+}
+
+func mask_line(_ out: *mut u8, _ m: *u8, _ pitch: Int, _ w: Int, _ sx: Int, _ sy: Int) {
+    if sx == 0 { raw.copy_elements(out,from: m,count: w); return }
+    let n = raw.offset_const(m,by: if sy != 0 { pitch } else { 0 })
+    for x in 0..<w { raw.write_unaligned(raw.offset(out,by: x),value: u8(truncating: (weight(m,2*x) &+ weight(m,2*x+1) &+ weight(n,2*x) &+ weight(n,2*x+1) &+ 2)>>2)) }
+}
+@inline(.always) func weight(_ m: *u8, _ i: Int) -> u16 { return u16(raw.read_unaligned(raw.offset_const(m,by: i))) }
+
+func blend_line<T: core.UnsignedInteger>(_ dst: *mut T, _ a: *T, _ b: *T, _ mask: *u8, _ w: Int) {
+    var x = 0
+    while x < w {
+        let p = av1_lanes.load<T>(raw.offset_const(a,by: x)); let q = av1_lanes.load<T>(raw.offset_const(b,by: x)); let m = av1_lanes.load<u8>(raw.offset_const(mask,by: x)); var v = p
+        for i in 0..<8 { v.lanes[i] = i16(truncating: (u16(truncating: m.lanes[i] &* p.lanes[i]) &+ u16(truncating: (64 &- m.lanes[i]) &* q.lanes[i]) &+ 32)>>6) }
+        av1_lanes.store_part<T>(raw.offset(dst,by: x),v,w &- x); x = x &+ 8
+    }
+}
+
+package func hint<T: core.UnsignedInteger>(_ v: borrowing View, _ b: *Block) {
+    let f = v.f; let size = Int((*b).size); let w = 4*av1_state.block_width4(size); let h = 4*av1_state.block_height4(size); let unit = raw.size_of<T>()
+    for i in 0..<(if (*b).ref[1] > 0 { 2 } else { 1 }) {
+        let r = raw.offset_const(v.sources,by: Int((*b).ref[i])); let mv = (*b).mv[i]
+        if (*r).scaled() { continue }
+        let x = 4*Int((*b).col)+(Int(mv.col)>>3)-3; let y = 4*Int((*b).row)+(Int(mv.row)>>3)-3
+        if x < 0 || y < 0 || x+w+8 > (*r).width || y+h+8 > (*r).height { continue }
+        for p in 0..<(if (*b).chroma { 3 } else { 1 }) {
+            let sx = if p > 0 { (*f).sub_x } else { 0 }; let sy = if p > 0 { (*f).sub_y } else { 0 }; let pitch = (*r).strides[p] &* unit
+            let from = raw.offset_const((*r).planes[p],by: (y>>sy) &* pitch &+ (x>>sx) &* unit); let bytes = ((w>>sx)+7) &* unit
+            let place = Int(raw.address(from))&63; let first = raw.offset_const(from,by: 0 &- place); let end = place &+ bytes; let rows = (h>>sy)+7; var j = 0
+            while j < rows {
+                let line = raw.offset_const(first,by: j &* pitch); raw.prefetch(line); var at = 64
+                while at < end { raw.prefetch(raw.offset_const(line,by: at)); at = at &+ 64 }
+                j = j &+ 1
+            }
+        }
+    }
+}
+
+@inline(.always) func whole<T: core.UnsignedInteger>(_ v: borrowing View, _ s: *mut Scratch, _ b: *Block, _ p: Int, _ sx: Int, _ sy: Int, _ dst: *mut T, _ stride: Int, _ x: Int, _ y: Int, _ w: Int, _ h: Int) -> Bool {
+    let m = (*b).mv[0]; let n = (*b).mv[1]
+    if (((Int(m.col) | Int(n.col))&((8<<sx)-1)) | ((Int(m.row) | Int(n.row))&((8<<sy)-1))) != 0 { return false }
+    let q = raw.offset_const(v.sources,by: Int((*b).ref[0])); let r = raw.offset_const(v.sources,by: Int((*b).ref[1])); let k = (*(*v.f).h).warp_kind
+    if (*q).scaled() || (*r).scaled() || (Int((*b).mode) == av1_state.global_global && core.max(k[Int((*b).ref[0])],k[Int((*b).ref[1])]) > 1) { return false }
+    let first = window<T>(q,p,sx,sy,x+(Int(m.col)>>(3+sx)),y+(Int(m.row)>>(3+sy)),w,h,s,0)
+    let second = window<T>(r,p,sx,sy,x+(Int(n.col)>>(3+sx)),y+(Int(n.row)>>(3+sy)),w,h,s,border_width/2)
+    const if av1_kernels.has_widen { if av1_kernels.available() {
+        let unit = raw.size_of<T>(); let to = raw.cast<T,u8>(dst); let one = raw.cast_const<T,u8>(first.start); let two = raw.cast_const<T,u8>(second.start)
+        if unit == 1 { av1_kernels.pixel_average<true>(to,stride,one,first.stride,two,second.stride,w,h) }
+        else { av1_kernels.pixel_average<false>(to,2 &* stride,one,2 &* first.stride,two,2 &* second.stride,2 &* w,h) }
+        return true
+    } }
+    for j in 0..<h {
+        let to = raw.offset(dst,by: j &* stride); let one = raw.offset_const(first.start,by: j &* first.stride); let two = raw.offset_const(second.start,by: j &* second.stride); var i = 0
+        while i < w {
+            var a = av1_lanes.load<T>(raw.offset_const(one,by: i)); let c = av1_lanes.load<T>(raw.offset_const(two,by: i))
+            for k in 0..<8 { a.lanes[k] = (a.lanes[k] &+ c.lanes[k] &+ 1)>>1 }
+            av1_lanes.store_part<T>(raw.offset(to,by: i),a,w); i = i &+ 8
+        }
+    }
+    return true
+}
+
+package func block<T: core.UnsignedInteger, const Depth: Int>(_ v: borrowing View, _ s: *mut Scratch, _ b: *Block, _ p: Int, _ dst: *mut T, _ stride: Int, _ local: *u32, _ up: Bool, _ side: Bool) {
+    let f = v.f; let h = (*f).h; let sx = if p > 0 { (*f).sub_x } else { 0 }; let sy = if p > 0 { (*f).sub_y } else { 0 }
+    let size = Int((*b).size); let row = Int((*b).row); let col = Int((*b).col); let w4 = av1_state.block_width4(size); let h4 = av1_state.block_height4(size)
+    let x = 4*(col>>sx); let y = 4*(row>>sy); let bw = core.max(4,(4*w4)>>sx); let bh = core.max(4,(4*h4)>>sy)
+    if p > 0 && ((w4 == 1 && sx != 0) || (h4 == 1 && sy != 0)) {
+        let r0 = if h4 == 1 && sy != 0 { row-1 } else { row }; let c0 = if w4 == 1 && sx != 0 { col-1 } else { col }
+        var intra = false
+        for r in r0...row { for c in c0...col { if (*(*f).at(r,c)).ref[0] == 0 { intra = true } } }
+        if !intra {
+            let pw = (4*w4)>>sx; let ph = (4*h4)>>sy
+            for r in r0...row { for c in c0...col {
+                let q = raw.as_const((*f).at(r,c)); let ox = (c-c0)*pw; let oy = (r-r0)*ph
+                predict<T,Depth>(Target<T>(pixels: raw.offset(dst,by: oy*stride+ox),stride: stride,wide: nil),raw.offset_const(v.sources,by: Int((*q).ref[0])),p,sx,sy,x+ox,y+oy,pw,ph,(*q).mv[0],(*q).filter,s)
+            } }
+            return
+        }
+    }
+    let compound = (*b).ref[1] > 0; let blended = (*b).interintra > 0; let mode = Int((*b).mode)
+    let first: *mut i16 = &(*s).first.mutable_span()[0]; let second: *mut i16 = &(*s).second.mutable_span()[0]
+    let pixels = raw.cast<u16,T>(&(*s).pixels.mutable_span()[0])
+    if compound && Int((*b).compound) == av1_state.compound_average && whole<T>(v,s,b,p,sx,sy,dst,stride,x,y,bw,bh) { return }
+    for i in 0..<(if compound { 2 } else { 1 }) {
+        let ref = Int((*b).ref[i]); let r = raw.offset_const(v.sources,by: ref)
+        let to = Target<T>(pixels: if blended { pixels } else { dst },stride: if blended { row_width } else { stride },wide: if compound { if i == 0 { first } else { second } } else { nil })
+        var kind = 0; var params: av1_header.Warp = av1_header.identity
+        if bw >= 8 && bh >= 8 && !(*h).integer_mv && !(*b).intrabc {
+            if (*b).motion == 2 && (*b).warp_valid { kind = 1; for k in 0..<6 { params[k] = i32(truncating: *raw.offset_const(local,by: k)) } }
+            else if (mode == av1_state.global_mv || mode == av1_state.global_global) && (*h).warp_kind[ref] > 1 && !(*r).scaled() {
+                params = (*h).warps[ref]
+                if av1_motion.shear(params).valid { kind = 2 }
+            }
+        }
+        if kind != 0 { warp<T,Depth>(to,r,p,sx,sy,x,y,bw,bh,params,s) }
+        else { predict<T,Depth>(to,r,p,sx,sy,x,y,bw,bh,(*b).mv[i],(*b).filter,s) }
+    }
+    let wedge_size = 16*w4*h4
+    if blended {
+        let inside = (*b).compound == u8(av1_state.compound_wedge); let kind = Int((*b).interintra)-1; let scale = 128/core.max(bw,bh)
+        let mask: *u8 = &(*v.wedges).bytes.span()[(*v.wedges).start[size]+wedge_size*Int((*b).wedge)]
+        var line = [u8(32);136]; let weights: *mut u8 = &line[0]
+        if !inside && kind == 2 { for i in 0..<bw { raw.write_unaligned(raw.offset(weights,by: i),value: av1_tables.ii_weights_1d[scale*i]) } }
+        for j in 0..<bh {
+            if inside { mask_line(weights,raw.offset_const(mask,by: (j<<sy)*4*w4),4*w4,bw,sx,sy) }
+            else if kind == 1 || kind == 3 {
+                let v = av1_tables.ii_weights_1d[scale*j]; let start = if kind == 1 { 0 } else { core.min(j,bw) }
+                for i in start..<bw { raw.write_unaligned(raw.offset(weights,by: i),value: v) }
+            }
+            let q = raw.offset(dst,by: j &* stride); blend_line<T>(q,raw.as_const(q),raw.as_const(raw.offset(pixels,by: j &* row_width)),raw.as_const(weights),bw)
+        }
+    } else if compound {
+        let kind = Int((*b).compound)
+        if kind == av1_state.compound_average || kind == av1_state.compound_distance {
+            var a = i32(8); var c = i32(8)
+            if kind == av1_state.compound_distance { let w = distance_weights(f,b); a = w.0; c = w.1 }
+            weigh<T,Depth>(dst,stride,raw.as_const(first),raw.as_const(second),bw,bh,a,c)
+        } else {
+            let own: *mut u8 = &(*s).mask.mutable_span()[0]; var mask = raw.as_const(own); var pitch = row_width
+            if kind == av1_state.compound_difference { if p == 0 { difference_mask<Depth>(own,raw.as_const(first),raw.as_const(second),bw,bh,(*b).mask_type != 0) } }
+            else { mask = &(*v.wedges).bytes.span()[(*v.wedges).start[size]+wedge_size*(16*Int((*b).wedge_sign)+Int((*b).wedge))]; pitch = 4*w4 }
+            let whole = av1_kernels.has_blend && sx == sy && av1_kernels.available()
+            if whole { mask_kernel<T,Depth>(dst,stride,raw.as_const(first),raw.as_const(second),bw,bh,mask,pitch,sx != 0) }
+            var line = [u8(0);136]; let weights: *mut u8 = &line[0]
+            for j in 0..<(if whole { 0 } else { bh }) {
+                let to = raw.offset(dst,by: j &* stride); var i = 0
+                mask_line(weights,raw.offset_const(mask,by: (j<<sy)*pitch),pitch,bw,sx,sy)
+                while i < bw {
+                    var lo = av1_lanes.wide(512); var hi = lo
+                    masked(av1_lanes.load<i16>(raw.as_const(raw.offset(first,by: j*row_width+i))),av1_lanes.load<i16>(raw.as_const(raw.offset(second,by: j*row_width+i))),av1_lanes.load<u8>(raw.as_const(raw.offset(weights,by: i))),&lo,&hi)
+                    av1_lanes.store_part<T>(raw.offset(to,by: i),av1_lanes.narrow<10,Depth>(lo,hi),bw); i += 8
+                }
+            }
+        }
+    }
+    if (*b).motion == 1 { overlapped<T,Depth>(v,s,b,p,dst,stride,up,side) }
+}

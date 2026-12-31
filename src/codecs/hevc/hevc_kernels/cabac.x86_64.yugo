@@ -1,0 +1,111 @@
+import codec_kernels
+import raw
+
+asm func context_bin(range: r, gap: r, used: r, index: r, states: r, table: r, picked: r, count: r, lps: r, t: r) {
+    movzx picked.d, [states + index].b
+    mov picked, [table + picked*8]
+    codec_kernels.decode_bin(range,gap,used,index,picked,states,count,lps,t)
+    shr picked.d, #16
+    and picked.d, #1
+}
+
+@inline(.always) package unsafe func significance(_ w: BinWindow, _ bytes: *u8, _ states: *mut u8, _ contexts: *u8, _ table: *u64,
+    _ end: Int, _ low: Int) -> (BinWindow,u32) {
+    var window = codec_kernels.WindowFrame(range: w.range,gap: w.gap,used: w.used,cursor: w.cursor,low: low,start: end,last: 0,
+        contexts: raw.read_unaligned<[u8;16]>(raw.cast_const<u8,[u8;16]>(contexts)))
+    let frame = &window
+    let mask = asm -> (mask: u64) {
+        var range, gap, used, index, context, picked, lps, t: r
+        var count: r("rcx")
+        codec_kernels.load_window(range,gap,used,frame)
+        mov mask.d, #0
+        mov index, [frame + 40]
+        cmp index, [frame + 32]
+        je scanned
+    again:
+        // Four flags consume at most 28 of the 55 lookahead bits.
+        codec_kernels.reserve_bits(gap,used,frame,bytes,count,lps,27)
+        const for flag in 0..<4 {
+            sub index, #1
+            movzx context.d, [frame + index + 56].b
+            context_bin(range,gap,used,context,states,table,picked,count,lps,t)
+            lea mask, [picked + mask*2]
+            cmp index, [frame + 32]
+            je scanned
+        }
+        jmp again
+    scanned:
+        mov picked, [frame + 32]
+        test picked, picked
+        je finished
+        test mask.d, mask.d
+        je origin
+        codec_kernels.reserve_bits(gap,used,frame,bytes,count,lps,48)
+        movzx context.d, [frame + 56].b
+        context_bin(range,gap,used,context,states,table,picked,count,lps,t)
+    origin:
+        lea mask, [picked + mask*2]
+    finished:
+        codec_kernels.store_window(range,gap,used,frame)
+    }
+    return (BinWindow(range: window.range,gap: window.gap,used: window.used,cursor: window.cursor),u32(truncating: mask))
+}
+
+@inline(.always) package unsafe func greater_flags(_ w: BinWindow, _ bytes: *u8, _ ones: *mut u8, _ two: *mut u8, _ table: *u64,
+    _ coefficients: Int) -> (BinWindow,u32) {
+    var window = codec_kernels.WindowFrame(range: w.range,gap: w.gap,used: w.used,cursor: w.cursor,low: 0,start: coefficients,
+        last: raw.distance(raw.as_const(two),from: raw.as_const(ones)),contexts: [0;16])
+    let frame = &window
+    let mask = asm -> (mask: u64) {
+        var range, gap, used, left, carry, picked, lps, t: r
+        var count: r("rcx")
+        codec_kernels.load_window(range,gap,used,frame)
+        mov mask.d, #0
+        mov left, [frame + 40]
+        mov carry.d, #1
+    again:
+        codec_kernels.reserve_bits(gap,used,frame,bytes,count,lps,48)
+        context_bin(range,gap,used,carry,ones,table,picked,count,lps,t)
+        mov count.d, carry.d
+        shl count.d, #2
+        mov carry.d, #0x3320
+        shr carry.d, count.b
+        and carry.d, #3
+        mov lps.d, #0
+        test picked.d, picked.d
+        cmovne carry.d, lps.d
+        shl picked.d, #8
+        or mask.d, picked.d
+        shr mask.d, #1
+        sub left, #1
+        jne again
+        test mask.d, mask.d
+        je finished
+        mov count.d, #8
+        sub count, [frame + 40]
+        shr mask.d, count.b
+        codec_kernels.reserve_bits(gap,used,frame,bytes,count,lps,48)
+        mov carry, [frame + 48]
+        context_bin(range,gap,used,carry,ones,table,picked,count,lps,t)
+        shl picked.d, #8
+        or mask.d, picked.d
+    finished:
+        codec_kernels.store_window(range,gap,used,frame)
+    }
+    return (BinWindow(range: window.range,gap: window.gap,used: window.used,cursor: window.cursor),u32(truncating: mask))
+}
+
+@inline(.always) package unsafe func window_bin(_ w: BinWindow, _ bytes: *u8, _ state: *mut u8, _ table: *u64) -> (BinWindow,u32) {
+    var window = codec_kernels.WindowFrame(range: w.range,gap: w.gap,used: w.used,cursor: w.cursor,low: 0,start: 0,last: 0,contexts: [0;16])
+    let frame = &window
+    let bin = asm -> (bin: u64) {
+        var range, gap, used, zero, lps, t: r
+        var count: r("rcx")
+        codec_kernels.load_window(range,gap,used,frame)
+        codec_kernels.reserve_bits(gap,used,frame,bytes,count,lps,48)
+        mov zero.d, #0
+        context_bin(range,gap,used,zero,state,table,bin,count,lps,t)
+        codec_kernels.store_window(range,gap,used,frame)
+    }
+    return (BinWindow(range: window.range,gap: window.gap,used: window.used,cursor: window.cursor),u32(truncating: bin))
+}

@@ -1,0 +1,122 @@
+import core
+import media_error
+
+public enum Kind: core.Equatable { case video; case audio; case subtitle; case other }
+public enum Codec: core.Equatable {
+    case unknown
+    case h264; case hevc; case vvc; case av1; case vp8; case vp9; case mpeg2; case mjpeg
+    case aac; case mp3; case opus; case vorbis; case pcm; case pcm_float; case flac; case alac; case mp1; case mp2; case ac3; case eac3
+}
+public func kind(_ codec: Codec) -> Kind {
+    switch codec {
+    case .h264, .hevc, .vvc, .av1, .vp8, .vp9, .mpeg2, .mjpeg: return .video
+    case .aac, .mp3, .opus, .vorbis, .pcm, .pcm_float, .flac, .alac, .mp1, .mp2, .ac3, .eac3: return .audio
+    case .unknown: return .other
+    }
+}
+
+public func has_units(_ codec: Codec) -> Bool { return codec == .h264 || codec == .hevc || codec == .vvc }
+public func name(_ codec: Codec) -> StaticString {
+    switch codec {
+    case .h264: return "h264"
+    case .hevc: return "hevc"
+    case .vvc: return "vvc"
+    case .av1: return "av1"
+    case .vp8: return "vp8"
+    case .vp9: return "vp9"
+    case .mpeg2: return "mpeg2video"
+    case .mjpeg: return "mjpeg"
+    case .aac: return "aac"
+    case .mp3: return "mp3"
+    case .opus: return "opus"
+    case .vorbis: return "vorbis"
+    case .pcm: return "pcm"
+    case .pcm_float: return "pcm_float"
+    case .flac: return "flac"
+    case .alac: return "alac"
+    case .mp1: return "mp1"
+    case .mp2: return "mp2"
+    case .ac3: return "ac3"
+    case .eac3: return "eac3"
+    case .unknown: return "unknown"
+    }
+}
+
+public struct Video {
+    public var width: Int = 0; public var height: Int = 0
+    public var sar_num: Int = 1; public var sar_den: Int = 1
+    public var primaries: Int = 2; public var transfer: Int = 2; public var matrix: Int = 2
+    public var range: Int = 0
+    public var reorder: Int = -1
+}
+public struct Audio {
+    public var channels: Int = 0; public var rate: Int = 0; public var bits: Int = 0
+    public var layout: Int = 0
+    public var delay: Int = 0
+    public var preroll_ns: Int = 0
+}
+public struct StreamInfo {
+    public var kind: Kind; public var codec: Codec
+    public var id: Int = 0
+    public var num: Int; public var den: Int
+    public var video: Video = Video(); public var audio: Audio = Audio()
+    public var config: core.Buffer<u8>
+    public var source_id: core.Buffer<u8>
+    public var language: core.Buffer<u8>; public var title: core.Buffer<u8>
+    public var is_default: Bool = true; public var forced: Bool = false
+    public var duration: Int = 0
+}
+public func info(_ codec: Codec, _ num: Int, _ den: Int) -> StreamInfo {
+    return StreamInfo(kind: kind(codec),codec: codec,num: num,den: den,config: core.buffer<u8>(capacity: 0),
+        source_id: core.buffer<u8>(capacity: 0),language: core.buffer<u8>(capacity: 0),title: core.buffer<u8>(capacity: 0))
+}
+public func copy(_ s: borrowing StreamInfo) -> Result<StreamInfo,i32> {
+    var out = info(s.codec,s.num,s.den)
+    out.kind = s.kind; out.id = s.id; out.video = s.video; out.audio = s.audio
+    out.is_default = s.is_default; out.forced = s.forced; out.duration = s.duration
+    append(&out.config,s.config.span())?; append(&out.source_id,s.source_id.span())?
+    append(&out.language,s.language.span())?; append(&out.title,s.title.span())?
+    return .ok(consume out)
+}
+
+public struct Packet {
+    public var stream: Int = 0
+    public var pts: Int = 0
+    public var dts: Optional<Int> = .none
+    public var duration: Int = 0
+    public var key: Bool = false
+    public var discard_ns: Int = 0
+    public var restart: Bool = false
+}
+
+public protocol Reader {
+    func streams() -> ReadSpan<StreamInfo> from self
+    mutating func next() -> Result<Optional<Packet>,i32>
+    func bytes() -> ReadSpan<u8> from self
+    mutating func seek(_ seconds: f64) -> Result<(),i32>
+    mutating func select(_ stream: Int) {}
+    func configuration() -> Int { return 0 }
+    func duration() -> f64 { return 0 }
+}
+
+public protocol Writer {
+    mutating func add_stream(_ info: borrowing StreamInfo) -> Result<Int,i32>
+    mutating func begin() -> Result<(),i32>
+    mutating func write(_ packet: Packet, _ bytes: ReadSpan<u8>) -> Result<(),i32>
+    mutating func finish() -> Result<(),i32>
+}
+
+public func append(_ out: inout core.Buffer<u8>, _ bytes: ReadSpan<u8>) -> Result<(),i32> {
+    return if core.try_append_bytes(&out,bytes) { .ok(()) } else { .err(media_error.out_of_memory) }
+}
+
+public func put(_ out: inout core.Buffer<u8>, _ value: Int, _ width: Int) -> Result<(),i32> {
+    var b = [u8(0);8]
+    for i in 0..<width { b[i] = u8((value>>(8*(width-1-i)))&255) }
+    return append(&out,b[0..<width])
+}
+public func put_little(_ out: inout core.Buffer<u8>, _ value: Int, _ width: Int) -> Result<(),i32> {
+    var b = [u8(0);8]
+    for i in 0..<width { b[i] = u8((value>>(8*i))&255) }
+    return append(&out,b[0..<width])
+}

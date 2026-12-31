@@ -1,0 +1,9 @@
+// Checked multiplication in a Vulkan shader emits a 64-bit division.
+import gpu
+
+@kernel
+func product(_ t: gpu.ThreadInfo, _ width: u32, _ out: gpu.GridWrite<u32>) {
+    out.write(t.global_index, u32(truncating: t.global_index.value) * width)
+}
+
+func main() -> Int { return 0 }

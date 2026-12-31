@@ -1,0 +1,208 @@
+// The staged rotations round at the points specified in section 8.7. Keeping
+// the ADST products wide until the following sum matters at 10 and 12 bits.
+import vp9_tables
+import core
+import raw
+import bits
+import vp9_rows
+
+let reversed: [u8;32] = [0,16,8,24,4,20,12,28,2,18,10,26,6,22,14,30,1,17,9,25,5,21,13,29,3,19,11,27,7,23,15,31]
+@inline(.always) func reverse(_ v: Int, _ bits: Int) -> Int { return Int(reversed[v])>>(5-bits) }
+@inline(.always) func cosine(_ angle: Int) -> Int {
+    let a = angle&127; let n = if a > 64 { 128-a } else { a }
+    return if n <= 32 { Int(vp9_tables.cos64_lookup[n]) } else { -Int(vp9_tables.cos64_lookup[64-n]) }
+}
+
+@inline(.always) func rotate<T: core.SignedInteger, const L: Int>(_ t: inout [[T;L];32], _ a: Int, _ b: Int, _ angle: Int, _ flip: Bool, _ rounded: Bool) {
+    let c = cosine(angle); let s = cosine(angle-32)
+    for lane in 0..<L {
+        let u = Int(t[a][lane]); let v = Int(t[b][lane])
+        var x = u &* c &- v &* s; var y = u &* s &+ v &* c
+        if rounded { x = (x &+ 8192)>>14; y = (y &+ 8192)>>14 }
+        t[a][lane] = T(truncating: if flip { y } else { x }); t[b][lane] = T(truncating: if flip { x } else { y })
+    }
+}
+@inline(.always) func sum<T: core.SignedInteger, const L: Int>(_ t: inout [[T;L];32], _ a: Int, _ b: Int, _ flip: Bool, _ rounded: Bool) {
+    for lane in 0..<L {
+        let x = t[a][lane]; let y = t[b][lane]
+        if rounded { t[a][lane] = (x &+ y &+ 8192)>>14; t[b][lane] = (x &- y &+ 8192)>>14 }
+        else if flip { t[a][lane] = y &- x; t[b][lane] = y &+ x }
+        else { t[a][lane] = x &+ y; t[b][lane] = x &- y }
+    }
+}
+@inline(.always) func dct<T: core.SignedInteger, const L: Int, const LOG: Int>(_ t: inout [[T;L];32]) {
+    const log = LOG
+    let src = t
+    const for i in 0..<(1<<log) { t[i] = src[reverse(i,log)] }
+    rotate<T,L>(&t,0,1,16,true,true)
+    const for k in 2..<(LOG+1) {
+        const n = 1<<k; const half = n>>1; const q = n>>2; const e = n>>3
+        const for i in 0..<q { rotate<T,L>(&t,half+i,n-1-i,32-reverse(half+i,5),false,true) }
+        if k >= 3 { const for i in 0..<e { const for j in 0..<2 { sum<T,L>(&t,half+4*i+2*j,half+1+4*i+2*j,j==1,false) } } }
+        if k == 5 {
+            const for i in 0..<2 { const for j in 0..<2 { rotate<T,L>(&t,30-8*j-4*i,17+8*j+4*i,28-16*i+56*j,true,true) } }
+            const for i in 0..<2 { const for j in 0..<4 { sum<T,L>(&t,16+4*j+i,19+4*j-i,(j&1)==1,false) } }
+        }
+        if k >= 4 {
+            const for i in 0..<(k-3) { const for j in 0..<2 { rotate<T,L>(&t,n-k+2-i-q*j,half+k-3+i+q*j,24+48*j,true,true) } }
+            const for i in 0..<(2*k-6) { const for j in 0..<2 { sum<T,L>(&t,half+q*j+i,half+q-1+q*j-i,j==1,false) } }
+        }
+        if k >= 3 { const for i in 0..<e { rotate<T,L>(&t,n-e-1-i,half+e+i,16,true,true) } }
+        const for i in 0..<half { sum<T,L>(&t,i,n-1-i,false,false) }
+    }
+}
+@inline(.always) func adst<T: core.SignedInteger, const L: Int, const LOG: Int>(_ t: inout [[T;L];32]) {
+    const log = LOG
+    if log == 2 {
+        for lane in 0..<L {
+            let a = Int(t[0][lane]); let b = Int(t[1][lane]); let c = Int(t[2][lane]); let d = Int(t[3][lane])
+            let x = 5283*a+15212*c+9929*d; let y = 9929*a-5283*c-15212*d
+            let z = 13377*(a-c+d); let v = 13377*b
+            t[0][lane] = T(truncating: (x+v+8192)>>14); t[1][lane] = T(truncating: (y+v+8192)>>14)
+            t[2][lane] = T(truncating: (z+8192)>>14); t[3][lane] = T(truncating: (x+y-v+8192)>>14)
+        }
+        return
+    }
+    const n = 1<<log; let src = t
+    const for i in 0..<(n/2) { t[2*i] = src[n-1-2*i]; t[2*i+1] = src[2*i] }
+    const for i in 0..<(n/2) { rotate<T,L>(&t,2*i,1+2*i,32-16/n-64*i/n,true,false) }
+    const for i in 0..<(n/2) { sum<T,L>(&t,i,n/2+i,false,true) }
+    if log == 4 {
+        const for i in 0..<4 { rotate<T,L>(&t,8+2*i,9+2*i,28-16*i,true,false) }
+        const for i in 0..<4 { sum<T,L>(&t,8+i,12+i,false,true); sum<T,L>(&t,i,4+i,false,false) }
+    }
+    const for j in 0..<(n/8) {
+        let base = 8*j
+        const for i in 0..<2 { rotate<T,L>(&t,base+4+3*i,base+5+i,24-16*i,true,false) }
+        const for i in 0..<2 { sum<T,L>(&t,base+4+i,base+6+i,false,true); sum<T,L>(&t,base+i,base+2+i,false,false) }
+    }
+    const for i in 0..<(n/4) {
+        if log == 3 { rotate<T,L>(&t,2+4*i,3+4*i,16,true,true) }
+        else { rotate<T,L>(&t,2+4*i,3+4*i,48+64*((i>>1)^(i&1)),false,true) }
+    }
+    let out = t
+    const for i in 0..<n {
+        let j = reverse(i^(i>>1),log)
+        let neg = if log == 3 { (i&1) != 0 } else { i == 1 || i == 3 || i == 13 || i == 15 }
+        for lane in 0..<L { t[i][lane] = if neg { -out[j][lane] } else { out[j][lane] } }
+    }
+}
+func wht<T: core.SignedInteger, const L: Int>(_ t: inout [[T;L];32], _ shift: Int) {
+    for lane in 0..<L {
+        var a = t[0][lane]>>T(shift); var c = t[1][lane]>>T(shift); var d = t[2][lane]>>T(shift); var b = t[3][lane]>>T(shift)
+        a += c; d -= b; let e = (a-d)>>1; b = e-b; c = e-c
+        t[0][lane] = a-b; t[1][lane] = b; t[2][lane] = c; t[3][lane] = d+c
+    }
+}
+
+func transform<T: core.SignedInteger, const L: Int, const LOG: Int, const INPUT: Int>(_ values: WriteSpan<i32>, _ kind: Int, _ lossless: Bool) {
+    const N = 1<<LOG; const SHIFT = if LOG >= 4 { 6 } else { LOG+2 }
+    assert(values.count >= N*N)
+    unsafe {
+        let block = raw.cast<i32,[[i32;N];N]>(&values[0])
+        const for pass in 0..<2 {
+            let groups = if pass == 0 { INPUT/L } else { N/L }
+            for group in 0..<groups {
+                var t = [[T(0);L];32]
+                for j in 0..<INPUT { for lane in 0..<L {
+                    let i = L*group+lane
+                    t[j][lane] = T(truncating: if pass == 0 { block.pointee[i][j] } else { block.pointee[j][i] })
+                } }
+                if LOG == 2 && lossless { wht<T,L>(&t,if pass == 0 { 2 } else { 0 }) }
+                else if LOG < 5 && INPUT == N && (kind & (if pass == 0 { 2 } else { 1 })) != 0 { adst<T,L,LOG>(&t) }
+                else { dct<T,L,LOG>(&t) }
+                for j in 0..<N { for lane in 0..<L {
+                    let i = L*group+lane; let v = Int(t[j][lane])
+                    if pass == 0 { block.pointee[i][j] = i32(truncating: v) }
+                    else { block.pointee[j][i] = i32(truncating: if lossless { v } else { (v &+ (1<<(SHIFT-1)))>>SHIFT }) }
+                } }
+            }
+        }
+    }
+}
+
+func eight_add<const INPUT: Int>(_ values: ReadSpan<i32>, _ dst: inout vp9_rows.Rows<u8>,
+    _ px: Int, _ py: Int, _ depth: Int) {
+    let bytes = (depth+7)>>3; let maximum = i32((1<<depth)-1)
+    unsafe {
+        let output = dst.rectangle(px*bytes,py,8*bytes,8)
+        var middle = [[[i32(0);4];8];2]
+        for group in 0..<(INPUT/4) {
+            var t = [[i32(0);4];32]
+            const for j in 0..<INPUT { for lane in 0..<4 { t[j][lane] = values[(group*4+lane)*8+j] } }
+            dct<i32,4,3>(&t)
+            const for j in 0..<8 { for lane in 0..<4 { middle[j/4][group*4+lane][j&3] = t[j][lane] } }
+        }
+        for group in 0..<2 {
+            var t = [[i32(0);4];32]
+            const for j in 0..<INPUT { t[j] = middle[group][j] }
+            dct<i32,4,3>(&t)
+            for j in 0..<8 {
+                let ptr = raw.offset(output,by: j*dst.pitch+4*group*bytes)
+                if depth == 8 {
+                    let out = raw.cast<u8,[u8;4]>(ptr); var pixels = raw.read_unaligned(raw.as_const(out))
+                    for lane in 0..<4 {
+                        let v = i32(pixels[lane]) &+ ((t[j][lane] &+ 16)>>5)
+                        pixels[lane] = u8(truncating: core.clamp(v,lower: i32(0),upper: i32(255)))
+                    }
+                    raw.write_unaligned(out,value: pixels)
+                } else {
+                    let out = raw.cast<u8,[u16;4]>(ptr); var pixels = raw.read_unaligned(raw.as_const(out))
+                    for lane in 0..<4 {
+                        let v = i32(bits.from_little(pixels[lane])) &+ ((t[j][lane] &+ 16)>>5)
+                        pixels[lane] = bits.to_little(u16(truncating: core.clamp(v,lower: i32(0),upper: maximum)))
+                    }
+                    raw.write_unaligned(out,value: pixels)
+                }
+            }
+        }
+    }
+}
+package func try_add_eight(_ values: ReadSpan<i32>, _ dst: inout vp9_rows.Rows<u8>,
+    _ px: Int, _ py: Int, _ depth: Int, _ eob: Int) -> Bool {
+    if eob <= 12 {
+        if !fits_dct<3,4>(values) { return false }
+        eight_add<4>(values,&dst,px,py,depth)
+    } else {
+        if !fits_dct<3,8>(values) { return false }
+        eight_add<8>(values,&dst,px,py,depth)
+    }
+    return true
+}
+// A Q14 rotation and a butterfly are both bounded by the sum of the
+// absolute inputs. Propagating that bound through dct gives maximum gains
+// of 4, 12, 44 and 172 per pass. These cutoffs keep even the second pass
+// inside i32. Larger coefficients retain the full-width scalar arithmetic.
+func fits_dct<const LOG: Int, const INPUT: Int>(_ values: ReadSpan<i32>) -> Bool {
+    const N = 1<<LOG
+    var bits = i32(0)
+    for y in 0..<INPUT { for x in 0..<INPUT {
+        let v = values[y*N+x]; bits |= v ^ (v>>31)
+    } }
+    const LIMIT = if LOG == 2 { 1<<26 } else { if LOG == 3 { 1<<23 } else { if LOG == 4 { 1<<20 } else { 1<<16 } } }
+    return bits < i32(LIMIT)
+}
+func dct_block<const LOG: Int, const INPUT: Int>(_ values: WriteSpan<i32>) {
+    if fits_dct<LOG,INPUT>(values[0..<values.count]) { transform<i32,4,LOG,INPUT>(consume values,0,false) }
+    else { transform<Int,1,LOG,INPUT>(consume values,0,false) }
+}
+public func inverse(_ values: WriteSpan<i32>, _ tx: Int, _ kind: Int, _ lossless: Bool, _ eob: Int) {
+    switch tx {
+    case 0:
+        if kind == 0 && !lossless { dct_block<2,4>(consume values) }
+        else { transform<Int,1,2,4>(consume values,kind,lossless) }
+    case 1:
+        if kind != 0 { transform<Int,1,3,8>(consume values,kind,false) }
+        else if eob <= 12 { dct_block<3,4>(consume values) }
+        else { dct_block<3,8>(consume values) }
+    case 2:
+        if kind != 0 { transform<Int,1,4,16>(consume values,kind,false) }
+        else if eob <= 10 { dct_block<4,4>(consume values) }
+        else if eob <= 38 { dct_block<4,8>(consume values) }
+        else { dct_block<4,16>(consume values) }
+    default:
+        if eob <= 34 { dct_block<5,8>(consume values) }
+        else if eob <= 135 { dct_block<5,16>(consume values) }
+        else { dct_block<5,32>(consume values) }
+    }
+}

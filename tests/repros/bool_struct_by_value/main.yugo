@@ -1,0 +1,11 @@
+unsafe module
+import io
+import lib
+import core
+struct B { var a: i8 = 3; var b: i8 = 4; var fi: u8 = 0 }
+func inner<T: core.UnsignedInteger, const D: Int>(_ q: *mut T, _ p: Int, _ b: *mut B, _ soft: Bool) {
+    let c = Int((*b).fi)
+    var e = lib.E(); e.above = true; e.width = 3; e.height = 7; e.smooth = soft
+    lib.show<T,D>(q,2,3,4,if c == 13 { 0 } else { c },3*Int(if p == 0 { (*b).a } else { (*b).b }),if p == 0 { Int((*b).fi)-1 } else { -1 },e)
+}
+func main() -> Int { var p = [u8(1);64]; var b = B(); inner<u8,8>(&p[8],0,&b,true); return 0 }

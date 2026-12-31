@@ -1,0 +1,68 @@
+unsafe module
+import core
+import raw
+import vvc_kernels
+import vvc_motion
+import vvc_params
+import vvc_records
+
+package let coded: u16 = 64; package let coded_cr: u16 = 128; package let intra: u16 = 256; package let bdpcm: u16 = 512; package let ciip: u16 = 1024; package let subblock: u16 = 2048
+package let left: u16 = 4096; package let top: u16 = 8192; package let inner_left: u16 = 16384; package let inner_top: u16 = 32768
+
+package struct Zone { package var tile: u16 = 0; package var subpicture: u8 = 0; package var open: Bool = true }
+package struct Grids {
+    package var stride: Int = 0; package var rows: Int = 0; package var luma: *mut u16; package var chroma: *mut u16
+    package var chroma_qp: *mut u16; package var qps: *i8; package var fields: *vvc_motion.Field; package var shape: *u16
+    package var ctus: *vvc_records.Ctu; package var zones: *Zone; package var wide: Int = 0; package var high: Int = 0; package var ctb: Int = 7
+    package var across_slices: Bool = true; package var across_tiles: Bool = true; package var lines: vvc_params.Lines = vvc_params.Lines()
+}
+
+package func cells(_ to: *mut u16, _ stride: Int, _ cols: Int, _ rows: Int, _ v: u16) {
+    if rows <= 0 || cols <= 0 { return }
+    const if vvc_kernels.has_blocks { vvc_kernels.stamp(raw.cast<u16,u8>(to),2*stride,u64(v)*0x0001000100010001,2*cols,rows); return }
+    for j in 0..<rows { let row = raw.offset(to,by: j &* stride); for i in 0..<cols { *raw.offset(row,by: i) = v } }
+}
+package func bytes(_ to: *mut u8, _ stride: Int, _ cols: Int, _ rows: Int, _ v: u8) {
+    if rows <= 0 || cols <= 0 { return }
+    const if vvc_kernels.has_blocks { vvc_kernels.stamp(to,stride,u64(v)*0x0101010101010101,cols,rows); return }
+    for j in 0..<rows { let row = raw.offset(to,by: j &* stride); for i in 0..<cols { *raw.offset(row,by: i) = v } }
+}
+
+package safe func set_cells(_ grid: WriteSpan<u16>, _ first: Int, _ stride: Int, _ cols: Int, _ rows: Int, _ v: u16) {
+    if rows <= 0 || cols <= 0 { return }
+    if first < 0 || stride < cols { return }; grid[first+(rows-1)*stride+cols-1] = v; unsafe { cells(&grid[first],stride,cols,rows,v) }
+}
+package safe func set_bytes(_ grid: WriteSpan<u8>, _ first: Int, _ stride: Int, _ cols: Int, _ rows: Int, _ v: u8) {
+    if rows <= 0 || cols <= 0 { return }
+    if first < 0 || stride < cols { return }; grid[first+(rows-1)*stride+cols-1] = v; unsafe { bytes(&grid[first],stride,cols,rows,v) }
+}
+package safe func set_signed(_ grid: WriteSpan<i8>, _ first: Int, _ stride: Int, _ cols: Int, _ rows: Int, _ v: i8) {
+    if rows <= 0 || cols <= 0 { return }
+    if first < 0 || stride < cols { return }; grid[first+(rows-1)*stride+cols-1] = v; unsafe { let at: *mut i8 = &grid[first]; bytes(raw.cast<i8,u8>(at),stride,cols,rows,u8(truncating: v)) }
+}
+
+package func fill(_ to: *mut u16, _ stride: Int, _ x: Int, _ y: Int, _ w: Int, _ h: Int, _ v: u16) {
+    let first = raw.offset(to,by: (y>>2)*stride+(x>>2)); let cols = (w+3)>>2; let rows = (h+3)>>2
+    cells(first,stride,cols,1,v|top); cells(raw.offset(first,by: stride),stride,cols,rows-1,v)
+    for j in 0..<rows { let q = raw.offset(first,by: j &* stride); *q = *q|left }
+}
+
+package func seams(_ to: *mut u16, _ stride: Int, _ x: Int, _ y: Int, _ w: Int, _ h: Int, _ split: Bool) {
+    let first = raw.offset(to,by: (y>>2)*stride+(x>>2)); let cols = w>>2; let rows = h>>2
+    if !split {
+        for j in 0..<rows { let q = raw.offset(first,by: j &* stride); *q = *q|inner_left }
+        for i in 0..<cols { let q = raw.offset(first,by: i); *q = *q|inner_top }; return
+    }
+    for j in 0..<rows { for i in 0..<cols { let q = raw.offset(first,by: j &* stride &+ i); *q = *q|subblock|(if i&1 == 0 { inner_left } else { 0 })|(if j&1 == 0 { inner_top } else { 0 }) } }
+}
+package func paint(_ to: *mut u16, _ stride: Int, _ x: Int, _ y: Int, _ w: Int, _ h: Int, _ v: u16) {
+    let first = raw.offset(to,by: (y>>2)*stride+(x>>2)); let cols = (w+3)>>2; let rows = (h+3)>>2
+    cells(first,stride,cols,rows,v)
+}
+
+package func joined(_ g: *Grids, _ a: Int, _ b: Int, _ both: Bool) -> Bool {
+    let p = *raw.offset_const((*g).zones,by: a); let q = *raw.offset_const((*g).zones,by: b)
+    if p.subpicture != q.subpicture && (!p.open || (both && !q.open)) { return false }
+    if !(*g).across_tiles && p.tile != q.tile { return false }
+    return (*g).across_slices || (*raw.offset_const((*g).ctus,by: a)).slice == (*raw.offset_const((*g).ctus,by: b)).slice
+}

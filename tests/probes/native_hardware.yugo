@@ -1,0 +1,73 @@
+import core
+import probe_status
+import media_error
+import hardware_frame
+import io
+import media
+import media_cancel
+import media_engine
+import platform
+import media_stdout
+import raw
+import system
+import video_frame
+import video_input
+
+unsafe func show(_ f: platform.BWVideoFrame) -> Result<(), i32> {
+    let bytes = Int(f.color.sample_bytes)
+    media_stdout.plane(f.planes[0], Int(f.strides[0]), f.color.width * bytes, f.color.height)?
+    for i in 1..<3 {
+        media_stdout.plane(f.planes[i], Int(f.strides[i]), f.color.chroma_width * bytes, f.color.chroma_height)?
+    }
+    return .ok(())
+}
+
+unsafe func show_kept(_ frame: borrowing video_frame.Frame, _ pixels: inout core.Buffer<u8>) -> Result<(),i32> {
+    var f = frame.view()
+    if f.surface == nil { return show(f) }
+    var mapped = media.bw_frame_alloc()
+    if mapped == nil { return .err(media_error.out_of_memory) }
+    defer { media.bw_frame_free(&mapped) }
+    let picture = media.BWDecodedFrame(
+        surface: f.surface, data: [nil, nil], linesize: [0, 0],
+        width: i32(f.color.width), height: i32(f.color.height),
+        deep: if f.color.big_endian == 2 { 1 } else { 0 }, locked: 0, number: 0
+    )
+    let made = media.bw_hardware_decoder_map(mapped, &picture)
+    if made < 0 { return .err(made) }
+    mapped.pointee.width = i32(f.color.width+Int(f.left)); mapped.pointee.height = i32(f.color.height+Int(f.top))
+    let p = hardware_frame.unpack(raw.as_const(mapped),f.color.width,f.color.height,Int(f.left),Int(f.top),&pixels)?
+    if p.deep != (f.color.big_endian == 2) { return .err(media_error.failed) }
+    let bytes = pixels.span(); f.planes = [&bytes[0],&bytes[p.cb],&bytes[p.cr]]; f.strides = [i32(p.luma),i32(p.chroma),i32(p.chroma)]
+    return show(f)
+}
+unsafe func decode(_ path: ReadSpan<u8>, _ use: media_engine.Hardware, _ direct: Bool, _ start: f64) -> Result<(),i32> {
+    var bytes = core.buffer<u8>(capacity: path.count+1); _ = core.try_append_bytes(&bytes,path); bytes.append(0)
+    var input = video_input.open(bytes.span(),.native,media_cancel.token(),0,hardware: use,direct: direct)?
+    if start > 0.0 { input.seek(start,generation: 0)? }
+    var last: Optional<platform.BWVideoFrame> = .none; var times = 0; var count = 0; var kept = core.deque<video_frame.Frame>(capacity: 8); var pixels = core.buffer<u8>(capacity: 0)
+    let storage = video_frame.pool(limit: 1 << 30)
+    while input.next()? {
+        if input.timestamp() < start-0.001 { continue }
+        let f = input.source.pointee.view(true)?; count += 1
+        last = .some(f)
+        times = (times*31+Int(input.timestamp()*1.0e6+0.5)*7+Int(input.source.pointee.frame_duration()*1.0e6+0.5)) % 1000003
+        if !direct { show(f)?; continue }
+        kept.push_back(video_frame.copy_pooled(f,pts: 0.0,generation: 0,limit: 1 << 30,storage: storage)?)
+        if kept.count() > 5 { if let first = kept.pop_front() { show_kept(first,&pixels)? } }
+    }
+    while let first = kept.pop_front() { show_kept(first,&pixels)? }
+    if let f = last { io.eprint_line("look \(f.color.width)x\(f.color.height) \(f.display_aspect) \(f.color.primaries) \(f.color.transfer) \(f.color.kr) \(f.color.luma_scale) \(f.color.chroma_origin_x) \(times)") }
+    io.eprint_line("\(count) \(input.source.pointee.device())")
+    return .ok(())
+}
+func main() -> Int {
+    guard case .ok(let args) = system.Environment.arguments(allocator: core.system_allocator()) else { return probe_status.usage }
+    if args.count() < 3 { return probe_status.usage }
+    let word = args[2].span()
+    let direct = core.bytes_equal(word,core.string_bytes("direct"))
+    let use: media_engine.Hardware = if direct || core.bytes_equal(word,core.string_bytes("on")) { .on } else if core.bytes_equal(word,core.string_bytes("off")) { .off } else { .auto }
+    var start = 0.0
+    if args.count() > 3 { if let s = core.parse_float64(args[3].span()) { start = s } }
+    unsafe { switch decode(args[1].span(),use,direct,start) { case .ok(_): return probe_status.success; case .err(let e): io.eprint_line("error \(e)"); return probe_status.failure } }
+}

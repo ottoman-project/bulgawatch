@@ -1,0 +1,303 @@
+import vp9_filter
+import sync
+import raw
+import vp9_motion
+import vp9_mask
+import codec_workers
+import vp9_rows
+import core
+import codec_picture
+import vp8_bits
+import vp9_block
+import vp9_header
+import vp9_entropy
+import vp9_tables
+import vp9_predict
+import media_error
+
+struct Progress {
+    var columns: [Int;4] = [0;4]; var ready: Int = 0; var next_plane: Int = 0
+}
+struct Pipeline {
+    let state: Mutex<Progress>; let changed: sync.Condvar
+
+    func advance(_ column: Int, _ end: Int, _ total: Int) {
+        let lock = core.lock_mutex(self.state)
+        if lock.pointee.ready < 0 { return }
+        var ready = -1
+        if end >= 0 {
+            lock.pointee.columns[column] = end
+            let c = lock.pointee.columns
+            let common = core.min(core.min(c[0],c[1]),core.min(c[2],c[3]))
+            ready = if common == total { total } else { core.max(0,common-1) }
+        }
+        if lock.pointee.ready == ready { return }
+        lock.pointee.ready = ready
+        drop(lock); self.changed.notify_all()
+    }
+    func claim_plane() -> Int {
+        let lock = core.lock_mutex(self.state); let i = lock.pointee.next_plane
+        lock.pointee.next_plane += 1; return i
+    }
+    // Failure wakes workers even if the failed column never publishes another row.
+    func available(_ first: Int) -> Int {
+        var pending = { [first] mutating (s: borrowing Progress) -> Bool in return s.ready >= 0 && s.ready <= first }
+        let lock = self.changed.wait_while(core.lock_mutex(self.state),self.state,&pending)
+        return lock.pointee.ready
+    }
+}
+func pipeline(_ enabled: Bool, _ columns: Int, _ rows: Int) -> Optional<Pipeline> {
+    if !enabled { return .none }
+    var progress = Progress()
+    for i in columns..<4 { progress.columns[i] = rows }
+    guard case .ok(let state) = core.try_mutex(consume progress,allocator: core.allocator()) else { return .none }
+    return .some(Pipeline(state: consume state,changed: sync.condvar()))
+}
+
+func decode_row(_ grid: inout vp9_block.Grid, _ out: inout vp9_block.Surface, _ inputs: borrowing vp9_block.TileInputs,
+    _ tile: inout vp9_entropy.Tile, _ b: ReadSpan<u8>, _ h: borrowing vp9_header.Header, _ coding: borrowing vp9_entropy.Coding,
+    _ f: borrowing vp9_header.Features, _ p: borrowing vp9_entropy.Probs, _ bank: borrowing vp9_predict.Pictures, _ y: Int) -> Result<(),i32> {
+    grid.left = [0;48]; var x = grid.start
+    out.modes.select_row(y>>3)
+    while x < grid.end {
+        out.inherited_slot = -1
+        grid.partition(&tile,b,h,coding,f,p,bank,&out,inputs,x,y,3)?
+        if h.level != 0 {
+            out.masks.row(y/8)[(x-grid.start)/8] = vp9_mask.build(out.modes.current_row()[(x-grid.start)>>3],x,y,grid.cols,grid.rows,
+                h.format.sub_x,h.format.sub_y,inputs.levels)
+        }
+        out.masks.row(y/8)[(x-grid.start)/8].inherited_slot = out.inherited_slot
+        x += 8
+    }
+    return .ok(())
+}
+
+func start_tile(_ tile: inout vp9_entropy.Tile, _ b: ReadSpan<u8>, _ from: Int, _ to: Int) -> Result<(),i32> {
+    tile.r = vp8_bits.reader(b,from,to)
+    if tile.r.half(b) != 0 { return .err(media_error.invalid_input) }
+    return .ok(())
+}
+
+// Tile rows can predict from the row above them. Tile columns are independent
+// until the loop filter. Each worker owns its picture strip and entropy state.
+func decode_column(_ grid: inout vp9_block.Grid, _ out: inout vp9_block.Surface, _ inputs: borrowing vp9_block.TileInputs, _ b: ReadSpan<u8>,
+    _ h: borrowing vp9_header.Header, _ coding: borrowing vp9_entropy.Coding, _ f: borrowing vp9_header.Features,
+    _ p: borrowing vp9_entropy.Probs, _ bank: borrowing vp9_predict.Pictures, _ from: [Int;4], _ to: [Int;4],
+    _ t: inout vp9_entropy.Tile, _ pipe: borrowing Optional<Pipeline>, _ column: Int) -> Result<(),i32> {
+    let sby = (grid.rows+7)>>3
+    for ty in 0..<(1<<h.tile_y) {
+        start_tile(&t,b,from[ty],to[ty])?
+        var y = 8*((ty*sby)>>h.tile_y); let stop = core.min(grid.rows,8*(((ty+1)*sby)>>h.tile_y))
+        while y < stop {
+            decode_row(&grid,&out,inputs,&t,b,h,coding,f,p,bank,y)?
+            y += 8
+            let completed = y/8
+            if h.tile_x < 2 || completed%2 == 0 || completed == sby {
+                if case .some(let gate) = borrow pipe { gate.pointee.advance(column,completed,sby) }
+            }
+        }
+        if !t.r.valid() { return .err(media_error.invalid_input) }
+    }
+    return .ok(())
+}
+public struct Column {
+    var logical: Int = 0
+    public var from: [Int;4] = [0;4]; public var to: [Int;4] = [0;4]
+    public var error: i32 = 0
+    var grid: vp9_block.Grid
+    var tile: vp9_entropy.Tile
+}
+public func column() -> Column {
+    let empty: [u8;0] = []
+    return Column(grid: vp9_block.Grid(above: core.buffer<u8>(capacity: 0)),tile: vp9_entropy.Tile(r: vp8_bits.reader(core.read_span(empty),0,0),adapting: false))
+}
+
+struct Destination {
+    let bytes: *mut u8; let count: Int
+    let modes: *mut vp9_block.ModeBlock; let mode_count: Int
+    let masks: *mut vp9_mask.Superblock; let mask_count: Int
+    let writes: vp9_filter.Writes
+    let format: codec_picture.Format
+    unsafe func plane(_ i: Int, _ left: Int, _ width: Int) -> vp9_rows.Rows<u8> {
+        let q = self.format.plane(i); let bytes = self.format.sample_bytes()
+        let sx = if i == 0 { 1 } else { self.format.sub_x }
+        let sy = if i == 0 { 1 } else { self.format.sub_y }
+        return vp9_rows.strip(self.bytes,self.count,q.offset,q.stride,left*8*bytes/sx,width*8*bytes/sx,self.format.coded_height/sy)
+    }
+    unsafe func filter(_ plane: Int, _ first: Int, _ end: Int, _ settings: borrowing vp9_mask.Settings) {
+        let sy = if plane == 0 { 1 } else { self.format.sub_y }; let sb = self.format.coded_width/64
+        let q = self.format.plane(plane); let row = core.max(0,first*64/sy-8)
+        let offset = q.offset+row*q.stride; let bytes = (end*64/sy-row)*q.stride
+        assert(first >= 0 && first < end && end <= self.format.coded_height/64)
+        assert(offset+bytes <= self.count && end*sb <= self.mask_count)
+        let band = vp9_filter.Band(first: first,end: end,pixel_row: row,stride: sb,
+            cols: (self.format.width+7)/8,rows: (self.format.height+7)/8)
+        vp9_filter.filter_band(raw.write_span(raw.offset(self.bytes,by: offset),count: bytes),
+            raw.read_span(raw.offset_const(raw.as_const(self.masks),by: first*sb),count: (end-first)*sb),band,self.format,settings,plane,self.writes)
+    }
+    unsafe func filter_ready(_ gate: borrowing Pipeline, _ first_plane: Int, _ end_plane: Int, _ settings: borrowing vp9_mask.Settings) {
+        let rows = self.format.coded_height/64
+        var first = 0
+        while first < rows {
+            let end = gate.available(first)
+            if end < 0 { return }
+            for plane in first_plane..<end_plane { self.filter(plane,first,end,settings) }
+            first = end
+        }
+    }
+    unsafe func surface(_ index: Int, _ nx: Int) -> vp9_block.Surface {
+        let sb = self.format.coded_width/64
+        let start = 8*(index*sb/nx); let width = 8*((index+1)*sb/nx)-start
+        return vp9_block.Surface(
+            masks: vp9_rows.strip(self.masks,self.mask_count,0,sb,start/8,width/8,self.format.coded_height/64),
+            planes: [self.plane(0,start,width),self.plane(1,start,width),self.plane(2,start,width)],
+            modes: vp9_motion.rows(self.modes,self.mode_count,sb,start/8,width/8,self.format.coded_height/64))
+    }
+}
+unsafe extension Destination: Sync {}
+
+func decode_serial(_ jobs: WriteSpan<Column>, _ target: borrowing Destination, _ inputs: borrowing vp9_block.TileInputs,
+    _ b: ReadSpan<u8>, _ h: borrowing vp9_header.Header, _ c: borrowing vp9_entropy.Coding, _ f: borrowing vp9_header.Features,
+    _ p: borrowing vp9_entropy.Probs, _ bank: borrowing vp9_predict.Pictures, _ settings: borrowing vp9_mask.Settings) -> Result<(),i32> {
+    let nx = jobs.count; let rows = h.format.coded_height/64
+    var filtered = 0
+    for ty in 0..<(1<<h.tile_y) {
+        for i in 0..<nx {
+            let from = jobs[i].from[ty]; let to = jobs[i].to[ty]
+            start_tile(&jobs[i].tile,b,from,to)?
+        }
+        for row in ((ty*rows)>>h.tile_y)..<(((ty+1)*rows)>>h.tile_y) {
+            for i in 0..<nx {
+                unsafe {
+                    var out = target.surface(i,nx)
+                    decode_row(&jobs[i].grid,&out,inputs,&jobs[i].tile,b,h,c,f,p,bank,row*8)?
+                }
+            }
+            // Keep the latest row unfiltered for intra prediction. The final
+            // pass can finish both remaining rows.
+            let end = if row+1 == rows { rows } else { row }
+            if filtered < end {
+                unsafe { for plane in 0..<3 { target.filter(plane,filtered,end,settings) } }
+                filtered = end
+            }
+        }
+        for i in 0..<nx { if !jobs[i].tile.r.valid() { return .err(media_error.invalid_input) } }
+    }
+    return .ok(())
+}
+
+struct TileRange {
+    var logical: Int = 0; var bytes: Int = 0
+    var from: [Int;4] = [0;4]; var to: [Int;4] = [0;4]
+}
+
+func schedule(_ jobs: WriteSpan<Column>, _ rows: Int, _ helpers: Int, _ chunk: Int) {
+    let nx = jobs.count
+    for i in 0..<nx { jobs[i].logical = i }
+    if helpers == 0 || chunk == 1 || nx > 64 { return }
+    var ranges = [TileRange();64]
+    for i in 0..<nx {
+        let from = jobs[i].from; let to = jobs[i].to; var bytes = 0
+        for y in 0..<rows { bytes += to[y]-from[y] }
+        var j = i
+        while j > 0 && ranges[j-1].bytes < bytes { ranges[j] = ranges[j-1]; j -= 1 }
+        ranges[j] = TileRange(logical: i,bytes: bytes,from: from,to: to)
+    }
+    let last = (nx-1)/chunk; var load = [0;4]; var next = [0;4]
+    for worker in 0..<(last+1) { next[worker] = worker*chunk }
+    for i in 0..<nx {
+        var best = -1
+        for n in 0..<(last+1) {
+            let worker = last-n
+            if next[worker] < core.min(nx,(worker+1)*chunk) && (best < 0 || load[worker] < load[best]) { best = worker }
+        }
+        let at = next[best]; let r = ranges[i]; next[best] += 1; load[best] += r.bytes
+        jobs[at].logical = r.logical; jobs[at].from = r.from; jobs[at].to = r.to
+    }
+}
+
+func decode_columns(_ jobs: WriteSpan<Column>, _ target: borrowing Destination, _ inputs: borrowing vp9_block.TileInputs,
+    _ b: ReadSpan<u8>, _ h: borrowing vp9_header.Header, _ c: borrowing vp9_entropy.Coding, _ f: borrowing vp9_header.Features,
+    _ p: borrowing vp9_entropy.Probs, _ bank: borrowing vp9_predict.Pictures, _ settings: borrowing vp9_mask.Settings,
+    _ workers: inout codec_workers.Team, _ helpers: Int, _ chunk: Int) -> Bool {
+    let nx = jobs.count
+    let sby = h.format.coded_height/64
+    let filtered = h.level != 0 && ((h.format.width+7)/8)*((h.format.height+7)/8) >= 4096
+    let available = if filtered && nx < 4 { workers.prepare(2*nx-1) } else { helpers }
+    let spare = core.max(0,available+1-nx)
+    let owners = if nx == 4 && helpers == 3 { 3 } else { spare }
+    let pipe = pipeline(filtered && owners > 0,nx,sby)
+    let run = { [target = borrow target,inputs = borrow inputs,b,h,c,f,p = borrow p,bank = borrow bank,pipe = borrow pipe,settings = borrow settings,nx,sby,owners] (slice: WriteSpan<Column>, _: Int) -> () in
+        for j in 0..<slice.count {
+            let index = slice[j].logical
+            unsafe {
+                var out = target.pointee.surface(index,nx)
+                let from = slice[j].from; let to = slice[j].to
+                if case .err(let e) = decode_column(&slice[j].grid,&out,inputs.pointee,b,h,c,f,p.pointee,bank.pointee,from,to,&slice[j].tile,pipe.pointee,index) {
+                    slice[j].error = e
+                    if case .some(let gate) = borrow pipe.pointee { gate.pointee.advance(index,-1,sby) }
+                }
+            }
+        }
+        if case .some(let gate) = borrow pipe.pointee {
+            let plane = gate.pointee.claim_plane()
+            if plane < owners {
+                let end = if plane+1 == owners { 3 } else { plane+1 }
+                unsafe { target.pointee.filter_ready(gate.pointee,plane,end,settings.pointee) }
+            }
+        }
+    }
+    if case .some(_) = borrow pipe {
+        if spare > 0 {
+            workers.for_lanes(inout jobs[0..<nx],helpers: available,run)
+            return true
+        }
+    }
+    workers.for_chunks(inout jobs[0..<nx],size: chunk,run)
+    if case .some(_) = borrow pipe { return true }
+    return false
+}
+
+public func reconstruct(_ jobs: WriteSpan<Column>, _ pixels: WriteSpan<u8>, _ modes: WriteSpan<vp9_block.ModeBlock>, _ masks: WriteSpan<vp9_mask.Superblock>,
+    _ inputs: borrowing vp9_block.TileInputs, _ b: ReadSpan<u8>, _ h: borrowing vp9_header.Header,
+    _ c: borrowing vp9_entropy.Coding, _ f: borrowing vp9_header.Features, _ p: borrowing vp9_entropy.Probs,
+    _ bank: borrowing vp9_predict.Pictures, _ settings: borrowing vp9_mask.Settings, _ workers: inout codec_workers.Team, _ parallel: Bool,
+    _ counts: inout vp9_entropy.Counts, _ writes: vp9_filter.Writes) -> Result<Bool,i32> {
+    let nx = 1<<h.tile_x; let sb = h.format.coded_width/64; let cols = (h.format.width+7)/8
+    assert(jobs.count == nx && sb >= nx)
+    let helpers = if parallel { workers.prepare(core.min(nx-1,3)) } else { 0 }
+    let chunk = (nx+helpers)/(helpers+1)
+    schedule(inout jobs[0..<nx],1<<h.tile_y,helpers,chunk)
+    for i in 0..<nx {
+        let index = jobs[i].logical
+        let start = 8*(index*sb/nx); let padded_end = 8*((index+1)*sb/nx)
+        let end = core.min(cols,padded_end)
+        jobs[i].grid.start = start; jobs[i].grid.end = end; jobs[i].grid.cols = cols
+        jobs[i].grid.rows = (h.format.height+7)/8; jobs[i].grid.stride = sb*8
+        if !core.try_resize_buffer(&jobs[i].grid.above,count: 6*(padded_end-start),fill: u8(0)) { return .err(media_error.out_of_memory) }
+        let above = jobs[i].grid.above.mutable_span()
+        for j in 0..<above.count { above[j] = 0 }
+        jobs[i].error = 0
+        jobs[i].tile.adapting = !h.frame_parallel && !h.tag.resilient
+        if jobs[i].tile.adapting { jobs[i].tile.counts = [[u32(0);2];vp9_tables.prob_count] }
+    }
+    let target: Destination
+    unsafe {
+        target = Destination(bytes: &pixels[0],count: pixels.count,modes: &modes[0],mode_count: modes.count,
+            masks: &masks[0],mask_count: masks.count,writes: writes,format: h.format)
+    }
+    let filtered: Bool
+    if !parallel && h.level != 0 {
+        decode_serial(inout jobs[0..<nx],target,inputs,b,h,c,f,p,bank,settings)?
+        filtered = true
+    } else {
+        filtered = decode_columns(inout jobs[0..<nx],target,inputs,b,h,c,f,p,bank,settings,&workers,helpers,chunk)
+    }
+    for j in 0..<nx {
+        if jobs[j].error != 0 { return .err(jobs[j].error) }
+        if jobs[j].tile.adapting {
+            for i in 0..<vp9_tables.prob_count { for k in 0..<2 { counts[i][k] += jobs[j].tile.counts[i][k] } }
+        }
+    }
+    return .ok(filtered)
+}

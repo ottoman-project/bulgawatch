@@ -1,0 +1,133 @@
+import ac3_tables
+import bit_window
+import codec_bits
+import core
+import media_error
+import raw
+
+const func scale_table() -> [f32;32] {
+    var t = [f32(0);32]; var v = 1.0
+    for i in 0..<32 { t[i] = f32(v); v *= 0.5 }
+    return t
+}
+
+public let scales: [f32;32] = scale_table()
+const func group_table(_ levels: Int, _ count: Int) -> [[f32;3];128] {
+    var t = [[f32(0);3];128]; let one = 1.0/f64(levels)
+    for i in 0..<128 {
+        var code = i
+        for k in 0..<count { t[i][count-1-k] = f32(f64(2*(code%levels)-levels+1)*one); code /= levels }
+    }
+    return t
+}
+let threes: [[f32;3];128] = group_table(3,3)
+let fives: [[f32;3];128] = group_table(5,3)
+let elevens: [[f32;3];128] = group_table(11,2)
+const widths: [u8;16] = [0,5,7,3,7,4,5,6,7,8,9,10,11,12,14,16]
+// How the code of a single value becomes a fraction: flip the sign bit of a
+// signed number, which leaves an even spread of codes, and then center it.
+// Pointers 3 and 5 stand for 7 and 15 such levels already. No bits give zero.
+struct Form { let width: u32; let flip: u32; let center: i32; let unit: f32 }
+const func form_table() -> [Form;16] {
+    var t = [Form(width: 0,flip: 0,center: 0,unit: 0);16]
+    t[3] = Form(width: 3,flip: 0,center: 6,unit: f32(1.0/7.0)); t[5] = Form(width: 4,flip: 0,center: 14,unit: f32(1.0/15.0))
+    for i in 6..<16 {
+        let w = Int(widths[i]); let steps = 1<<w
+        t[i] = Form(width: u32(w),flip: u32(steps/2),center: i32(steps),unit: f32(1.0/f64(steps)))
+    }
+    return t
+}
+let forms: [Form;16] = form_table()
+const hybrid_widths: [u8;20] = [0,2,3,4,5,7,8,9,3,4,5,6,7,8,9,10,11,12,14,16]
+const vector_starts: [Int;8] = [0,0,4,12,28,60,188,444]
+
+public struct Groups {
+    var three: [f32;3] = [0;3]; var five: [f32;3] = [0;3]; var eleven: [f32;3] = [0;3]
+    var threes_left: Int = 0; var fives_left: Int = 0; var elevens_left: Int = 0
+}
+public func groups() -> Groups { return Groups() }
+// Bins without bits become zero. Reading past the end gives zeros, so the
+// caller checks the position afterwards.
+public func read(_ b: ReadSpan<u8>, _ position: inout Int, _ g: inout Groups, _ exps: ReadSpan<u8>, _ pointers: ReadSpan<u8>, _ out: WriteSpan<f32>) {
+    let n = out.count
+    assert(exps.count == n && pointers.count == n && position >= 0)
+    if n == 0 { return }
+    var p = position
+    unsafe {
+        let kinds = &pointers[0]; let powers = &exps[0]; let to = &out[0]; let table = &forms[0]; let gains = &scales[0]
+        for i in 0..<n {
+            let kind = Int(raw.read_unaligned(raw.offset_const(kinds,by: i))&15)
+            let scale = raw.read_unaligned(raw.offset_const(gains,by: Int(raw.read_unaligned(raw.offset_const(powers,by: i))&31)))
+            var value = f32(0)
+            if kind == 1 {
+                if g.threes_left == 0 { g.three = threes[bit_window.top(bit_window.window(b,p),5)]; p += 5; g.threes_left = 3 }
+                value = g.three[3-g.threes_left]; g.threes_left -= 1
+            } else if kind == 2 {
+                if g.fives_left == 0 { g.five = fives[bit_window.top(bit_window.window(b,p),7)]; p += 7; g.fives_left = 3 }
+                value = g.five[3-g.fives_left]; g.fives_left -= 1
+            } else if kind == 4 {
+                if g.elevens_left == 0 { g.eleven = elevens[bit_window.top(bit_window.window(b,p),7)]; p += 7; g.elevens_left = 2 }
+                value = g.eleven[2-g.elevens_left]; g.elevens_left -= 1
+            } else {
+                let form = raw.read_unaligned(raw.offset_const(table,by: kind)); let w = Int(form.width)
+                let code = u32(bit_window.top(bit_window.window(b,p),w))^form.flip; p += w
+                value = f32(i32(code)*2-form.center)*form.unit
+            }
+            raw.write_unaligned(raw.offset(to,by: i),value: value*scale)
+        }
+    }
+    position = p
+}
+
+// The inverse DCT over the six blocks of a frame. Blocks at the same distance
+// from both ends share their even terms, and have opposite odd ones.
+@inline(.always) func over_blocks(_ x: borrowing [f32;6]) -> [f32;6] {
+    let a = x[0]+x[4]*0.7071067811865476; let b = x[2]*1.224744871391589; let c = x[0]-x[4]*1.4142135623730951
+    let p = x[1]+x[5]; let q = (x[1]-x[3]-x[5])
+    let o0 = p*0.3660254037844386+(x[1]+x[3]); let o2 = p*0.3660254037844386+(x[5]-x[3])
+    let e0 = a+b; let e2 = a-b
+    return [e0+o0,c+q,e2+o2,e2-o2,c-q,e0-o0]
+}
+@inline(.always) func short_signed(_ b: ReadSpan<u8>, _ p: inout Int, _ width: Int) -> Int {
+    let word = i64(truncating: bit_window.window(b,p)); p += width
+    return Int(word>>i64(64-width))
+}
+
+public func read_hybrid(_ b: ReadSpan<u8>, _ p: inout Int, _ exps: ReadSpan<u8>, _ pointers: ReadSpan<u8>, _ start: Int, _ out: inout [[f32;256];6]) -> Result<(),i32> {
+    let mode = codec_bits.read(b,&p,2)?; let n = pointers.count; let limit = if mode < 2 { 12 } else { 17 }
+    var gains = [u8(0);256]
+    if mode != 0 {
+        var left = 0; var code = 0
+        for i in 0..<n {
+            if pointers[i] < 8 || Int(pointers[i]) >= limit { continue }
+            if mode < 3 { gains[i] = u8(codec_bits.read(b,&p,1)?*mode); continue }
+            if left == 0 { code = codec_bits.read(b,&p,5)?; if code > 26 { return .err(media_error.invalid_input) }; left = 3 }
+            gains[i] = u8(code/9); code = code%9*3; left -= 1
+        }
+    }
+    for i in 0..<n {
+        let kind = Int(pointers[i]); var x = [f32(0);6]
+        if kind == 0 { for k in 0..<6 { out[k][start+i] = 0 }; continue }
+        let w = Int(hybrid_widths[kind]); let scale = scales[Int(exps[i]&31)]
+        if kind < 8 {
+            let at = (vector_starts[kind]+bit_window.top(bit_window.window(b,p),w))*6; p += w
+            for k in 0..<6 { x[k] = f32(Int(ac3_tables.vectors[at+k]))/32768 }
+        } else {
+            let row = (kind-8)*5; let gain = Int(gains[i]); let small = w-gain
+            for k in 0..<6 {
+                let v = short_signed(b,&p,small)
+                if gain == 0 {
+                    let one = f32(v)*scales[w-1]
+                    x[k] = one+one*f32(Int(ac3_tables.remap[row]))/32768; continue
+                }
+                if v != -(1<<(small-1)) { x[k] = f32(v)*scales[small-1+gain]; continue }
+                let large = if gain == 1 { w-1 } else { w }
+                let one = f32(short_signed(b,&p,large))*scales[large-1]; let column = row+2*gain-1
+                x[k] = one+one*f32(Int(ac3_tables.remap[column]))/32768+(if one >= 0 { scales[gain] } else { f32(Int(ac3_tables.remap[column+1]))/32768 })
+            }
+        }
+        let y = over_blocks(x)
+        for k in 0..<6 { out[k][start+i] = y[k]*scale }
+    }
+    return .ok(())
+}

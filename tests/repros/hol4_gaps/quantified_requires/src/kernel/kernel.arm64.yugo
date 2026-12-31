@@ -1,0 +1,12 @@
+import core
+
+// `yugoc proof export --backend hol4` rejects the quantified clause in an ARM64 goal.
+package asm func load(value: x, data: x) { ldrb value.w, [data] }
+public func first_ref(_ states: ReadSpan<u8>) -> u64 { return u64(states[0]) }
+@verify @reference(first_ref)
+public func first(_ states: ReadSpan<u8>) -> u64
+    requires states.count > 0
+    requires forall (i: Int) { !(0 <= i && i < states.count) || states[i] < 128 }
+{
+    unsafe { return asm -> (value: u64) { let data: x = states; load(value, data) } }
+}

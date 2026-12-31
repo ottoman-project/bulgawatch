@@ -1,0 +1,182 @@
+unsafe module
+import core
+import raw
+import sync
+import scale_filters
+import scale_format
+import scale_plan
+import scale_rows
+
+package struct Layout {
+    var rings: [Int;4] = [0,0,0,0]; var pitch: [Int;4] = [0,0,0,0]
+    var raws: [Int;4] = [0,0,0,0]; var mixed: Int = 0; var wide: [Int;3] = [0,0,0]; var ready: [Int;4] = [0,0,0,0]
+    var table: Int = 0; package var size: Int = 0
+}
+package struct Lane { package var memory: core.Buffer<Int>; package var next: [Int;4] = [0,0,0,0] }
+
+package struct Job {
+    package let plan: *scale_plan.Plan; package let layout: *Layout; package let lanes: *mut Lane
+    package let source: *u8; package let target: *mut u8; package let dither: Bool
+    package let band: Int; package let count: Int; package let next: sync.Atomic<Int>
+}
+unsafe extension Job: Sync {}
+
+package safe func rounded(_ bytes: Int) -> Int { return (bytes+63)/64*64 }
+package safe func reserve(_ size: inout Int, _ bytes: Int) -> Int { let at = size; size += rounded(bytes); return at }
+package safe func arrange(_ plan: borrowing scale_plan.Plan) -> Layout {
+    var l = Layout(); var size = 0; let slack = 2*scale_filters.slack
+    for i in 0..<plan.channels.count() {
+        let c = plan.channels.at(i)
+        if c.pointee.from == -1 { continue }
+        l.pitch[i] = rounded(2*c.pointee.width+slack); l.rings[i] = reserve(&size,l.pitch[i]*c.pointee.kept)
+        l.table = core.max(l.table,c.pointee.down.taps)
+    }
+    for i in 0..<3 { l.wide[i] = reserve(&size,2*plan.target.width+slack) }
+    for i in 0..<4 { l.raws[i] = reserve(&size,2*plan.source.width+slack); l.ready[i] = reserve(&size,2*plan.target.width+slack) }
+    l.mixed = reserve(&size,2*plan.source.width+slack)
+    l.table = reserve(&size,8*core.max(l.table,4)); l.size = size
+    return l
+}
+
+package func work(_ job: *Job, _ index: Int) {
+    let lane = raw.offset((*job).lanes,by: index); let memory: *mut u8 = raw.cast<Int,u8>(&(*lane).memory.mutable_span()[0])
+    var last = -1; var n = (*job).next.fetch_add(1,ordering: .relaxed)
+    while n < (*job).count {
+        if n != last+1 || last < 0 { (*lane).next = [0,0,0,0] }
+        rows(job,lane,memory,n*(*job).band,core.min((n+1)*(*job).band,(*(*job).plan).target.height))
+        last = n; n = (*job).next.fetch_add(1,ordering: .relaxed)
+    }
+}
+@inline(.always) package func plane_row(_ image: *scale_format.Image, _ plane: Int, _ y: Int) -> Int { return (*image).planes[plane].offset+y*(*image).planes[plane].stride }
+
+func rows(_ job: *Job, _ lane: *mut Lane, _ memory: *mut u8, _ begin: Int, _ end: Int) {
+    let plan = (*job).plan; let target: *scale_format.Image = &(*plan).target; let f: *scale_format.PixelFormat = &(*target).format; let step = 1<<(*f).shift_y
+    for y in begin..<end {
+        var parts: [*u8;4] = [nil,nil,nil,nil]
+        if y%step == 0 { unpack_group(job,lane,memory,y,step) }
+        for i in 0..<(*plan).channels.count() {
+            let c: *scale_plan.Channel = &*(*plan).channels.at(i); let part = (*c).part
+            if y&((1<<(*c).shift_y)-1) != 0 { continue }
+            let row = y>>(*c).shift_y
+            if (*c).from >= 0 && !(*c).same { fetch(job,lane,memory,c,i,row) }
+            if (*plan).colored && part < 3 { filter_down<i16>(job,memory,c,i,row,raw.cast<u8,i16>(raw.offset(memory,by: (*(*job).layout).wide[part]))) }
+            else if scale_rows.narrow((*f).parts[part]) { parts[part] = produce<u8>(job,memory,c,i,row) } else { parts[part] = produce<u16>(job,memory,c,i,row) }
+        }
+        if (*plan).colored { for part in 0..<3 { parts[part] = if scale_rows.narrow((*f).parts[part]) { color<u8>(job,memory,part,y) } else { color<u16>(job,memory,part,y) } } }
+        for plane in 0..<(*f).planes {
+            if y&((1<<(*f).unit_y[plane])-1) != 0 || direct(f,plane) { continue }
+            scale_rows.join(raw.offset((*job).target,by: plane_row(target,plane,y>>(*f).unit_y[plane])),raw.as_const(&parts[0]),*f,plane,(*target).width)
+        }
+    }
+}
+
+@inline(.always) func direct(_ f: *scale_format.PixelFormat, _ plane: Int) -> Bool {
+    for part in 0..<4 { if (*f).parts[part].depth > 0 && (*f).parts[part].plane == plane { return scale_rows.plain(*f,part) } }
+    return false
+}
+
+@inline(.always) func place<T: core.UnsignedInteger>(_ job: *Job, _ memory: *mut u8, _ part: Int, _ y: Int) -> *mut T {
+    let target: *scale_format.Image = &(*(*job).plan).target; let plane = (*target).format.parts[part].plane
+    return raw.cast<u8,T>(if direct(&(*target).format,plane) { raw.offset((*job).target,by: plane_row(target,plane,y)) } else { raw.offset(memory,by: (*(*job).layout).ready[part]) })
+}
+func produce<T: core.UnsignedInteger>(_ job: *Job, _ memory: *mut u8, _ c: *scale_plan.Channel, _ index: Int, _ row: Int) -> *u8 {
+    let part = (*c).part; let out = place<T>(job,memory,part,row)
+    if (*c).from == -1 { scale_rows.fill<T>(out,(*c).value,(*c).width) } else if (*c).same {
+        let source: *scale_format.Image = &(*(*job).plan).source; let from = (*source).format.parts[(*c).from]; let at = raw.offset_const((*job).source,by: plane_row(source,from.plane,row))
+        if !scale_rows.plain((*source).format,(*c).from) { scale_rows.load<T>(out,at,(*source).format,(*c).from,(*c).width) }
+        else if direct(&(*(*job).plan).target.format,(*(*job).plan).target.format.parts[part].plane) { scale_rows.copy(raw.cast<T,u8>(out),at,(*c).width*raw.size_of<T>()) }
+        else { return at }
+    } else { filter_down<T>(job,memory,c,index,row,out) }
+    return raw.cast_const<T,u8>(raw.as_const(out))
+}
+func color<T: core.UnsignedInteger>(_ job: *Job, _ memory: *mut u8, _ part: Int, _ y: Int) -> *u8 {
+    let plan = (*job).plan; let out = place<T>(job,memory,part,y); let m = (*plan).mixes[part]; let bias = offsets(job,m.bias,m.shift,y); let wide = (*(*job).layout).wide
+    let base = raw.as_const(memory)
+    let from: [*i16;3] = [raw.cast_const<u8,i16>(raw.offset_const(base,by: wide[0])),raw.cast_const<u8,i16>(raw.offset_const(base,by: wide[1])),raw.cast_const<u8,i16>(raw.offset_const(base,by: wide[2]))]
+    scale_filters.mix<i16,T>(out,&from[0],&m.weights[0],&bias[0],m.shift,0,i32((1<<(*plan).target.format.parts[part].depth)-1),(*plan).target.width)
+    return raw.cast_const<T,u8>(raw.as_const(out))
+}
+package safe func rank(_ x: Int, _ y: Int) -> Int {
+    var out = 0
+    for bit in 0..<3 { let a = (x>>bit)&1; let b = (y>>bit)&1; out = (out<<2)|((a^b)<<1)|b }
+    return out
+}
+
+func offsets(_ job: *Job, _ bias: Int, _ shift: Int, _ y: Int) -> [i32;8] {
+    var out = [i32(0);8]
+    for x in 0..<8 {
+        out[x] = i32(truncating: bias+(if (*job).dither { ((2*rank(x,y)+1)<<shift)>>7 } else { 1<<(shift-1) }))
+    }
+    return out
+}
+func filter_down<T: core.Integer>(_ job: *Job, _ memory: *mut u8, _ c: *scale_plan.Channel, _ index: Int, _ row: Int, _ out: *mut T) {
+    let layout = (*job).layout; let first = Int((*c).down.first[row]); let taps = (*c).down.taps
+    let table = raw.cast<u8,*i16>(raw.offset(memory,by: (*layout).table))
+    for k in 0..<taps { *raw.offset(table,by: k) = raw.cast_const<u8,i16>(raw.offset_const(raw.as_const(memory),by: (*layout).rings[index]+(first+k)%(*c).kept*(*layout).pitch[index])) }
+    let weights: *i16 = &(*c).down.whole.span()[row*taps]
+    if (*c).shift == 14 {
+        let bias = [i32(8192),8192,8192,8192,8192,8192,8192,8192]
+        scale_filters.down<T>(out,raw.as_const(table),weights,taps,&bias[0],14,-32768,32767,(*c).width); return
+    }
+    let bias = offsets(job,(*c).bias,(*c).shift,row)
+    scale_filters.down<T>(out,raw.as_const(table),weights,taps,&bias[0],(*c).shift,0,i32((*c).high),(*c).width)
+}
+
+func fetch(_ job: *Job, _ lane: *mut Lane, _ memory: *mut u8, _ c: *scale_plan.Channel, _ index: Int, _ row: Int) {
+    let first = Int((*c).down.first[row]); let source: *scale_format.Image = &(*(*job).plan).source; let from = (*c).from
+    for k in core.max((*lane).next[index],first)..<core.max(first+(*c).down.taps,(*lane).next[index]) {
+        if scale_rows.narrow((*source).format.parts[from]) { filter_across<u8>(job,memory,c,index,k,samples<u8>(job,memory,from,k,(*c).columns,0)) }
+        else { filter_across<u16>(job,memory,c,index,k,samples<u16>(job,memory,from,k,(*c).columns,0)) }
+    }
+    (*lane).next[index] = core.max((*lane).next[index],first+(*c).down.taps)
+}
+
+func samples<T: core.UnsignedInteger>(_ job: *Job, _ memory: *mut u8, _ part: Int, _ row: Int, _ n: Int, _ slot: Int) -> *T {
+    let source: *scale_format.Image = &(*(*job).plan).source; let c = (*source).format.parts[part]
+    let at = raw.offset_const((*job).source,by: plane_row(source,c.plane,row))
+    if scale_rows.plain((*source).format,part) { return raw.cast_const<u8,T>(at) }
+    let out = raw.cast<u8,T>(raw.offset(memory,by: (*(*job).layout).raws[slot]))
+    scale_rows.load<T>(out,at,(*source).format,part,n)
+    return raw.as_const(out)
+}
+func filter_across<T: core.Integer>(_ job: *Job, _ memory: *mut u8, _ c: *scale_plan.Channel, _ index: Int, _ row: Int, _ from: *T) {
+    let layout = (*job).layout
+    let out = raw.cast<u8,i16>(raw.offset(memory,by: (*layout).rings[index]+row%(*c).kept*(*layout).pitch[index]))
+    if (*c).level { scale_filters.widen<T>(out,from,(*c).left,(*c).width); return }
+    let first: *i32 = &(*c).across.first.span()[0]; let weights: *i16 = &(*c).across.whole.span()[0]; let taps = (*c).across.taps
+    let begin = (*c).across.double; let middle = (*c).across.doubled; let end = begin+middle
+    if middle > 0 {
+        // The start may write a few outputs of the middle, so it comes first.
+        if begin > 0 { scale_filters.across<T>(out,from,first,weights,taps,(*c).right,begin) }
+        scale_filters.across_doubled<T>(raw.offset(out,by: begin),from,raw.offset_const(first,by: begin),raw.offset_const(weights,by: 4*begin),(*c).right,middle)
+        if (*c).width > end { scale_filters.across<T>(raw.offset(out,by: end),from,raw.offset_const(first,by: end),raw.offset_const(weights,by: 4*end),taps,(*c).right,(*c).width-end) }
+        return
+    }
+    scale_filters.across<T>(out,from,first,weights,taps,(*c).right,(*c).width)
+}
+
+func unpack_group(_ job: *Job, _ lane: *mut Lane, _ memory: *mut u8, _ y: Int, _ step: Int) {
+    let plan = (*job).plan; var first = -1; var index = 0
+    for i in 0..<(*plan).channels.count() {
+        let c: *scale_plan.Channel = &*(*plan).channels.at(i)
+        if (*c).from != -2 { continue }
+        let row = Int((*c).down.first[y>>(*c).shift_y]); first = if first < 0 { row } else { core.min(first,row) }; index = i
+    }
+    if first < 0 { return }
+    let end = core.max(scale_plan.last_row(*plan,y,step)+1,(*lane).next[index])
+    for k in core.max(first,(*lane).next[index])..<end {
+        if (*plan).source.format.parts[0].depth <= 8 { matrix_row<u8>(job,memory,k) } else { matrix_row<u16>(job,memory,k) }
+    }
+    for i in 0..<(*plan).channels.count() { if (*plan).channels.at(i).pointee.from == -2 { (*lane).next[i] = end } }
+}
+func matrix_row<T: core.UnsignedInteger>(_ job: *Job, _ memory: *mut u8, _ row: Int) {
+    let plan = (*job).plan; let n = (*plan).source.width; let layout = (*job).layout
+    let from: [*T;3] = [samples<T>(job,memory,0,row,n,0),samples<T>(job,memory,1,row,n,1),samples<T>(job,memory,2,row,n,2)]
+    for i in 0..<(*plan).channels.count() {
+        let c: *scale_plan.Channel = &*(*plan).channels.at(i)
+        if (*c).from != -2 { continue }
+        let m = (*c).mix; let b = i32(m.bias); let bias = [b,b,b,b,b,b,b,b]; let mixed = raw.cast<u8,i16>(raw.offset(memory,by: (*layout).mixed))
+        scale_filters.mix<T,i16>(mixed,&from[0],&m.weights[0],&bias[0],m.shift,-32768,32767,n)
+        filter_across<i16>(job,memory,c,i,row,raw.as_const(mixed))
+    }
+}

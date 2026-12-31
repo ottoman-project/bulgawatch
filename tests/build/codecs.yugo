@@ -1,0 +1,169 @@
+import build
+import core
+import text
+
+struct Reference {
+    let name: StaticString
+    let formula: StaticString
+    let library: StaticString
+}
+
+func cli(_ b: borrowing build.Builder, _ name: StaticString) -> text.String {
+    return b.find_program_in(name, hints: ["/opt/homebrew/bin"]) ?? build.text_of(name)
+}
+
+func data(_ spec: build.Test, _ vectors: borrowing Optional<text.String>) -> build.Test {
+    if let path = vectors { return spec.arg_pair("--vectors", path) }
+    return spec
+}
+
+public func codecs(_ b: inout build.Builder, _ python: borrowing text.String, _ compiler: borrowing text.String,
+                   _ imports: borrowing core.Buffer<text.String>, _ portable: Bool, _ standalone: Bool) {
+    let ffmpeg = cli(b, "ffmpeg")
+    let ffprobe = cli(b, "ffprobe")
+    let mpeg = b.optional_option("mpeg2-vectors")
+    let mp3 = b.optional_option("mp3-vectors")
+    let opus = b.optional_option("opus-vectors")
+    let vorbis = b.optional_option("vorbis-vectors")
+    let hevc = b.optional_option("hevc-vectors")
+    let dolby = b.optional_option("dolby-samples")
+    let compare = b.string_option("opus-compare", default_value: cli(b, "opus_compare"))
+    let reference = b.bool_option("vorbis-reference", default_value: !standalone)
+    for ref in [
+        Reference(name: "mp3_reference", formula: "mpg123", library: "mpg123"),
+        Reference(name: "opus_reference", formula: "opus", library: "opus"),
+        Reference(name: "vp8_libvpx", formula: "libvpx", library: "vpx")
+    ] {
+        let _ = b.add(build.native_program(ref.name).source("tests/probes/\(ref.name).c")
+            .include("/opt/homebrew/opt/\(ref.formula)/include")
+            .link_file("/opt/homebrew/opt/\(ref.formula)/lib/lib\(ref.library).dylib").manual().publish())
+    }
+    for ref in [Reference(name: "mpeg2_reference", formula: "ffmpeg", library: "avcodec"),
+                Reference(name: "swscale_reference", formula: "ffmpeg", library: "swscale")] {
+        let _ = b.add(build.native_program(ref.name).source("tests/probes/\(ref.name).c")
+            .include("/opt/homebrew/opt/ffmpeg/include")
+            .link_file("/opt/homebrew/opt/ffmpeg/lib/lib\(ref.library).dylib")
+            .link_file("/opt/homebrew/opt/ffmpeg/lib/libavutil.dylib").manual().publish())
+    }
+    if reference {
+        let libs = b.add(build.pkg_config("vorbisenc", package: "vorbisenc").search_path("/opt/homebrew/lib/pkgconfig").manual())
+        let ogg = b.add(build.pkg_config("ogg", package: "ogg").search_path("/opt/homebrew/lib/pkgconfig").manual())
+        let dec = b.add(build.pkg_config("vorbis", package: "vorbis").search_path("/opt/homebrew/lib/pkgconfig").manual())
+        let _ = b.add(build.native_program("vorbis_reference").source("tests/probes/vorbis_reference.c")
+            .links([libs, ogg, dec]).manual().publish())
+    }
+    b.add_test(build.test("probe_status", compiler).args(["--validation-cache=off", "--test", "--interpret"])
+        .all_args(imports).arg("{root}/tests/probes/probe_status.yugo"))
+    b.add_test(build.test("shader_color_math", compiler).args(["--validation-cache=off", "--test", "--interpret"])
+        .arg("{root}/src/shaders/video.yugo"))
+    b.add_test(build.test("media_license", python).arg("{root}/scripts/test_media_license.py"))
+    for name in ["mp3_decode", "audio_reader", "opus_decode"] {
+        let _ = b.add(build.program("\(name)_instrumented", "tests/probes/\(name).yugo")
+            .module_root("tests/probes").flag("--instrument=runtime").optimization(2).manual().publish())
+    }
+    b.add_test(build.test("audio_allocations", python).arg("{root}/scripts/test_audio_codecs.py")
+        .arg_pair("--ffmpeg", ffmpeg).arg_pair("--reader", "{artifact:audio_reader_instrumented}").arg_pair("--group", "allocations"))
+    b.add_test(build.test("mp3_allocations", python).arg("{root}/scripts/test_mp3.py")
+        .arg_pair("--ffmpeg", ffmpeg).arg_pair("--audit", "{artifact:mp3_decode_instrumented}"))
+    if let vectors = opus {
+        b.add_test(build.test("opus_allocations", python).arg("{root}/scripts/test_opus_allocations.py")
+            .arg_pair("--decoder", "{artifact:opus_decode_instrumented}").arg_pair("--vectors", vectors))
+    }
+    var probes = build.group("native-probes")
+    for level in [0, 2] {
+        for name in ["mpeg2_transform_kernel", "aac_synthesis_kernel", "avc_residual_kernel", "avc_cabac_residual",
+                     "avc_deblock_kernel", "avc_row_reference", "avc_blend_kernel", "hevc_cabac_residual", "hevc_inter",
+                     "hevc_inter_kernel", "hevc_intra_kernel", "hevc_transform_kernel", "hevc_deblock_kernel",
+                     "hevc_deblock_bands", "vvc_kernel", "av1_kernel", "av1_token_kernel", "av1_transform_kernel",
+                     "hevc_sao_kernel", "hevc_workers", "vp9_kernel", "vp8_kernel", "audio_transform", "codec_vlc", "scale_kernel"] {
+            let probe = b.add(tool(name, level))
+            b.add_test(build.test(probe.name(), probe).label("kernels"))
+        }
+        for name in ["image_decode", "mpeg2_decode", "vorbis_decode", "matroska_packets", "mp3_decode",
+                     "opus_decode", "av1_decode", "vp9_decode", "vp8_decode", "mp4_packets", "native_video_yuv",
+                     "native_audio_pcm", "scale_video", "vvc_decode", "vvc_window", "container_bits", "packet_reader",
+                     "remux", "audio_reader"] {
+            let probe = b.add(tool(name, level))
+            probes = probes.depends_on(probe)
+        }
+        if !standalone {
+            for name in ["resume", "playlist", "audio_rate", "cube_lut"] { let _ = b.add(tool(name, level)) }
+            let probe = b.add(tool("rebuffer", level))
+            b.add_test(build.test(probe.name(), probe))
+        }
+        let suffix = build.text_of("_O\(level)")
+        var images = build.test("native_images\(suffix)", python).arg("{root}/scripts/test_images.py")
+            .arg_pair("--ffmpeg", ffmpeg).arg_pair("--decoder", "{artifact:image_decode\(suffix)}")
+        for app in ["cjpeg", "djpeg", "cwebp", "dwebp"] {
+            if let path = b.find_program_in(app, hints: ["/opt/homebrew/bin"]) { images = images.arg_pair("--\(app)", path) }
+        }
+        b.add_test(images.label("codecs"))
+        var music = build.test("mp3_decode\(suffix)", python).arg("{root}/scripts/test_mp3.py")
+            .arg_pair("--ffmpeg", ffmpeg).arg_pair("--decoder", "{artifact:mp3_decode\(suffix)}")
+        for app in ["lame", "mpg123"] {
+            if let path = b.find_program_in(app, hints: ["/opt/homebrew/bin"]) { music = music.arg_pair("--\(app)", path) }
+        }
+        b.add_test(data(music, mp3).label("codecs"))
+        b.add_test(data(build.test("native_mpeg2\(suffix)", python).arg("{root}/scripts/test_mpeg2.py")
+            .arg_pair("--ffmpeg", ffmpeg).arg_pair("--decoder", "{artifact:mpeg2_decode\(suffix)}"), mpeg).label("codecs"))
+        b.add_test(data(build.test("native_hevc\(suffix)", python).arg("{root}/scripts/test_hevc.py")
+            .arg_pair("--ffmpeg", ffmpeg).arg_pair("--video", "{artifact:native_video_yuv\(suffix)}"), hevc).label("codecs"))
+        if reference {
+            b.add_test(data(build.test("vorbis_decode\(suffix)", python).arg("{root}/scripts/test_vorbis.py")
+                .arg_pair("--reference", "{artifact:vorbis_reference}").arg_pair("--decoder", "{artifact:vorbis_decode\(suffix)}")
+                .arg_pair("--cursor", "{artifact:opus_decode\(suffix)}"), vorbis).label("codecs"))
+        }
+        if let vectors = opus {
+            b.add_test(build.test("opus_conformance\(suffix)", python).arg("{root}/scripts/test_opus.py")
+                .arg_pair("--decoder", "{artifact:opus_decode\(suffix)}").arg_pair("--vectors", vectors)
+                .arg_pair("--compare", compare).label("codecs"))
+        }
+        for group in ["lossless", "layers", "surround", "dolby", "changes"] {
+            var check = build.test("audio_\(group)\(suffix)", python).arg("{root}/scripts/test_audio_codecs.py")
+                .arg_pair("--ffmpeg", ffmpeg).arg_pair("--ffprobe", ffprobe).arg_pair("--group", group)
+                .arg_pair("--reader", "{artifact:audio_reader\(suffix)}").arg_pair("--remux", "{artifact:remux\(suffix)}")
+            if reference { check = check.arg_pair("--vorbis", "{artifact:vorbis_reference}") }
+            if let samples = dolby { check = check.arg_pair("--samples", samples) }
+            b.add_test(check.label("codecs"))
+        }
+        b.add_test(build.test("opus_webm\(suffix)", python).arg("{root}/scripts/test_webm_opus.py")
+            .arg_pair("--ffmpeg", ffmpeg).arg_pair("--decoder", "{artifact:opus_decode\(suffix)}").label("codecs"))
+        b.add_test(build.test("cpu_scaling\(suffix)", python).arg("{root}/scripts/test_cpu_scaling.py")
+            .arg_pair("--ffmpeg", ffmpeg).arg_pair("--tool", "{artifact:scale_video\(suffix)}").label("codecs"))
+        b.add_test(build.test("matroska_packets\(suffix)", python).arg("{root}/scripts/test_matroska.py")
+            .arg_pair("--ffmpeg", ffmpeg).arg_pair("--ffprobe", ffprobe)
+            .arg_pair("--probe", "{artifact:matroska_packets\(suffix)}").label("containers"))
+        b.add_test(build.test("containers\(suffix)", python).arg("{root}/scripts/test_containers.py")
+            .arg_pair("--ffmpeg", ffmpeg).arg_pair("--ffprobe", ffprobe)
+            .arg_pair("--bits", "{artifact:container_bits\(suffix)}").arg_pair("--video", "{artifact:native_video_yuv\(suffix)}")
+            .arg_pair("--audio", "{artifact:native_audio_pcm\(suffix)}").arg_pair("--reader", "{artifact:packet_reader\(suffix)}")
+            .arg_pair("--remux", "{artifact:remux\(suffix)}").label("containers"))
+        b.add_test(build.test("native_mjpeg\(suffix)", python).arg("{root}/scripts/test_mjpeg.py")
+            .arg_pair("--ffmpeg", ffmpeg).arg_pair("--reader", "{artifact:packet_reader\(suffix)}").label("codecs"))
+        for name in ["vp9", "av1", "vvc", "vp8", "native_media"] {
+            let media = text.equal(text.literal(name), text.literal("native_media"))
+            let vvc = text.equal(text.literal(name), text.literal("vvc"))
+            let vp8 = text.equal(text.literal(name), text.literal("vp8"))
+            let label = if media { build.text_of("native_media") } else { build.text_of("native_\(name)") }
+            var check = build.test("\(label)\(suffix)", python).arg("{root}/scripts/test_\(name).py").arg_pair("--ffmpeg", ffmpeg)
+            if !standalone { check = check.arg_pair("--player", "{artifact:bulgawatch}") }
+            if media || vvc || vp8 { check = check.arg_pair("--ffprobe", ffprobe) }
+            if media {
+                check = check.arg_pair("--packets", "{artifact:mp4_packets\(suffix)}")
+                    .arg_pair("--audio", "{artifact:native_audio_pcm\(suffix)}").arg_pair("--video", "{artifact:native_video_yuv\(suffix)}")
+            } else { check = check.arg_pair("--decoder", "{artifact:\(name)_decode\(suffix)}") }
+            if vvc {
+                check = check.arg_pair("--pictures", "{artifact:native_video_yuv\(suffix)}")
+                    .arg_pair("--window", "{artifact:vvc_window\(suffix)}").arg_pair("--remux", "{artifact:remux\(suffix)}")
+                if portable && level == 0 { check = check.arg("--quick") }
+                if let enc = b.find_program_in("vvencapp", hints: ["build/vvc-tools/bin"]) {
+                    if let dec = b.find_program_in("vvdecapp", hints: ["build/vvc-tools/bin"]) {
+                        check = check.arg_pair("--vvenc", enc).arg_pair("--vvdec", dec)
+                    }
+                }
+            }
+            b.add_test(check.label("codecs").timeout(seconds: 1200))
+        }
+    }
+    let _ = b.add(probes.manual(!standalone))
+}

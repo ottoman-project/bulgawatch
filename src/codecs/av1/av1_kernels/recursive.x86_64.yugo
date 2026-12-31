@@ -1,0 +1,128 @@
+import raw
+
+asm func recursive_term(sum: ymm, t: ymm, near: ymm, pair: ymm, const place: Int) {
+    vpshufd t, near, #place
+    vpmaddwd t, t, pair
+    vpaddd sum, sum, t
+}
+asm func recursive_pair(pair: ymm, pair_x: xmm, t: ymm, t_x: xmm, weights: r, const first: Int) {
+    vmovdqu t_x, [weights + #(16*first)]
+    vpunpcklwd pair_x, t_x, [weights + #(16*first+16)]
+    vpunpckhwd t_x, t_x, [weights + #(16*first+16)]
+    vinserti128 pair, pair, t_x, #1
+}
+@repr("C") struct Recursive { var stride: Int; var width: Int; var height: Int; var most: Int }
+@target_features(.avx2) @inline(.never)
+unsafe func recursive_block<const Bytes: Bool>(_ dst: *mut u8, _ first: *u8, _ second: *u8, _ weights: *i16, _ work: *Recursive) {
+    asm {
+        var near: ymm("ymm15")
+        var near_x: xmm("xmm15")
+        var t: ymm("ymm14")
+        var t_x: xmm("xmm14")
+        var sum: ymm("ymm13")
+        var sum_x: xmm("xmm13")
+        var w0: ymm("ymm12")
+        var w0_x: xmm("xmm12")
+        var w1: ymm("ymm11")
+        var w1_x: xmm("xmm11")
+        var w2: ymm("ymm10")
+        var w2_x: xmm("xmm10")
+        var w3: ymm("ymm9")
+        var w3_x: xmm("xmm9")
+        var round: ymm
+        var corner, top, side, most, zero: xmm
+        var to: r = dst
+        var line: r = first
+        var left: r = second
+        var stride, columns, rows, below: r
+        recursive_pair(w0,w0_x,t,t_x,weights,0)
+        recursive_pair(w1,w1_x,t,t_x,weights,2)
+        recursive_pair(w2,w2_x,t,t_x,weights,4)
+        vpxor zero, zero, zero
+        vmovdqu t_x, [weights + 96]
+        vpunpcklwd w3_x, t_x, zero
+        vpunpckhwd t_x, t_x, zero
+        vinserti128 w3, w3, t_x, #1
+        vpcmpeqd round, round, round
+        vpsrld round, round, #31
+        vpslld round, round, #3
+        vpbroadcastw most, [work + 24]
+        mov stride, [work]
+        mov rows, [work + 16]
+        const if Bytes { movzx columns.d, [line - 1].b } else { movzx columns.d, [line - 2].w }
+        vmovd corner, columns.d
+    row:
+        mov columns, [work + 8]
+        const if Bytes {
+            movzx below.d, [left].w
+            vmovd side, below.d
+            vpmovzxbw side, side
+            add left, #2
+        } else {
+            vmovd side, [left]
+            add left, #4
+        }
+        vpslldq side, side, #10
+        lea below, [to + stride]
+    unit:
+        const if Bytes {
+            vmovd top, [line]
+            vpmovzxbw top, top
+            add line, #4
+        } else {
+            vmovq top, [line]
+            add line, #8
+        }
+        vpslldq near_x, top, #2
+        vpor near_x, near_x, corner
+        vpor near_x, near_x, side
+        vpsrlq corner, top, #48
+        vpermq near, near, #0x44
+        vpshufd sum, near, #0
+        vpmaddwd sum, sum, w0
+        recursive_term(sum,t,near,w1,0x55)
+        recursive_term(sum,t,near,w2,0xaa)
+        recursive_term(sum,t,near,w3,0xff)
+        vpaddd sum, sum, round
+        vpsrad sum, sum, #4
+        vextracti128 t_x, sum, #1
+        vpackusdw sum_x, sum_x, t_x
+        vpminuw sum_x, sum_x, most
+        vpsrlq side, sum_x, #48
+        vpackusdw side, side, side
+        vpackusdw side, side, side
+        vpslldq side, side, #10
+        const if Bytes {
+            vpackuswb t_x, sum_x, sum_x
+            vmovd [to], t_x
+            vpextrd [below], t_x, #1
+            add to, #4
+            add below, #4
+        } else {
+            vmovq [to], sum_x
+            vpextrq [below], sum_x, #1
+            add to, #8
+            add below, #8
+        }
+        sub columns, #4
+        jne unit
+        mov line, below
+        const if Bytes {
+            sub line, [work + 8]
+            movzx columns.d, [left - 1].b
+        } else {
+            sub line, [work + 8]
+            sub line, [work + 8]
+            movzx columns.d, [left - 2].w
+        }
+        vmovd corner, columns.d
+        lea to, [line + stride]
+        sub rows, #2
+        jne row
+        vzeroupper
+    }
+}
+package unsafe func recursive<const Bytes: Bool>(_ dst: *mut u8, _ stride: Int, _ w: Int, _ h: Int, _ above: *u8, _ left: *u8, _ weights: *i16, _ most: Int) {
+    let work = Recursive(stride: stride,width: w,height: h,most: most)
+    recursive_block<Bytes>(dst,above,left,weights,&work)
+}

@@ -1,0 +1,35 @@
+import core
+import media
+import media_cancel
+import raw
+
+struct Context {
+    let token: media_cancel.Token
+    let generation: Mutex<Int>
+}
+
+public struct Interrupt {
+    private var context_: Unique<Context>
+    public mutating func arm(_ generation: Int) {
+        core.lock_mutex(self.context_.pointee.generation).pointee = generation
+    }
+    public func interrupted() -> Bool {
+        let generation = core.lock_mutex(self.context_.pointee.generation).pointee
+        return self.context_.pointee.token.interrupted(generation)
+    }
+    public unsafe mutating func callback() -> media.AVIOInterruptCB {
+        return media.AVIOInterruptCB(callback: check, opaque: raw.erase(&self.context_.pointee))
+    }
+}
+
+public func interrupt(_ token: media_cancel.Token, generation: Int) -> Interrupt {
+    return Interrupt(
+        context_: core.unique(Context(token: token, generation: core.mutex(generation)))
+    )
+}
+
+unsafe func check(_ opaque: *mut Void) -> i32 {
+    let context = raw.from_void<Context>(opaque)
+    let generation = core.lock_mutex(context.pointee.generation).pointee
+    return if context.pointee.token.interrupted(generation) { 1 } else { 0 }
+}

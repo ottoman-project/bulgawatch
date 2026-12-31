@@ -1,0 +1,213 @@
+unsafe module
+import core
+import raw
+import vvc_header
+import vvc_inter
+import vvc_kernels
+import vvc_motion
+import vvc_params
+import vvc_partition
+import vvc_records
+import vvc_reference
+
+typealias Field = vvc_motion.Field
+typealias Vector = vvc_motion.Vector
+package struct Scene {
+    package var lists: vvc_motion.Lists; package var references: [[vvc_inter.Reference;16];2]
+    package var weights: vvc_header.Weights = vvc_header.Weights(); package var explicit: Bool = false; package var depth: Int = 10; package var chroma: Bool = true
+}
+package func scene() -> Scene {
+    let none = vvc_inter.Reference(planes: [nil,nil,nil]); return Scene(lists: vvc_motion.Lists(past: nil),references: [[none;16];2])
+}
+package func prepare(_ to: *mut Scene, _ s: borrowing vvc_params.Sequence, _ p: borrowing vvc_params.Parameters, _ h: borrowing vvc_header.Picture, _ q: borrowing vvc_header.Slice, _ slots: borrowing vvc_reference.Slots, _ store: inout vvc_reference.Store, _ slot: Int) -> Bool {
+    (*to).depth = s.depth; (*to).chroma = s.chroma; (*to).explicit = if q.kind == .p { p.weighted } else { p.weighted_bi }; (*to).weights = q.weights
+    var l = vvc_motion.Lists(past: nil); l.bipredicted = q.kind == .b; l.active = q.active; l.now = store.images.at(slot).pointee.poc; l.long = slots.long
+    l.x1 = p.width; l.y1 = p.height; var x0 = 0; var y0 = 0; let sub = s.subpictures[q.subpicture]; let closed = s.subpicture_info && sub.closed
+    if closed { x0 = Int(sub.x)<<s.ctb; y0 = Int(sub.y)<<s.ctb; l.x1 = core.min(p.width,Int(sub.x+sub.w)<<s.ctb); l.y1 = core.min(p.height,Int(sub.y+sub.h)<<s.ctb) }
+    let own = store.images.at(slot).pointee.window
+    let wide = p.width-Int(own[0]+own[1]); let high = p.height-Int(own[2]+own[3]); if wide <= 0 || high <= 0 { return false }
+    for x in 0..<2 {
+        for i in 0..<15 {
+            if i >= q.weights.count[x] { (*to).weights.table[x][i].w = [i16(1<<q.weights.luma),i16(1<<q.weights.chroma),i16(1<<q.weights.chroma)] }
+            else if q.weights.table[x][i].flags != 0 { l.weighted[x] |= 1<<i }
+        }
+        for i in 0..<q.active[x] {
+            let at = Int(slots.slot[x][i]); let m = store.images.at_mut(at); let from = vvc_reference.surface(&m.pointee); var r = vvc_inter.Reference(planes: [raw.as_const(from.planes[0]),raw.as_const(from.planes[1]),raw.as_const(from.planes[2])])
+            r.strides = from.strides; r.width = m.pointee.width; r.x1 = r.width; r.y1 = m.pointee.height; l.poc[x][i] = m.pointee.poc; l.slot[x][i] = i8(at)
+            let w = m.pointee.window; let rw = r.width-Int(w[0]+w[1]); let rh = r.y1-Int(w[2]+w[3])
+            r.scaled = r.width != p.width || r.y1 != p.height || w[0] != own[0] || w[1] != own[1] || w[2] != own[2] || w[3] != own[3] || m.pointee.subpictures != s.subpicture_count
+            if r.scaled {
+                if rw <= 0 || rh <= 0 || wide*2 < rw || high*2 < rh || wide > rw*8 || high > rh*8 { return false }
+                l.scaled[x] |= 1<<i
+            }
+            r.ratio = [((rw<<14)+(wide>>1))/wide,((rh<<14)+(high>>1))/high]; r.from = [Int(w[0]),Int(w[2])]; r.own = [Int(own[0]),Int(own[2])]; r.collocated = [s.chroma_left,s.chroma_top]
+            if closed && m.pointee.subpictures > 1 { r.x0 = x0; r.y0 = y0; r.x1 = core.min(r.x1,l.x1); r.y1 = core.min(r.y1,l.y1) }
+            if p.wrap >= 0 && !r.scaled { r.wrap = p.width-(p.wrap<<s.min_cb) }
+            if r.wrap < 0 || r.x1 <= r.x0 || r.y1 <= r.y0 { return false }
+            (*to).references[x][i] = r
+        }
+    }
+    l.temporal = h.temporal && q.kind != .i; l.from_l0 = q.collocated_l0
+    if l.temporal {
+        let m = store.images.at(Int(slots.slot[if q.collocated_l0 { 0 } else { 1 }][q.collocated])); if m.pointee.width != p.width || m.pointee.height != p.height { return false }
+        l.past = &m.pointee.past.span()[0]; l.past_stride = m.pointee.past_stride; l.past_poc = m.pointee.poc
+    }
+    l.merges = s.merge_count; l.subblock_merges = s.subblock_merge; l.level = s.merge_level; l.copies = s.ibc_count; l.full = h.mmvd_full; l.subblock_temporal = s.subblock_temporal; l.affine = s.affine; l.affine6 = s.affine6
+    l.refine = h.dmvr; l.flow = h.bdof; l.prof = h.prof; vvc_motion.order(&l); (*to).lists = l; return true
+}
+
+typealias Work = vvc_inter.Work
+@inline(.always) func part(_ k: *mut Work, _ i: Int, _ at: Int) -> *mut i16 { return &(*k).parts[i][vvc_inter.origin+at] }
+@inline(.always) func reference(_ s: *Scene, _ list: Int, _ i: i8) -> *vvc_inter.Reference { return &(*s).references[list][Int(i)] }
+
+func blend<T: core.UnsignedInteger>(_ k: *mut Work, _ s: *Scene, _ dst: *mut T, _ stride: Int, _ c: Int, _ w: Int, _ h: Int, _ at: Int, _ f: Field, _ ciip: Bool) {
+    let depth = (*s).depth; let a = raw.as_const(part(k,0,at)); let b = raw.as_const(part(k,1,at)); let r0 = Int(f.reference[0]); let r1 = Int(f.reference[1]); let both = r0 >= 0 && r1 >= 0
+    if (*s).explicit && f.bcw == 0 {
+        let log = (if c > 0 { (*s).weights.chroma } else { (*s).weights.luma })+14-depth
+        if both {
+            let p: *vvc_header.Weight = &(*s).weights.table[0][r0]; let q: *vvc_header.Weight = &(*s).weights.table[1][r1]
+            vvc_inter.weighted<T>(dst,stride,a,b,w,h,Int((*p).w[c]),Int((*q).w[c]),(((Int((*p).o[c])+Int((*q).o[c]))<<(depth-8))+1)<<log,log+1,depth); return
+        }
+        let p: *vvc_header.Weight = if r0 >= 0 { &(*s).weights.table[0][r0] } else { &(*s).weights.table[1][r1] }
+        vvc_inter.scaled<T>(dst,stride,if r0 >= 0 { a } else { b },w,h,Int((*p).w[c]),Int((*p).o[c])<<(depth-8),log,depth); return
+    }
+    if !both { vvc_inter.single<T>(dst,stride,if r0 >= 0 { a } else { b },w,h,depth); return }
+    if f.bcw == 0 || ciip { vvc_inter.average<T>(dst,stride,a,b,w,h,depth); return }
+    let other = [4,5,3,10,-2][Int(f.bcw)]; vvc_inter.weighted<T>(dst,stride,a,b,w,h,8-other,other,1<<(16-depth),17-depth,depth)
+}
+
+func alone(_ s: *Scene, _ f: Field) -> Int {
+    if (*s).explicit { return -1 }
+    return if f.reference[1] < 0 { 0 } else { if f.reference[0] < 0 { 1 } else { -1 } }
+}
+struct Target { let planes: *[*mut u8;3]; let strides: *[Int;3] }
+@inline(.always) func place<T: core.UnsignedInteger>(_ t: Target, _ c: Int, _ x: Int, _ y: Int) -> *mut T { let n = if c > 0 { 1 } else { 0 }; return raw.offset(raw.cast<u8,T>((*t.planes)[c]),by: (y>>n) &* (*t.strides)[c] &+ (x>>n)) }
+func chroma<T: core.UnsignedInteger>(_ k: *mut Work, _ s: *Scene, _ t: Target, _ x: Int, _ y: Int, _ w: Int, _ h: Int, _ f: Field, _ start: Optional<Field>, _ ciip: Bool) {
+    if !(*s).chroma { return }
+    let list = alone(s,f)
+    for c in 1..<3 {
+        if list >= 0 && vvc_inter.copy<T>(k,place<T>(t,c,x,y),(*t.strides)[c],reference(s,list,f.reference[list]),c,x,y,w>>1,h>>1,f.mv[list]) { continue }
+        for i in 0..<2 {
+            if f.reference[i] < 0 { continue }
+            var from: Optional<Vector> = .none; if case .some(let o) = start { from = .some(o.mv[i]) }
+            vvc_inter.chroma<T>(k,part(k,i,0),reference(s,i,f.reference[i]),c,x,y,w>>1,h>>1,f.mv[i],from,(*s).depth)
+        }
+        blend<T>(k,s,place<T>(t,c,x,y),(*t.strides)[c],c,w>>1,h>>1,0,f,ciip)
+    }
+}
+
+func block<T: core.UnsignedInteger>(_ k: *mut Work, _ s: *Scene, _ t: Target, _ x: Int, _ y: Int, _ w: Int, _ h: Int, _ f: Field, _ ciip: Bool) {
+    let list = alone(s,f)
+    if list >= 0 && vvc_inter.copy<T>(k,place<T>(t,0,x,y),(*t.strides)[0],reference(s,list,f.reference[list]),0,x,y,w,h,f.mv[list]) { chroma<T>(k,s,t,x,y,w,h,f,.none,ciip); return }
+    let taps = if f.half { vvc_inter.Taps.smooth } else { vvc_inter.Taps.plain }
+    for i in 0..<2 { if f.reference[i] >= 0 { vvc_inter.luma<T>(k,part(k,i,0),reference(s,i,f.reference[i]),x,y,w,h,f.mv[i],.none,taps,(*s).depth) } }
+    blend<T>(k,s,place<T>(t,0,x,y),(*t.strides)[0],0,w,h,0,f,ciip); chroma<T>(k,s,t,x,y,w,h,f,.none,ciip)
+}
+func near(_ v: i32) -> i32 { return core.clamp(v,lower: -131072,upper: 131071) }
+
+func tuned<T: core.UnsignedInteger>(_ k: *mut Work, _ s: *Scene, _ t: Target, _ b: *vvc_motion.Board, _ x: Int, _ y: Int, _ w: Int, _ h: Int, _ m: *vvc_motion.Move) {
+    let f = (*m).field; var g = f; var flow = (*m).flow; let depth = (*s).depth; let r0 = reference(s,0,f.reference[0]); let r1 = reference(s,1,f.reference[1]); var start: Optional<Field> = .none
+    if (*m).refine {
+        let d = vvc_inter.refine<T>(k,r0,r1,x,y,w,h,f.mv[0],f.mv[1],depth); start = .some(f); if d.cost < 2 &* w &* h { flow = false }
+        if d.by.x != 0 || d.by.y != 0 {
+            g.mv[0] = Vector(x: near(f.mv[0].x &+ d.by.x),y: near(f.mv[0].y &+ d.by.y)); g.mv[1] = Vector(x: near(f.mv[1].x &- d.by.x),y: near(f.mv[1].y &- d.by.y))
+            var j = (y &+ 7)&(~7); while j < y &+ h { var i = (x &+ 7)&(~7); while i < x &+ w { vvc_motion.keep(b,&(*s).lists,i,j,g); i += 8 }; j += 8 }
+        }
+    }
+    let taps = if f.half { vvc_inter.Taps.smooth } else { vvc_inter.Taps.plain }
+    for i in 0..<2 {
+        let r = if i == 0 { r0 } else { r1 }; let to = part(k,i,0); let from: Optional<Vector> = if (*m).refine { .some(f.mv[i]) } else { .none }
+        vvc_inter.luma<T>(k,to,r,x,y,w,h,g.mv[i],from,taps,depth)
+        if flow { vvc_inter.rim<T>(k,to,r,x,y,w,h,g.mv[i],depth) }
+    }
+    let dst = place<T>(t,0,x,y); let stride = (*t.strides)[0]
+    if flow { vvc_inter.flow<T>(k,dst,stride,raw.as_const(part(k,0,0)),raw.as_const(part(k,1,0)),w,h,depth) } else { blend<T>(k,s,dst,stride,0,w,h,0,g,false) }
+    chroma<T>(k,s,t,x,y,w,h,g,start,false)
+}
+func round8(_ v: Int) -> i8 { return i8(core.clamp(vvc_motion.halved(v,8),lower: -31,upper: 31)) }
+func affine<T: core.UnsignedInteger>(_ k: *mut Work, _ s: *Scene, _ t: Target, _ b: *vvc_motion.Board, _ x: Int, _ y: Int, _ w: Int, _ h: Int, _ f: Field) {
+    let depth = (*s).depth; let first = raw.offset((*b).fields,by: (y>>2)*(*b).stride+(x>>2)); let m = raw.as_const(vvc_motion.model(b,x,y)); let pitch = vvc_inter.pitch
+    for i in 0..<2 {
+        if f.reference[i] < 0 { continue }
+        let r = reference(s,i,f.reference[i]); let prof = (*m).prof[i]; var d = [i8(0);32]
+        if prof {
+            let q = (*m).steps[i]; let hx = Int(q[0]); let vx = Int(q[1]); let hy = Int(q[2]); let vy = Int(q[3])
+            for py in 0..<4 { for px in 0..<4 { d[8*py+2*px] = round8(4*px*hx+4*py*hy-6*(hx+hy)); d[8*py+2*px+1] = round8(4*px*vx+4*py*vy-6*(vx+vy)) } }
+        }
+        let tile: *mut i16 = &(*k).tile[pitch+1]
+        for j in 0..<(h>>2) { for n in 0..<(w>>2) {
+            let v = (*raw.offset(first,by: j*(*b).stride+n)).mv[i]; let to = part(k,i,4*(j*pitch+n))
+            if !prof { vvc_inter.luma<T>(k,to,r,x+4*n,y+4*j,4,4,v,.none,.affine,depth); continue }
+            vvc_inter.luma<T>(k,tile,r,x+4*n,y+4*j,4,4,v,.none,.affine,depth); vvc_inter.rim<T>(k,tile,r,x+4*n,y+4*j,4,4,v,depth); vvc_inter.correct(to,raw.as_const(tile),raw.as_const(&d))
+        } }
+    }
+    blend<T>(k,s,place<T>(t,0,x,y),(*t.strides)[0],0,w,h,0,f,false)
+    if !(*s).chroma { return }
+    for c in 1..<3 {
+        for i in 0..<2 {
+            if f.reference[i] < 0 { continue }
+            let r = reference(s,i,f.reference[i])
+            for j in 0..<(h>>3) { for n in 0..<(w>>3) {
+                let at = raw.offset(first,by: 2*(j*(*b).stride+n)); let p = (*at).mv[i]; let q = (*raw.offset(at,by: (*b).stride+1)).mv[i]
+                let v = Vector(x: i32(vvc_motion.halved(Int(p.x+q.x),1)),y: i32(vvc_motion.halved(Int(p.y+q.y),1))); vvc_inter.chroma<T>(k,part(k,i,4*(j*pitch+n)),r,c,x+8*n,y+8*j,4,4,v,.none,depth)
+            } }
+        }
+        blend<T>(k,s,place<T>(t,c,x,y),(*t.strides)[c],c,w>>1,h>>1,0,f,false)
+    }
+}
+func lower(_ s: *Scene, _ list: Int, _ i: i8, _ end: Int, _ v: i32, _ to: *mut i32) {
+    if i < 0 { return }
+    let r = reference(s,list,i); let at = raw.offset(to,by: 16*list+Int(i)); let high = (*r).y1
+    let line = if (*r).scaled { high } else { core.clamp(end+Int(v>>4)+5,lower: 1,upper: high) }; if i32(line) > *at { *at = i32(line) }
+}
+
+package func depend(_ s: *Scene, _ b: *vvc_motion.Board, _ u: *vvc_records.Unit, _ motion: *vvc_records.Motion, _ m: *vvc_motion.Move, _ to: *mut i32) {
+    let y = Int((*u).y); let w = 1<<Int((*u).lw); let h = 1<<Int((*u).lh); let f = (*m).field
+    if (*motion).gpm { for i in 0..<2 { lower(s,Int((*m).lists[i]),(*m).references[i],y+h,(*m).parts[i].y,to) }; return }
+    if !(*m).subblocks && f.model == 0 { for i in 0..<2 { lower(s,i,f.reference[i],y+h,f.mv[i].y,to) }; return }
+    let first = raw.offset((*b).fields,by: (y>>2)*(*b).stride+(Int((*u).x)>>2)); let step = if (*m).subblocks { 2 } else { 1 }; var j = 0
+    while j < h>>2 {
+        var i = 0
+        while i < w>>2 { let q = raw.offset(first,by: j*(*b).stride+i); for x in 0..<2 { lower(s,x,(*q).reference[x],y+4*(j+2),(*q).mv[x].y,to) }; i += step }
+        j += step
+    }
+}
+
+package func unit<T: core.UnsignedInteger>(_ k: *mut Work, _ s: *Scene, _ planes: *[*mut u8;3], _ strides: *[Int;3], _ b: *vvc_motion.Board, _ u: *vvc_records.Unit, _ motion: *vvc_records.Motion, _ m: *vvc_motion.Move) {
+    let t = Target(planes: planes,strides: strides); let x = Int((*u).x); let y = Int((*u).y); let w = 1<<Int((*u).lw); let h = 1<<Int((*u).lh); let depth = (*s).depth
+    if (*motion).gpm {
+        let cut = vvc_partition.cut(Int((*motion).partition),w,h)
+        for c in 0..<(if (*s).chroma { 3 } else { 1 }) {
+            for i in 0..<2 {
+                let r = reference(s,Int((*m).lists[i]),(*m).references[i]); let v = (*m).parts[i]; let to = part(k,i,0)
+                if c == 0 { vvc_inter.luma<T>(k,to,r,x,y,w,h,v,.none,.plain,depth) } else { vvc_inter.chroma<T>(k,to,r,c,x,y,w>>1,h>>1,v,.none,depth) }
+            }
+            let n = if c > 0 { 1 } else { 0 }; vvc_inter.split<T>(place<T>(t,c,x,y),(*strides)[c],raw.as_const(part(k,0,0)),raw.as_const(part(k,1,0)),w>>n,h>>n,n,cut,depth)
+        }
+        return
+    }
+    if (*m).subblocks {
+        for j in 0..<(h>>3) { for i in 0..<(w>>3) { block<T>(k,s,t,x+8*i,y+8*j,8,8,*raw.offset((*b).fields,by: ((y>>2)+2*j)*(*b).stride+(x>>2)+2*i),false) } }
+        return
+    }
+    if (*m).field.model > 0 { affine<T>(k,s,t,b,x,y,w,h,(*m).field); return }
+    if (*m).refine || (*m).flow {
+        var j = 0; while j < h { var i = 0; while i < w { tuned<T>(k,s,t,b,x+i,y+j,core.min(16,w),core.min(16,h),m); i += 16 }; j += 16 }
+        return
+    }
+    block<T>(k,s,t,x,y,w,h,(*m).field,(*motion).ciip)
+}
+
+package func ahead<T: core.UnsignedInteger>(_ s: *Scene, _ u: *vvc_records.Unit, _ m: *vvc_motion.Move) {
+    const if vvc_kernels.has_fetch {
+        let f = (*m).field; let w = 1<<Int((*u).lw); let h = 1<<Int((*u).lh); let size = raw.size_of<T>()
+        for i in 0..<2 {
+            if f.reference[i] < 0 { continue }
+            let r = reference(s,i,f.reference[i]); if (*r).scaled { continue }
+            for c in 0..<(if (*s).chroma { 3 } else { 1 }) {
+                let k = if c > 0 { 1 } else { 0 }; let x = ((Int((*u).x) &+ Int(f.mv[i].x>>4))>>k) &- 3; let y = ((Int((*u).y) &+ Int(f.mv[i].y>>4))>>k) &- 3; let stride = (*r).strides[c]
+                vvc_kernels.fetch((*r).planes[c],(y &* stride &+ x) &* size,stride &* size,((w>>k) &+ 7) &* size,(h>>k) &+ 7)
+            }
+        }
+    }
+}

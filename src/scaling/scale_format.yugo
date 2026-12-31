@@ -1,0 +1,239 @@
+import core
+import codec_picture
+import media_error
+
+public enum Model { case yuv; case rgb; case gray }
+
+public struct Component {
+    public var plane: Int = 0; public var offset: Int = 0; public var step: Int = 0
+    public var shift: Int = 0; public var depth: Int = 0
+}
+
+public struct PixelFormat {
+    public let model: Model; public let planes: Int
+    public var shift_x: Int = 0; public var shift_y: Int = 0
+    public var alpha: Bool = false; public var padding: Bool = false
+    public var word: Int = 1; public var shared: Bool = false
+    public var big: Bool = false; public var float: Bool = false
+    public var parts: [Component;4]
+    public var unit: [Int;4]; public var unit_x: [Int;4]; public var unit_y: [Int;4]
+}
+extension PixelFormat {
+    public func colors() -> Int { return switch self.model { case .gray: 1; case .yuv: 3; case .rgb: 3 } }
+    public func has(_ part: Int) -> Bool { return part < self.colors() || (part == 3 && self.alpha) }
+    public func depth() -> Int { return self.parts[0].depth }
+    public func columns(_ part: Int, _ width: Int) -> Int { return if part == 1 || part == 2 { up(width,self.shift_x) } else { width } }
+    public func rows(_ part: Int, _ height: Int) -> Int { return if part == 1 || part == 2 { up(height,self.shift_y) } else { height } }
+    public func row_bytes(_ plane: Int, _ width: Int) -> Int { return up(width,self.unit_x[plane])*self.unit[plane] }
+    public func plane_rows(_ plane: Int, _ height: Int) -> Int { return up(height,self.unit_y[plane]) }
+}
+func up(_ n: Int, _ shift: Int) -> Int { return (n+(1<<shift)-1)>>shift }
+
+func blank(_ model: Model, _ planes: Int) -> PixelFormat {
+    return PixelFormat(model: model,planes: planes,parts: [Component(),Component(),Component(),Component()],unit: [0;4],unit_x: [0;4],unit_y: [0;4])
+}
+func bytes_for(_ depth: Int) -> Int { return if depth <= 8 { 1 } else if depth <= 16 { 2 } else { 4 } }
+
+func planar(_ model: Model, _ shift_x: Int, _ shift_y: Int, _ depth: Int, _ alpha: Bool) -> PixelFormat {
+    let colors = switch model { case .gray: 1; case .yuv: 3; case .rgb: 3 }
+    var f = blank(model,colors+(if alpha { 1 } else { 0 }))
+    f.word = bytes_for(depth); f.shift_x = shift_x; f.shift_y = shift_y; f.alpha = alpha; f.float = depth == 32
+    let rgb = switch model { case .rgb: true; case .yuv: false; case .gray: false }
+    for i in 0..<4 {
+        if i >= colors && !(i == 3 && alpha) { continue }
+        let plane = if i == 3 { colors } else if rgb { (i+2)%3 } else { i }
+        f.parts[i] = Component(plane: plane,step: f.word,depth: depth)
+        f.unit[plane] = f.word
+        if i == 1 || i == 2 { f.unit_x[plane] = shift_x; f.unit_y[plane] = shift_y }
+    }
+    return f
+}
+
+func paired(_ shift_x: Int, _ shift_y: Int, _ depth: Int, _ shift: Int, _ swapped: Bool) -> PixelFormat {
+    var f = blank(.yuv,2)
+    f.word = bytes_for(depth); f.shift_x = shift_x; f.shift_y = shift_y
+    let w = f.word; let u = if swapped { w } else { 0 }
+    f.parts = [Component(step: w,shift: shift,depth: depth),Component(plane: 1,offset: u,step: 2*w,shift: shift,depth: depth),
+        Component(plane: 1,offset: w-u,step: 2*w,shift: shift,depth: depth),Component()]
+    f.unit = [w,2*w,0,0]; f.unit_x = [0,shift_x,0,0]; f.unit_y = [0,shift_y,0,0]
+    return f
+}
+
+func grouped(_ y: Int, _ u: Int, _ v: Int, _ depth: Int, _ shift: Int) -> PixelFormat {
+    var f = blank(.yuv,1)
+    f.word = bytes_for(depth); f.shift_x = 1
+    let w = f.word
+    f.parts = [Component(offset: y*w,step: 2*w,shift: shift,depth: depth),Component(offset: u*w,step: 4*w,shift: shift,depth: depth),
+        Component(offset: v*w,step: 4*w,shift: shift,depth: depth),Component()]
+    f.unit[0] = 4*w; f.unit_x[0] = 1
+    return f
+}
+
+func packed(_ r: Int, _ g: Int, _ b: Int, _ a: Int, _ depth: Int, _ alpha: Bool) -> PixelFormat {
+    var f = blank(.rgb,1); let count = if a < 0 { 3 } else { 4 }
+    f.word = bytes_for(depth); f.alpha = alpha; f.padding = a >= 0 && !alpha
+    let at = [r,g,b,a]
+    for i in 0..<count { f.parts[i] = Component(offset: at[i]*f.word,step: count*f.word,depth: depth) }
+    f.unit[0] = count*f.word
+    return f
+}
+
+func joined(_ bytes: Int, _ shifts: [Int;4], _ depths: [Int;4]) -> PixelFormat {
+    var f = blank(.rgb,1)
+    f.word = bytes; f.shared = true; f.padding = depths[3] > 0
+    for i in 0..<4 { f.parts[i] = Component(step: bytes,shift: shifts[i],depth: depths[i]) }
+    f.unit[0] = bytes
+    return f
+}
+func gray_alpha(_ depth: Int) -> PixelFormat {
+    var f = blank(.gray,1); let w = bytes_for(depth)
+    f.word = w; f.alpha = true; f.unit[0] = 2*w
+    f.parts[0] = Component(step: 2*w,depth: depth); f.parts[3] = Component(offset: w,step: 2*w,depth: depth)
+    return f
+}
+
+public func planar_yuv(_ sub_x: Int, _ sub_y: Int, _ depth: Int, alpha: Bool = false) -> Optional<PixelFormat> {
+    let valid = (sub_x == 1 && sub_y <= 2) || (sub_x == 2 && sub_y <= 2) || (sub_x == 4 && (sub_y == 1 || sub_y == 4))
+    if sub_y < 1 || !valid || !integer(depth) { return .none }
+    return .some(planar(.yuv,sub_x/2,sub_y/2,depth,alpha))
+}
+public func planar_gbr(_ depth: Int, alpha: Bool = false) -> Optional<PixelFormat> { return if integer(depth) { .some(planar(.rgb,0,0,depth,alpha)) } else { .none } }
+func integer(_ depth: Int) -> Bool { return depth == 8 || depth == 9 || depth == 10 || depth == 12 || depth == 14 || depth == 16 }
+
+func same(_ a: ReadSpan<u8>, _ b: StaticString) -> Bool { return core.bytes_equal(a,core.string_bytes(b)) }
+func begins(_ a: ReadSpan<u8>, _ b: StaticString) -> Bool {
+    let n = core.string_bytes(b).count
+    return a.count >= n && core.bytes_equal(a[0..<n],core.string_bytes(b))
+}
+
+func depth_of(_ a: ReadSpan<u8>) -> Int {
+    if a.count == 0 { return 8 }
+    if a.count > 2 { return -1 }
+    var n = 0
+    for c in a { if c < 48 || c > 57 { return -1 }; n = 10*n+Int(c)-48 }
+    return if n > 8 { n } else { -1 }
+}
+
+public func named(_ name: ReadSpan<u8>) -> Optional<PixelFormat> {
+    let n = name.count; var stem = n; var order = 0
+    if n > 2 && name[n-1] == 101 { if name[n-2] == 108 { order = 1; stem = n-2 } else if name[n-2] == 98 { order = 2; stem = n-2 } }
+    guard case .some(var f) = find(name[0..<stem]) else { return .none }
+    if (f.word > 1) != (order > 0) { return .none }
+    f.big = order == 2
+    return .some(f)
+}
+func find(_ s: ReadSpan<u8>) -> Optional<PixelFormat> {
+    if begins(s,"yuva") { return planar_name(s[4..<s.count],true) }
+    if begins(s,"yuv") { return planar_name(s[3..<s.count],false) }
+    if same(s,"grayf32") { return .some(planar(.gray,0,0,32,false)) }
+    if same(s,"gbrpf32") { return .some(planar(.rgb,0,0,32,false)) }
+    if same(s,"gbrapf32") { return .some(planar(.rgb,0,0,32,true)) }
+    if begins(s,"gray") { let d = depth_of(s[4..<s.count]); return if integer(d) { .some(planar(.gray,0,0,d,false)) } else { .none } }
+    if begins(s,"gbrap") { return planar_gbr(depth_of(s[5..<s.count]),alpha: true) }
+    if begins(s,"gbrp") { return planar_gbr(depth_of(s[4..<s.count])) }
+    if same(s,"ya8") { return .some(gray_alpha(8)) }
+    if same(s,"ya16") { return .some(gray_alpha(16)) }
+    if same(s,"nv12") { return .some(paired(1,1,8,0,false)) }
+    if same(s,"nv21") { return .some(paired(1,1,8,0,true)) }
+    if same(s,"nv16") { return .some(paired(1,0,8,0,false)) }
+    if same(s,"nv24") { return .some(paired(0,0,8,0,false)) }
+    if same(s,"nv42") { return .some(paired(0,0,8,0,true)) }
+    if same(s,"p010") { return .some(paired(1,1,10,6,false)) }
+    if same(s,"p012") { return .some(paired(1,1,12,4,false)) }
+    if same(s,"p016") { return .some(paired(1,1,16,0,false)) }
+    if same(s,"p210") { return .some(paired(1,0,10,6,false)) }
+    if same(s,"p212") { return .some(paired(1,0,12,4,false)) }
+    if same(s,"p216") { return .some(paired(1,0,16,0,false)) }
+    if same(s,"p410") { return .some(paired(0,0,10,6,false)) }
+    if same(s,"p412") { return .some(paired(0,0,12,4,false)) }
+    if same(s,"p416") { return .some(paired(0,0,16,0,false)) }
+    if same(s,"yuyv422") { return .some(grouped(0,1,3,8,0)) }
+    if same(s,"yvyu422") { return .some(grouped(0,3,1,8,0)) }
+    if same(s,"uyvy422") { return .some(grouped(1,0,2,8,0)) }
+    if same(s,"y210") { return .some(grouped(0,1,3,10,6)) }
+    if same(s,"y212") { return .some(grouped(0,1,3,12,4)) }
+    if same(s,"rgb24") { return .some(packed(0,1,2,-1,8,false)) }
+    if same(s,"bgr24") { return .some(packed(2,1,0,-1,8,false)) }
+    if same(s,"rgba") { return .some(packed(0,1,2,3,8,true)) }
+    if same(s,"bgra") { return .some(packed(2,1,0,3,8,true)) }
+    if same(s,"argb") { return .some(packed(1,2,3,0,8,true)) }
+    if same(s,"abgr") { return .some(packed(3,2,1,0,8,true)) }
+    if same(s,"rgb0") { return .some(packed(0,1,2,3,8,false)) }
+    if same(s,"bgr0") { return .some(packed(2,1,0,3,8,false)) }
+    if same(s,"0rgb") { return .some(packed(1,2,3,0,8,false)) }
+    if same(s,"0bgr") { return .some(packed(3,2,1,0,8,false)) }
+    if same(s,"rgb48") { return .some(packed(0,1,2,-1,16,false)) }
+    if same(s,"bgr48") { return .some(packed(2,1,0,-1,16,false)) }
+    if same(s,"rgba64") { return .some(packed(0,1,2,3,16,true)) }
+    if same(s,"bgra64") { return .some(packed(2,1,0,3,16,true)) }
+    if same(s,"rgbaf16") { var f = packed(0,1,2,3,16,true); f.float = true; return .some(f) }
+    if same(s,"rgbaf32") { var f = packed(0,1,2,3,32,true); f.float = true; return .some(f) }
+    if same(s,"rgbf32") { var f = packed(0,1,2,-1,32,false); f.float = true; return .some(f) }
+    if same(s,"rgb565") { return .some(joined(2,[11,5,0,0],[5,6,5,0])) }
+    if same(s,"bgr565") { return .some(joined(2,[0,5,11,0],[5,6,5,0])) }
+    if same(s,"rgb555") { return .some(joined(2,[10,5,0,15],[5,5,5,1])) }
+    if same(s,"bgr555") { return .some(joined(2,[0,5,10,15],[5,5,5,1])) }
+    if same(s,"rgb444") { return .some(joined(2,[8,4,0,12],[4,4,4,4])) }
+    if same(s,"bgr444") { return .some(joined(2,[0,4,8,12],[4,4,4,4])) }
+    if same(s,"x2rgb10") { return .some(joined(4,[20,10,0,30],[10,10,10,2])) }
+    if same(s,"x2bgr10") { return .some(joined(4,[0,10,20,30],[10,10,10,2])) }
+    return .none
+}
+func planar_name(_ s: ReadSpan<u8>, _ alpha: Bool) -> Optional<PixelFormat> {
+    if s.count < 4 || s[3] != 112 { return .none }
+    let kind = s[0..<3]; let d = depth_of(s[4..<s.count])
+    if same(kind,"420") { return planar_yuv(2,2,d,alpha: alpha) }
+    if same(kind,"422") { return planar_yuv(2,1,d,alpha: alpha) }
+    if same(kind,"440") { return planar_yuv(1,2,d,alpha: alpha) }
+    if same(kind,"444") { return planar_yuv(1,1,d,alpha: alpha) }
+    if same(kind,"411") { return planar_yuv(4,1,d,alpha: alpha) }
+    if same(kind,"410") { return planar_yuv(4,4,d,alpha: alpha) }
+    return .none
+}
+
+public enum Range { case unspecified; case limited; case full }
+
+public struct Color {
+    public var primaries: Int = 2; public var transfer: Int = 2; public var matrix: Int = 2
+    public var range: Range = .unspecified; public var chroma: Int = 0
+    public var max_cll: f64 = 0.0; public var mastering_max: f64 = 0.0
+}
+public struct Plane { public var offset: Int = 0; public var stride: Int = 0 }
+public struct Image {
+    public var format: PixelFormat; public var width: Int; public var height: Int
+    public var planes: [Plane;4]; public var color: Color = Color()
+}
+public const largest: Int = 16384
+extension Image {
+    public func extent() -> Result<Int,i32> {
+        if self.width < 1 || self.height < 1 || self.width > largest || self.height > largest { return .err(media_error.invalid_input) }
+        var end = 0
+        for p in 0..<self.format.planes {
+            let plane = self.planes[p]; let row = self.format.row_bytes(p,self.width)
+            // Bounds on both factors keep the sum far from overflow.
+            if plane.offset < 0 || plane.offset > 1<<48 || plane.stride < row || plane.stride > 1<<32 { return .err(media_error.invalid_input) }
+            end = core.max(end,plane.offset+(self.format.plane_rows(p,self.height)-1)*plane.stride+row)
+        }
+        return .ok(end)
+    }
+}
+
+public func tight(_ format: PixelFormat, _ width: Int, _ height: Int, color: Color = Color()) -> Image {
+    var image = Image(format: format,width: width,height: height,planes: [Plane();4],color: color); var at = 0
+    if width < 1 || height < 1 || width > largest || height > largest { return image }
+    for p in 0..<format.planes {
+        let row = format.row_bytes(p,width)
+        image.planes[p] = Plane(offset: at,stride: row); at += row*format.plane_rows(p,height)
+    }
+    return image
+}
+
+public func from_picture(_ p: codec_picture.Format) -> Result<Image,i32> {
+    let found = if p.gbr { planar_gbr(p.depth) } else { planar_yuv(p.sub_x,p.sub_y,p.depth) }
+    guard let format = found else { return .err(media_error.unsupported) }
+    var image = Image(format: format,width: p.width,height: p.height,planes: [Plane();4])
+    for i in 0..<3 { let plane = p.plane(i); image.planes[i] = Plane(offset: plane.offset,stride: plane.stride) }
+    image.color = Color(primaries: p.primaries,transfer: p.transfer,matrix: if p.gbr { 0 } else { p.matrix },
+        range: if p.full || p.gbr { .full } else { .limited },chroma: p.chroma,max_cll: p.max_cll,mastering_max: p.mastering_max)
+    return .ok(image)
+}

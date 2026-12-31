@@ -1,0 +1,25 @@
+// `const if` in a generic function makes the compiler assume that the function may
+// store its span in the reader, so the call in `block` is refused (E0232). The same body without
+// `const if`, or with a plain `if`, compiles.
+import core
+
+package const flag = true
+scoped struct Reader { let bytes: ReadSpan<u8>; var pos: Int = 0 }
+
+func add<T: core.UnsignedInteger>(_ r: inout Reader, _ plane: WriteSpan<T>) {
+    r.pos += 1
+    const if flag { plane[0] = T(truncating: r.pos) }
+}
+struct Band {
+    var pixels: [u8;64] = [u8(0);64]
+    mutating func block(_ r: inout Reader) {
+        let view = core.write_span(&self.pixels)
+        add<u8>(&r,inout view[0..<view.count])
+    }
+}
+func main() -> Int {
+    let data: [u8;4] = [1,2,3,4]
+    var r = Reader(bytes: core.read_span(data)); var band = Band()
+    band.block(&r)
+    return Int(band.pixels[0])-1
+}

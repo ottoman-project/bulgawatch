@@ -1,0 +1,27 @@
+// Many lane loops in one function compile to scalar code.
+// Build with -O2 and compare the instructions of short and long:
+//   objdump -d OUT | grep -A9999 'long' | grep -c madd
+// Each function applies the same rotation; long only applies it more often.
+unsafe module
+import raw
+import simd
+
+typealias V = simd.Vector<i16,8>
+@inline(.always) func rotate(_ t: *mut V, _ a: Int, _ b: Int, _ c: i32, _ s: i32) {
+    let p = raw.read_unaligned(raw.as_const(raw.offset(t,by: a))); let q = raw.read_unaligned(raw.as_const(raw.offset(t,by: b))); var x = p; var y = p
+    for i in 0..<8 { x.lanes[i] = i16(truncating: (i32(p.lanes[i]) &* c &- i32(q.lanes[i]) &* s &+ 2048)>>12) }
+    for i in 0..<8 { y.lanes[i] = i16(truncating: (i32(p.lanes[i]) &* s &+ i32(q.lanes[i]) &* c &+ 2048)>>12) }
+    raw.write_unaligned(raw.offset(t,by: a),value: x); raw.write_unaligned(raw.offset(t,by: b),value: y)
+}
+@inline(.always) func rounds<const N: Int, const Steps: Int>(_ out: *mut V) {
+    var v: [V;64] = [[i16(0);8];64]; let t: *mut V = &v[0]
+    const for i in 0..<N { raw.write_unaligned(raw.offset(t,by: i),value: raw.read_unaligned(raw.as_const(raw.offset(out,by: i)))) }
+    const for k in 0..<Steps { const for i in 0..<(N/2) { rotate(t,i,N-1-(i^k),i32(4000-60*i-k),i32(800+100*i+k)) } }
+    const for i in 0..<N { raw.write_unaligned(raw.offset(out,by: i),value: raw.read_unaligned(raw.as_const(raw.offset(t,by: i)))) }
+}
+@inline(.never) func short(_ out: *mut V) { rounds<8,2>(out) }
+@inline(.never) func long(_ out: *mut V) { rounds<64,6>(out) }
+func main() -> Int {
+    var v: [V;64] = [[i16(77);8];64]; short(&v[0]); long(&v[0])
+    return Int(v[5].lanes[3])&1
+}

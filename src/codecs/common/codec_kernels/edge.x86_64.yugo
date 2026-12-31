@@ -1,0 +1,265 @@
+import raw
+
+asm func fill(v: xmm, value: r) {
+    vmovd v, value.d
+    vpbroadcastw v, v
+}
+asm func edge_row(s: xmm, at: r, const bytes: Bool) {
+    const if bytes { vpmovzxbw s, [at] } else { vmovdqu s, [at] }
+}
+asm func edge_pair(s: xmm, up: r, down: r, const bytes: Bool) {
+    const if bytes {
+        vmovd s, [up]
+        vpinsrd s, s, [down], #1
+        vpmovzxbw s, s
+    } else {
+        vmovq s, [up]
+        vpinsrq s, s, [down], #1
+    }
+}
+asm func edge_put_pair(s: xmm, up: r, down: r, const bytes: Bool) {
+    const if bytes {
+        vpackuswb s, s, s
+        vmovd [up], s
+        vpextrd [down], s, #1
+    } else {
+        vmovq [up], s
+        vpextrq [down], s, #1
+    }
+}
+
+asm func edge_limit(s: xmm, center: xmm, reach: xmm, bound: xmm) {
+    vpsubw bound, center, reach
+    vpmaxsw s, s, bound
+    vpaddw bound, center, reach
+    vpminsw s, s, bound
+}
+
+asm func below(mask: xmm, value: xmm, bound: r) {
+    fill(mask,bound)
+    vpcmpgtw mask, mask, value
+}
+
+@target_features(.avx2) @inline(.never)
+package unsafe func luma_edge<const Bytes: Bool, const Dir: Int, const Falling: Bool>(_ edge: *mut u8, _ stride: Int, _ beta: Int, _ tc: Int,
+    _ write_p: Bool, _ write_q: Bool, _ limit: Int, _ sides: Int) {
+    let p = if write_p { ~u64(0) } else { u64(0) }; let q = if write_q { ~u64(0) } else { u64(0) }
+    asm {
+        var a0, a1, a2, a3, b0, d, sum, t, u, m, n0, n1, n2, reach: xmm
+        var up, down, value, other: r
+        mov up, edge
+        const if Dir == 0 {
+            const if Bytes { sub up, #4 } else { sub up, #8 }
+            lea down, [up + stride*2]
+            edge_row(t,up,Bytes)
+            add up, stride
+            edge_row(u,up,Bytes)
+            sub up, stride
+            vpunpcklwd n0, t, u
+            vpunpckhwd n1, t, u
+            edge_row(t,down,Bytes)
+            add down, stride
+            edge_row(u,down,Bytes)
+            sub down, stride
+            vpunpcklwd n2, t, u
+            vpunpckhwd m, t, u
+            vpunpckldq t, n0, n2
+            vpunpckhdq u, n0, n2
+            vpunpckldq n0, n1, m
+            vpunpckhdq n2, n1, m
+            vpblendd a3, t, n2, #12
+            vpalignr a2, n2, t, #8
+            vpblendd a1, u, n0, #12
+            vpalignr a0, n0, u, #8
+        } else {
+            mov down, edge
+            sub up, stride
+            edge_pair(a0,up,down,Bytes)
+            sub up, stride
+            add down, stride
+            edge_pair(a1,up,down,Bytes)
+            sub up, stride
+            add down, stride
+            edge_pair(a2,up,down,Bytes)
+            sub up, stride
+            add down, stride
+            edge_pair(a3,up,down,Bytes)
+        }
+        vpshufd b0, a0, #0x4e
+        vpaddw d, a2, a0
+        vpsubw d, d, a1
+        vpsubw d, d, a1
+        vpabsw d, d
+        vpshufd sum, d, #0x4e
+        vpaddw sum, sum, d
+        vpextrw value.d, sum, #0
+        vpextrw other.d, sum, #3
+        add value, other
+        cmp value, beta
+        jge done
+        test sides.d, #1
+        je normal
+        vpaddw sum, sum, sum
+        mov value, beta
+        shr value, #2
+        below(m,sum,value)
+        vpsubw u, a3, a0
+        vpabsw u, u
+        vpshufd t, u, #0x4e
+        vpaddw u, u, t
+        mov value, beta
+        shr value, #3
+        below(t,u,value)
+        vpand m, m, t
+        vpsubw u, a0, b0
+        vpabsw u, u
+        lea value, [tc + tc*4]
+        add value, #1
+        shr value, #1
+        below(t,u,value)
+        vpand m, m, t
+        vpmovmskb value.d, m
+        and value.d, #0xc3
+        cmp value.d, #0xc3
+        jne normal
+        vpshufd t, a1, #0x4e
+        vpaddw sum, a0, b0
+        vpaddw sum, sum, a1
+        vpaddw u, sum, a0
+        vpaddw u, u, b0
+        vpaddw u, u, t
+        vpaddw sum, sum, a2
+        vpaddw n0, u, a1
+        vpaddw n0, n0, a2
+        // Averaging with zero adds the last half of the rounding.
+        vpxor t, t, t
+        vpsrlw n0, n0, #2
+        vpavgw n0, n0, t
+        vpsrlw n1, sum, #1
+        vpavgw n1, n1, t
+        vpaddw n2, a3, a2
+        vpaddw n2, n2, n2
+        vpaddw n2, n2, sum
+        vpsrlw n2, n2, #2
+        vpavgw n2, n2, t
+        const if Falling { lea value, [tc + tc*2] } else { lea value, [tc + tc] }
+        fill(reach,value)
+        edge_limit(n0,a0,reach,t)
+        const if Falling {
+            fill(u,tc)
+            vpsubw reach, reach, u
+        }
+        edge_limit(n1,a1,reach,t)
+        const if Falling { vpsubw reach, reach, u }
+        edge_limit(n2,a2,reach,t)
+        vmovq m, p
+        vpinsrq m, m, q, #1
+        vpblendvb a0, a0, n0, m
+        vpblendvb a1, a1, n1, m
+        vpblendvb a2, a2, n2, m
+        jmp store
+    normal:
+        vpsubw t, b0, a0
+        vpshufd u, a1, #0x4e
+        vpsubw u, u, a1
+        vpsllw n0, t, #3
+        vpaddw n0, n0, t
+        vpsubw n0, n0, u
+        vpsubw n0, n0, u
+        vpsubw n0, n0, u
+        mov value.d, #8
+        fill(t,value)
+        vpaddw n0, n0, t
+        vpsraw n0, n0, #4
+        vpxor t, t, t
+        vpsubw n1, t, n0
+        vpunpcklqdq n0, n0, n1
+        lea value, [tc + tc*4]
+        add value, value
+        vpabsw u, n0
+        below(m,u,value)
+        vmovq t, p
+        vpinsrq t, t, q, #1
+        vpand m, m, t
+        fill(reach,tc)
+        vpxor t, t, t
+        vpsubw t, t, reach
+        vpminsw n0, n0, reach
+        vpmaxsw n0, n0, t
+        vpshuflw t, d, #0
+        vpshufhw t, t, #0
+        vpshuflw u, d, #0xff
+        vpshufhw u, u, #0xff
+        vpaddw u, u, t
+        mov value, beta
+        shr value, #1
+        add value, beta
+        shr value, #3
+        test sides.d, #2
+        jne few
+        mov value.d, #0
+    few:
+        below(d,u,value)
+        vpand d, d, m
+        vpavgw n1, a2, a0
+        vpsubw n1, n1, a1
+        vpaddw n1, n1, n0
+        vpsraw n1, n1, #1
+        vpsrlw reach, reach, #1
+        vpxor t, t, t
+        vpsubw t, t, reach
+        vpminsw n1, n1, reach
+        vpmaxsw n1, n1, t
+        vpand n0, n0, m
+        vpand n1, n1, d
+        vpaddw a0, a0, n0
+        vpaddw a1, a1, n1
+        const if !Bytes {
+            vpxor t, t, t
+            fill(u,limit)
+            vpmaxsw a0, a0, t
+            vpmaxsw a1, a1, t
+            vpminsw a0, a0, u
+            vpminsw a1, a1, u
+        }
+    store:
+        const if Dir == 0 {
+            vpunpcklwd t, a3, a2
+            vpunpcklwd u, a1, a0
+            vpunpckhwd n0, a0, a1
+            vpunpckhwd n1, a2, a3
+            vpunpckldq a0, t, u
+            vpunpckhdq a1, t, u
+            vpunpckldq a2, n0, n1
+            vpunpckhdq a3, n0, n1
+            vpunpcklqdq t, a0, a2
+            vpunpckhqdq u, a0, a2
+            vpunpcklqdq n0, a1, a3
+            vpunpckhqdq n1, a1, a3
+            const if Bytes {
+                vpackuswb t, t, u
+                vpackuswb n0, n0, n1
+                vmovq [up], t
+                vpextrq [up + stride], t, #1
+                vmovq [down], n0
+                vpextrq [down + stride], n0, #1
+            } else {
+                vmovdqu [up], t
+                vmovdqu [up + stride], u
+                vmovdqu [down], n0
+                vmovdqu [down + stride], n1
+            }
+        } else {
+            add up, stride
+            sub down, stride
+            edge_put_pair(a2,up,down,Bytes)
+            add up, stride
+            sub down, stride
+            edge_put_pair(a1,up,down,Bytes)
+            add up, stride
+            sub down, stride
+            edge_put_pair(a0,up,down,Bytes)
+        }
+    done:
+    }
+}

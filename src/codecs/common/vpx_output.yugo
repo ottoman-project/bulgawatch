@@ -1,0 +1,18 @@
+import codec_picture
+import core
+import media_stdout
+
+public unsafe func emit(_ pixels: ReadSpan<u8>, _ format: codec_picture.Format, chroma: Bool = true) -> Result<(), i32> {
+    for plane in 0..<(if chroma { 3 } else { 1 }) {
+        let p = format.plane(plane)
+        if p.stride == p.row_bytes {
+            media_stdout.write(pixels[p.offset..<(p.offset + p.rows * p.row_bytes)])?
+        } else {
+            for y in 0..<p.rows {
+                let at = p.offset + y * p.stride
+                media_stdout.write(pixels[at..<(at + p.row_bytes)])?
+            }
+        }
+    }
+    return .ok(())
+}

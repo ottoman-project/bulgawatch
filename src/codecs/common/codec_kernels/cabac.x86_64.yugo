@@ -1,0 +1,61 @@
+@repr("C") package struct WindowFrame {
+    package var range: u64; package var gap: u64; package var used: Int; package var cursor: Int
+    package var low: Int; package var start: Int; package var last: Int
+    package var contexts: [u8;16]
+}
+package asm func load_window(range: r, gap: r, used: r, frame: r) {
+    mov range, [frame]
+    mov gap, [frame + 8]
+    mov used, [frame + 16]
+}
+package asm func store_window(range: r, gap: r, used: r, frame: r) {
+    mov [frame], range
+    mov [frame + 8], gap
+    mov [frame + 16], used
+}
+
+package asm func decode_bin(range: r, gap: r, used: r, index: r, model: r, states: r, count: r, lps: r, t: r) {
+    mov count, range
+    shr count, #58
+    and count.d, #24
+    mov lps, model
+    shr lps, count.b
+    movzx lps.d, lps.b
+    shl lps, #55
+    sub range, lps
+    mov count, model
+    shr count, #32
+    shr model, #40
+    mov t, gap
+    sub t, lps
+    cmovae gap, t
+    cmovae lps, range
+    cmovae model, count
+    mov [states + index], model.b
+    bsr count, lps
+    xor count.d, #63
+    mov range, lps
+    shl range, count.b
+    shl gap, count.b
+    add used, count
+}
+
+package asm func reserve_bits(gap: r, used: r, frame: r, bytes: r, count: r, a: r, const limit: Int) {
+    cmp used, #limit
+    jbe enough
+    add used, [frame + 24]
+    mov [frame + 24], used
+    mov count.d, used.d
+    shr used, #3
+    mov a, [bytes + used]
+    bswap a
+    and count.d, #7
+    shl a, count.b
+    not a
+    shr a, #9
+    shr gap, #55
+    shl gap, #55
+    or gap, a
+    mov used.d, #0
+enough:
+}

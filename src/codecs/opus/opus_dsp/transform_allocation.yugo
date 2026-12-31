@@ -1,0 +1,187 @@
+// RFC 6716 §4.3.3. Budgets are integers in units of 1/8 bit, except
+// for fine energy, which is a count of literal bits per channel.
+unsafe module
+import core
+import opus_transform_plan
+
+const edges = opus_transform_plan.edges
+
+struct BandBudget {
+    var cap: Int = 0
+    var boost: Int = 0
+    var tilt: Int = 0
+    var threshold: Int = 0
+    var shape: Int = 0
+    var fine: Int = 0
+    var late: Bool = false
+    var tf: Int = 0
+    var base: Int = 0
+    var increment: Int = 0
+}
+struct Allocation {
+    let start: Int
+    let end: Int
+    let log_size: Int
+    let channels: Int
+    var bands: [BandBudget;21] = [BandBudget();21]
+    var coded: Int = 0
+    var intensity: Int = 0
+    var dual: Bool = false
+    var surplus: Int = 0
+    var anticollapse: Int = 0
+
+    @inline(.always) func anchor(_ band: Int, _ row: Int) -> Int {
+        if row == 0 { return 0 }
+        let width = (edges[band+1]-edges[band])<<self.log_size
+        let state = self.bands[band]
+        let raw = if row == 11 { state.cap } else { Int(allocation_rows[band][row])*width*self.channels/4 }
+        return state.boost+(if raw == 0 { 0 } else { core.max(0,raw+state.tilt) })
+    }
+
+    mutating func distribute(_ reader: *mut RangeReader, _ transient: Bool) {
+        let floor = self.channels*8
+        let capacity = Int(reader.pointee.size)*64
+        var budget = capacity
+        var boost_cost: u32 = 6
+        var keep = self.start
+        for k in self.start..<self.end {
+            let n = (edges[k+1]-edges[k])<<self.log_size
+            self.bands[k].cap = (64+Int(shape_caps[2*self.log_size+self.channels-1][k]))*n*self.channels/4
+            self.bands[k].threshold = core.max(floor,(3*n)/2)
+            let channels_bins = n*self.channels
+            let quantum = core.clamp(48,lower: channels_bins,upper: 8*channels_bins)
+            var cost = boost_cost
+            while Int(eighth_bits_used(reader))+8*Int(cost) < budget && self.bands[k].boost < self.bands[k].cap {
+                if range_flag(reader,cost) == 0 { break }
+                self.bands[k].boost += quantum
+                budget -= quantum
+                cost = 1
+                keep = k
+            }
+            if cost == 1 { boost_cost = core.max(2,boost_cost-1) }
+        }
+        let trim_pdf: [u8;11] = [126,124,119,109,87,41,19,9,4,2,0]
+        let trim = if Int(eighth_bits_used(reader))+48 <= budget { Int(range_symbol(reader,&trim_pdf[0],7)) } else { 5 }
+        for k in self.start..<self.end {
+            let n = (edges[k+1]-edges[k])<<self.log_size
+            self.bands[k].tilt = ((trim-5-self.log_size)*(self.end-1-k)*n*self.channels)>>3
+            if n == 1 { self.bands[k].tilt -= floor }
+        }
+        budget = core.max(0,capacity-Int(eighth_bits_used(reader))-1)
+        self.anticollapse = if transient && self.log_size >= 2 && budget >= (self.log_size+2)*8 { 8 } else { 0 }
+        budget -= self.anticollapse
+        let skip_bit = if budget >= 8 { 8 } else { 0 }
+        budget -= skip_bit
+        var stereo_bits = 0
+        var dual_bit = 0
+        if self.channels == 2 {
+            let want = Int(index_cost[self.end-self.start])
+            if want <= budget {
+                stereo_bits = want
+                budget -= want
+                dual_bit = if budget >= 8 { 8 } else { 0 }
+                budget -= dual_bit
+            }
+        }
+        var low = 0
+        var high = 11
+        while high-low > 1 {
+            let row = (low+high)/2
+            if self.price<false,false>(row,0) <= budget { low = row } else { high = row }
+        }
+        for k in self.start..<self.end {
+            let base = self.anchor(k,low)
+            self.bands[k].base = base
+            self.bands[k].increment = core.max(0,self.anchor(k,low+1)-base)
+        }
+        var frac = 0
+        for bit in 0..<6 {
+            let candidate = frac+(32>>bit)
+            if self.price<true,false>(low,candidate) <= budget { frac = candidate }
+        }
+        var used = self.price<true,true>(low,frac)
+        self.coded = self.end
+        while self.coded > keep+1 {
+            let k = self.coded-1
+            var with_extra = self.bands[k].shape+self.share(k,budget-used)
+            if with_extra >= core.max(self.bands[k].threshold,floor+8) {
+                if range_flag(reader,1) != 0 { break }
+                with_extra -= 8
+                used += 8
+            }
+            used -= self.bands[k].shape
+            self.bands[k].shape = if with_extra >= floor { floor } else { 0 }
+            used += self.bands[k].shape
+            if stereo_bits != 0 {
+                let smaller = Int(index_cost[k-self.start])
+                used += smaller-stereo_bits
+                stereo_bits = smaller
+            }
+            self.coded -= 1
+        }
+        if self.coded == keep+1 { budget += skip_bit }
+        if stereo_bits != 0 { self.intensity = self.start+Int(uniform_symbol(reader,u32(self.coded+1-self.start))) }
+        if self.intensity <= self.start { budget += dual_bit }
+        else { if dual_bit != 0 { self.dual = range_flag(reader,1) != 0 } }
+        for k in self.start..<self.coded { self.bands[k].shape += self.share(k,budget-used) }
+        var carry = 0
+        for k in self.start..<self.coded {
+            let n = (edges[k+1]-edges[k])<<self.log_size
+            let amount = self.bands[k].shape+carry
+            let capacity = if n == 1 { floor } else { self.bands[k].cap }
+            let bounded = core.min(amount,capacity)
+            var extra = amount-bounded
+            var fine = 0
+            var late = true
+            if n > 1 {
+                let joint = self.channels == 2 && !self.dual && n > 2 && k < self.intensity
+                let degrees = n*self.channels+(if joint { 1 } else { 0 })
+                let log_total = degrees*(Int(width_log[k])+8*self.log_size)
+                var bias = (log_total>>1)-21*degrees
+                if n == 2 { bias += 2*degrees }
+                let initial = bounded+bias
+                if initial < 16*degrees { bias += log_total>>2 }
+                else { if initial < 24*degrees { bias += log_total>>3 } }
+                fine = core.clamp((bounded+bias+4*degrees)/(8*degrees),lower: 0,upper: core.min(8,bounded/floor))
+                late = fine*8*degrees >= bounded+bias
+            }
+            self.bands[k].shape = bounded-fine*floor
+            if extra > 0 {
+                let add = core.min(8-fine,extra/floor)
+                fine += add
+                extra -= add*floor
+                late = extra <= carry
+            }
+            self.bands[k].fine = fine
+            self.bands[k].late = late
+            carry = extra
+        }
+        self.surplus = carry
+        for k in self.coded..<self.end {
+            self.bands[k].fine = self.bands[k].shape/floor
+            self.bands[k].late = self.bands[k].fine == 0
+            self.bands[k].shape = 0
+        }
+    }
+    mutating func price<const INTERPOLATE: Bool, const SAVE: Bool>(_ row: Int, _ fraction: Int) -> Int {
+        var sum = 0
+        var above = false
+        for step in 0..<(self.end-self.start) {
+            let i = self.end-1-step
+            let raw = if !INTERPOLATE { self.anchor(i,row) } else {
+                self.bands[i].base+((fraction*self.bands[i].increment)>>6)
+            }
+            above = above || raw >= self.bands[i].threshold
+            let floor = self.channels*8
+            let value = if above { core.min(raw,self.bands[i].cap) } else { if raw >= floor { floor } else { 0 } }
+            if SAVE { self.bands[i].shape = value }
+            sum += value
+        }
+        return sum
+    }
+    @inline(.always) func share(_ band: Int, _ left: Int) -> Int {
+        let span = edges[self.coded]-edges[self.start]
+        let width = edges[band+1]-edges[band]
+        return width*(left/span)+core.clamp(left%span-(edges[band]-edges[self.start]),lower: 0,upper: width)
+    }
+}

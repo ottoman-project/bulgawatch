@@ -1,0 +1,47 @@
+import core
+import playlist
+
+func sorted(_ a: StaticString, _ b: StaticString) {
+    assert(playlist.before(core.string_bytes(a), core.string_bytes(b)))
+    assert(!playlist.before(core.string_bytes(b), core.string_bytes(a)))
+}
+func series(_ a: StaticString, _ b: StaticString, _ expected: Bool) {
+    assert(playlist.related(core.string_bytes(a), core.string_bytes(b)) == expected)
+    assert(playlist.related(core.string_bytes(b), core.string_bytes(a)) == expected)
+}
+func main() -> Int {
+    sorted("Show 9.mkv", "Show 10.mkv")
+    sorted("show s01e09.mkv", "Show S01E10.mkv")
+    sorted("Show S01E99.mkv", "Show S02E01.mkv")
+    sorted("a.mkv", "B.mkv")
+    sorted("Show.mkv", "Show 2.mkv")
+    sorted("Show 01.mkv", "Show 1.mkv")
+    sorted("Show 99999999999999999998.mkv", "Show 99999999999999999999.mkv")
+    assert(!playlist.before(core.string_bytes("a.mkv"), core.string_bytes("a.mkv")))
+
+    series("Show.S01E01.Pilot.1080p.mkv", "show.s01e02.Another.720p.mp4", true)
+    series("Show S01E10.mkv", "Show S02E01.mkv", true)
+    series("Show 1x01.mkv", "Show 1x02.mkv", true)
+    series("01 Pilot.mkv", "02 Second.mkv", true)
+    series("Show 2024.01.02.mkv", "Show 2024.01.03.mkv", true)
+    series("Show S01E01.mkv", "Show S01E1.mkv", false)
+    series("Film.mkv", "Film 2.mkv", false)
+    series("Film.mkv", "Other.mkv", false)
+    series("Dune 1984.mkv", "Dune 2021.mkv", false)
+    series("2001 A Space Odyssey.mkv", "2012.mkv", false)
+    series("Film.720p.mkv", "Film.1080p.mkv", false)
+    series("Film.x264.mkv", "Film.x265.mkv", false)
+    series("Film.mp4", "Film.m4v", false)
+    series("Show 1.mkv", "Show 1.mkv", false)
+
+    for name in ["a.mkv", "A.MP4", "a.b.m2ts", "a.ts"] { assert(playlist.video(core.string_bytes(name))) }
+    for name in ["a.srt", "mkv", ".mkv", "._a.mkv", "a.", "a", "a.mk", "a.mkv mp4", "a.flac"] {
+        assert(!playlist.video(core.string_bytes(name)))
+    }
+    assert(playlist.sound(core.string_bytes("a.FLAC")) && !playlist.sound(core.string_bytes("a.mkv")))
+    for name in ["a.jpg", "A.JPEG", "b.png", "c.WebP"] {
+        assert(playlist.image(core.string_bytes(name)) && !playlist.video(core.string_bytes(name)))
+    }
+    print("playlist names passed")
+    return 0
+}

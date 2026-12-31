@@ -1,0 +1,12 @@
+import media
+import media_error
+
+func main() -> Int {
+    unsafe {
+        assert(media_error.stream_not_found == media.AVERROR_STREAM_NOT_FOUND)
+        print(media.avformat_version())
+        print(media.avcodec_version())
+        print(media.avutil_version())
+    }
+    return 0
+}

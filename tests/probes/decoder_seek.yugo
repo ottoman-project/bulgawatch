@@ -1,0 +1,45 @@
+import decoder
+import media
+import raw
+
+const open_failed = 1
+const decode_failed = 2
+const wrong_frame_count = 3
+const seek_failed = 4
+const decode_after_seek_failed = 5
+const wrong_seek_result = 6
+
+func main() -> Int {
+    unsafe {
+        switch decoder.open(raw.cast_const<u8, i8>(raw.c_string("build/fixtures/edirne.mp4"))) {
+        case .err(let code): print(code); return open_failed
+        case .ok(var input):
+            var count = 0
+            while true {
+                switch input.next() {
+                case .err(let code): print(code); return decode_failed
+                case .ok(let available): if !available { break }
+                }
+                count += 1
+            }
+            if count != 24 { return wrong_frame_count }
+            switch input.seek(0.5) { case .err(_): return seek_failed case .ok(_): }
+            var kept = 0
+            var first: f64 = -1.0
+            while true {
+                switch input.next() {
+                case .err(let code): print(code); return decode_after_seek_failed
+                case .ok(let available): if !available { break }
+                }
+                let pts = input.timestamp()
+                if pts >= 0.5 {
+                    if kept == 0 { first = pts }
+                    kept += 1
+                }
+            }
+            if kept != 12 || first != 0.5 { print(kept); print(first); return wrong_seek_result }
+            print("seek-after-EOF passed")
+        }
+    }
+    return 0
+}

@@ -1,0 +1,104 @@
+import codec_picture
+import core
+import isobmff
+import mp4
+import sample_cursor
+import media_error
+
+let seek_block: Int = 128
+
+// Store one sync sample with minimum PTS per block, in reverse decode order.
+// A later block with an equal or smaller minimum wins every seek that could
+// reach the earlier block. Dropping those earlier entries makes PTS strictly
+// descending even across fragment discontinuities and reordered pictures.
+func seek_index(_ samples: borrowing core.ColumnsRead<sample_cursor.Sample>) -> Result<core.Buffer<Int>,i32> {
+    var index = core.buffer<Int>(capacity: 0)
+    var end = samples.pts.count
+    if end <= seek_block { return .ok(consume index) }
+    if !index.try_reserve(capacity: (end + seek_block - 1)/seek_block) { return .err(media_error.out_of_memory) }
+    var lowest = 0
+    while end > 0 {
+        let start = ((end-1)/seek_block)*seek_block
+        var best = -1
+        for i in start..<end {
+            if samples.sync[i] && (best < 0 || samples.pts[i] < samples.pts[best]) { best = i }
+        }
+        if best >= 0 && (index.count() == 0 || samples.pts[best] < lowest) {
+            index.append(best)
+            lowest = samples.pts[best]
+        }
+        end = start
+    }
+    return .ok(consume index)
+}
+
+struct MovieFeed: sample_cursor.Feed {
+    var movie: mp4.Movie
+    let track: Int
+    let index: core.Buffer<Int>
+    func timescale() -> Int { return self.movie.tracks.at(self.track).pointee.timescale }
+    func descriptions() -> Int { return self.movie.tracks.at(self.track).pointee.descriptions.count() }
+    func coding(_ description: Int) -> Int { return self.movie.tracks.at(self.track).pointee.descriptions.at(description-1).pointee.coding }
+    func config(_ description: Int) -> ReadSpan<u8> from self {
+        let d = self.movie.tracks.at(self.track).pointee.descriptions.at(description-1); let b = d.pointee.config.span()
+        let versioned = d.pointee.coding == isobmff.tag("vvc1") || d.pointee.coding == isobmff.tag("vvi1")
+        return if versioned { b[core.min(4,b.count)..<b.count] } else { b }
+    }
+    mutating func read(_ sample: sample_cursor.Sample, _ at: Int, _ out: WriteSpan<u8>) -> Result<(),i32> {
+        return self.movie.read_part(sample,at,into: consume out)
+    }
+    func complete() -> Bool { return true }
+    func adjust(_ format: inout codec_picture.Format) {
+        let d = self.movie.tracks.at(self.track).pointee.descriptions.at(0)
+        let b = d.pointee.config.span()
+        if d.pointee.coding != isobmff.tag("vp09") || b.count < 10 { return }
+        if b[7] != 2 { format.primaries = Int(b[7]) }
+        if b[8] != 2 { format.transfer = Int(b[8]) }
+        if b[9] != 2 && !format.gbr { format.matrix = Int(b[9]) }
+    }
+    mutating func fill(_ samples: inout core.Columns<sample_cursor.Sample>, _ position: inout Int) -> Result<sample_cursor.Fill,i32> { return .ok(.ready) }
+    mutating func retreat(_ samples: inout core.Columns<sample_cursor.Sample>) -> Bool { return false }
+    mutating func seek(_ table: inout core.Columns<sample_cursor.Sample>, _ tick: Int) -> Int {
+        let samples = table.columns()
+        var start = 0; var end = samples.pts.count
+        if end > seek_block {
+            let index = self.index.span()
+            var lo = 0; var hi = index.count
+            while lo < hi {
+                let mid = lo+(hi-lo)/2
+                if samples.pts[index[mid]] > tick { lo = mid+1 } else { hi = mid }
+            }
+            if lo < index.count {
+                start = (index[lo]/seek_block)*seek_block
+                end = core.min(end,start+seek_block)
+            } else { end = 0 }
+        }
+        while end > start {
+            end -= 1
+            if samples.sync[end] && samples.pts[end] <= tick { return end }
+        }
+        return 0
+    }
+}
+public func length(_ movie: borrowing mp4.Movie, _ track: Int) -> f64 {
+    if movie.duration > 0 { return f64(movie.duration)/f64(movie.timescale) }
+    let samples = movie.tracks.at(track).pointee.samples.columns()
+    var end = 0
+    for i in 0..<samples.pts.count { end = core.max(end,samples.pts[i]+samples.duration[i]) }
+    return f64(end)/f64(movie.tracks.at(track).pointee.timescale)
+}
+public func find(_ movie: borrowing mp4.Movie, _ kind: Int, _ selected: Int = -1) -> Result<Int,i32> {
+    if selected < 0 {
+        for i in 0..<movie.tracks.count() { if movie.tracks.at(i).pointee.kind == kind { return .ok(i) } }
+        return .err(media_error.stream_not_found)
+    }
+    if selected >= movie.tracks.count() || movie.tracks.at(selected).pointee.kind != kind { return .err(media_error.invalid_input) }
+    return .ok(selected)
+}
+public func select(_ input: mp4.Movie, _ kind: Int, _ selected: Int = -1) -> Result<sample_cursor.Cursor,i32> {
+    var movie = consume input
+    let track = find(movie,kind,selected)?
+    let index = seek_index(movie.tracks.at(track).pointee.samples.columns())?; let seconds = length(movie,track)
+    let samples = core.replace(&movie.tracks.at_mut(track).pointee.samples,core.columns<sample_cursor.Sample>(capacity: 0))
+    return .ok(sample_cursor.cursor(MovieFeed(movie: consume movie,track: track,index: consume index),consume samples,seconds))
+}

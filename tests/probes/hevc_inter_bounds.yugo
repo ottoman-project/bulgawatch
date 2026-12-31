@@ -1,0 +1,52 @@
+import core
+import hevc_kernels
+// This unused import raises the compile-time memory budget enough for the kernels.
+import hevc_motion
+import raw
+
+func shape<T: core.UnsignedInteger, const Taps: Int, const Across: Bool, const Down: Bool, const Depth: Int, const Wide: Bool>(_ width: Int) {
+    const if hevc_kernels.has_inter {
+        let across: [i16;8] = if Taps == 8 { [-1,4,-11,40,40,-11,4,-1] } else { [-4,36,36,-4,0,0,0,0] }
+        let down: [i16;8] = if Taps == 8 { [0,1,-5,17,58,-10,4,-1] } else { [-2,10,58,-2,0,0,0,0] }
+        // A two-sample block loads four samples for each tap.
+        let columns = core.max(width,4)+(if Across { Taps-1 } else { 0 }); let height = 3
+        let rows = height+(if Down { Taps-1 } else { 0 }); let lead = Taps/2-1
+        var src = core.buffer<T>(capacity: rows*columns); for i in 0..<(rows*columns) { src.append(T((i*37)&((1<<Depth)-1))) }
+        let at = (if Down { lead*columns } else { 0 })+(if Across { lead } else { 0 }); let size = raw.size_of<T>()
+        var prior = core.buffer<i16>(capacity: height*width); for i in 0..<(height*width) { prior.append(i16(i*7)) }
+        let weights = hevc_kernels.InterWeights(current: 3,previous: 5,bias: i32(1<<(17-Depth)),negative_shift: i32(Depth-18),offset: 2,limit: i32((1<<Depth)-1))
+        for mode in 0..<5 {
+            let from = src.span(); let old = prior.span()
+            if mode == hevc_kernels.inter_keep {
+                var kept = core.buffer<i16>(capacity: height*width); for _ in 0..<(height*width) { kept.append(0) }
+                let out = kept.mutable_span()
+                unsafe {
+                    hevc_kernels.inter<Taps,Across,Down,Depth,Wide>(raw.cast<i16,u8>(&out[0]),2*width,raw.cast_const<T,u8>(&from[at]),size*columns,
+                        width,height,raw.cast_const<i16,u8>(&old[0]),2*width,&across[0],&down[0],&weights,mode)
+                }
+            } else {
+                var made = core.buffer<T>(capacity: height*width); for _ in 0..<(height*width) { made.append(T(0)) }
+                let out = made.mutable_span()
+                unsafe {
+                    hevc_kernels.inter<Taps,Across,Down,Depth,Wide>(raw.cast<T,u8>(&out[0]),size*width,raw.cast_const<T,u8>(&from[at]),size*columns,
+                        width,height,raw.cast_const<i16,u8>(&old[0]),2*width,&across[0],&down[0],&weights,mode)
+                }
+            }
+        }
+    }
+}
+func taps<T: core.UnsignedInteger, const Taps: Int, const Depth: Int>() {
+    for width in [2,4] {
+        shape<T,Taps,true,false,Depth,false>(width); shape<T,Taps,false,true,Depth,false>(width)
+        shape<T,Taps,true,true,Depth,false>(width); shape<T,Taps,false,false,Depth,false>(width)
+    }
+    for width in [8,16,24] {
+        shape<T,Taps,true,false,Depth,true>(width); shape<T,Taps,false,true,Depth,true>(width)
+        shape<T,Taps,true,true,Depth,true>(width); shape<T,Taps,false,false,Depth,true>(width)
+    }
+}
+func main() -> Int {
+    if !hevc_kernels.available() { return 0 }
+    taps<u8,8,8>(); taps<u8,4,8>(); taps<u16,8,10>(); taps<u16,4,10>()
+    return 0
+}

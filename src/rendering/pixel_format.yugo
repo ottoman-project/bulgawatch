@@ -1,0 +1,44 @@
+unsafe module
+import media
+import video_planes
+import media_error
+
+public func describe(_ format: i32) -> Result<video_planes.Layout, i32> {
+    let descriptor = media.av_pix_fmt_desc_get(format)
+    if descriptor == nil {
+        return .err(media_error.unsupported)
+    }
+    let d = descriptor.pointee
+    let allowed = UInt(media.AV_PIX_FMT_FLAG_PLANAR) | UInt(media.AV_PIX_FMT_FLAG_BE)
+    if d.nb_components != 3 || UInt(d.flags) & allowed != UInt(d.flags) || UInt(d.flags) &
+        UInt(media.AV_PIX_FMT_FLAG_PLANAR) == 0 {
+        return .err(media_error.unsupported)
+    }
+    if d.log2_chroma_w > 1 || d.log2_chroma_h > 1 || (
+        d.log2_chroma_w == 0 && d.log2_chroma_h != 0
+    ) {
+        return .err(media_error.unsupported)
+    }
+    let depth = Int(d.comp[0].depth)
+    if depth != 8 && depth != 9 && depth != 10 && depth != 12 && depth != 14 && depth != 16 {
+        return .err(media_error.unsupported)
+    }
+    let bytes: u32 = if depth == 8 { 1 } else { 2 }
+    for channel in 0..<3 {
+        let c = d.comp[channel]
+        if c.plane != i32(channel) || c.step != i32(bytes) || c.offset != 0 || c.shift != 0 ||
+            c.depth != i32(depth) {
+            return .err(media_error.unsupported)
+        }
+    }
+    return .ok(
+        video_planes.Layout(
+            sub_x: if d.log2_chroma_w == 0 { 1 } else { 2 },
+            sub_y: if d.log2_chroma_h ==
+                0 { 1 } else { 2 },
+            depth: depth,
+            sample_bytes: bytes,
+            big_endian: if UInt(d.flags) & UInt(media.AV_PIX_FMT_FLAG_BE) != 0 { 1 } else { 0 }
+        )
+    )
+}

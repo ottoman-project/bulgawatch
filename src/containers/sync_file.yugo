@@ -1,0 +1,140 @@
+import core
+import media_file
+import packet_stream
+import sync_frames
+import media_error
+
+func head(_ f: inout media_file.File, _ at: Int, _ out: WriteSpan<u8>) -> Result<Int,i32> {
+    let n = core.min(out.count,f.size-at)
+    if at < 0 || n < 7 { return .err(media_error.invalid_input) }
+    for i in 0..<n { out[i] = u8(f.byte(at+i)?) }
+    return .ok(n)
+}
+
+func header(_ f: inout media_file.File, _ codec: packet_stream.Codec, _ at: Int) -> Result<sync_frames.Frame,i32> {
+    var b = [u8(0);sync_frames.head_bytes]; let n = head(&f,at,core.write_span(&b))?; let s = core.read_span(b)
+    return sync_frames.parse(codec,s[0..<n])
+}
+
+func unit(_ f: inout media_file.File, _ codec: packet_stream.Codec, _ at: Int) -> Result<sync_frames.Frame,i32> {
+    var out = header(&f,codec,at)?
+    while out.open() {
+        var b = [u8(0);sync_frames.head_bytes]
+        guard case .ok(let n) = head(&f,at+out.bytes,core.write_span(&b)) else { break }
+        let s = core.read_span(b)
+        var longer = sync_frames.copy(out)
+        if !longer.extend(s[0..<n]) || at+longer.bytes > f.size { break }
+        out = consume longer
+    }
+    return .ok(consume out)
+}
+
+func confirmed(_ f: inout media_file.File, _ codec: packet_stream.Codec, _ at: Int, _ depth: Int) -> Bool {
+    guard case .ok(let first) = unit(&f,codec,at) else { return false }
+    var pos = at+first.bytes
+    for _ in 1..<depth {
+        if pos == f.size { return true }
+        guard case .ok(let next) = unit(&f,codec,pos) else { return false }
+        if !first.same(next) { return false }
+        pos += next.bytes
+    }
+    return pos <= f.size
+}
+
+public func id3_end(_ f: inout media_file.File) -> Result<Int,i32> {
+    var at = 0
+    while f.size-at >= 10 && f.byte(at)? == 73 && f.byte(at+1)? == 68 && f.byte(at+2)? == 51 {
+        var length = 0
+        for i in 6..<10 { length = length<<7 | (f.byte(at+i)?&127) }
+        at += 10+length+(if (f.byte(at+5)?&16) != 0 { 10 } else { 0 })
+    }
+    return .ok(core.min(at,f.size))
+}
+
+struct Found { let codec: packet_stream.Codec; let start: Int }
+
+const lead_bytes = 16384
+func detect(_ f: inout media_file.File) -> Result<Found,i32> {
+    let start = id3_end(&f)?
+    for at in start..<core.min(start+lead_bytes,f.size-7) {
+        let one = f.byte(at)?
+        if one != 0xff && one != 0x0b { continue }
+        var b = [u8(0);sync_frames.head_bytes]; let n = head(&f,at,core.write_span(&b))?
+        let s = core.read_span(b); let codec = sync_frames.detect(s[0..<n])
+        if codec == .unknown || !confirmed(&f,codec,at,4) { continue }
+        return .ok(Found(codec: if codec == .mp3 { .unknown } else { codec },start: at))
+    }
+    return .ok(Found(codec: .unknown,start: start))
+}
+public func matches(_ f: inout media_file.File) -> Result<Bool,i32> { return .ok(detect(&f)?.codec != .unknown) }
+
+struct Reader: packet_stream.Reader {
+    var file: media_file.File; let start: Int; let first: sync_frames.Frame
+    var pos: Int; var frame: Int = 0; var points: core.Buffer<Int>
+    var info: core.Buffer<packet_stream.StreamInfo>; var data: core.Buffer<u8>
+    var length: f64 = 0; var version: Int = 0
+    var kind: sync_frames.Frame
+    func streams() -> ReadSpan<packet_stream.StreamInfo> from self { return self.info.span() }
+    func bytes() -> ReadSpan<u8> from self { return self.data.span() }
+    func duration() -> f64 { return self.length }
+    func configuration() -> Int { return self.version }
+    mutating func suits(_ u: borrowing sync_frames.Frame) -> Bool {
+        if u.same(self.first) || u.same(self.kind) { return true }
+        return u.rate == self.first.rate && u.samples == self.first.samples && confirmed(&self.file,self.first.codec,self.pos,3)
+    }
+    mutating func locate() -> Result<Optional<sync_frames.Frame>,i32> {
+        while self.pos <= self.file.size-7 {
+            if case .ok(let u) = unit(&self.file,self.first.codec,self.pos) {
+                if u.bytes <= self.file.size-self.pos && self.suits(u) {
+                    self.kind = sync_frames.copy(u)
+                    if self.frame%256 == 0 && self.frame/256 == self.points.count() {
+                        if case .err(_) = self.points.try_append(self.pos) { return .err(media_error.out_of_memory) }
+                    }
+                    return .ok(.some(consume u))
+                }
+            }
+            self.pos += 1
+            while self.pos <= self.file.size-7 && !confirmed(&self.file,self.first.codec,self.pos,2) { self.pos += 1 }
+        }
+        return .ok(.none)
+    }
+    mutating func next() -> Result<Optional<packet_stream.Packet>,i32> {
+        guard let u = self.locate()? else { return .ok(.none) }
+        self.file.packet(self.pos+u.skip,u.bytes-u.skip,&self.data)?
+        if u.config != 0 && sync_frames.update(u.config,&self.info.at_mut(0).pointee)? { self.version += 1 }
+        let pts = self.frame*self.first.samples
+        self.pos += u.bytes; self.frame += 1
+        return .ok(.some(packet_stream.Packet(pts: pts,duration: self.first.samples,key: true)))
+    }
+    mutating func skip_to(_ frame: Int) -> Result<(),i32> {
+        let point = core.min(frame/256,self.points.count()-1)
+        if point < 0 { self.pos = self.start; self.frame = 0 }
+        else if self.frame > frame || self.frame < point*256 { self.pos = self.points.at(point).pointee; self.frame = point*256 }
+        while self.frame < frame {
+            guard let u = self.locate()? else { return .ok(()) }
+            self.pos += u.bytes; self.frame += 1
+        }
+        return .ok(())
+    }
+    mutating func seek(_ seconds: f64) -> Result<(),i32> {
+        if !core.is_finite(seconds) || seconds < 0 || seconds >= 9e9 { return .err(media_error.invalid_input) }
+        return self.skip_to(Int(seconds*f64(self.first.rate))/self.first.samples)
+    }
+}
+public func open(_ input: media_file.File) -> Result<Unique<any packet_stream.Reader & Send>,i32> {
+    var file = consume input
+    let found = detect(&file)?; let start = found.start; let codec = found.codec; let first = unit(&file,codec,start)?
+    var info = packet_stream.info(codec,1,first.rate); var data = core.buffer<u8>(capacity: 0)
+    file.packet(start,first.bytes,&data)?
+    sync_frames.describe(first,data.span(),&info)?; info.duration = first.samples
+    let rate = first.rate; let samples = first.samples
+    var streams = core.buffer<packet_stream.StreamInfo>(capacity: 1); streams.append(consume info)
+    var out = Reader(file: consume file,start: start,first: sync_frames.copy(first),pos: start,points: core.buffer<Int>(capacity: 0),
+        info: consume streams,data: consume data,kind: consume first)
+    let whole = out.file.size <= 268435456
+    out.skip_to(if whole { Int.max_value } else { 4096 })?
+    let frames = if whole { f64(out.frame) } else { f64(out.frame)*f64(out.file.size-start)/f64(core.max(1,out.pos-start)) }
+    out.length = frames*f64(samples)/f64(rate)
+    out.pos = start; out.frame = 0
+    return .ok(Unique<any packet_stream.Reader & Send>(core.unique(consume out)))
+}

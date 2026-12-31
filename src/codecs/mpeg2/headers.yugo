@@ -1,0 +1,183 @@
+import core
+import codec_bits
+import codec_picture
+import media_error
+
+let zigzag: [Int;64] = [
+    0,1,8,16,9,2,3,10,17,24,32,25,18,11,4,5,
+    12,19,26,33,40,48,41,34,27,20,13,6,7,14,21,28,
+    35,42,49,56,57,50,43,36,29,22,15,23,30,37,44,51,
+    58,59,52,45,38,31,39,46,53,60,61,54,47,55,62,63
+]
+let alternate: [Int;64] = [
+    0,8,16,24,1,9,2,10,17,25,32,40,48,56,57,49,
+    41,33,26,18,3,11,4,12,19,27,34,42,50,58,35,43,
+    51,59,20,28,5,13,6,14,21,29,36,44,52,60,37,45,
+    53,61,22,30,7,15,23,31,38,46,54,62,39,47,55,63
+]
+package struct Sequence {
+    package var format: codec_picture.Format = codec_picture.Format(width: 0,height: 0)
+    package var num: Int = 0
+    package var den: Int = 1
+    package var progressive: Bool = false
+    package var extended: Bool = false
+    package var aspect: Int = 0
+    package var intra: [u8;64] = [
+        8,16,19,22,26,27,29,34,16,16,22,24,27,29,34,37,
+        19,22,26,27,29,34,34,38,22,22,26,27,29,34,37,40,
+        22,26,27,29,32,35,40,48,26,27,29,32,35,40,48,58,
+        26,27,29,34,38,46,56,69,27,29,35,38,46,56,69,83
+    ]
+    package var inter: [u8;64] = [16;64]
+}
+package struct Header {
+    package var kind: Int = 0
+    package var fields: Int = 2
+    package var slices: Int = 0
+    package var broken: Bool = false
+    package var closed: Bool = false
+    package var temporal: Int = 0
+    package var f: [Int;4] = [0;4]
+    package var precision: Int = 0
+    package var frame_only: Bool = false
+    package var conceal: Bool = false
+    package var nonlinear: Bool = false
+    package var intra_vlc: Bool = false
+    package var alt: Bool = false
+    package var top: Bool = false
+}
+package func start_code(_ data: ReadSpan<u8>, _ from: Int) -> Int {
+    var i = from
+    while i <= data.count-4 {
+        if data[i+2] > 1 { i += 3; continue }
+        if data[i+2] == 1 && data[i] == 0 && data[i+1] == 0 { return i }
+        i += 1
+    }
+    return data.count
+}
+func matrices(_ s: inout Sequence, _ b: ReadSpan<u8>, _ p: inout Int, _ count: Int) -> Result<(),i32> {
+    for j in 0..<count {
+        if codec_bits.read(b,&p,1)? == 0 { continue }
+        for i in 0..<64 {
+            let v = codec_bits.read(b,&p,8)?
+            if v == 0 { return .err(media_error.invalid_input) }
+            if j == 0 { s.intra[zigzag[i]] = u8(v) }
+            if j == 1 { s.inter[zigzag[i]] = u8(v) }
+        }
+    }
+    return .ok(())
+}
+func sequence(_ b: ReadSpan<u8>) -> Result<Sequence,i32> {
+    var s = Sequence()
+    var p = 0
+    s.format.width = codec_bits.read(b,&p,12)?
+    s.format.height = codec_bits.read(b,&p,12)?
+    s.aspect = codec_bits.read(b,&p,4)?
+    let rate = codec_bits.read(b,&p,4)?
+    if rate == 0 || rate > 8 || s.aspect < 1 || s.aspect > 4 { return .err(media_error.invalid_input) }
+    let rates = [0,24000,24,25,30000,30,50,60000,60]
+    s.num = rates[rate]
+    if s.num >= 1000 { s.den = 1001 }
+    p += 18
+    if codec_bits.read(b,&p,1)? != 1 { return .err(media_error.invalid_input) }
+    p += 11
+    matrices(&s,b,&p,2)?
+    return .ok(s)
+}
+func extend(_ s: inout Sequence, _ b: ReadSpan<u8>, _ p: inout Int) -> Result<(),i32> {
+    let profile = codec_bits.read(b,&p,8)? >> 4
+    s.progressive = codec_bits.read(b,&p,1)? != 0
+    if (profile != 4 && profile != 5) || codec_bits.read(b,&p,2)? != 1 { return .err(media_error.unsupported) }
+    s.format.width |= codec_bits.read(b,&p,2)? << 12
+    s.format.height |= codec_bits.read(b,&p,2)? << 12
+    p += 12
+    if codec_bits.read(b,&p,1)? != 1 { return .err(media_error.invalid_input) }
+    p += 9
+    s.num *= 1+codec_bits.read(b,&p,2)?
+    s.den *= 1+codec_bits.read(b,&p,5)?
+    let w = s.format.width
+    let h = s.format.height
+    if w == 0 || h == 0 || s.num == 0 || s.extended { return .err(media_error.invalid_input) }
+    s.format.coded_width = (w+15) & ~15
+    s.format.coded_height = if s.progressive { (h+15) & ~15 } else { (h+31) & ~31 }
+    if s.format.coded_width*s.format.coded_height*3/2 > 67108864 { return .err(media_error.too_large) }
+    if s.aspect == 2 { s.format.aspect(4*h,3*w) }
+    if s.aspect == 3 { s.format.aspect(16*h,9*w) }
+    if s.aspect == 4 { s.format.aspect(221*h,100*w) }
+    s.extended = true
+    return .ok(())
+}
+func coding(_ h: inout Header, _ progressive: Bool, _ b: ReadSpan<u8>, _ p: inout Int) -> Result<(),i32> {
+    for i in 0..<4 { h.f[i] = codec_bits.read(b,&p,4)? }
+    h.precision = codec_bits.read(b,&p,2)?
+    if codec_bits.read(b,&p,2)? != 3 { return .err(media_error.unsupported) }
+    h.top = codec_bits.read(b,&p,1)? != 0
+    h.frame_only = codec_bits.read(b,&p,1)? != 0
+    h.conceal = codec_bits.read(b,&p,1)? != 0
+    h.nonlinear = codec_bits.read(b,&p,1)? != 0
+    h.intra_vlc = codec_bits.read(b,&p,1)? != 0
+    h.alt = codec_bits.read(b,&p,1)? != 0
+    let repeated = codec_bits.read(b,&p,1)? != 0
+    p += 1
+    if codec_bits.read(b,&p,1)? == 0 { return .err(media_error.unsupported) }
+    if codec_bits.read(b,&p,1)? != 0 { _ = codec_bits.read(b,&p,20)? }
+    if progressive && !h.frame_only { return .err(media_error.invalid_input) }
+    if repeated { h.fields = if progressive { if h.top { 6 } else { 4 } } else { 3 } }
+    return .ok(())
+}
+package func parse(_ data: ReadSpan<u8>, _ s: inout Sequence) -> Result<Header,i32> {
+    var h = Header()
+    var coded = false
+    var at = start_code(data,0)
+    while at < data.count {
+        let code = data[at+3]
+        if code >= 1 && code <= 0xaf {
+            if !coded || h.kind == 0 { return .err(media_error.invalid_input) }
+            h.slices = at
+            return .ok(h)
+        }
+        let end = start_code(data,at+4)
+        let b = data[at+4..<end]
+        var p = 0
+        if code == 0xb3 {
+            s = sequence(b)?
+        } else if code == 0xb8 {
+            p = 25
+            h.closed = codec_bits.read(b,&p,1)? != 0
+            h.broken = codec_bits.read(b,&p,1)? != 0
+        } else if code == 0 {
+            if !s.extended { return .err(media_error.unsupported) }
+            h.temporal = codec_bits.read(b,&p,10)?
+            h.kind = codec_bits.read(b,&p,3)?
+            if h.kind < 1 || h.kind > 3 || coded { return .err(media_error.invalid_input) }
+            p += 16 + 4*(h.kind-1)
+            while codec_bits.read(b,&p,1)? != 0 { p += 8 }
+        } else if code == 0xb5 {
+            let id = codec_bits.read(b,&p,4)?
+            if id == 1 {
+                extend(&s,b,&p)?
+            } else if id == 2 {
+                p += 3
+                if codec_bits.read(b,&p,1)? != 0 {
+                    s.format.primaries = codec_bits.read(b,&p,8)?
+                    s.format.transfer = codec_bits.read(b,&p,8)?
+                    s.format.matrix = codec_bits.read(b,&p,8)?
+                }
+                let w = codec_bits.read(b,&p,14)?
+                if codec_bits.read(b,&p,1)? != 1 { return .err(media_error.invalid_input) }
+                let y = codec_bits.read(b,&p,14)?
+                if w > 0 && y > 0 && s.aspect > 1 {
+                    let a = [0,1,4,16,221]; let d = [0,1,3,9,100]
+                    s.format.aspect(a[s.aspect]*y,d[s.aspect]*w)
+                }
+            } else if id == 3 {
+                matrices(&s,b,&p,4)?
+            } else if id == 8 && h.kind != 0 {
+                coding(&h,s.progressive,b,&p)?
+                coded = true
+            } else if id != 7 && id != 4 { return .err(media_error.unsupported) }
+        } else if code != 0xb2 { return .err(media_error.invalid_input) }
+        at = end
+    }
+    return .err(media_error.invalid_input)
+}

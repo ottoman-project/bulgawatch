@@ -1,0 +1,235 @@
+import bit_window
+import codec_bits
+import core
+import crc16
+import flac_frame
+import raw
+import media_error
+
+public struct Decoder {
+    public let info: flac_frame.Info
+    var samples: core.Buffer<i32>; var stride: Int = 0
+    // The difference channel of 32-bit stereo needs 33 bits.
+    var wide: core.Buffer<i64>
+    var out: core.Buffer<f32>; var count: Int = 0; public var bits: Int = 0
+
+    public func pcm() -> ReadSpan<f32> from self { let b = self.out.span(); return b[0..<(self.count*self.info.layout.channels())] }
+    public func channel(_ c: Int) -> ReadSpan<i32> from self { let b = self.samples.span(); return b[(c*self.stride)..<(c*self.stride+self.count)] }
+    public mutating func reset() { self.count = 0 }
+    public mutating func decode(_ b: ReadSpan<u8>) -> Result<Int,i32> {
+        self.count = 0
+        let h = flac_frame.parse(b)?
+        let channels = self.info.layout.channels()
+        if h.channels != channels || (h.rate != 0 && h.rate != self.info.rate) { return .err(media_error.unsupported) }
+        if b.count < h.size+2 || crc16.sum(b) != 0 { return .err(media_error.invalid_input) }
+        let n = h.samples; let depth = if h.bits == 0 { self.info.bits } else { h.bits }
+        if self.stride < n {
+            if !core.try_resize_buffer(&self.samples,count: n*channels,fill: i32(0)) ||
+                !core.try_resize_buffer(&self.out,count: n*channels,fill: f32(0)) { return .err(media_error.out_of_memory) }
+            self.stride = n
+        }
+        let is_wide = depth == 32 && h.stereo != 0
+        if is_wide && self.wide.count() < n && !core.try_resize_buffer(&self.wide,count: n,fill: i64(0)) { return .err(media_error.out_of_memory) }
+        let body = b[0..<(b.count-2)]; var p = h.size*8
+        for c in 0..<channels {
+            let side = (h.stereo == 1 && c == 1) || (h.stereo == 2 && c == 0) || (h.stereo == 3 && c == 1)
+            let all = self.samples.mutable_span(); let from = c*self.stride
+            if side && is_wide { let wide = self.wide.mutable_span(); subframe_wide(body,&p,inout all[from..<(from+n)],inout wide[0..<n])? }
+            else { subframe(body,&p,inout all[from..<(from+n)],if side { depth+1 } else { depth })? }
+        }
+        if (p+7)/8 != body.count { return .err(media_error.invalid_input) }
+        if h.stereo != 0 {
+            let (left,rest) = core.split_write(self.samples.mutable_span(),at: self.stride)
+            if is_wide { let wide = self.wide.span(); join_wide(inout left[0..<n],inout rest[0..<n],wide[0..<n],h.stereo) }
+            else { join(inout left[0..<n],inout rest[0..<n],h.stereo) }
+        }
+        self.count = n; self.bits = depth
+        let scale = 1/f32(1<<(depth-1)); let dst = self.out.mutable_span()
+        if channels == 2 {
+            let all = self.samples.span(); let left = all[0..<n]; let right = all[self.stride..<(self.stride+n)]
+            let pairs = inout dst[0..<(2*n)]
+            for i in 0..<n { pairs[2*i] = f32(left[i])*scale; pairs[2*i+1] = f32(right[i])*scale }
+        } else {
+            let all = self.samples.span()
+            for c in 0..<channels {
+                let src = all[(c*self.stride)..<(c*self.stride+n)]
+                for i in 0..<n { dst[i*channels+c] = f32(src[i])*scale }
+            }
+        }
+        return .ok(n)
+    }
+}
+public func create(_ config: ReadSpan<u8>) -> Result<Decoder,i32> {
+    return .ok(Decoder(info: flac_frame.info(config)?,samples: core.buffer<i32>(capacity: 0),wide: core.buffer<i64>(capacity: 0),
+        out: core.buffer<f32>(capacity: 0)))
+}
+func join(_ a: WriteSpan<i32>, _ b: WriteSpan<i32>, _ mode: Int) {
+    let n = a.count
+    if mode == 1 { for i in 0..<n { b[i] = a[i] &- b[i] } }
+    else if mode == 2 { for i in 0..<n { a[i] = a[i] &+ b[i] } }
+    else {
+        for i in 0..<n {
+            let side = b[i]; let middle = (a[i]<<1) | (side&1)
+            a[i] = (middle &+ side)>>1; b[i] = (middle &- side)>>1
+        }
+    }
+}
+func join_wide(_ a: WriteSpan<i32>, _ b: WriteSpan<i32>, _ side: ReadSpan<i64>, _ mode: Int) {
+    for i in 0..<a.count {
+        let s = side[i]
+        if mode == 1 { b[i] = i32(truncating: i64(a[i]) &- s) }
+        else if mode == 2 { a[i] = i32(truncating: s &+ i64(b[i])) }
+        else {
+            let middle = (i64(a[i])<<1) | (s&1)
+            a[i] = i32(truncating: (middle &+ s)>>1); b[i] = i32(truncating: (middle &- s)>>1)
+        }
+    }
+}
+struct Head { let kind: Int; let wasted: Int }
+func head(_ b: ReadSpan<u8>, _ p: inout Int) -> Result<Head,i32> {
+    if codec_bits.read(b,&p,1)? != 0 { return .err(media_error.invalid_input) }
+    let kind = codec_bits.read(b,&p,6)?
+    let wasted = if codec_bits.read(b,&p,1)? == 1 { bit_window.zeros(b,&p)?+1 } else { 0 }
+    return .ok(Head(kind: kind,wasted: wasted))
+}
+struct Predictor { var order: Int = 0; var shift: Int = 0; var precision: Int = 0; var weights: [i32;32] = [0;32] }
+
+func weights(_ b: ReadSpan<u8>, _ p: inout Int, _ order: Int) -> Result<Predictor,i32> {
+    var out = Predictor(order: order)
+    out.precision = codec_bits.read(b,&p,4)?+1; out.shift = bit_window.read_signed(b,&p,5)?
+    if out.precision == 16 || out.shift < 0 { return .err(media_error.invalid_input) }
+    for i in 0..<order { out.weights[i] = i32(bit_window.read_signed(b,&p,out.precision)?) }
+    return .ok(out)
+}
+func subframe(_ b: ReadSpan<u8>, _ p: inout Int, _ out: WriteSpan<i32>, _ depth: Int) -> Result<(),i32> {
+    let h = head(b,&p)?; let bits = depth-h.wasted; let n = out.count
+    if bits < 1 { return .err(media_error.invalid_input) }
+    if h.kind == 0 {
+        let x = i32(bit_window.read_signed(b,&p,bits)?); for i in 0..<n { out[i] = x }
+    } else if h.kind == 1 {
+        if n*bits > b.count*8-p { return .err(media_error.invalid_input) }
+        for i in 0..<n { out[i] = i32(bit_window.signed(bit_window.top(bit_window.window(b,p),bits),bits)); p += bits }
+    } else {
+        let order = if h.kind >= 32 { h.kind-31 } else { h.kind-8 }
+        if h.kind < 8 || (h.kind > 12 && h.kind < 32) || order > n { return .err(media_error.invalid_input) }
+        for i in 0..<order { out[i] = i32(bit_window.read_signed(b,&p,bits)?) }
+        if h.kind < 32 {
+            residual(b,&p,inout out[0..<n],order)?; fixed(inout out[0..<n],order)
+        } else {
+            let w = weights(b,&p,order)?
+            residual(b,&p,inout out[0..<n],order)?
+            let small = bits+w.precision+(Int.bit_width-core.leading_zeros(order-1)) <= 32
+            predict(inout out[0..<n],w,small)
+        }
+    }
+    if h.wasted > 0 { for i in 0..<n { out[i] = out[i]<<i32(h.wasted) } }
+    return .ok(())
+}
+func subframe_wide(_ b: ReadSpan<u8>, _ p: inout Int, _ work: WriteSpan<i32>, _ out: WriteSpan<i64>) -> Result<(),i32> {
+    let h = head(b,&p)?; let bits = 33-h.wasted; let n = out.count
+    if bits < 1 { return .err(media_error.invalid_input) }
+    if h.kind == 0 {
+        let x = i64(bit_window.read_signed(b,&p,bits)?); for i in 0..<n { out[i] = x }
+    } else if h.kind == 1 {
+        for i in 0..<n { out[i] = i64(bit_window.read_signed(b,&p,bits)?) }
+    } else {
+        let order = if h.kind >= 32 { h.kind-31 } else { h.kind-8 }
+        if h.kind < 8 || (h.kind > 12 && h.kind < 32) || order > n { return .err(media_error.invalid_input) }
+        for i in 0..<order { out[i] = i64(bit_window.read_signed(b,&p,bits)?) }
+        var w = Predictor(order: order)
+        if h.kind >= 32 { w = weights(b,&p,order)? }
+        else {
+            let rows: [[i32;4];5] = [[0,0,0,0],[1,0,0,0],[2,-1,0,0],[3,-3,1,0],[4,-6,4,-1]]
+            for i in 0..<order { w.weights[i] = rows[order][i] }
+        }
+        residual(b,&p,inout work[0..<n],order)?
+        for i in order..<n {
+            var sum = i64(0)
+            for j in 0..<order { sum = sum &+ (i64(w.weights[j]) &* out[i-1-j]) }
+            out[i] = (sum>>i64(w.shift)) &+ i64(work[i])
+        }
+    }
+    if h.wasted > 0 { for i in 0..<n { out[i] = out[i]<<i64(h.wasted) } }
+    return .ok(())
+}
+
+func residual(_ b: ReadSpan<u8>, _ p: inout Int, _ out: WriteSpan<i32>, _ order: Int) -> Result<(),i32> {
+    let method = codec_bits.read(b,&p,2)?; let split = codec_bits.read(b,&p,4)?; let n = out.count
+    if method > 1 || (n>>split)<<split != n || (n>>split) < order { return .err(media_error.invalid_input) }
+    let width = 4+method; let escape = (1<<width)-1; let size = n>>split; let end = b.count*8
+    var from = order
+    for part in 0..<(1<<split) {
+        let to = (part+1)*size; let k = codec_bits.read(b,&p,width)?
+        let dst = inout out[from..<to]
+        if k == escape {
+            let bits = codec_bits.read(b,&p,5)?
+            if dst.count*bits > end-p { return .err(media_error.invalid_input) }
+            if bits == 0 { for i in 0..<dst.count { dst[i] = 0 } }
+            else { for i in 0..<dst.count { dst[i] = i32(bit_window.signed(bit_window.top(bit_window.window(b,p),bits),bits)); p += bits } }
+        } else { rice(b,&p,inout dst[0..<dst.count],k)? }
+        from = to
+    }
+    return .ok(())
+}
+func rice(_ b: ReadSpan<u8>, _ p: inout Int, _ out: WriteSpan<i32>, _ k: Int) -> Result<(),i32> {
+    var at = p; let end = b.count*8; let shift = u64(63-k); let step = k+1
+    for i in 0..<out.count {
+        let w = bit_window.window(b,at); let zeros = core.leading_zeros(w)
+        var folded: u32
+        if zeros &+ step <= 57 {
+            folded = u32(truncating: (u64(zeros)<<u64(k)) | (((w<<u64(zeros))<<1)>>1)>>shift)
+            at = at &+ zeros &+ step
+        } else {
+            let high = bit_window.zeros(b,&at)?
+            if high >= 1<<(32-k) { return .err(media_error.invalid_input) }
+            folded = u32(high<<k | codec_bits.read(b,&at,k)?)
+        }
+        if at > end { return .err(media_error.invalid_input) }
+        out[i] = i32(truncating: (folded>>1) ^ (0 &- (folded&1)))
+    }
+    p = at
+    return .ok(())
+}
+func fixed(_ out: WriteSpan<i32>, _ order: Int) {
+    if order == 0 { return }
+    var a = out[order-1]
+    var d = i32(0); var e = i32(0); var f = i32(0)
+    if order > 1 { d = out[order-1] &- out[order-2] }
+    if order > 2 { e = d &- (out[order-2] &- out[order-3]) }
+    if order > 3 { f = e &- ((out[order-2] &- out[order-3]) &- (out[order-3] &- out[order-4])) }
+    let n = out.count
+    switch order {
+    case 1: for i in 1..<n { a = a &+ out[i]; out[i] = a }
+    case 2: for i in 2..<n { d = d &+ out[i]; a = a &+ d; out[i] = a }
+    case 3: for i in 3..<n { e = e &+ out[i]; d = d &+ e; a = a &+ d; out[i] = a }
+    default: for i in 4..<n { f = f &+ out[i]; e = e &+ f; d = d &+ e; a = a &+ d; out[i] = a }
+    }
+}
+func predict(_ out: WriteSpan<i32>, _ w: Predictor, _ small: Bool) {
+    const for n in 1..<33 {
+        if w.order == n { if small { run<n>(inout out[0..<out.count],w) } else { run_long<n>(inout out[0..<out.count],w) } }
+    }
+}
+
+func run<const N: Int>(_ out: WriteSpan<i32>, _ w: Predictor) {
+    var past = [i32(0);N]; let shift = i32(w.shift)
+    const for j in 0..<N { past[j] = out[N-1-j] }
+    for i in N..<out.count {
+        var sum = i32(0)
+        const for j in 0..<N { sum = sum &+ (w.weights[j] &* past[j]) }
+        let x = (sum>>shift) &+ out[i]
+        const for j in 1..<N { past[N-j] = past[N-1-j] }
+        past[0] = x; out[i] = x
+    }
+}
+func run_long<const N: Int>(_ out: WriteSpan<i32>, _ w: Predictor) {
+    var past = [i32(0);N]; let shift = i64(w.shift)
+    const for j in 0..<N { past[j] = out[N-1-j] }
+    for i in N..<out.count {
+        var sum = i64(0)
+        const for j in 0..<N { sum = sum &+ (i64(w.weights[j]) &* i64(past[j])) }
+        let x = i32(truncating: sum>>shift) &+ out[i]
+        const for j in 1..<N { past[N-j] = past[N-1-j] }
+        past[0] = x; out[i] = x
+    }
+}

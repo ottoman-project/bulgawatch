@@ -1,0 +1,101 @@
+unsafe module
+import core
+import probe_status
+import digest
+import io
+import matroska
+import matroska_catalogue
+import matroska_ebml
+import matroska_metadata
+import system
+import media_error
+
+func checksum(_ c: inout matroska.Cursor, _ e: matroska_ebml.Element) -> Result<u32,i32> {
+    var block = [u8(0);4096]; var crc = digest.Crc32.new(); var at = 0
+    while at < e.end-e.body {
+        let n = core.min(4096,e.end-e.body-at)
+        c.read_data(e,inout block[0..<n],at: at)?
+        crc.update(block[0..<n]); at += n
+    }
+    return .ok(crc.digest())
+}
+func metadata(_ c: inout matroska.Cursor, _ group: matroska_ebml.Element, _ depth: Int) -> Result<(),i32> {
+    if depth > 32 { return .err(media_error.too_large) }
+    var at = group.body
+    while at < group.end {
+        let child = c.child(group,at)?; at = child.end
+        if child.id == 0x61a7 {
+            let a = matroska_metadata.attachment(&c,child)?
+            let crc = checksum(&c,a.data)?
+            print("attachment_crc \(crc)")
+        } else if child.id == 0xb6 {
+            let chapter = matroska_metadata.chapter(&c,child)?
+            if let end = chapter.end_ns { print("chapter \(chapter.uid) \(chapter.start_ns) \(end)") }
+            metadata(&c,child,depth+1)?
+        } else if child.id == 0x67c8 {
+            let tag = matroska_metadata.simple_tag(&c,child)?
+            let key = matroska_metadata.label(&c,.some(tag.name))?
+            let value = matroska_metadata.label(&c,tag.string)?
+            print("tag \(key)=\(value)")
+            metadata(&c,child,depth+1)?
+        } else if child.id == 0x7373 || child.id == 0x45b9 { metadata(&c,child,depth+1)? }
+    }
+    return .ok(())
+}
+func dump(_ path: ReadSpan<u8>, _ seek: Bool) -> Result<(),i32> {
+    var c = matroska.open(path)?
+    while let packet = c.next_packet()? {
+        let crc = digest.crc32(c.bytes.span())
+        print("mux \(packet.track_index) \(packet.track_number) \(packet.offset) \(crc)")
+    }
+    matroska_catalogue.list(&c)?
+    for i in 0..<c.sections.count() {
+        let e = c.sections.at(i).pointee
+        if e.id == 0x1941a469 || e.id == 0x1043a770 || e.id == 0x1254c367 { metadata(&c,e,0)? }
+    }
+    for i in 0..<c.tracks.count() {
+        c.select_track(i)?
+        let track = c.tracks.at(i).pointee
+        if let encodings = track.content_encodings {
+            let crc = checksum(&c,encodings)?
+            print("encodings \(i) \(crc)")
+        }
+        if let data = track.private_data {
+            let crc = checksum(&c,data)?
+            print("private \(i) \(crc)")
+        }
+        if seek { c.seek(0.5)? }
+        while let p = c.next_packet()? {
+            if let group = p.group {
+                if let state = matroska_metadata.find(&c,group,0xa4)? {
+                    let crc = checksum(&c,state)?
+                    print("codec_state \(crc)")
+                }
+                if let additions = matroska_metadata.find(&c,group,0x75a1)? {
+                    let crc = checksum(&c,additions)?
+                    print("block_additions \(crc)")
+                }
+            }
+            let crc = digest.crc32(c.bytes.span())
+            print("packet \(i) \(p.pts) \(p.duration) \(p.key) \(p.size) \(crc) \(p.timestamp_known) \(p.lace_index) \(p.discard_padding_ns)")
+        }
+    }
+    c.select_all()
+    if let first = c.next_packet()? {
+        let crc = digest.crc32(c.bytes.span())
+        print("rewind \(first.track_index) \(first.track_number) \(first.offset) \(crc)")
+    }
+    return .ok(())
+}
+func run() -> Result<Int, i32> uses system.Environment {
+    let args = probe_status.arguments()?
+    if args.count() != 2 && args.count() != 3 { return .ok(probe_status.usage) }
+    let seek = args.count() == 3 && core.bytes_equal(args[1].span(),core.string_bytes("--seek"))
+    if args.count() == 3 && !seek { return .ok(probe_status.usage) }
+    switch dump(args[args.count()-1].span(),seek) {
+    case .ok(_): return .ok(probe_status.success)
+    case .err(let e): print(e); return .ok(probe_status.failure)
+    }
+}
+
+func main() -> Int { return probe_status.exit_code(run()) }

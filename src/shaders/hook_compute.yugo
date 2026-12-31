@@ -1,0 +1,6 @@
+@kernel
+func hook_kernel(_ t: gpu.ThreadInfo, _ image: ReadSpan<simd.Vector<f16, 4>>,
+                 _ output: gpu.GridWrite<simd.Vector<f16, 4>>, _ p: HookParameters) {
+    let v = hook(t, image, p)
+    output.write(t.global_index, [f16(v[0]), f16(v[1]), f16(v[2]), 1.0])
+}

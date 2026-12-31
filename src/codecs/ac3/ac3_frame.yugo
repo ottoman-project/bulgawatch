@@ -1,0 +1,169 @@
+import channel_layout
+import codec_bits
+import core
+import media_error
+
+public const head_bytes = 16
+public const max_frame_bytes = 4096
+public const packet_samples = 1536
+public const max_dependents = 2
+public enum Kind: core.Equatable { case independent; case dependent }
+public struct Header {
+    public let enhanced: Bool; public let kind: Kind; public let id: Int; public let bytes: Int
+    public let rate: Int; public let rate_code: Int; public let blocks: Int
+    public let mode: Int; public let lfe: Bool; public let version: Int
+    public let map: Int
+    public let size_code: Int
+    public func channels() -> Int { return mode_channels[self.mode] }
+    public func layout() -> channel_layout.Layout {
+        return channel_layout.Layout(mask: mode_masks[self.mode] | (if self.lfe { channel_layout.low_frequency } else { 0 }))
+    }
+}
+const mode_channels: [Int;8] = [2,1,2,3,3,4,4,5]
+const mode_masks: [u32;8] = [0x3,0x4,0x3,0x7,0x103,0x107,0x603,0x607]
+const rates: [Int;3] = [48000,44100,32000]
+const kilobits: [Int;19] = [32,40,48,56,64,80,96,112,128,160,192,224,256,320,384,448,512,576,640]
+const block_counts: [Int;4] = [1,2,3,6]
+public func bit_rate(_ code: Int) -> Int { return kilobits[code>>1] }
+public func parse(_ b: ReadSpan<u8>) -> Result<Header,i32> {
+    if b.count < 8 || b[0] != 0x0b || b[1] != 0x77 { return .err(media_error.invalid_input) }
+    let version = Int(b[5]>>3)
+    if version > 16 { return .err(media_error.unsupported) }
+    if version <= 10 {
+        let code = Int(b[4]>>6); let size = Int(b[4]&63); let mode = Int(b[6]>>5)
+        if code == 3 || size >= 38 { return .err(media_error.invalid_input) }
+        let rate = kilobits[size>>1]; let words = if code == 0 { rate*2 } else { if code == 1 { rate*320/147+(size&1) } else { rate*3 } }
+        var p = 51
+        if (mode&1) != 0 && mode != 1 { p += 2 }
+        if (mode&4) != 0 { p += 2 }
+        if mode == 2 { p += 2 }
+        return .ok(Header(enhanced: false,kind: .independent,id: 0,bytes: words*2,rate: rates[code]>>core.max(0,version-8),rate_code: code,blocks: 6,mode: mode,
+            lfe: codec_bits.read(b,&p,1)? != 0,version: version,map: 0,size_code: size))
+    }
+    let kind = Int(b[2]>>6); let code = Int(b[4]>>6); let half = Int(b[4]>>4)&3; let mode = Int(b[4]>>1)&7; let bytes = ((Int(b[2])&7)<<8 | Int(b[3]))*2+2
+    if kind == 3 || (code == 3 && half == 3) || bytes < 8 { return .err(media_error.invalid_input) }
+    var p = 50; var map = 0
+    if codec_bits.read(b,&p,1)? != 0 { p += 8 }
+    if mode == 0 { p += 5; if codec_bits.read(b,&p,1)? != 0 { p += 8 } }
+    if kind == 1 { if codec_bits.read(b,&p,1)? != 0 { map = codec_bits.read(b,&p,16)? } }
+    return .ok(Header(enhanced: true,kind: if kind == 1 { .dependent } else { .independent },id: Int(b[2]>>3)&7,bytes: bytes,
+        rate: if code == 3 { rates[half]/2 } else { rates[code] },rate_code: code,blocks: if code == 3 { 6 } else { block_counts[half] },mode: mode,
+        lfe: (b[4]&1) != 0,version: version,map: map,size_code: 0))
+}
+
+const map_speakers: [u32;16] = [1,4,2,0x200,0x400,0xc0,0x30,0x100,0,0,0,0,0,0,0,8]
+const mode_speakers: [[u32;5];8] = [
+    [1,2,0,0,0],[4,0,0,0,0],[1,2,0,0,0],[1,4,2,0,0],[1,2,0x100,0,0],[1,4,2,0x100,0],[1,2,0x200,0x400,0],[1,4,2,0x200,0x400]
+]
+public struct Mapped { public var count: Int = 0; public var speakers: [u32;8] = [0;8]; public var mask: u32 = 0
+    mutating func add(_ one: u32) { self.speakers[self.count] = one; self.count += 1; self.mask |= one }
+}
+
+public func speakers(_ h: Header) -> Optional<Mapped> {
+    var m = Mapped(); let total = h.channels()+(if h.lfe { 1 } else { 0 })
+    if h.map == 0 {
+        for i in 0..<h.channels() { m.add(mode_speakers[h.mode][i]) }
+        if h.lfe { m.add(channel_layout.low_frequency) }
+        return .some(m)
+    }
+    for i in 0..<16 {
+        if ((h.map>>(15-i))&1) == 0 { continue }
+        let bits = map_speakers[i]
+        if bits == 0 { return .none }
+        for k in 0..<11 {
+            let one = u32(1)<<u32(k)
+            if (bits&one) == 0 { continue }
+            if m.count == 8 { return .none }
+            m.add(one)
+        }
+    }
+    return if m.count == total { .some(m) } else { .none }
+}
+
+public func extended(_ base: channel_layout.Layout, _ h: Header) -> channel_layout.Layout {
+    if h.id >= max_dependents { return base }
+    guard let m = speakers(h) else { return base }
+    let all = channel_layout.Layout(mask: base.mask | m.mask)
+    return if all.channels() <= channel_layout.max_channels { all } else { base }
+}
+
+public struct Packet {
+    public let first: Header; public var bytes: Int; public var layout: channel_layout.Layout; var blocks: Int; public var enhanced: Bool
+    public mutating func extend(_ h: Header) -> Bool {
+        if h.kind == .independent && h.id == 0 {
+            if self.blocks >= 6 || h.rate != self.first.rate || h.mode != self.first.mode || h.lfe != self.first.lfe { return false }
+            self.blocks += h.blocks
+        } else if h.kind == .dependent { self.layout = extended(self.layout,h) }
+        self.enhanced = self.enhanced || h.enhanced
+        self.bytes += h.bytes; return true
+    }
+    public func samples() -> Int { return 256*self.blocks }
+    public func complete() -> Bool { return self.blocks >= 6 }
+}
+public func packet(_ h: Header) -> Result<Packet,i32> {
+    if h.kind != .independent || h.id != 0 { return .err(media_error.invalid_input) }
+    return .ok(Packet(first: h,bytes: h.bytes,layout: h.layout(),blocks: h.blocks,enhanced: h.enhanced))
+}
+
+public func scan(_ b: ReadSpan<u8>) -> Result<Packet,i32> {
+    var out = packet(parse(b)?)?
+    while out.bytes < b.count {
+        guard case .ok(let h) = parse(b[out.bytes..<b.count]) else { break }
+        if h.bytes > b.count-out.bytes || !out.extend(h) { break }
+    }
+    return .ok(out)
+}
+
+public struct Information { public var service: Int = 0; public var end: Int = 0 }
+
+func optional(_ b: ReadSpan<u8>, _ p: inout Int, _ width: Int) -> Result<(),i32> {
+    if codec_bits.read(b,&p,1)? != 0 { p += width }
+    return .ok(())
+}
+public func information(_ b: ReadSpan<u8>, _ h: Header) -> Result<Information,i32> {
+    var out = Information(); let two = h.mode == 0
+    if !h.enhanced {
+        out.service = Int(b[5])&7; var p = 51
+        if (h.mode&1) != 0 && h.mode != 1 { p += 2 }
+        if (h.mode&4) != 0 { p += 2 }
+        if h.mode == 2 { p += 2 }
+        p += 1
+        for _ in 0..<(if two { 2 } else { 1 }) { p += 5; optional(b,&p,8)?; optional(b,&p,8)?; optional(b,&p,7)? }
+        p += 2; optional(b,&p,14)?; optional(b,&p,14)?
+        if codec_bits.read(b,&p,1)? != 0 { let bytes = codec_bits.read(b,&p,6)?+1; p += 8*bytes }
+        out.end = p; return .ok(out)
+    }
+    var p = 45
+    for _ in 0..<(if two { 2 } else { 1 }) { p += 5; optional(b,&p,8)? }
+    let dependent = h.kind == .dependent; let converted = Int(b[2]>>6) == 2; let full = h.blocks == 6
+    if dependent { optional(b,&p,16)? }
+    if codec_bits.read(b,&p,1)? != 0 {
+        if h.mode > 2 { p += 2 }
+        if (h.mode&1) != 0 && h.mode > 2 { p += 6 }
+        if (h.mode&4) != 0 { p += 6 }
+        if h.lfe { optional(b,&p,5)? }
+        if !dependent && !converted {
+            for _ in 0..<(if two { 3 } else { 2 }) { optional(b,&p,6)? }
+            let kind = codec_bits.read(b,&p,2)?
+            if kind == 1 { p += 5 } else if kind == 2 { p += 12 }
+            else if kind == 3 { let start = p; p = start+(codec_bits.read(b,&p,5)?+2)*8 }
+            if h.mode < 2 { for _ in 0..<(if two { 2 } else { 1 }) { optional(b,&p,14)? } }
+            if codec_bits.read(b,&p,1)? != 0 {
+                if h.blocks == 1 { p += 5 } else { for _ in 0..<h.blocks { optional(b,&p,5)? } }
+            }
+        }
+    }
+    if codec_bits.read(b,&p,1)? != 0 {
+        out.service = codec_bits.read(b,&p,3)?; p += 2
+        if h.mode == 2 { p += 4 } else if h.mode >= 6 { p += 2 }
+        for _ in 0..<(if two { 2 } else { 1 }) { optional(b,&p,8)? }
+        if h.rate_code != 3 { p += 1 }
+    }
+    if !dependent && !converted && !full { p += 1 }
+    if converted {
+        let named = if full { true } else { codec_bits.read(b,&p,1)? != 0 }
+        if named { p += 6 }
+    }
+    if codec_bits.read(b,&p,1)? != 0 { let bytes = codec_bits.read(b,&p,6)?+1; p += 8*bytes }
+    out.end = p; return .ok(out)
+}

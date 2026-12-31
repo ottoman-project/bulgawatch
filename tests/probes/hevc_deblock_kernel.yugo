@@ -1,0 +1,142 @@
+import core
+import hevc_filter
+import hevc_kernels
+import raw
+import hevc_slice
+
+func edge_samples<T: core.UnsignedInteger, const Depth: Int>(_ dir: Int, _ mode: Int, _ bypass: Int) {
+    let scale = 1<<(Depth-8)
+    let stride = if dir == 0 { 1 } else { 32 }; let along = if dir == 0 { 32 } else { 1 }
+    var pixels = [T(0);1536]; var expected = pixels
+    let current = if dir == 0 { 4 } else { 32 }
+    let previous = current-(if dir == 0 { 1 } else { 8 })
+    var grid = [hevc_filter.Cell(qp: 40);64]
+    grid[previous].bypass = (bypass&1) != 0
+    grid[current].bypass = (bypass&2) != 0
+    grid[current].edges = u8(1<<dir)
+    for k in 0..<4 {
+        var input = [100,100,100,100,108,108,108,108]
+        if mode == 1 {
+            input[0] = 75
+            if k == 1 { for i in 0..<4 { input[i] = 0 } }
+            if k == 1 || k == 2 {
+                let q = if k == 1 { 240 } else { 140 }
+                for i in 4..<8 { input[i] = q }
+            }
+        } else if mode == 2 { input[2] = 160 }
+        else if mode >= 3 {
+            input = [50+30*k;8]
+            if mode == 3 && k == 1 { input[0] += 16 }
+        }
+        var out = input
+        if mode == 0 { out = [100,101,102,103,105,106,107,108] }
+        // Only the outermost P tap of an interior line differs. Both
+        // decision lines are flat, but the strong filter must update P2.
+        if mode == 3 && k == 1 { out[1] += 4 }
+        for i in 0..<8 { out[i] *= scale }
+        if mode == 1 && k != 1 {
+            let d = (if k == 2 { 7 } else { 3 })*scale
+            out[3] += d; out[4] -= d
+            out[2] += d>>1; out[5] -= core.min((d+1)>>1,(7*scale)>>1)
+        }
+        for i in 0..<8 {
+            let at = (12+i)*stride+k*along
+            let keep = if i < 4 { grid[previous].bypass } else { grid[current].bypass }
+            pixels[at] = T(input[i]*scale); expected[at] = if keep { pixels[at] } else { T(out[i]) }
+        }
+    }
+    for plane in 0..<2 {
+        let step = if dir == 0 { 1 } else { 16 }; let run = if dir == 0 { 16 } else { 1 }
+        let d = (if plane == 0 { 2 } else { 3 })*scale
+        for k in 0..<4 { for i in 0..<4 {
+            let at = 1024+plane*256+(6+i)*step+k*run
+            let orig = (if i < 2 { 100 } else { 108 })*scale
+            pixels[at] = T(orig)
+            let delta = if i == 1 && !grid[previous].bypass { d } else if i == 2 && !grid[current].bypass { -d } else { 0 }
+            expected[at] = T(orig+delta)
+        } }
+    }
+    hevc_filter.deblock<T,Depth,0>(core.write_span(&pixels),core.read_span(grid),32,32,[-12,12],4,
+        core.read_span([hevc_slice.Region(end: 4)]),core.read_span([0;0]))
+    assert(pixels == expected)
+}
+
+// A single changed sample anywhere in the 4x8 window must reach the filter.
+// At high depth an interior line can differ in only the high byte of a tap.
+func single_tap<T: core.UnsignedInteger, const Depth: Int>(_ dir: Int) {
+    let step = if dir == 0 { 1 } else { 32 }; let along = if dir == 0 { 32 } else { 1 }
+    let scale = 1<<(Depth-8)
+    let weights = [[2,3,1,1,1,0,0,0],[0,2,2,2,2,0,0,0],[0,1,2,2,2,1,0,0],
+        [0,0,1,2,2,2,1,0],[0,0,0,2,2,2,2,0],[0,0,0,1,1,1,3,2]]
+    var grid = [hevc_filter.Cell(qp: 40);64]
+    grid[if dir == 0 { 4 } else { 32 }].edges = u8(1<<dir)
+    for lane in 0..<4 { for tap in 0..<8 {
+        var pixels = [T(0);1536]; var expected = pixels
+        let delta = if Depth > 8 && (lane == 1 || lane == 2) { 256 } else { 2 }
+        for k in 0..<4 { for i in 0..<8 {
+            let base = (32+8*k)*scale; let at = (12+i)*step+k*along
+            let impulse = if k == lane && i == tap { delta } else { 0 }
+            pixels[at] = T(base+impulse); expected[at] = pixels[at]
+            if k == lane && i > 0 && i < 7 {
+                let response = (weights[i-1][tap]*delta+4)>>3
+                expected[at] = T(base+core.clamp(response,lower: impulse-14*scale,upper: impulse+14*scale))
+            }
+        } }
+        hevc_filter.deblock<T,Depth,0>(core.write_span(&pixels),core.read_span(grid),32,32,[0,0],4,
+            core.read_span([hevc_slice.Region(end: 4)]),core.read_span([0;0]))
+        assert(pixels == expected)
+    } }
+}
+
+func chroma_lines<T: core.UnsignedInteger, const Depth: Int, const Dir: Int>() {
+    const if hevc_kernels.has_deblock {
+        if !hevc_kernels.available() { return }
+        let limit = (1<<Depth)-1; let step = if Dir == 0 { 1 } else { 9 }; let along = if Dir == 0 { 9 } else { 1 }
+        var state = u32(7); var clipped = 0
+        for round in 0..<2000 {
+            var pixels = [T(0);54]
+            for i in 0..<54 {
+                state = state &* 1664525 &+ 1013904223; let v = Int(state>>16)&limit
+                pixels[i] = T(if round%3 == 0 { if (round&1) == 0 { v&15 } else { limit-(v&15) } } else { v })
+            }
+            var expected = pixels; let tc = 1+round%(24<<(Depth-8)); let at = 20
+            let p_side = round%5 != 0; let q_side = round%7 != 0
+            for n in 0..<4 {
+                let q = at+n*along; let p0 = Int(pixels[q-step]); let q0 = Int(pixels[q])
+                let d = core.clamp((4*(q0-p0)+Int(pixels[q-2*step])-Int(pixels[q+step])+4)>>3,lower: -tc,upper: tc)
+                if p0+d < 0 || p0+d > limit || q0-d < 0 || q0-d > limit { clipped += 1 }
+                if p_side { expected[q-step] = T(core.clamp(p0+d,lower: 0,upper: limit)) }
+                if q_side { expected[q] = T(core.clamp(q0-d,lower: 0,upper: limit)) }
+            }
+            unsafe { hevc_kernels.deblock_chroma<Depth,Dir>(raw.cast<T,u8>(&pixels[at]),9*raw.size_of<T>(),tc,p_side,q_side) }
+            assert(pixels == expected)
+        }
+        assert(clipped > 0)
+    }
+}
+
+func marks<const Dir: Int>() {
+    var state = u32(5)
+    for count in 1..<65 { for _ in 0..<20 {
+        var cells = [hevc_filter.Cell(depth: 255,mode: 255,qp: -1,skip: true,nonzero: true,
+            mv: [hevc_filter.Motion(x: -1,y: -1,ref_idx: -1);2],edges: 0,bypass: true);64]
+        var expected = u64(0); let first = 64-count
+        for i in 0..<count {
+            state = state &* 1664525 &+ 1013904223; let edges = Int(state>>20)&15
+            cells[first+i].edges = u8(edges)
+            if (edges&(5<<Dir)) != 0 { expected |= u64(1)<<u64(i) }
+        }
+        let all = core.read_span(cells)
+        assert(hevc_filter.collect_edges<Dir>(all[first..<64]) == expected)
+    } }
+}
+func check<T: core.UnsignedInteger, const Depth: Int>() {
+    chroma_lines<T,Depth,0>(); chroma_lines<T,Depth,1>()
+    for dir in 0..<2 { for mode in 0..<5 { for bypass in 0..<4 { edge_samples<T,Depth>(dir,mode,bypass) } } }
+    for dir in 0..<2 { single_tap<T,Depth>(dir) }
+}
+func main() -> Int {
+    marks<0>(); marks<1>()
+    check<u8,8>(); check<u16,9>(); check<u16,10>()
+    return 0
+}

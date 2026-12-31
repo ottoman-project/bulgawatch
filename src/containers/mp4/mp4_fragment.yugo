@@ -1,0 +1,82 @@
+import core
+import isobmff
+import mp4_tables
+import sample_cursor
+import media_error
+
+public struct Defaults { public let id: Int; public var desc: Int; public var duration: Int; public var size: Int; public var flags: Int }
+public func defaults(_ bytes: ReadSpan<u8>, _ r: isobmff.Region) -> Result<Defaults, i32> {
+    return .ok(Defaults(id: isobmff.uint(bytes, r, 4, 4)?, desc: isobmff.uint(bytes, r, 8, 4)?,
+        duration: isobmff.uint(bytes, r, 12, 4)?, size: isobmff.uint(bytes, r, 16, 4)?, flags: isobmff.uint(bytes, r, 20, 4)?))
+}
+func take(_ bytes: ReadSpan<u8>, _ r: isobmff.Region, _ at: inout Int, _ width: Int) -> Result<Int, i32> {
+    let n = isobmff.uint(bytes, r, at, width)?; at += width; return .ok(n)
+}
+struct State { var offset: Int; var dts: Int; let base: Int; let values: Defaults }
+func run(_ bytes: ReadSpan<u8>, _ r: isobmff.Region, _ state: inout State, _ samples: inout core.Columns<sample_cursor.Sample>,
+    _ remaining: inout Int) -> Result<(), i32> {
+    let version = isobmff.uint(bytes, r, 0, 1)?; let flags = isobmff.uint(bytes, r, 1, 3)?
+    if version > 1 || (flags & ~0xf05) != 0 { return .err(isobmff.unsupported) }
+    if (flags & 0x404) == 0x404 { return .err(isobmff.invalid) }
+    let count = isobmff.uint(bytes, r, 4, 4)?
+    if count > remaining { return .err(isobmff.too_large) }
+    var at = 8
+    if (flags & 1) != 0 {
+        state.offset = mp4_tables.add(state.base, isobmff.signed(bytes, r, at, 4)?)?; at += 4
+        if state.offset < 0 { return .err(isobmff.invalid) }
+    }
+    var first_flags = state.values.flags
+    if (flags & 4) != 0 { first_flags = take(bytes, r, &at, 4)? }
+    var stride = 0
+    for bit in 8..<12 { if (flags & (1 << bit)) != 0 { stride += 4 } }
+    if count * stride != r.end - r.start - at { return .err(isobmff.invalid) }
+    for i in 0..<count {
+        let duration = if (flags & 256) != 0 { take(bytes, r, &at, 4)? } else { state.values.duration }
+        let size = if (flags & 512) != 0 { take(bytes, r, &at, 4)? } else { state.values.size }
+        let sample_flags = if (flags & 1024) != 0 { take(bytes, r, &at, 4)? } else { if i == 0 { first_flags } else { state.values.flags } }
+        var cts = 0
+        if (flags & 2048) != 0 {
+            cts = take(bytes, r, &at, 4)?
+            if version == 1 && cts >= 2147483648 { cts -= 4294967296 }
+        }
+        let s = sample_cursor.Sample(offset: state.offset, size: size, dts: state.dts,
+            pts: mp4_tables.add(state.dts, cts)?, duration: duration, description: state.values.desc, sync: (sample_flags & 65536) == 0)
+        switch samples.try_append(s) { case .ok(_): case .err(_): return .err(media_error.out_of_memory) }
+        state.dts = mp4_tables.add(state.dts, duration)?; state.offset = mp4_tables.add(state.offset, size)?
+    }
+    remaining -= count
+    return .ok(())
+}
+public func append(_ bytes: ReadSpan<u8>, _ traf: isobmff.Region, _ moof: Int, _ inherited_base: Int,
+    _ initial: Defaults, _ desc_count: Int, _ shift: Int, _ samples: inout core.Columns<sample_cursor.Sample>,
+    _ remaining: inout Int) -> Result<Int, i32> {
+    let tfhd = isobmff.require(bytes, traf, isobmff.tag("tfhd"))?
+    let flags = isobmff.uint(bytes, tfhd, 0, 4)?
+    if (flags & ~0x3003b) != 0 { return .err(isobmff.unsupported) }
+    var values = initial
+    var base = if (flags & 0x20000) != 0 { moof } else { inherited_base }
+    var at = 8
+    if (flags & 1) != 0 { base = take(bytes, tfhd, &at, 8)? }
+    if (flags & 2) != 0 { values.desc = take(bytes, tfhd, &at, 4)? }
+    if (flags & 8) != 0 { values.duration = take(bytes, tfhd, &at, 4)? }
+    if (flags & 16) != 0 { values.size = take(bytes, tfhd, &at, 4)? }
+    if (flags & 32) != 0 { values.flags = take(bytes, tfhd, &at, 4)? }
+    if values.desc <= 0 || values.desc > desc_count { return .err(isobmff.invalid) }
+    var dts = shift
+    if let tfdt = isobmff.find(bytes, traf, isobmff.tag("tfdt"))? {
+        let version = isobmff.uint(bytes, tfdt, 0, 1)?
+        if version > 1 { return .err(isobmff.unsupported) }
+        dts = mp4_tables.add(shift, isobmff.uint(bytes, tfdt, 4, if version == 1 { 8 } else { 4 })?)?
+    } else if samples.count() > 0 {
+        let last = samples[samples.count() - 1]
+        dts = mp4_tables.add(last.dts, last.duration)?
+    }
+    var state = State(offset: base, dts: dts, base: base, values: values)
+    at = traf.start
+    while at < traf.end {
+        let b = isobmff.box(bytes, at, traf.end)?
+        if b.kind == isobmff.tag("trun") { run(bytes, b.body, &state, &samples, &remaining)? }
+        at = b.body.end
+    }
+    return .ok(state.offset)
+}

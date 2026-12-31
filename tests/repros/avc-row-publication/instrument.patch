@@ -1,0 +1,170 @@
+diff --git a/src/codecs/avc/avc.yugo b/src/codecs/avc/avc.yugo
+--- a/src/codecs/avc/avc.yugo
++++ b/src/codecs/avc/avc.yugo
+@@ -1,3 +1,4 @@
++import avc_row_trace
+ import avc_block
+ // Progressive 8-bit 4:2:0 AVC with CAVLC or CABAC. A picture is published after its
+ // macroblocks and trailing bits have been decoded.
+@@ -867,12 +868,21 @@
+ // Filter one row behind reconstruction. Filtering the next row can still write
+ // the preceding row, so publish one row behind the filter as well.
+ struct Publication {
++    var trace_id: Int = 0; var odd: Int = -1
++    @inline(.always) mutating func mark_odd(_ mb: Int, _ cols: Int) {
++        if mb == self.odd {
++            let t = avc_row_trace.now()
++            avc_row_trace.event(avc_row_trace.odd_row,self.trace_id,mb/cols*16,0,t,t)
++            self.odd += 2*cols
++        }
++    }
+     var next: Int; var filtered: Int = 0; var published: Int = 0
+     mutating func advance(_ mb: Int, _ pixels: WriteSpan<u8>, _ qp: ReadSpan<u8>, _ flags: ReadSpan<u8>,
+         _ coded: ReadSpan<u16>, _ motion: ReadSpan<avc_motion.Vector>, _ backward: ReadSpan<avc_motion.Vector>,
+         _ slice: borrowing Slice, _ state: borrowing avc_reference.State, _ links: borrowing avc_rows.Links) {
+         let cols = slice.sps.cols; let total = qp.count
+         let back = backward[0..<(if slice.motion.bidir { backward.count } else { 0 })]
++        let reconstructed = avc_row_trace.now()
+         var ready = mb/cols*16
+         if slice.filter != 1 {
+             let end = if mb == total { mb } else { mb-cols }
+@@ -880,6 +890,7 @@
+             self.filtered = end
+             if mb < total { ready = 16*(end/cols-1) }
+         }
++        let filtered = avc_row_trace.now()
+         if ready > self.published {
+             guard case .some(let gate) = borrow links.output else { core.panic("missing AVC row producer") }
+             let per = gate.pointee.pointee.per_row
+@@ -893,6 +904,9 @@
+             gate.pointee.pointee.write(core.read_only(consume pixels),self.published,ready)
+             self.published = ready
+         }
++        let finished = avc_row_trace.now()
++        avc_row_trace.event(avc_row_trace.advance,self.trace_id,mb/cols*16,ready,reconstructed,filtered)
++        avc_row_trace.event(avc_row_trace.finish,self.trace_id,mb/cols*16,0,finished,finished)
+         self.next = core.min(total,mb+2*cols)
+     }
+ }
+@@ -925,7 +939,14 @@
+     let sources = avc_motion.Sources(pictures: borrow pictures,links: borrow links,history: colocated)
+     var ready = [-1;16]
+     var publication = Publication(next: end+1)
+-    if Rows != 0 { if case .some(_) = borrow links.output { publication.next = core.min(2*cols,end) } }
++    if Rows != 0 { if case .some(let gate) = borrow links.output {
++        publication.next = core.min(2*cols,end); publication.odd = cols
++        publication.trace_id = gate.pointee.pointee.progress.trace_id
++        avc_row_trace.actor(publication.trace_id)
++        let t = avc_row_trace.now()
++        avc_row_trace.event(avc_row_trace.producer,publication.trace_id,16*(end/cols),0,t,t)
++    } }
++    defer { if Rows != 0 && publication.trace_id != 0 { avc_row_trace.actor(0) } }
+     let forward_skips = slice.inter && !ctx.bidir && ctx.refs.slots[0] >= 0
+     let spatial_skips = ctx.can_batch_b_skips && ctx.spatial
+     let temporal_primary = if ctx.can_batch_b_skips && !ctx.spatial { state.identity[ctx.refs.slots[0]] } else { -1 }
+@@ -966,6 +987,7 @@
+                 if pending_skips != 0 {
+                     avc_motion.finish_skips<Rows>(sources,&ready,inout motion[0..<motion.count],inout backward[0..<backward.count],
+                         inout pixels[0..<pixels.count],ctx,i,&pending_skips)?
++                    if Rows != 0 { publication.mark_odd(i,cols) }
+                 }
+                 var uniform = true
+                 if slice.motion.bidir {
+@@ -978,6 +1000,7 @@
+                 } else {
+                     blocks.flags[i] = if ctx.direct8 { avc_filter.quadrant_motion } else { u8(0) }
+                 }
++                if Rows != 0 { publication.mark_odd(i+1,cols) }
+                 if Rows != 0 && i+1 == publication.next {
+                     publication.advance(i+1,inout pixels[0..<pixels.count],core.read_only(inout blocks.qp[0..<total]),
+                         core.read_only(inout blocks.flags[0..<total]),core.read_only(inout blocks.coded[0..<total]),core.read_only(inout motion[0..<motion.count]),
+@@ -996,6 +1019,7 @@
+         if pending_skips != 0 {
+             avc_motion.finish_skips<Rows>(sources,&ready,inout motion[0..<motion.count],inout backward[0..<backward.count],
+                 inout pixels[0..<pixels.count],ctx,mb,&pending_skips)?
++            if Rows != 0 { publication.mark_odd(mb,cols) }
+         }
+         let current = mb & mask
+         info[current] = avc_macro.Info(first: first)
+@@ -1037,6 +1061,7 @@
+         blocks.qp[mb] = f.qp; blocks.coded[mb] = f.coded
+         blocks.flags[mb] = f.flags | (if partitions8 { avc_filter.quadrant_motion } else { u8(0) })
+         mb += 1
++        if Rows != 0 { publication.mark_odd(mb,cols) }
+         if Rows != 0 && mb == publication.next {
+             publication.advance(mb,inout pixels[0..<pixels.count],core.read_only(inout blocks.qp[0..<total]),
+                 core.read_only(inout blocks.flags[0..<total]),core.read_only(inout blocks.coded[0..<total]),core.read_only(inout motion[0..<motion.count]),
+diff --git a/src/codecs/avc/avc_rows.yugo b/src/codecs/avc/avc_rows.yugo
+--- a/src/codecs/avc/avc_rows.yugo
++++ b/src/codecs/avc/avc_rows.yugo
+@@ -1,3 +1,4 @@
++import avc_row_trace
+ // A producer copies finalized rows into a separate planar snapshot. Readers can
+ // borrow only published prefixes. The snapshot never resizes during dispatch.
+ import core
+@@ -29,13 +30,16 @@
+         assert(first >= 0 && first < end && end <= self.height && (first|end)%2 == 0)
+         assert(pixels.count == self.width*self.height*3/2)
+         let c = self.width*self.height/4
++        let started = avc_row_trace.now()
+         for k in 0..<3 {
+             let base = if k == 0 { 0 } else { (3+k)*c }
+             let divisor = if k == 0 { 1 } else { 4 }
+             let offset = base+first*self.width/divisor; let size = (end-first)*self.width/divisor
+             unsafe { raw.copy_bytes(raw.offset(self.address,by: offset),from: &pixels[offset],count: size) }
+         }
++        let copied = avc_row_trace.now()
+         self.progress.signal(end)
++        avc_row_trace.event(avc_row_trace.copy,self.progress.trace_id,end,first,started,copied)
+     }
+     // Called after the worker signals completion. Later consumers only read these records.
+     package func copy_history(_ out: inout core.Buffer<Colocated>) -> Bool {
+diff --git a/src/codecs/common/codec_row_progress.yugo b/src/codecs/common/codec_row_progress.yugo
+--- a/src/codecs/common/codec_row_progress.yugo
++++ b/src/codecs/common/codec_row_progress.yugo
+@@ -1 +1,2 @@
++import avc_row_trace
+ // A release/acquire watermark for one producer. A negative terminal value
+@@ -6,2 +7,3 @@
+ package struct Rows {
++    package let trace_id: Int
+     let ready: sync.Atomic<Int>; let state: Mutex<Int>; let changed: sync.Condvar
+@@ -12,3 +14,5 @@
+         lock.pointee = end; self.ready.store(end,ordering: .releasing)
++        let released = avc_row_trace.now()
+         drop(lock); self.changed.notify_all()
++        avc_row_trace.event(avc_row_trace.release,self.trace_id,end,0,released,avc_row_trace.now())
+     }
+@@ -17,5 +21,8 @@
+         if n < 0 || n >= end { return n }
++        let began = avc_row_trace.now()
+         var pending = { [end] mutating (value: borrowing Int) -> Bool in return value >= 0 && value < end }
+         let lock = self.changed.wait_while(core.lock_mutex(self.state),self.state,&pending)
+-        return lock.pointee
++        let resumed = avc_row_trace.now(); let observed = lock.pointee; drop(lock)
++        avc_row_trace.event(avc_row_trace.slow_read,self.trace_id,end,observed,began,resumed)
++        return observed
+     }
+@@ -24,3 +31,3 @@
+     guard case .ok(let state) = core.try_mutex(0,allocator: core.allocator()) else { return .none }
+-    return .some(Rows(ready: sync.atomic<Int>(0),state: consume state,changed: sync.condvar()))
++    return .some(Rows(trace_id: avc_row_trace.gate(),ready: sync.atomic<Int>(0),state: consume state,changed: sync.condvar()))
+ }
+diff --git a/src/codecs/avc/avc_row_trace.yugo b/src/codecs/avc/avc_row_trace.yugo
+new file mode 100644
+--- /dev/null
++++ b/src/codecs/avc/avc_row_trace.yugo
+@@ -0,0 +1,13 @@
++@extern("C") unsafe func bw_row_now() -> u64
++@extern("C") unsafe func bw_row_gate() -> Int
++@extern("C") unsafe func bw_row_actor(_ id: Int)
++@extern("C") unsafe func bw_row_event(_ kind: Int, _ gate: Int, _ value: Int, _ extra: Int, _ begin: u64, _ end: u64)
++
++package let producer: Int = 1; package let advance: Int = 2; package let copy: Int = 3
++package let release: Int = 4; package let slow_read: Int = 5; package let odd_row: Int = 6; package let finish: Int = 7
++package func now() -> u64 { unsafe { return bw_row_now() } }
++package func gate() -> Int { unsafe { return bw_row_gate() } }
++package func actor(_ id: Int) { unsafe { bw_row_actor(id) } }
++package func event(_ kind: Int, _ id: Int, _ value: Int, _ extra: Int, _ begin: u64, _ end: u64) {
++    unsafe { bw_row_event(kind,id,value,extra,begin,end) }
++}

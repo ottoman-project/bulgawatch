@@ -1,0 +1,34 @@
+import core
+import packet_stream
+import media_error
+
+public func little(_ b: ReadSpan<u8>, _ at: Int, _ width: Int) -> Int {
+    var v = 0
+    for i in 0..<width { v |= Int(b[at+i])<<(8*i) }
+    return v
+}
+
+public func comments(_ b: ReadSpan<u8>, _ start: Int, _ info: inout packet_stream.StreamInfo) -> Result<(),i32> {
+    if b.count-start < 8 { return .ok(()) }
+    let vendor = little(b,start,4); var at = start+4+vendor
+    if vendor > b.count-start-8 { return .ok(()) }
+    let count = little(b,at,4); at += 4
+    for _ in 0..<count {
+        if at > b.count-4 { break }
+        let size = little(b,at,4); at += 4
+        if size > b.count-at { break }
+        let entry = b[at..<(at+size)]; at += size
+        if named(entry,"title=") { info.title.clear(); packet_stream.append(&info.title,entry[6..<size])? }
+        if named(entry,"language=") { info.language.clear(); packet_stream.append(&info.language,entry[9..<size])? }
+    }
+    return .ok(())
+}
+func named(_ b: ReadSpan<u8>, _ name: StaticString) -> Bool {
+    let t = core.string_bytes(name)
+    if b.count < t.count { return false }
+    for i in 0..<t.count {
+        let c = if b[i] >= 65 && b[i] <= 90 { b[i]+32 } else { b[i] }
+        if c != t[i] { return false }
+    }
+    return true
+}

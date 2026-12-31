@@ -1,0 +1,17 @@
+// The arithmetic decoding step of codec_kernels.decode_bin for x86-64. No line in the
+// block after `sub` can be written with the instructions asm blocks know.
+@target_features(.lzcnt, .bmi2)
+unsafe func step(_ range: u64, _ gap: u64, _ lps: u64) -> u64 {
+    return asm -> (out: u64) {
+        var narrowed, offset, shift: r
+        mov narrowed, range
+        sub narrowed, lps
+        mov offset, gap
+        sub offset, lps
+        cmovb narrowed, lps
+        cmovb offset, gap
+        lzcnt shift, narrowed
+        shlx out, offset, shift
+    }
+}
+func main() -> Int { return 0 }

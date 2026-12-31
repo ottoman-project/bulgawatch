@@ -1,0 +1,17 @@
+import channel_layout
+import core
+
+public struct Format: core.Equatable { public let rate: Int; public let layout: channel_layout.Layout
+    public func channels() -> Int { return self.layout.channels() }
+}
+public protocol Decoder {
+    func format() -> Format
+    mutating func adapt(_ packet: ReadSpan<u8>) -> Bool { return false }
+    mutating func decode(_ packet: ReadSpan<u8>) -> Result<Int,i32>
+    func pcm() -> ReadSpan<f32> from self
+    mutating func reset()
+    func unit() -> Int
+    func preroll() -> Int
+    func reservoir() -> Bool { return false }
+    mutating func prime(_ packet: ReadSpan<u8>) {}
+}

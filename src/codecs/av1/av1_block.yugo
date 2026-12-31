@@ -1,0 +1,677 @@
+unsafe module
+import core
+import raw
+import av1_header
+import av1_state
+import av1_tile
+import av1_range
+import av1_cdfs
+import av1_tables
+import av1_motion
+import av1_residual
+
+typealias Tile = av1_tile.Tile
+typealias Block = av1_state.Block
+let mode_context: [Int;13] = [0,1,2,3,4,4,4,4,3,0,1,2,0]
+let compound_contexts: [Int;15] = [0,1,1,1,1,1,2,3,4,4,4,4,5,6,7]
+let wiener_min: [Int;3] = [-5,-23,-17]
+let wiener_max: [Int;3] = [10,8,46]
+
+@inline(.always) func one(_ b: Bool) -> Int { return if b { 1 } else { 0 } }
+func subexp(_ t: inout Tile, _ low: Int, _ high: Int, _ k: Int, _ ref: Int) -> Int {
+    let mx = high-low; let r = ref-low; var i = 0; var mk = 0; var v = 0
+    while true {
+        let n = if i != 0 { k+i-1 } else { k }; let a = 1<<n
+        if mx <= mk+3*a { v = mk+t.r.nonuniform(mx-mk); break }
+        if t.r.bit() == 0 { v = mk+t.r.literal(n); break }
+        i += 1; mk += a
+    }
+    return low+(if 2*r <= mx { av1_header.recenter(r,v) } else { mx-1-av1_header.recenter(mx-1-r,v) })
+}
+func restoration_unit(_ t: inout Tile, _ p: Int, _ at: Int) {
+    let kind = (*t.f.h).lr_type[p]; var u = av1_state.Restoration()
+    let chosen = if kind == 3 { t.r.symbol<3>(t.model(av1_cdfs.restoration_type)) }
+        else { if t.flag(if kind == 1 { av1_cdfs.use_wiener } else { av1_cdfs.use_sgrproj }) { kind } else { 0 } }
+    u.kind = u8(chosen)
+    if chosen == 1 {
+        for pass in 0..<2 { for j in (if p > 0 { 1 } else { 0 })..<3 {
+            let ref = Int(t.lr_wiener[p][3*pass+j]); let v = subexp(&t,wiener_min[j],wiener_max[j]+1,j+1,ref)
+            u.taps[3*pass+j] = i8(v); t.lr_wiener[p][3*pass+j] = i8(v)
+        } }
+    } else if chosen == 2 {
+        let set = t.r.literal(4); u.set = u8(set)
+        for i in 0..<2 {
+            let low = if i == 0 { -96 } else { -32 }; let high = if i == 0 { 31 } else { 95 }; var v = 0
+            if av1_tables.sgr_params[4*set+2*i] != 0 { let ref = Int(t.lr_sgr[p][i]); v = subexp(&t,low,high+1,4,ref) }
+            else if i == 1 { v = core.clamp(128-Int(t.lr_sgr[p][0]),lower: low,upper: high) }
+            u.taps[i] = i8(v); t.lr_sgr[p][i] = i8(v)
+        }
+    }
+    *raw.offset(t.f.lr[p],by: at) = u
+}
+func restoration(_ t: inout Tile, _ row: Int, _ col: Int, _ n: Int) {
+    let h = t.f.h
+    if (*h).intrabc { return }
+    for p in 0..<t.f.planes {
+        if (*h).lr_type[p] == 0 { continue }
+        let sx = if p > 0 { t.f.sub_x } else { 0 }; let sy = if p > 0 { t.f.sub_y } else { 0 }; let size = (*h).lr_size[p]
+        let y0 = (row*(4>>sy)+size-1)/size; let y1 = core.min(t.f.lr_rows[p],((row+n)*(4>>sy)+size-1)/size)
+        let scaled = (*h).superres != 8
+        let num = (4>>sx)*(if scaled { (*h).superres } else { 1 }); let den = size*(if scaled { 8 } else { 1 })
+        let x0 = (col*num+den-1)/den; let x1 = core.min(t.f.lr_cols[p],((col+n)*num+den-1)/den)
+        var y = y0
+        while y < y1 { var x = x0; while x < x1 { let at = y*t.f.lr_cols[p]+x; restoration_unit(&t,p,at); x += 1 }; y += 1 }
+    }
+}
+func read_segment(_ t: inout Tile, _ skip: Bool) -> Int {
+    let u = if t.up { Int((*t.a).segment) } else { -1 }; let l = if t.side { Int((*t.l).segment) } else { -1 }
+    let ul = if t.up && t.side { Int((*t.f.at(t.row-1,t.col-1)).segment) } else { -1 }
+    let predicted = if u == -1 { core.max(l,0) } else { if l == -1 { u } else { if ul == u { u } else { l } } }
+    if skip { return predicted }
+    let ctx = if ul < 0 { 0 } else { if ul == u && ul == l { 2 } else { if ul == u || ul == l || u == l { 1 } else { 0 } } }
+    let d = t.r.symbol<8>(t.model(av1_cdfs.segment_id+8*ctx)); let n = (*t.f.h).seg_last+1
+    var v = d
+    if predicted > 0 {
+        let near = if d&1 != 0 { predicted+((d+1)>>1) } else { predicted-(d>>1) }
+        if predicted >= n-1 { v = n-d-1 }
+        else if 2*predicted < n { if d <= 2*predicted { v = near } }
+        else { v = if d <= 2*(n-predicted-1) { near } else { n-d-1 } }
+    }
+    if v < 0 || v >= n { t.failed = true; return 0 }
+    return v
+}
+func set_prediction_flags(_ t: inout Tile, _ v: Bool) {
+    let b = u8(one(v))
+    for i in 0..<t.w4 { *raw.offset(t.above_seg,by: t.col-t.col0+i) = b }
+    for i in 0..<t.h4 { t.left_seg[(t.row+i)&31] = b }
+}
+func inter_segment(_ t: inout Tile, _ before_skip: Bool, _ skip: Bool, _ current: Int) -> Int {
+    let h = t.f.h
+    if !(*h).segmented { return 0 }
+    var stored = 0
+    if t.f.segments != nil {
+        stored = 7
+        for y in 0..<core.min(t.h4,(*h).mi_rows-t.row) { for x in 0..<core.min(t.w4,(*h).mi_cols-t.col) {
+            stored = core.min(stored,Int(*raw.offset_const(t.f.segments,by: (t.row+y)*t.f.stride+t.col+x)))
+        } }
+    }
+    if !(*h).seg_map { return stored }
+    if before_skip && !(*h).seg_preskip { return 0 }
+    if !before_skip && skip { set_prediction_flags(&t,false); return read_segment(&t,true) }
+    if (*h).seg_temporal {
+        let ctx = Int(t.left_seg[t.row&31])+Int(*raw.offset(t.above_seg,by: t.col-t.col0))
+        let predicted = t.flag(av1_cdfs.segment_id_predicted+2*ctx)
+        let v = if predicted { stored } else { read_segment(&t,false) }
+        set_prediction_flags(&t,predicted)
+        return v
+    }
+    return read_segment(&t,false)
+}
+func read_cdef(_ t: inout Tile, _ skip: Bool) {
+    let h = t.f.h
+    if skip || (*h).coded_lossless || !(*t.f.s).cdef || (*h).intrabc { return }
+    let first = raw.offset(t.f.cdef,by: (t.row>>4)*t.f.cdef_stride+(t.col>>4))
+    if *first != -1 { return }
+    let v = i8(t.r.literal((*h).cdef_bits)); var y = 0
+    while y < t.h4 { var x = 0; while x < t.w4 { *raw.offset(first,by: (y>>4)*t.f.cdef_stride+(x>>4)) = v; x += 16 }; y += 16 }
+}
+func delta(_ t: inout Tile, _ at: Int) -> Int {
+    var v = t.r.symbol<4>(t.model(at))
+    if v == 3 { let n = 1+t.r.literal(3); v = t.r.literal(n)+(1<<n)+1 }
+    if v != 0 && t.r.bit() != 0 { v = -v }
+    return v
+}
+func read_deltas(_ t: inout Tile, _ skip: Bool) {
+    let h = t.f.h; let whole = if (*t.f.s).sb128 { 15 } else { 12 }
+    if t.read_deltas && !(t.size == whole && skip) {
+        let v = delta(&t,av1_cdfs.delta_q)
+        if v != 0 { t.qindex = core.clamp(t.qindex+(v<<(*h).delta_q_shift),lower: 1,upper: 255) }
+        if (*h).delta_lf {
+            let n = if (*h).delta_lf_multi { if t.f.planes > 1 { 4 } else { 2 } } else { 1 }
+            for i in 0..<n {
+                let v = delta(&t,av1_cdfs.delta_lf+4*(if (*h).delta_lf_multi { i+1 } else { 0 }))
+                t.delta_lf[i] = i8(core.clamp(Int(t.delta_lf[i])+(v<<(*h).delta_lf_shift),lower: -63,upper: 63))
+            }
+        }
+    }
+    t.read_deltas = false
+}
+func angle(_ t: inout Tile, _ mode: Int) -> i8 {
+    if t.size < 3 || mode < 1 || mode > 8 { return 0 }
+    return i8(t.r.symbol<7>(t.model(av1_cdfs.angle_delta+8*(mode-1)))-3)
+}
+func palette_cache(_ t: borrowing Tile, _ p: Int, _ cache: inout [u16;16]) -> Int {
+    let an = if (t.row&15) != 0 && t.up { Int((*t.a).palette[p]) } else { 0 }; let ln = if t.side { Int((*t.l).palette[p]) } else { 0 }
+    let above = t.palettes.span()[2*(t.col-t.col0)+p]; let left = t.left_palettes[p][t.row&31]
+    var a = 0; var l = 0; var n = 0
+    while a < an || l < ln {
+        var v = u16(0)
+        if l >= ln || (a < an && above[a] <= left[l]) { v = above[a]; a += 1 } else { v = left[l]; l += 1 }
+        if n == 0 || cache[n-1] != v { cache[n] = v; n += 1 }
+    }
+    return n
+}
+func ceil_log2(_ n: Int) -> Int { var k = 0; while (1<<k) < n { k += 1 }; return k }
+func read_palette(_ t: inout Tile, _ p: Int, _ n: Int) {
+    let depth = (*t.f.s).depth; var cache = [u16(0);16]; let cached = palette_cache(t,p,&cache)
+    var c = [u16(0);8]; var i = 0; var k = 0
+    while k < cached && i < n { if t.r.bit() != 0 { c[i] = cache[k]; i += 1 }; k += 1 }
+    if i < n { c[i] = u16(t.r.literal(depth)); i += 1 }
+    if i < n {
+        var width = depth-3+t.r.literal(2)
+        while i < n {
+            let step = t.r.literal(width)+(if p == 0 { 1 } else { 0 })
+            let v = core.min(Int(c[i-1])+step,(1<<depth)-1); c[i] = u16(v)
+            width = core.min(width,ceil_log2((1<<depth)-v-(if p == 0 { 1 } else { 0 }))); i += 1
+        }
+    }
+    for a in 1..<n { var j = a; while j > 0 && c[j-1] > c[j] { let v = c[j]; c[j] = c[j-1]; c[j-1] = v; j -= 1 } }
+    t.colors[p] = c
+}
+func palettes(_ t: inout Tile, _ b: *mut Block) {
+    let depth = (*t.f.s).depth; let ctx = Int(av1_tables.mi_width_log2[t.size])+Int(av1_tables.mi_height_log2[t.size])-2
+    if (*b).mode == 0 {
+        let near = one(t.up && (*t.a).palette[0] > 0)+one(t.side && (*t.l).palette[0] > 0)
+        if t.flag(av1_cdfs.palette_y_mode+2*(3*ctx+near)) {
+            let n = 2+t.r.symbol<7>(t.model(av1_cdfs.palette_y_size+8*ctx))
+            (*b).palette[0] = u8(n); read_palette(&t,0,n)
+        }
+    }
+    if (*b).chroma && (*b).uv_mode == 0 && t.flag(av1_cdfs.palette_uv_mode+2*one((*b).palette[0] > 0)) {
+        let n = 2+t.r.symbol<7>(t.model(av1_cdfs.palette_uv_size+8*ctx))
+        (*b).palette[1] = u8(n); read_palette(&t,1,n)
+        var c = [u16(0);8]
+        if t.r.bit() != 0 {
+            let width = depth-4+t.r.literal(2); let top = 1<<depth
+            c[0] = u16(t.r.literal(depth))
+            for i in 1..<n {
+                var v = t.r.literal(width)
+                if v != 0 && t.r.bit() != 0 { v = -v }
+                v += Int(c[i-1])
+                if v < 0 { v += top }
+                if v >= top { v -= top }
+                c[i] = u16(core.clamp(v,lower: 0,upper: top-1))
+            }
+        } else { for i in 0..<n { c[i] = u16(t.r.literal(depth)) } }
+        t.colors[2] = c
+    }
+}
+func vote(_ order: inout [u8;3], _ score: inout [Int;3], _ count: inout Int, _ c: u8, _ weight: Int) {
+    for k in 0..<count { if order[k] == c { score[k] += weight; return } }
+    order[count] = c; score[count] = weight; count += 1
+}
+func color_map(_ t: inout Tile, _ p: Int, _ n: Int, _ w: Int, _ h: Int, _ on_w: Int, _ on_h: Int) {
+    let map: *mut u8 = raw.cast<[u8;4096],u8>(raw.offset(t.maps.pointer(),by: p))
+    *map = u8(t.r.nonuniform(n))
+    let bases = if p == 0 { [av1_cdfs.palette_size_2_y_color,av1_cdfs.palette_size_3_y_color,av1_cdfs.palette_size_4_y_color,av1_cdfs.palette_size_5_y_color,av1_cdfs.palette_size_6_y_color,av1_cdfs.palette_size_7_y_color,av1_cdfs.palette_size_8_y_color] }
+        else { [av1_cdfs.palette_size_2_uv_color,av1_cdfs.palette_size_3_uv_color,av1_cdfs.palette_size_4_uv_color,av1_cdfs.palette_size_5_uv_color,av1_cdfs.palette_size_6_uv_color,av1_cdfs.palette_size_7_uv_color,av1_cdfs.palette_size_8_uv_color] }
+    let base = bases[n-2]
+    for i in 1..<(on_w+on_h-1) {
+        var x = core.min(i,on_w-1); let stop = core.max(0,i-on_h+1)
+        while x >= stop {
+            let at = raw.offset(map,by: (i-x)*w+x); let y = i-x
+            var order = [u8(0);3]; var score = [0;3]; var count = 0
+            if x > 0 { vote(&order,&score,&count,*raw.offset(at,by: -1),2) }
+            if y > 0 && x > 0 { vote(&order,&score,&count,*raw.offset(at,by: -w-1),1) }
+            if y > 0 { vote(&order,&score,&count,*raw.offset(at,by: -w),2) }
+            for a in 1..<core.max(count,1) {
+                var j = a
+                while j > 0 && (score[j-1] < score[j] || (score[j-1] == score[j] && order[j-1] > order[j])) {
+                    let s = score[j]; score[j] = score[j-1]; score[j-1] = s
+                    let o = order[j]; order[j] = order[j-1]; order[j-1] = o; j -= 1
+                }
+            }
+            let ctx = Int(av1_tables.palette_color_context[score[0]+2*score[1]+2*score[2]])
+            var v = 0
+            switch n {
+            case 2: v = one(t.r.bool(t.model(base+2*ctx)))
+            case 3: v = t.r.symbol<3>(t.model(base+4*ctx))
+            case 4: v = t.r.symbol<4>(t.model(base+4*ctx))
+            case 5: v = t.r.symbol<5>(t.model(base+8*ctx))
+            case 6: v = t.r.symbol<6>(t.model(base+8*ctx))
+            case 7: v = t.r.symbol<7>(t.model(base+8*ctx))
+            default: v = t.r.symbol<8>(t.model(base+8*ctx))
+            }
+            if v < count { *at = order[v] }
+            else {
+                var left = v-count; var c = 0
+                while true {
+                    var ranked = false
+                    for k in 0..<count { if Int(order[k]) == c { ranked = true } }
+                    if !ranked { if left == 0 { break }; left -= 1 }
+                    c += 1
+                }
+                *at = u8(c)
+            }
+            x -= 1
+        }
+    }
+    for y in 0..<on_h { let v = *raw.offset(map,by: y*w+on_w-1); for x in on_w..<core.max(w,on_w) { *raw.offset(map,by: y*w+x) = v } }
+    for y in on_h..<core.max(h,on_h) { for x in 0..<w { *raw.offset(map,by: y*w+x) = *raw.offset(map,by: (on_h-1)*w+x) } }
+}
+
+func palette_tokens(_ t: inout Tile, _ b: *mut Block) {
+    let sizes = (*b).palette
+    for p in 0..<2 {
+        let n = Int(sizes[p])
+        if n == 0 { continue }
+        var w = 4*t.w4; var h = 4*t.h4; var on_w = core.min(w,4*((*t.f.h).mi_cols-t.col)); var on_h = core.min(h,4*((*t.f.h).mi_rows-t.row))
+        if p == 1 {
+            w >>= t.f.sub_x; on_w >>= t.f.sub_x; h >>= t.f.sub_y; on_h >>= t.f.sub_y
+            if w < 4 { w += 2; on_w += 2 }
+            if h < 4 { h += 2; on_h += 2 }
+        }
+        color_map(&t,p,n,w,h,on_w,on_h)
+        for q in p..<(if p == 0 { 1 } else { 3 }) { let c = t.colors[q]; for i in 0..<4 { t.put(u32(c[2*i]) | (u32(c[2*i+1])<<16)) } }
+        let map: *mut u32 = raw.cast<[u8;4096],u32>(raw.offset(t.maps.pointer(),by: p))
+        for i in 0..<(w*h/4) { t.put(raw.read_unaligned(raw.as_const(raw.offset(map,by: i)))) }
+    }
+    if (*t.f.h).screen && t.size >= 3 {
+        for p in 0..<2 {
+            let c = t.colors[p]; if sizes[p] == 0 { continue }
+            var i = 0
+            while i < t.w4 { t.palettes.at_mut(2*(t.col-t.col0+i)+p).pointee = c; i += 1 }
+            i = 0
+            while i < t.h4 { t.left_palettes[p][(t.row+i)&31] = c; i += 1 }
+        }
+    }
+}
+func intra_rest(_ t: inout Tile, _ b: *mut Block) {
+    (*b).angle = angle(&t,Int((*b).mode))
+    if (*b).chroma {
+        let small = if (*b).lossless { av1_tables.subsampled_size[4*t.size+2*t.f.sub_x+t.f.sub_y] == 0 } else { core.max(t.w4,t.h4) <= 8 }
+        let mode = Int((*b).mode)
+        let uv = if small { t.r.symbol<14>(t.model(av1_cdfs.uv_mode_cfl_allowed+16*mode)) } else { t.r.symbol<13>(t.model(av1_cdfs.uv_mode_cfl_not_allowed+16*mode)) }
+        (*b).uv_mode = u8(uv)
+        if uv == av1_state.uv_cfl {
+            let signs = 1+t.r.symbol<8>(t.model(av1_cdfs.cfl_sign)); let u = signs/3; let v = signs%3
+            if u != 0 { let a = 1+t.r.symbol<16>(t.model(av1_cdfs.cfl_alpha+16*(3*(u-1)+v))); (*b).cfl[0] = i8(if u == 1 { -a } else { a }) }
+            if v != 0 { let a = 1+t.r.symbol<16>(t.model(av1_cdfs.cfl_alpha+16*(3*(v-1)+u))); (*b).cfl[1] = i8(if v == 1 { -a } else { a }) }
+        }
+        (*b).uv_angle = angle(&t,uv)
+    }
+    if t.size >= 3 && t.w4 <= 16 && t.h4 <= 16 && (*t.f.h).screen { palettes(&t,b) }
+    if (*t.f.s).filter_intra && (*b).mode == 0 && (*b).palette[0] == 0 && core.max(t.w4,t.h4) <= 8 && t.flag(av1_cdfs.filter_intra+2*t.size) {
+        (*b).filter_intra = u8(1+t.r.symbol<5>(t.model(av1_cdfs.filter_intra_mode)))
+    }
+}
+func read_skip(_ t: inout Tile, _ segment: Int) -> Bool {
+    if (*t.f.h).seg_preskip && (*t.f.h).segments.active(segment,av1_header.seg_skip) { return true }
+    return t.flag(av1_cdfs.skip+2*(one(t.up && (*t.a).skip)+one(t.side && (*t.l).skip)))
+}
+// Whether a block copy only reads samples of its tile that are certain to be
+// decoded. Threads rely on this distance, and damaged vectors can break it.
+func copies(_ t: borrowing Tile, _ mv: av1_state.Mv, _ chroma: Bool) -> Bool {
+    let row = Int(mv.row); let col = Int(mv.col)
+    if (row&7) != 0 || (col&7) != 0 { return false }
+    let top = 4*t.row+(row>>3); let left = 4*t.col+(col>>3); let bottom = top+4*t.h4; let right = left+4*t.w4
+    let more_top = if chroma && t.h4 == 1 && t.f.sub_y != 0 { 4 } else { 0 }; let more_left = if chroma && t.w4 == 1 && t.f.sub_x != 0 { 4 } else { 0 }
+    if top < 4*t.row0+more_top || left < 4*t.col0+more_left || bottom > 4*t.row1 || right > 4*t.col1 { return false }
+    let wide = (*t.f.s).sb128; let step = if wide { 128 } else { 64 }; let across = ((t.col1-t.col0-1)>>4)+1
+    let row_here = 4*t.row/step; let row_there = (bottom-1)/step; let here = t.col>>4; let there = (right-1)>>6
+    if row_there > row_here || row_there*across+there >= row_here*across+here-4 { return false }
+    return there < here-4+(if wide { 6 } else { 5 })*(row_here-row_there)
+}
+func intra_frame(_ t: inout Tile, _ b: *mut Block) {
+    let h = t.f.h; var segment = 0
+    if (*h).segmented && (*h).seg_preskip { segment = read_segment(&t,false) }
+    let skip = read_skip(&t,segment)
+    if (*h).segmented && !(*h).seg_preskip { segment = read_segment(&t,skip) }
+    (*b).skip = skip; (*b).segment = u8(segment); (*b).lossless = (*h).lossless[segment]
+    read_cdef(&t,skip); read_deltas(&t,skip)
+    if (*h).intrabc && t.flag(av1_cdfs.intrabc) {
+        (*b).inter = true; (*b).intrabc = true; (*b).filter = [3,3]
+        av1_motion.find(&t,[0,-1])
+        var mv = t.stack[0][0]
+        if mv.row == 0 && mv.col == 0 { mv = t.stack[1][0] }
+        if mv.row == 0 && mv.col == 0 {
+            let n = if (*t.f.s).sb128 { 32 } else { 16 }
+            mv = if t.row-n < t.row0 { av1_state.Mv(row: 0,col: i16(-8*(4*n+256))) } else { av1_state.Mv(row: i16(-32*n),col: 0) }
+        }
+        (*b).mv[0] = av1_motion.read(&t,mv,1)
+        if !copies(t,(*b).mv[0],(*b).chroma) { t.failed = true }
+        return
+    }
+    let above = if t.up { mode_context[core.min(12,Int((*t.a).mode))] } else { 0 }; let left = if t.side { mode_context[core.min(12,Int((*t.l).mode))] } else { 0 }
+    (*b).mode = u8(t.r.symbol<13>(t.model(av1_cdfs.intra_frame_y_mode+16*(5*above+left))))
+    intra_rest(&t,b)
+}
+
+func ref_context(_ counts: [Int;8], _ a: Int, _ b: Int) -> Int {
+    var na = 0; var nb = 0
+    for i in 1..<8 { if ((a>>i)&1) != 0 { na += counts[i] }; if ((b>>i)&1) != 0 { nb += counts[i] } }
+    return if na < nb { 0 } else { if na == nb { 1 } else { 2 } }
+}
+struct Near { var intra: Bool = true; var single: Bool = true; var ref: [Int;2] = [0,-1] }
+func near(_ have: Bool, _ b: *Block) -> Near {
+    if !have { return Near() }
+    let r = (*b).ref; return Near(intra: r[0] <= 0,single: r[1] <= 0,ref: [Int(r[0]),Int(r[1])])
+}
+@inline(.always) func backward(_ r: Int) -> Bool { return r >= 5 }
+func compound_context(_ t: borrowing Tile, _ a: Near, _ l: Near) -> Int {
+    if t.up && t.side {
+        if a.single && l.single { return one(backward(a.ref[0]) != backward(l.ref[0])) }
+        if a.single { return 2+one(backward(a.ref[0]) || a.intra) }
+        if l.single { return 2+one(backward(l.ref[0]) || l.intra) }
+        return 4
+    }
+    if t.up { return if a.single { one(backward(a.ref[0])) } else { 3 } }
+    if t.side { return if l.single { one(backward(l.ref[0])) } else { 3 } }
+    return 1
+}
+func compound_type_context(_ t: borrowing Tile, _ a: Near, _ l: Near) -> Int {
+    let ac = t.up && !a.intra && !a.single; let lc = t.side && !l.intra && !l.single
+    let au = ac && backward(a.ref[0]) == backward(a.ref[1]); let lu = lc && backward(l.ref[0]) == backward(l.ref[1])
+    if t.up && !a.intra && t.side && !l.intra {
+        let same = one(backward(a.ref[0]) == backward(l.ref[0]))
+        if !ac && !lc { return 1+2*same }
+        if !ac { return if !lu { 1 } else { 3+same } }
+        if !lc { return if !au { 1 } else { 3+same } }
+        if !au && !lu { return 0 }
+        if !au || !lu { return 2 }
+        return 3+one((a.ref[0] == 5) == (l.ref[0] == 5))
+    }
+    if t.up && t.side { return if ac { 1+2*one(au) } else { if lc { 1+2*one(lu) } else { 2 } } }
+    return if ac { 4*one(au) } else { if lc { 4*one(lu) } else { 2 } }
+}
+func references(_ t: inout Tile, _ a: Near, _ l: Near) -> [i8;2] {
+    var n = [0;8]
+    if t.up { for r in a.ref { if r > 0 { n[r] += 1 } } }
+    if t.side { for r in l.ref { if r > 0 { n[r] += 1 } } }
+    if (*t.f.h).compound && core.min(t.w4,t.h4) >= 2 && t.flag(av1_cdfs.comp_mode+2*compound_context(t,a,l)) {
+        if !t.flag(av1_cdfs.comp_ref_type+2*compound_type_context(t,a,l)) {
+            if t.flag(av1_cdfs.uni_comp_ref+2*(3*ref_context(n,30,224))) { return [5,7] }
+            if !t.flag(av1_cdfs.uni_comp_ref+2*(3*ref_context(n,4,24)+1)) { return [1,2] }
+            return if t.flag(av1_cdfs.uni_comp_ref+2*(3*ref_context(n,8,16)+2)) { [1,4] } else { [1,3] }
+        }
+        var first = i8(1)
+        if t.flag(av1_cdfs.comp_ref+2*(3*ref_context(n,6,24))) { first = if t.flag(av1_cdfs.comp_ref+2*(3*ref_context(n,8,16)+2)) { 4 } else { 3 } }
+        else if t.flag(av1_cdfs.comp_ref+2*(3*ref_context(n,2,4)+1)) { first = 2 }
+        if t.flag(av1_cdfs.comp_bwd_ref+2*(2*ref_context(n,96,128))) { return [first,7] }
+        return [first,if t.flag(av1_cdfs.comp_bwd_ref+2*(2*ref_context(n,32,64)+1)) { 6 } else { 5 }]
+    }
+    let base = av1_cdfs.single_ref
+    if t.flag(base+2*(6*ref_context(n,30,224))) {
+        if t.flag(base+2*(6*ref_context(n,96,128)+1)) { return [7,-1] }
+        return [if t.flag(base+2*(6*ref_context(n,32,64)+5)) { 6 } else { 5 },-1]
+    }
+    if t.flag(base+2*(6*ref_context(n,6,24)+2)) { return [if t.flag(base+2*(6*ref_context(n,8,16)+4)) { 4 } else { 3 },-1] }
+    return [if t.flag(base+2*(6*ref_context(n,2,4)+3)) { 2 } else { 1 },-1]
+}
+func inter_mode(_ t: inout Tile, _ b: *mut Block, _ compound: Bool) -> Int {
+    let h = t.f.h; let segment = Int((*b).segment)
+    if (*b).skip_mode { return av1_state.nearest_nearest }
+    if (*h).segmented && ((*h).segments.active(segment,av1_header.seg_skip) || (*h).segments.active(segment,av1_header.seg_global)) { return av1_state.global_mv }
+    if compound { return av1_state.nearest_nearest+t.r.symbol<8>(t.model(av1_cdfs.compound_mode+8*compound_contexts[5*(t.ref_context>>1)+core.min(t.new_context,4)])) }
+    if !t.flag(av1_cdfs.new_mv+2*t.new_context) { return av1_state.new_mv }
+    if !t.flag(av1_cdfs.zero_mv+2*t.zero_context) { return av1_state.global_mv }
+    return if t.flag(av1_cdfs.ref_mv+2*t.ref_context) { av1_state.near_mv } else { av1_state.nearest_mv }
+}
+
+let list_modes: [Int;24] = [0,0,1,1,2,2,3,3,0,0,1,1,0,3,3,0,1,3,3,1,2,2,3,3]
+func vectors(_ t: inout Tile, _ b: *mut Block, _ mode: Int, _ compound: Bool) {
+    var index = 0
+    if mode == av1_state.new_mv || mode == av1_state.new_new {
+        for i in 0..<2 {
+            if t.found <= i+1 { continue }
+            if !t.flag(av1_cdfs.drl_mode+2*av1_motion.drl_context(t,i)) { index = i; break }
+            index = i+1
+        }
+    } else if mode == av1_state.near_mv || mode == av1_state.near_near || mode == av1_state.near_new || mode == av1_state.new_near {
+        index = 1
+        for i in 1..<3 {
+            if t.found <= i+1 { continue }
+            if !t.flag(av1_cdfs.drl_mode+2*av1_motion.drl_context(t,i)) { index = i; break }
+            index = i+1
+        }
+    }
+    for k in 0..<(1+one(compound)) {
+        let m = list_modes[2*(mode-av1_state.nearest_mv)+k]
+        if m == 2 { (*b).mv[k] = t.globals[k]; continue }
+        let at = if m == 0 || (m == 3 && t.found <= 1) { 0 } else { index }
+        let mv = t.stack[at][k]
+        (*b).mv[k] = if m == 3 { av1_motion.read(&t,mv,0) } else { mv }
+    }
+}
+func scaled(_ t: borrowing Tile, _ ref: Int) -> Bool { return (t.f.scaled>>ref)&1 != 0 }
+func motion_mode(_ t: inout Tile, _ b: *mut Block, _ compound: Bool) {
+    let h = t.f.h; let mode = Int((*b).mode)
+    if (*b).skip_mode || !(*h).switchable_motion || core.min(t.w4,t.h4) < 2 { return }
+    if !(*h).integer_mv && (mode == av1_state.global_mv || mode == av1_state.global_global) && (*h).warp_kind[Int((*b).ref[0])] > 1 { return }
+    if compound || (*b).ref[1] == 0 || !av1_motion.overlappable(t) { return }
+    av1_motion.warp_samples(&t,(*b).ref[0],(*b).mv[0])
+    if (*h).integer_mv || t.sample_count == 0 || !(*h).warped || scaled(t,Int((*b).ref[0])) { (*b).motion = u8(one(t.flag(av1_cdfs.use_obmc+2*t.size))) }
+    else { (*b).motion = u8(t.r.symbol<3>(t.model(av1_cdfs.motion_mode+4*t.size))) }
+}
+func compound_type(_ t: inout Tile, _ b: *mut Block, _ a: Near, _ l: Near) {
+    let s = t.f.s; let h = t.f.h; var group = 0
+    if (*s).masked {
+        if t.up { group += if !a.single { one((*t.a).group) } else { 3*one(a.ref[0] == 7) } }
+        if t.side { group += if !l.single { one((*t.l).group) } else { 3*one(l.ref[0] == 7) } }
+        (*b).group = t.flag(av1_cdfs.comp_group_idx+2*core.min(5,group))
+    }
+    if !(*b).group {
+        if (*s).jnt_comp {
+            let forward = av1_state.abs((*s).distance((*h).hints[Int((*b).ref[0])],(*h).hint)); let back = av1_state.abs((*s).distance((*h).hints[Int((*b).ref[1])],(*h).hint))
+            var ctx = 3*one(forward == back)
+            if t.up { ctx += if !a.single { one((*t.a).averaged) } else { one(a.ref[0] == 7) } }
+            if t.side { ctx += if !l.single { one((*t.l).averaged) } else { one(l.ref[0] == 7) } }
+            (*b).averaged = t.flag(av1_cdfs.compound_idx+2*ctx)
+            if !(*b).averaged { (*b).compound = u8(av1_state.compound_distance) }
+        }
+        return
+    }
+    (*b).compound = 1
+    if av1_tables.wedge_bits[t.size] != 0 { (*b).compound = u8(one(t.flag(av1_cdfs.compound_type+2*t.size))) }
+    if (*b).compound == 0 { (*b).wedge = u8(t.r.symbol<16>(t.model(av1_cdfs.wedge_index+16*t.size))); (*b).wedge_sign = u8(t.r.bit()) }
+    else { (*b).mask_type = u8(t.r.bit()) }
+}
+func filters(_ t: inout Tile, _ b: *mut Block) {
+    let h = t.f.h; let s = t.f.s
+    if (*h).filter != 4 { (*b).filter = [u8((*h).filter),u8((*h).filter)]; return }
+    let mode = Int((*b).mode); let large = core.min(t.w4,t.h4) >= 2; let r = (*b).ref
+    var needed = !(*b).skip_mode && (*b).motion != 2
+    if needed && large && mode == av1_state.global_mv { needed = (*h).warp_kind[Int(r[0])] == 1 }
+    if needed && large && mode == av1_state.global_global { needed = (*h).warp_kind[Int(r[0])] == 1 || (*h).warp_kind[Int(r[1])] == 1 }
+    if !needed { return }
+    for dir in 0..<(1+one((*s).dual_filter)) {
+        var ctx = 4*(2*dir+one(r[1] > 0)); var above = 3; var left = 3
+        if t.up && ((*t.a).ref[0] == r[0] || (*t.a).ref[1] == r[0]) { above = Int((*t.a).filter[dir]) }
+        if t.side && ((*t.l).ref[0] == r[0] || (*t.l).ref[1] == r[0]) { left = Int((*t.l).filter[dir]) }
+        ctx += if left == above { left } else { if left == 3 { above } else { if above == 3 { left } else { 3 } } }
+        (*b).filter[dir] = u8(t.r.symbol<3>(t.model(av1_cdfs.interp_filter+4*ctx)))
+    }
+    if !(*s).dual_filter { (*b).filter[1] = (*b).filter[0] }
+}
+func inter_block(_ t: inout Tile, _ b: *mut Block, _ a: Near, _ l: Near) {
+    let h = t.f.h; let segment = Int((*b).segment)
+    if (*b).skip_mode { (*b).ref = [i8((*h).skip_refs[0]),i8((*h).skip_refs[1])] }
+    else if (*h).segmented && (*h).segments.active(segment,av1_header.seg_ref) { (*b).ref = [i8((*h).segments.data[segment][av1_header.seg_ref]),-1] }
+    else if (*h).segmented && ((*h).segments.active(segment,av1_header.seg_skip) || (*h).segments.active(segment,av1_header.seg_global)) { (*b).ref = [1,-1] }
+    else { (*b).ref = references(&t,a,l) }
+    let compound = (*b).ref[1] > 0
+    av1_motion.find(&t,(*b).ref)
+    let mode = inter_mode(&t,b,compound); (*b).mode = u8(mode)
+    vectors(&t,b,mode,compound)
+    if !(*b).skip_mode && (*t.f.s).interintra && !compound && t.size >= 3 && t.size <= 9 {
+        let ctx = Int(av1_tables.size_group[t.size])-1
+        if t.flag(av1_cdfs.inter_intra+2*ctx) {
+            (*b).interintra = u8(1+t.r.symbol<4>(t.model(av1_cdfs.inter_intra_mode+4*ctx))); (*b).ref[1] = 0
+            (*b).compound = u8(av1_state.compound_intra)
+            if t.flag(av1_cdfs.wedge_inter_intra+2*t.size) { (*b).compound = 0; (*b).wedge = u8(t.r.symbol<16>(t.model(av1_cdfs.wedge_index+16*t.size))) }
+        }
+    }
+    motion_mode(&t,b,compound)
+    (*b).averaged = true
+    if compound && !(*b).skip_mode { compound_type(&t,b,a,l) }
+    filters(&t,b)
+}
+func inter_frame(_ t: inout Tile, _ b: *mut Block) {
+    let h = t.f.h; let a = near(t.up,t.a); let l = near(t.side,t.l)
+    var segment = inter_segment(&t,true,false,0); var skip_mode = false
+    let forced = (*h).segmented && ((*h).segments.enabled[segment]>>5) != 0
+    if (*h).skip_mode && !forced && core.min(t.w4,t.h4) >= 2 {
+        skip_mode = t.flag(av1_cdfs.skip_mode+2*(one(t.up && (*t.a).skip_mode)+one(t.side && (*t.l).skip_mode)))
+    }
+    let skip = skip_mode || read_skip(&t,segment)
+    if !(*h).seg_preskip { segment = inter_segment(&t,false,skip,segment) }
+    (*b).segment = u8(segment); (*b).skip_mode = skip_mode; (*b).skip = skip; (*b).lossless = (*h).lossless[segment]
+    read_cdef(&t,skip); read_deltas(&t,skip)
+    var inter = true
+    if !skip_mode {
+        if (*h).segmented && (*h).segments.active(segment,av1_header.seg_ref) { inter = (*h).segments.data[segment][av1_header.seg_ref] != 0 }
+        else if !((*h).segmented && (*h).segments.active(segment,av1_header.seg_global)) {
+            let ctx = if t.up && t.side { if l.intra && a.intra { 3 } else { one(l.intra || a.intra) } } else { if t.up || t.side { 2*one(if t.up { a.intra } else { l.intra }) } else { 0 } }
+            inter = t.flag(av1_cdfs.is_inter+2*ctx)
+        }
+    }
+    (*b).inter = inter
+    if inter { inter_block(&t,b,a,l); return }
+    (*b).mode = u8(t.r.symbol<13>(t.model(av1_cdfs.y_mode+16*Int(av1_tables.size_group[t.size]))))
+    intra_rest(&t,b)
+}
+func quantizers(_ t: inout Tile, _ segment: Int) {
+    let h = t.f.h; let q = (*h).qindex(segment,if (*h).delta_q { t.qindex } else { (*h).quant })
+    let base = 256*(((*t.f.s).depth-8)>>1)
+    for p in 0..<t.f.planes {
+        t.quant[p] = [i32(av1_tables.dc_qlookup[base+core.clamp(q+(*h).dc_delta[p],lower: 0,upper: 255)]),i32(av1_tables.ac_qlookup[base+core.clamp(q+(*h).ac_delta[p],lower: 0,upper: 255)])]
+    }
+}
+func clear_context(_ t: inout Tile, _ chroma: Bool) {
+    for p in 0..<(if chroma { 3 } else { 1 }) {
+        let sx = if p > 0 { t.f.sub_x } else { 0 }; let sy = if p > 0 { t.f.sub_y } else { 0 }
+        let x = (t.col>>sx)-(t.col0>>sx)
+        av1_state.paint(raw.offset(t.above_levels[p],by: x),((t.col+t.w4)>>sx)-(t.col0>>sx)-x,0)
+        let y = t.row>>sy; av1_state.paint(&t.left_levels[p][y&(31>>sy)],((t.row+t.h4)>>sy)-y,0)
+    }
+}
+// Find how many lines of late references a block predicts from. Filters read
+// up to four lines past the block, and chroma lines count twice. Overlapped
+// prediction also moves up to 64 lines past a neighbour with its vector.
+@inline(.never) func depend(_ t: inout Tile, _ b: *Block) {
+    let h = t.f.h; let bottom = 4*(t.row+t.h4); let margin = if (*h).switchable_motion { 96 } else { 16 }
+    for i in 0..<2 {
+        let r = Int((*b).ref[i])
+        if r <= 0 || (t.f.late>>r)&1 == 0 { continue }
+        let d = Int(t.f.behind[r])
+        if scaled(t,r) { t.reach[d] = av1_state.all_lines-1; continue }
+        t.reach[d] = core.max(t.reach[d],bottom+(Int((*b).mv[i].row)>>3)+margin)
+        if (*h).warp_kind[r] > 1 { warped(&t,d,(*h).warps[r]) }
+    }
+}
+func warped(_ t: inout Tile, _ d: Int, _ m: av1_header.Warp) {
+    for x in [4*t.col,4*(t.col+t.w4)] { for y in [4*t.row,4*(t.row+t.h4)] {
+        t.reach[d] = core.max(t.reach[d],((Int(m[4])*x+Int(m[5])*y+Int(m[1]))>>16)+32)
+    } }
+}
+func block(_ t: inout Tile, _ row: Int, _ col: Int, _ size: Int) {
+    if t.failed || !t.reserve() { t.failed = true; return }
+    let h = t.f.h; let w4 = av1_state.block_width4(size); let h4 = av1_state.block_height4(size)
+    t.row = row; t.col = col; t.size = size; t.w4 = w4; t.h4 = h4
+    t.up = row > t.row0; t.side = col > t.col0
+    if t.up { t.a = raw.as_const(t.f.at(row-1,col)) }
+    if t.side { t.l = raw.as_const(t.f.at(row,col-1)) }
+    t.id = t.next_block; t.next_block += 1
+    let b = t.current(); *b = Block()
+    (*b).row = u16(row); (*b).col = u16(col); (*b).size = u8(size); (*b).tokens = u32((t.chunk<<av1_tile.chunk_bits)|t.used)
+    (*b).chroma = t.f.planes > 1 && !(h4 == 1 && t.f.sub_y == 1 && (row&1) == 0) && !(w4 == 1 && t.f.sub_x == 1 && (col&1) == 0)
+    if (*h).intra { intra_frame(&t,b) } else { inter_frame(&t,b) }
+    (*b).delta_lf = t.delta_lf
+    palette_tokens(&t,b)
+    if (*b).motion == 2 {
+        let warp = av1_motion.estimate(t,(*b).mv[0]); (*b).warp_valid = warp.1
+        for v in warp.0 { t.put(u32(truncating: v)) }
+        if (t.f.late>>Int((*b).ref[0]))&1 != 0 { let d = Int(t.f.behind[Int((*b).ref[0])]); warped(&t,d,warp.0) }
+    }
+    if t.f.late != 0 && (*b).inter { depend(&t,raw.as_const(b)) }
+    av1_residual.block_sizes(&t)
+    (*b).uv_tx = if (*b).lossless { 0 } else { u8(av1_residual.chroma_size(size,t.f.sub_x,t.f.sub_y)) }
+    let rows = core.min(h4,(*h).mi_rows-row); let cols = core.min(w4,(*h).mi_cols-col)
+    if !(*b).skip {
+        let n = ((col+cols+1)>>1)-(col>>1)
+        for y in (row>>1)..<((row+rows+1)>>1) { av1_state.paint(raw.offset(t.f.coded,by: y*(t.f.stride>>1)+(col>>1)),n,1) }
+    }
+    if t.f.kept != nil { av1_motion.keep(t.f,raw.as_const(b),row,col,rows,cols) }
+    var line = raw.offset(t.f.grid,by: row*t.f.stride+col); let id = u32(t.id)
+    for _ in 0..<rows {
+        var x = 0
+        while x+4 <= cols { raw.write_unaligned(raw.cast<u32,[u32;4]>(raw.offset(line,by: x)),value: [id,id,id,id]); x = x &+ 4 }
+        while x < cols { raw.write_unaligned(raw.offset(line,by: x),value: id); x = x &+ 1 }
+        line = raw.offset(line,by: t.f.stride)
+    }
+    var luma = raw.offset(t.f.tx[0],by: row*t.f.stride+col); var source = raw.offset(t.f.inter_tx,by: row*t.f.stride+col)
+    for _ in 0..<rows { av1_state.move(luma,raw.as_const(source),cols); luma = raw.offset(luma,by: t.f.stride); source = raw.offset(source,by: t.f.stride) }
+    if (*b).chroma { av1_residual.fill(t.f.tx[1],t.f.stride,row>>t.f.sub_y,col>>t.f.sub_x,core.max(1,w4>>t.f.sub_x),core.max(1,h4>>t.f.sub_y),Int((*b).uv_tx)) }
+    if (*b).skip { clear_context(&t,(*b).chroma) }
+    else { quantizers(&t,Int((*b).segment)); av1_residual.residual(&t) }
+}
+func partition_symbol(_ t: inout Tile, _ bsl: Int, _ ctx: Int) -> Int {
+    switch bsl {
+    case 1: return t.r.symbol<4>(t.model(av1_cdfs.partition_w8+4*ctx))
+    case 5: return t.r.symbol<8>(t.model(av1_cdfs.partition_w128+8*ctx))
+    default: return t.r.symbol<10>(t.model(av1_cdfs.partition_w16+64*(bsl-2)+16*ctx))
+    }
+}
+
+func edge_split(_ t: inout Tile, _ bsl: Int, _ ctx: Int, _ mask: Int) -> Bool {
+    let cdf = t.model(if bsl == 1 { av1_cdfs.partition_w8+4*ctx } else { if bsl == 5 { av1_cdfs.partition_w128+8*ctx } else { av1_cdfs.partition_w16+64*(bsl-2)+16*ctx } })
+    let n = if bsl == 1 { 4 } else { if bsl == 5 { 8 } else { 10 } }; var sum = 0
+    for i in 1..<n { if ((mask>>i)&1) != 0 { sum += Int(*raw.offset(cdf,by: i-1))-(if i == n-1 { 0 } else { Int(*raw.offset(cdf,by: i)) }) } }
+    return t.r.fixed(sum)
+}
+func partition(_ t: inout Tile, _ row: Int, _ col: Int, _ size: Int) {
+    let h = t.f.h
+    if row >= (*h).mi_rows || col >= (*h).mi_cols || t.failed { return }
+    let bsl = Int(av1_tables.mi_width_log2[size]); let half = (1<<bsl)>>1; let quarter = half>>1
+    let rows = row+half < (*h).mi_rows; let cols = col+half < (*h).mi_cols
+    var kind = 0
+    if size >= 3 {
+        let above = row > t.row0 && Int(av1_tables.mi_width_log2[Int((*t.f.at(row-1,col)).size)]) < bsl
+        let left = col > t.col0 && Int(av1_tables.mi_height_log2[Int((*t.f.at(row,col-1)).size)]) < bsl
+        let ctx = 2*one(left)+one(above)
+        if rows && cols { kind = partition_symbol(&t,bsl,ctx) }
+        else if cols { kind = if edge_split(&t,bsl,ctx,if bsl == 1 { 0x0c } else { 0x2dc }) { 3 } else { 1 } }
+        else if rows { kind = if edge_split(&t,bsl,ctx,if bsl == 1 { 0x0a } else { 0x17a }) { 3 } else { 2 } }
+        else { kind = 3 }
+    }
+    let sub = Int(av1_tables.partition_subsize[22*kind+size]); let split = Int(av1_tables.partition_subsize[66+size])
+    if sub >= 22 { t.failed = true; return }
+    switch kind {
+    case 0: block(&t,row,col,sub)
+    case 1: block(&t,row,col,sub); if rows { block(&t,row+half,col,sub) }
+    case 2: block(&t,row,col,sub); if cols { block(&t,row,col+half,sub) }
+    case 3:
+        if size == 3 {
+            block(&t,row,col,sub)
+            if cols { block(&t,row,col+half,sub) }
+            if rows { block(&t,row+half,col,sub); if cols { block(&t,row+half,col+half,sub) } }
+        } else {
+            partition(&t,row,col,sub); partition(&t,row,col+half,sub); partition(&t,row+half,col,sub); partition(&t,row+half,col+half,sub)
+        }
+    case 4: block(&t,row,col,split); block(&t,row,col+half,split); block(&t,row+half,col,sub)
+    case 5: block(&t,row,col,sub); block(&t,row+half,col,split); block(&t,row+half,col+half,split)
+    case 6: block(&t,row,col,split); block(&t,row+half,col,split); block(&t,row,col+half,sub)
+    case 7: block(&t,row,col,sub); block(&t,row,col+half,split); block(&t,row+half,col+half,split)
+    case 8: for i in 0..<4 { if row+i*quarter < (*h).mi_rows { block(&t,row+i*quarter,col,sub) } }
+    default: for i in 0..<4 { if col+i*quarter < (*h).mi_cols { block(&t,row,col+i*quarter,sub) } }
+    }
+}
+
+package func superblock_row(_ t: inout Tile, _ row: Int, _ runs: *mut av1_state.Run) -> Bool {
+    let bits = if (*t.f.s).sb128 { 5 } else { 4 }; let n = 1<<bits; let end = core.min(row+n,(*t.f.h).mi_rows)
+    for y in row..<end { raw.fill_bytes(raw.cast<u32,u8>(raw.offset(t.f.grid,by: y*t.f.stride+t.col0)),with: 0,count: 4*(t.col1-t.col0)) }
+    for y in (row>>1)..<((end+1)>>1) { raw.fill_bytes(raw.offset(t.f.coded,by: y*(t.f.stride>>1)+(t.col0>>1)),with: 0,count: (t.col1-t.col0+1)>>1) }
+    let line = raw.offset(runs,by: (row>>bits)*(t.f.stride>>bits))
+    t.left_levels = [[0;64];3]; t.left_seg = [0;32]
+    var col = t.col0
+    while col < t.col1 {
+        t.read_deltas = (*t.f.h).delta_q
+        restoration(&t,row,col,n)
+        let first = t.next_block
+        partition(&t,row,col,if n == 32 { 15 } else { 12 })
+        if t.failed { return false }
+        *raw.offset(line,by: col>>bits) = av1_state.Run(first: u32(first),count: u32(t.next_block-first))
+        col += n
+    }
+    return true
+}

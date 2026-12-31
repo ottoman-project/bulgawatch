@@ -1,0 +1,71 @@
+import core
+import bits
+import raw
+
+public struct Reader {
+    var range: u32 = 255; var value: u64; var available: Int = 24
+    var next: Int; package let end: Int
+    package func registers() -> [u64;4] { return [self.value,u64(self.available),u64(self.next),u64(self.range)] }
+    package mutating func resume(_ state: borrowing [u64;4]) {
+        self.value = state[0]; self.available = Int(state[1]); self.next = Int(state[2]); self.range = u32(state[3])
+    }
+    public func valid() -> Bool {
+        return self.next <= self.end || self.available > 8*(self.next-self.end-1)
+    }
+    @inline(.always) public mutating func bit(_ bytes: ReadSpan<u8>, _ probability: u8 = 128) -> Int {
+        let split = 1 &+ (((self.range &- 1) &* u32(probability))>>8)
+        return self.decide<false>(bytes,split)
+    }
+    @inline(.always) public mutating func half(_ bytes: ReadSpan<u8>) -> Int {
+        let split = (self.range &+ 1)>>1
+        return self.decide<true>(bytes,split)
+    }
+    @inline(.always) private mutating func decide<const Half: Bool>(_ bytes: ReadSpan<u8>, _ split: u32) -> Int {
+        let boundary = u64(split)<<56
+        let one = self.value >= boundary
+        let part = if one { self.range &- split } else { split }
+        // Equiprobable decisions leave 64..128. Otherwise the nonzero byte
+        // has 24..31 leading zeros when counted in a 32-bit register.
+        let shift = if Half { if part < 128 { 1 } else { 0 } } else { core.leading_zeros(part)&7 }
+        self.range = part<<u32(shift)
+        self.value = (if one { self.value &- boundary } else { self.value })<<u64(shift)
+        self.available = self.available &- shift
+        if self.available < 0 {
+            let fresh = word(bytes,self.next,self.end)
+            self.value |= u64(fresh)<<u64((24 &- self.available)&63)
+            self.available += 32; self.next += 4
+        }
+        return if one { 1 } else { 0 }
+    }
+    public mutating func literal(_ b: ReadSpan<u8>, _ n: Int) -> Int {
+        var v = 0
+        for _ in 0..<n { v = (v<<1)|self.half(b) }
+        return v
+    }
+    public mutating func signed_value(_ b: ReadSpan<u8>, _ n: Int) -> Int {
+        let magnitude = self.literal(b,n)
+        return if self.half(b) != 0 { -magnitude } else { magnitude }
+    }
+    public mutating func optional_delta(_ b: ReadSpan<u8>, _ n: Int) -> Int {
+        return if self.half(b) == 0 { 0 } else { self.signed_value(b,n) }
+    }
+    public mutating func tree(_ b: ReadSpan<u8>, _ nodes: ReadSpan<i8>, _ probs: ReadSpan<u8>) -> Int {
+        var node = 0
+        while true {
+            node = Int(nodes[node+self.bit(b,probs[node>>1])])
+            if node <= 0 { return -node }
+        }
+    }
+}
+
+func word(_ bytes: ReadSpan<u8>, _ at: Int, _ end: Int) -> u32 {
+    if end-at >= 4 { return bits.from_big(raw.read_value<u32>(bytes,at: at)) }
+    var v = u32(0)
+    if at < end {
+        for i in 0..<(end-at) { v |= u32(bytes[at+i])<<u32(24-8*i) }
+    }
+    return v
+}
+public func reader(_ bytes: ReadSpan<u8>, _ start: Int, _ end: Int) -> Reader {
+    return Reader(value: u64(word(bytes,start,end))<<32,next: start+4,end: end)
+}

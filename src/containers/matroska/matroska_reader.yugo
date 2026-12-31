@@ -1,0 +1,111 @@
+import audio_frames
+import core
+import matroska
+import matroska_ebml
+import matroska_feed
+import matroska_tracks
+import packet_stream
+import stream_config
+import timestamps
+import media_error
+
+struct Lane { var meter: audio_frames.Meter; let width: Int; var end: Optional<Int> = .none }
+struct Reader: packet_stream.Reader {
+    var cursor: matroska.Cursor; var info: core.Buffer<packet_stream.StreamInfo>
+    var lanes: core.Buffer<Lane>; var data: core.Buffer<u8>; var wanted: Int = -1
+    func streams() -> ReadSpan<packet_stream.StreamInfo> from self { return self.info.span() }
+    func bytes() -> ReadSpan<u8> from self { return self.data.span() }
+    func duration() -> f64 { return self.cursor.duration }
+    mutating func select(_ stream: Int) {
+        self.wanted = stream
+        if stream < 0 { self.cursor.select_all() } else { _ = self.cursor.select_track(stream) }
+    }
+    mutating func next() -> Result<Optional<packet_stream.Packet>,i32> {
+        guard let p = self.cursor.next_packet()? else { return .ok(.none) }
+        let i = p.track_index; let info = self.info.at(i); let lane = self.lanes.at_mut(i)
+        stream_config.canonical(info.pointee.codec,lane.pointee.width,self.cursor.bytes.span(),&self.data)?
+        if info.pointee.den == 1000000000 {
+            return .ok(.some(packet_stream.Packet(stream: i,pts: p.pts,duration: p.duration,key: p.key || info.pointee.kind != .video,discard_ns: core.max(0,p.discard_padding_ns))))
+        }
+        // Block times are rounded, usually to a millisecond. Audio packets
+        // join up, so count samples unless there is a real gap.
+        var pts = timestamps.rescale(p.pts,info.pointee.den,1000000000)?
+        let slack = timestamps.rescale(self.cursor.scale,info.pointee.den,1000000000)?+1
+        if let end = lane.pointee.end { if p.lace_index > 0 || (pts-end <= slack && end-pts <= slack) { pts = end } }
+        let duration = lane.pointee.meter.count(self.data.span()); lane.pointee.end = .some(pts+duration)
+        return .ok(.some(packet_stream.Packet(stream: i,pts: pts,duration: duration,key: true,discard_ns: core.max(0,p.discard_padding_ns))))
+    }
+    mutating func seek(_ seconds: f64) -> Result<(),i32> {
+        var track = core.max(0,self.wanted)
+        if self.wanted < 0 {
+            for i in 0..<self.info.count() { if self.info.at(i).pointee.kind == .video { track = i; break } }
+        }
+        self.cursor.select_track(track)?; self.cursor.seek(seconds)?
+        while self.cursor.scan_batch()? {}
+        if self.wanted < 0 { self.cursor.release_track() }
+        for i in 0..<self.lanes.count() { let l = self.lanes.at_mut(i); l.pointee.end = .none; l.pointee.meter.reset() }
+        return .ok(())
+    }
+}
+func codec(_ t: borrowing matroska_tracks.Track) -> packet_stream.Codec {
+    if t.encoded() { return .unknown }
+    for c in [packet_stream.Codec.h264,.hevc,.vvc,.av1,.vp8,.vp9,.mpeg2,.mjpeg,.aac,.mp3,.opus,.vorbis,.pcm,.pcm_float,.flac,.alac,.mp1,.mp2,.ac3,.eac3] {
+        if t.is_codec(packet_stream.name(c)) { return c }
+    }
+    return .unknown
+}
+func data(_ c: inout matroska.Cursor, _ element: Optional<matroska_ebml.Element>, _ limit: Int, _ out: inout core.Buffer<u8>) -> Result<(),i32> {
+    guard let e = element else { return .ok(()) }
+    let size = e.end-e.body
+    if size > limit { return .err(media_error.too_large) }
+    if !core.try_resize_buffer(&out,count: size,fill: u8(0)) { return .err(media_error.out_of_memory) }
+    if size > 0 { c.read_data(e,out.mutable_span())? }
+    return .ok(())
+}
+func describe(_ c: inout matroska.Cursor, _ index: Int) -> Result<packet_stream.StreamInfo,i32> {
+    let t = c.tracks.at(index).pointee
+    var s = packet_stream.info(codec(t),1,1000000000)
+    s.kind = if t.kind == 1 { .video } else if t.kind == 2 { .audio } else if t.kind == 17 { .subtitle } else { .other }
+    s.id = t.number; s.duration = t.duration; s.is_default = t.default_track; s.forced = t.forced
+    if !t.encoded() { data(&c,t.codec_id,256,&s.source_id)? }
+    data(&c,t.private_data,16777216,&s.config)?
+    if s.codec == .flac { s.config = matroska_feed.flac_config(s.config.span())? }
+    data(&c,t.name_element,65536,&s.title)?
+    for b in t.language { if b == 0 { break }; packet_stream.append(&s.language,core.read_span([b]))? }
+    if s.kind == .video {
+        s.video.width = t.width; s.video.height = t.height
+        s.video.primaries = t.primaries; s.video.transfer = t.transfer; s.video.matrix = t.matrix
+        s.video.range = if t.range == 1 || t.range == 2 { t.range } else { 0 }
+        let w = if t.display_w > 0 { t.display_w } else { t.width }; let h = if t.display_h > 0 { t.display_h } else { t.height }
+        if w > 0 && h > 0 && t.width > 0 && t.height > 0 && w < 1000000 && h < 1000000 {
+            let a = w*t.height; let b = h*t.width; let common = timestamps.divisor(a,b)
+            s.video.sar_num = a/common; s.video.sar_den = b/common
+        }
+    }
+    if s.kind == .audio {
+        s.audio.channels = t.channels; s.audio.rate = Int(t.output_rate); s.audio.bits = t.bit_depth; s.audio.preroll_ns = t.seek_preroll
+    }
+    return .ok(consume s)
+}
+public unsafe func open(_ path: ReadSpan<u8>) -> Result<Unique<any packet_stream.Reader & Send>,i32> {
+    var c = matroska.open(path)?; let count = c.tracks.count()
+    var streams = core.buffer<packet_stream.StreamInfo>(capacity: count); var lanes = core.buffer<Lane>(capacity: count)
+    for i in 0..<count {
+        var s = describe(&c,i)?
+        let width = stream_config.length_size(s)
+        let ready = s.codec == .unknown || s.codec == .aac || s.codec == .opus || s.codec == .vorbis || s.codec == .flac || s.codec == .alac || s.codec == .pcm || s.codec == .pcm_float
+        if !ready {
+            c.select_track(i)?
+            if let _ = c.next_packet()? { stream_config.complete(&s,c.bytes.span()) }
+        } else { let empty = core.buffer<u8>(capacity: 0); stream_config.complete(&s,empty.span()) }
+        let meter = audio_frames.meter(s)
+        if s.kind == .audio && meter.rate > 0 {
+            s.den = meter.rate
+            s.audio.delay = timestamps.rescale(core.max(0,c.tracks.at(i).pointee.codec_delay),s.den,1000000000)?
+            s.duration = 0
+        }
+        streams.append(consume s); lanes.append(Lane(meter: meter,width: width))
+    }
+    c.select_all()
+    return .ok(Unique<any packet_stream.Reader & Send>(core.unique(Reader(cursor: consume c,info: consume streams,lanes: consume lanes,data: core.buffer<u8>(capacity: 0)))))
+}

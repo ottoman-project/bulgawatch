@@ -1,0 +1,79 @@
+package const func vp9_default_eight(_ step: Int) -> VP9Scan {
+    let pos = [0,8,1,16,9,2,17,24][step]
+    let band = [u8(0),1,1,2,2,2,3,3][step]
+    return vp9_scan_entry(8,0,step,pos,band)
+}
+
+asm func vp9_prefix_model(dst: x, probabilities: x, energies: x, energy: x, p: x, tmp: x,
+    const previous: Int, const a: Int, const b: Int, const offset: Int) {
+    const if a == b {
+        const if a == previous { add p.w, energy.w, energy.w } else {
+            ldrb p.w, [energies, #a]
+            add p.w, p.w, p.w
+        }
+    } else {
+        const if a == previous {
+            ldrb p.w, [energies, #b]
+            add p.w, energy.w, p.w
+        } else {
+            ldrb p.w, [energies, #a]
+            const if b == previous { add p.w, energy.w, p.w } else {
+                ldrb tmp.w, [energies, #b]
+                add p.w, p.w, tmp.w
+            }
+        }
+    }
+    add p.w, p.w, #offset
+    ldr dst.w, [probabilities, p, lsl #2]
+}
+asm func vp9_prefix_token(range: x, value: x, available: x, cursor: x, params: x, bytes: x,
+    probabilities: x, energies: x, model: x, p: x, bias: x, tmp: x, mag: x, energy: x, last: x,
+    raster: x, table: x, future: x, output: x, pivot_table: x,
+    const step: Int, eob: label, large: label) {
+    vp9_reserve(value,available,cursor,params,bytes,22)
+    const if step != 0 {
+        const if step == 1 {
+            vp9_prefix_model(model,probabilities,energies,energy,p,tmp,0,
+                Int(vp9_default_eight(1).first),Int(vp9_default_eight(1).second),Int(vp9_default_eight(1).energy_offset))
+        }
+        const if step > 2 { mov model.w, future.w }
+        const if step >= 2 && step < 7 {
+            vp9_prefix_model(future,probabilities,energies,energy,p,tmp,Int(vp9_default_eight(step-1).pos),
+                Int(vp9_default_eight(step+1).first),Int(vp9_default_eight(step+1).second),Int(vp9_default_eight(step+1).energy_offset))
+        }
+        cbz energy, zero_test
+        and p.w, model.w, #0xff
+        vp9_split(range,value,p,bias,tmp)
+        b.lo eob
+        vp9_normalize(range,value,available,range,tmp)
+    }
+zero_test:
+    ubfx p.w, model.w, #8, #8
+    vp9_split(range,value,p,bias,tmp)
+    b.hs nonzero
+    vp9_normalize(range,value,available,p,value)
+    mov energy, #0
+    strb energy.w, [energies, #(Int(vp9_default_eight(step).pos))]
+    b done
+nonzero:
+    vp9_normalize(range,value,available,range,tmp)
+    mov last, #step
+    lsr p.w, model.w, #16
+    add table, pivot_table, p, lsl #3
+    vp9_split(range,value,p,bias,tmp)
+    b.hs larger
+    vp9_normalize(range,value,available,p,value)
+    mov energy, #1
+    mov mag, #1
+    b sign
+larger:
+    mov raster, #(Int(vp9_default_eight(step).pos))
+    b large
+sign:
+    strb energy.w, [energies, #(Int(vp9_default_eight(step).pos))]
+    const if step == 0 { ldr p, [params] } else { ldr p, [params, #8] }
+    mul mag, mag, p
+    vp9_sign(range,value,available,mag)
+    str mag.w, [output, #(4*Int(vp9_default_eight(step).pos))]
+done:
+}

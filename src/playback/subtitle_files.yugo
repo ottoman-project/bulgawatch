@@ -1,0 +1,148 @@
+import core
+import language
+import system
+
+public struct File {
+    public let path: core.Array<u8>
+    public let automatic: Bool
+    let score: Int
+}
+
+func lower(_ byte: u8) -> u8 {
+    return if byte >= 65 && byte <= 90 { byte + 32 } else { byte }
+}
+
+func same(_ text: ReadSpan<u8>, _ word: StaticString) -> Bool {
+    let bytes = core.string_bytes(word)
+    if text.count != bytes.count {
+        return false
+    }
+    for i in 0..<text.count {
+        if lower(text[i]) != bytes[i] {
+            return false
+        }
+    }
+    return true
+}
+
+func last(_ text: ReadSpan<u8>, _ byte: u8) -> Int {
+    var i = text.count - 1
+    while i >= 0 && text[i] != byte {
+        i -= 1
+    }
+    return i
+}
+
+public func recognized(_ path: ReadSpan<u8>) -> Bool {
+    let dot = last(path, 46)
+    let kind = path[dot + 1..<path.count]
+    return dot >= 0 && (same(kind, "srt") || same(kind, "ass") || same(kind, "ssa"))
+}
+
+public func score(_ name: ReadSpan<u8>, _ stem: ReadSpan<u8>, _ languages: ReadSpan<u8>) -> Int {
+    let dot = last(name, 46)
+    if dot < stem.count || !core.bytes_equal(name[0..<stem.count], stem) || name[stem.count] != 46 {
+        return -1
+    }
+    let kind = name[dot + 1..<name.count]
+    if !same(kind, "srt") && !same(kind, "ass") && !same(kind, "ssa") {
+        return -1
+    }
+    var place = -1
+    var tagged = false
+    var forced = 0
+    var start = stem.count + 1
+    for i in stem.count + 1...dot {
+        if i < dot && name[i] != 46 {
+            continue
+        }
+        if start < i {
+            let word = name[start..<i]
+            if same(word, "forced") {
+                forced = 1
+            } else if !tagged && language.known(word) {
+                tagged = true
+                place = language.rank(languages, word)
+            }
+        }
+        start = i + 1
+    }
+    if languages.count == 0 {
+        return (if tagged { 10 } else { 0 }) + forced
+    }
+    return (if place >= 0 { 2 * place } else if tagged { 1000 } else { 500 }) + forced
+}
+
+func before(_ a: borrowing File, _ b: borrowing File) -> Bool {
+    if a.score != b.score {
+        return a.score < b.score
+    }
+    let left = a.path.span()
+    let right = b.path.span()
+    for i in 0..<core.min(left.count, right.count) {
+        if left[i] != right[i] {
+            return left[i] < right[i]
+        }
+    }
+    return left.count < right.count
+}
+
+func scan(_ path: ReadSpan<u8>, _ languages: ReadSpan<u8>, _ files: inout core.Buffer<File>)
+    -> Result<(), system.Error> uses system.Files {
+    let slash = last(path, 47)
+    let name = path[slash + 1..<path.count]
+    let dot = last(name, 46)
+    let stem = name[0..<(if dot > 0 { dot } else { name.count })]
+    let folder = if slash < 0 {
+        system.Files.directory(core.string_bytes("."), allocator: core.system_allocator())?
+    } else { system.Files.directory(path[0...slash], allocator: core.system_allocator())? }
+    var entries = folder.entries()?
+    while let entry = entries.next(allocator: core.system_allocator())? {
+        let found = entry.name.span()
+        let value = score(found, stem, languages)
+        if value < 0 || entry.kind == .directory || files.count() >= 64 {
+            continue
+        }
+        var full = core.buffer<u8>(capacity: path.count + 16)
+        for byte in path[0...slash] {
+            full.append(byte)
+        }
+        for byte in found {
+            full.append(byte)
+        }
+        files.append(File(path: core.freeze(consume full), automatic: value < 1000, score: value))
+        var i = files.count() - 1
+        while i > 0 && before(files[i], files[i - 1]) {
+            let other = files[i - 1]
+            files[i - 1] = files[i]
+            files[i] = other
+            i -= 1
+        }
+    }
+    return .ok(())
+}
+
+public func include(_ files: inout core.Buffer<File>, _ path: ReadSpan<u8>) -> Int {
+    for i in 0..<files.count() {
+        if core.bytes_equal(files[i].path.span(), path) {
+            return i
+        }
+    }
+    var name = core.buffer<u8>(capacity: path.count)
+    let _ = core.try_append_bytes(&name, path)
+    files.append(File(path: core.freeze(consume name), automatic: false, score: -1))
+    var i = files.count() - 1
+    while i > 0 {
+        let other = files[i - 1]
+        files[i - 1] = files[i]
+        files[i] = other
+        i -= 1
+    }
+    return 0
+}
+
+public func find(_ path: ReadSpan<u8>, _ languages: ReadSpan<u8>) -> core.Buffer<File> uses system.Files {
+    var files = core.buffer<File>(capacity: 4)
+    let _ = scan(path, languages, &files)
+    return consume files
+}

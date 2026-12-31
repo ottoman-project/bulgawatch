@@ -1,0 +1,109 @@
+asm func grain_look(k: v, four: x, table: x, const high: Bool) {
+    var a, b: x
+    const if high {
+        add a, table, four.w, uxth
+        lsr b, four, #16
+        ld1 {k.b}[4], [a]
+        add b, table, b.w, uxth
+        lsr a, four, #32
+        ld1 {k.b}[5], [b]
+        add a, table, a.w, uxth
+        add b, table, four, lsr #48
+        ld1 {k.b}[6], [a]
+        ld1 {k.b}[7], [b]
+    } else {
+        add a, table, four.w, uxth
+        lsr b, four, #16
+        ldr k.b, [a]
+        add b, table, b.w, uxth
+        lsr a, four, #32
+        ld1 {k.b}[1], [b]
+        add a, table, a.w, uxth
+        add b, table, four, lsr #48
+        ld1 {k.b}[2], [a]
+        ld1 {k.b}[3], [b]
+    }
+}
+asm func grain_line(dst: x, src: x, light: x, noise: x, table: x, count: x, values: x,
+    const chroma: Bool, const halved: Bool, const mixed: Bool, const bytes: Bool) {
+    var to, from, luma, grain, left, lo, hi: x
+    var up, floor, top, own, other, offset, last, zero, s, k, n: v
+    mov to, dst
+    mov from, src
+    mov luma, light
+    mov grain, noise
+    mov left, count
+    ldr s.q, [values]
+    dup up.8h, s.h[0]
+    dup floor.8h, s.h[1]
+    dup top.8h, s.h[2]
+    const if mixed {
+        dup other.8h, s.h[3]
+        dup own.8h, s.h[4]
+        dup offset.8h, s.h[5]
+        dup last.8h, s.h[6]
+        movi zero.8h, #0
+    }
+line:
+    const if bytes {
+        ldr s.d, [from], #8
+        uxtl s.8h, s.8b
+    } else { ldr s.q, [from], #16 }
+    ldr n.q, [grain], #16
+    const if chroma {
+        const if halved {
+            const if bytes {
+                ldr k.q, [luma], #16
+                uaddlp k.8h, k.16b
+            } else {
+                var next: v
+                ldp k.q, next.q, [luma], #32
+                addp k.8h, k.8h, next.8h
+            }
+            urshr k.8h, k.8h, #1
+        } else {
+            const if bytes {
+                ldr k.d, [luma], #8
+                uxtl k.8h, k.8b
+            } else { ldr k.q, [luma], #16 }
+        }
+        const if mixed {
+            var a, b: v
+            smull a.4s, k.4h, other.4h
+            smull2 b.4s, k.8h, other.8h
+            smlal a.4s, s.4h, own.4h
+            smlal2 b.4s, s.8h, own.8h
+            shrn k.4h, a.4s, #6
+            shrn2 k.8h, b.4s, #6
+            add k.8h, k.8h, offset.8h
+            smax k.8h, k.8h, zero.8h
+            smin k.8h, k.8h, last.8h
+        }
+        umov lo, k.d[0]
+        umov hi, k.d[1]
+    } else {
+        const if bytes {
+            umov lo, s.d[0]
+            umov hi, s.d[1]
+        } else { ldp lo, hi, [from, #-16] }
+    }
+    grain_look(k,lo,table,false)
+    grain_look(k,hi,table,true)
+    uxtl k.8h, k.8b
+    ushl k.8h, k.8h, up.8h
+    sqrdmulh n.8h, n.8h, k.8h
+    add s.8h, s.8h, n.8h
+    smax s.8h, s.8h, floor.8h
+    smin s.8h, s.8h, top.8h
+    const if bytes {
+        xtn s.8b, s.8h
+        str s.d, [to], #8
+    } else { str s.q, [to], #16 }
+    subs left, left, #8
+    b.ne line
+}
+
+package unsafe func grain<const Chroma: Bool, const Halved: Bool, const Mixed: Bool, const Bytes: Bool>(
+    _ dst: *mut u8, _ src: *u8, _ light: *u8, _ noise: *i16, _ table: *u8, _ count: Int, _ values: *i16) {
+    asm { grain_line(dst,src,light,noise,table,count,values,Chroma,Halved,Mixed,Bytes) }
+}

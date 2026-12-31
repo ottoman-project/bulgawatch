@@ -1,0 +1,535 @@
+unsafe module
+import core
+import raw
+import codec_bits
+import codec_picture
+import media_error
+import av1_header
+import av1_state
+import av1_range
+import av1_cdfs
+import av1_tile
+import av1_block
+import av1_reconstruct
+import av1_inter
+import av1_motion
+import av1_filter
+import av1_grain
+import av1_schedule
+import av1_storage
+
+const picture_limit = 50331648
+// Kernels may read up to eight samples past the last one that they use.
+const padding = 64
+const unit_limit = 12
+public struct Options { public var filters: Bool = true; public var grain: Bool = true }
+
+struct Saved {
+    var pixels: codec_picture.PlaneBuffer
+    var cdf: core.Buffer<u16>; var motion: core.Buffer<av1_state.Motion>; var segments: core.Buffer<u8>
+    var mi_cols: Int = 0; var mi_rows: Int = 0
+    var format: codec_picture.Format
+}
+safe func saved() -> Saved {
+    return Saved(pixels: codec_picture.storage(),cdf: core.buffer<u16>(capacity: 0),motion: core.buffer<av1_state.Motion>(capacity: 0),segments: core.buffer<u8>(capacity: 0),format: empty)
+}
+
+struct State {
+    var sequence: av1_header.Sequence; var hdr: av1_header.Hdr
+    var slots: [Int;8] = [-1;8]
+}
+safe func state() -> State { return State(sequence: av1_header.Sequence(),hdr: av1_header.Hdr()) }
+
+struct Show {
+    var entry: Int = -1; var job: Int = -1; var grained: Int = -1; var mono: Bool = false
+    var grain: av1_header.Grain = av1_header.Grain(); var hdr: av1_header.Hdr = av1_header.Hdr()
+}
+
+struct Unit {
+    var bytes: core.Buffer<u8>; var parsed: Bool = false; var error: i32 = 0; var end: Int = 0
+    var before: State; var references: core.Buffer<av1_header.Reference>; var show: Show = Show()
+}
+
+struct Job {
+    var h: av1_header.Frame; var s: av1_header.Sequence; var format: codec_picture.Format; var bytes: Int
+    var entry: Int; var primary: Int = -1; var needs: Int = -1; var stride: Int = 0
+    var context: Int = -1; var data: *u8; var noise: av1_schedule.Noise; var noisy: Bool = false
+    var sources: [av1_inter.Source;8]; var fields: [av1_motion.Field;8]; var segments: *u8; var scaled: Int = 0
+    var refs: [Int;8] = [-1;8]
+}
+
+struct Context {
+    var f: av1_state.Frame; var grids: av1_state.Grids; var tiles: core.Buffer<av1_tile.Tile>; var runs: core.Buffer<av1_state.Run>
+    var base: core.Buffer<u16>; var projected: core.Buffer<av1_state.Motion>
+    var job: Int = -1
+    var narrow: core.Buffer<u8>; var saved: core.Buffer<u8>
+    var picture: av1_reconstruct.Picture; var view: av1_inter.View; var plan: av1_filter.Plan
+}
+func context() -> Context {
+    return Context(f: av1_state.frame(),grids: av1_state.grids(),tiles: core.buffer<av1_tile.Tile>(capacity: 0),runs: core.buffer<av1_state.Run>(capacity: 0),
+        base: core.buffer<u16>(capacity: 0),projected: core.buffer<av1_state.Motion>(capacity: 0),narrow: core.buffer<u8>(capacity: 0),saved: core.buffer<u8>(capacity: 0),
+        picture: av1_reconstruct.Picture(planes: [nil,nil,nil]),view: av1_inter.View(f: nil,sources: nil,wedges: nil),plan: av1_filter.Plan(f: nil,planes: [nil,nil,nil],out: [nil,nil,nil],saved: [nil,nil,nil]))
+}
+struct Part { var start: Int = 0; var end: Int = 0 }
+let empty: codec_picture.Format = codec_picture.Format(width: 0,height: 0)
+public struct Decoder {
+    public var options: Options
+    public var format: codec_picture.Format; public var hdr: av1_header.Hdr = av1_header.Hdr()
+    var sequence: av1_header.Sequence
+    // On the heap, because callers keep decoders on small stacks. Slots name
+    // entries of the store.
+    var references: core.Buffer<av1_header.Reference>; var slots: [Int;8] = [-1;8]; var store: core.Buffer<Saved>
+    var output: Int = -1; var noisy: Int = -1
+    // Tasks hold pointers into both rings, so neither can grow.
+    var units: core.Buffer<Unit>; var head: Int = 0; var waiting: Int = 0
+    var jobs: core.Buffer<Job>; var parts: core.Buffer<core.Buffer<Part>>; var first_job: Int = 0; var next_job: Int = 0
+    var frame: av1_header.Frame; var pending: Int = 0; var active: Bool = false
+    var fault: i32 = 0; var broken: Bool = false; var contexts: core.Buffer<Context>
+    var parallel: Bool; let lanes: Int; var crew: av1_schedule.Crew
+    var lane: core.Buffer<av1_reconstruct.Lane>; var wedges: core.Buffer<av1_inter.Wedges>
+    var filter: av1_storage.Zeroed<av1_filter.Lane>; var filter_lines: core.Buffer<u16>
+    var templates: av1_storage.Zeroed<av1_grain.Template>; var grain_lines: core.Buffer<i16>; var grained: core.Buffer<core.Buffer<u8>>; let nothing: core.Buffer<u8>
+
+    public safe func pixels() -> ReadSpan<u8> from self {
+        if self.noisy >= 0 { return self.grained.at(self.noisy).pointee.span() }
+        if self.output < 0 { return self.nothing.span() }
+        return self.store.at(self.output).pointee.pixels.span()
+    }
+    public safe mutating func flush() {
+        self.drop_jobs(); self.waiting = 0
+        // A key frame may rely on the sequence header sent before the seek.
+        for i in 0..<8 { self.references[i] = av1_header.Reference() }
+        self.slots = [-1;8]; self.output = -1; self.active = false; self.noisy = -1
+        self.format = empty
+    }
+    public safe mutating func configure(_ b: ReadSpan<u8>) -> Result<(),i32> {
+        if b.count < 4 || b[0] != 129 { return .err(media_error.invalid_input) }
+        var at = 4
+        while at < b.count {
+            let o = av1_header.next_obu(b,&at)?
+            if o.kind == av1_header.obu_sequence { self.sequence = accept(b[o.start..<o.end])? }
+            if o.kind == av1_header.obu_metadata { var hdr = self.hdr; if case .ok(_) = av1_header.metadata(b[o.start..<o.end],&hdr) { self.hdr = hdr } }
+        }
+        return .ok(())
+    }
+    public safe mutating func decode(_ b: ReadSpan<u8>) -> Result<codec_picture.Decoded,i32> {
+        if self.waiting != 0 { return .err(media_error.invalid_input) }
+        self.queue(b)?
+        return self.next()
+    }
+    public safe func hungry() -> Bool {
+        if self.waiting == 0 { return true }
+        if !self.parallel || self.lanes < 2 || self.waiting == unit_limit || self.next_job-self.first_job >= self.depth() { return false }
+        for i in 0..<self.waiting { let u = self.units.at((self.head+i)%unit_limit); if !u.pointee.parsed || u.pointee.error != 0 { return false } }
+        return true
+    }
+    // Undelivered pictures that keep all threads busy. Parsing limits pictures
+    // with few tiles, so one tile needs a picture for each thread. With a tile
+    // for each thread, more pictures only take more memory.
+    safe func depth() -> Int {
+        let tiles = self.frame.tile_cols*self.frame.tile_rows
+        return if tiles >= self.lanes { 0 } else { if tiles > 1 { 3 } else { core.clamp(self.lanes,lower: 3,upper: 6) } }
+    }
+    public safe func queued() -> Int { return self.waiting }
+    public safe mutating func queue(_ b: ReadSpan<u8>) -> Result<(),i32> {
+        if self.waiting == unit_limit { return .err(media_error.too_large) }
+        let known = self.waiting == 0 || self.hungry(); let at = (self.head+self.waiting)%unit_limit; let u = self.units.at_mut(at)
+        u.pointee.bytes.clear(); u.pointee.parsed = false; u.pointee.error = 0
+        if !u.pointee.bytes.try_reserve(capacity: b.count) || !core.try_append_bytes(&u.pointee.bytes,b) { return .err(media_error.out_of_memory) }
+        self.waiting += 1
+        if known { unsafe { self.study(at); if self.broken { self.rewind() } } }
+        return .ok(())
+    }
+    // Decode the oldest queued unit. A failure in a later one takes back all
+    // that is not delivered, and the units are then decoded one by one.
+    public safe mutating func next() -> Result<codec_picture.Decoded,i32> {
+        if self.waiting == 0 { return .err(media_error.invalid_input) }
+        unsafe {
+            let u: *mut Unit = &self.units.mutable_span()[self.head]
+            while true {
+                if !(*u).parsed { self.study(self.head) }
+                var code = (*u).error; let alone = self.waiting == 1 || !self.units.at((self.head+1)%unit_limit).pointee.parsed
+                if code == 0 { if case .err(let e) = self.deliver(&*u) { code = e } }
+                if code == 0 { break }
+                if (*u).error != 0 || alone { self.rewind(); self.pop(); return .err(code) }
+                self.rewind()
+            }
+            self.pop()
+            return .ok(codec_picture.Decoded(format: self.format,show: (*u).show.entry >= 0))
+        }
+    }
+    safe mutating func pop() { self.head = (self.head+1)%unit_limit; self.waiting -= 1 }
+    safe mutating func drop_jobs() {
+        self.crew.abandon(self.next_job); self.first_job = self.next_job
+        for i in 0..<self.contexts.count() { self.contexts.at_mut(i).pointee.job = -1 }
+    }
+    mutating func rewind() {
+        self.drop_jobs(); self.restore(self.head)
+        for i in 0..<self.waiting { let u = self.units.at_mut((self.head+i)%unit_limit); u.pointee.parsed = false; u.pointee.error = 0 }
+    }
+    mutating func restore(_ at: Int) {
+        let u = self.units.at(at)
+        if !u.pointee.parsed { return }
+        self.sequence = u.pointee.before.sequence; self.hdr = u.pointee.before.hdr; self.slots = u.pointee.before.slots; self.active = false
+        for i in 0..<8 { self.references[i] = u.pointee.references[i] }
+    }
+    mutating func study(_ at: Int) {
+        let u: *mut Unit = &self.units.mutable_span()[at]; let first = self.next_job
+        (*u).before.sequence = self.sequence; (*u).before.hdr = self.hdr; (*u).before.slots = self.slots
+        for i in 0..<8 { (*u).references[i] = self.references[i] }
+        (*u).show = Show(); (*u).parsed = true; self.active = false; self.broken = false
+        if case .err(let e) = self.unit((*u).bytes.span(),&(*u).show) {
+            (*u).error = e
+            if self.broken { return }
+            self.next_job = core.max(first,self.first_job); self.crew.forget(self.next_job); self.restore(at)
+        }
+        (*u).end = self.next_job
+    }
+    mutating func deliver(_ u: inout Unit) -> Result<(),i32> {
+        if u.end > self.first_job { self.finish(u.end-1)? }
+        if u.show.entry < 0 { return .ok(()) }
+        return self.present(&u.show)
+    }
+    mutating func unit(_ b: ReadSpan<u8>, _ show: inout Show) -> Result<(),i32> {
+        var at = 0
+        while at < b.count {
+            let o = av1_header.next_obu(b,&at)?
+            if o.kind != av1_header.obu_sequence && o.kind != av1_header.obu_delimiter && o.extended && self.sequence.operating_point != 0 {
+                let idc = self.sequence.operating_point
+                if (idc>>o.temporal)&1 == 0 || (idc>>(8+o.spatial))&1 == 0 { continue }
+            }
+            let data = b[o.start..<o.end]
+            switch o.kind {
+            case av1_header.obu_sequence:
+                self.sequence = accept(data)?
+            case av1_header.obu_metadata:
+                var hdr = self.hdr
+                if case .ok(_) = av1_header.metadata(data,&hdr) { self.hdr = hdr }
+            case av1_header.obu_frame_header, av1_header.obu_frame:
+                if self.active {
+                    if o.kind == av1_header.obu_frame { return .err(media_error.invalid_input) }
+                    continue
+                }
+                if !self.sequence.valid { return .err(media_error.invalid_input) }
+                let h = av1_header.frame(data,self.sequence,self.references.span(),o.temporal,o.spatial)?
+                if h.existing >= 0 { self.show_existing(h,&show)?; continue }
+                self.frame = h; self.active = true; self.pending = 0
+                if self.next_job-self.first_job == av1_schedule.ring { self.drain()? }
+                let parts = self.parts.at_mut(self.next_job%av1_schedule.ring); parts.pointee.clear()
+                if !core.try_resize_buffer(&parts.pointee,count: h.tile_cols*h.tile_rows,fill: Part()) { return .err(media_error.out_of_memory) }
+                if o.kind == av1_header.obu_frame && self.group(b,o.start+(h.bits+7)/8,o.end)? { self.enlist(b,&show)? }
+            case av1_header.obu_tile_group:
+                if !self.active { return .err(media_error.invalid_input) }
+                if self.group(b,o.start,o.end)? { self.enlist(b,&show)? }
+            default: continue
+            }
+        }
+        if self.active { return .err(media_error.invalid_input) }
+        show.hdr = self.hdr
+        // The gray chroma of monochrome pictures is written later, so their grain is too.
+        if show.job >= self.first_job && self.options.filters && self.options.grain && visible(show.grain) && !show.mono {
+            let j: *mut Job = &self.jobs.mutable_span()[show.job%av1_schedule.ring]; let source: *u8 = &self.store.at((*j).entry).pointee.pixels.span()[0]
+            show.grained = self.spare((*j).bytes)?
+            (*j).noise = self.grainy(raw.as_const(&(*j).h.grain),(*j).format,false,source,show.grained,show.job%av1_schedule.ring)?; (*j).noisy = true
+        }
+        return .ok(())
+    }
+    mutating func group(_ b: ReadSpan<u8>, _ start: Int, _ end: Int) -> Result<Bool,i32> {
+        let h = borrow self.frame; let total = h.pointee.tile_cols*h.pointee.tile_rows
+        var at = start; var first = 0; var last = total-1
+        if total > 1 {
+            var p = 8*at
+            if at >= end { return .err(media_error.invalid_input) }
+            if (b[at]&128) != 0 {
+                p += 1
+                let bits = h.pointee.tile_bits()
+                first = codec_bits.read(b,&p,bits)?; last = codec_bits.read(b,&p,bits)?
+            } else { p += 1 }
+            at = (p+7)/8
+        }
+        if first != self.pending || last < first || last >= total { return .err(media_error.invalid_input) }
+        for i in first..<(last+1) {
+            var size = end-at
+            if i < last {
+                let n = h.pointee.size_bytes
+                if end-at < n { return .err(media_error.invalid_input) }
+                size = 1
+                for k in 0..<n { size += Int(b[at+k])<<(8*k) }
+                at += n
+            }
+            if size <= 0 || size > end-at { return .err(media_error.invalid_input) }
+            self.parts.at_mut(self.next_job%av1_schedule.ring).pointee[i] = Part(start: at,end: at+size); at += size
+        }
+        self.pending = last+1
+        return .ok(self.pending == total)
+    }
+    mutating func free_entry() -> Result<Int,i32> {
+        for i in 0..<self.store.count() {
+            var used = self.output == i || self.job(i) >= 0
+            for j in 0..<8 { if self.slots[j] == i { used = true } }
+            for k in 0..<self.waiting {
+                let u = self.units.at((self.head+k)%unit_limit)
+                if !u.pointee.parsed { continue }
+                if u.pointee.show.entry == i { used = true }
+                for j in 0..<8 { if u.pointee.before.slots[j] == i { used = true } }
+            }
+            if !used { return .ok(i) }
+        }
+        if case .err(_) = self.store.try_append(saved()) { return .err(media_error.out_of_memory) }
+        return .ok(self.store.count()-1)
+    }
+    mutating func spare(_ bytes: Int) -> Result<Int,i32> {
+        var at = 0
+        while at < self.grained.count() {
+            var used = self.noisy == at
+            for k in 0..<self.waiting { let u = self.units.at((self.head+k)%unit_limit); if u.pointee.parsed && u.pointee.show.grained == at { used = true } }
+            if !used { break }
+            at += 1
+        }
+        if at == self.grained.count() { if case .err(_) = self.grained.try_append(core.buffer<u8>(capacity: 0)) { return .err(media_error.out_of_memory) } }
+        return if av1_storage.renew_dense(&self.grained.at_mut(at).pointee,bytes,u8(0)) { .ok(at) } else { .err(media_error.out_of_memory) }
+    }
+    mutating func show_existing(_ h: borrowing av1_header.Frame, _ show: inout Show) -> Result<(),i32> {
+        let slot = self.slots[h.existing]
+        if slot < 0 { return .err(media_error.invalid_input) }
+        show.entry = slot; show.job = -1; show.grain = self.references[h.existing].grain; show.mono = self.references[h.existing].mono
+        if self.references[h.existing].kind == av1_header.key_frame {
+            let r = self.references[h.existing]
+            for i in 0..<8 { self.references[i] = r }
+            self.slots = [slot;8]
+        }
+        return .ok(())
+    }
+    mutating func present(_ show: inout Show) -> Result<(),i32> {
+        let entry = self.store.at(show.entry); var format = entry.pointee.format
+        let noisy = self.options.grain && visible(show.grain)
+        if noisy && show.grained < 0 {
+            let source = entry.pointee.pixels.span(); let src: *u8 = &source[0]; let count = source.count
+            show.grained = self.spare(count)?
+            let noise = self.grainy(raw.as_const(&show.grain),format,show.mono,src,show.grained,av1_schedule.ring)?
+            av1_schedule.grain(&self.crew,noise)
+        }
+        let light = show.hdr
+        if light.max_cll > 0 && light.max_cll <= 10000 && light.max_fall <= light.max_cll { format.max_cll = f64(light.max_cll); format.max_fall = f64(light.max_fall) }
+        let low = f64(light.mastering_min)/16384.0; let high = f64(light.mastering_max)/256.0
+        if high > low && high <= 10000.0 { format.mastering_min = low; format.mastering_max = high }
+        self.noisy = if noisy { show.grained } else { -1 }; self.output = show.entry; self.format = format
+        return .ok(())
+    }
+    mutating func grainy(_ g: *av1_header.Grain, _ format: codec_picture.Format, _ mono: Bool, _ src: *u8, _ to: Int, _ template: Int) -> Result<av1_schedule.Noise,i32> {
+        if !self.templates.reserve(av1_schedule.ring+1) { return .err(media_error.out_of_memory) }
+        return .ok(av1_schedule.Noise(t: raw.offset(self.templates.pointer(),by: template),lines: &self.grain_lines.mutable_span()[0],g: g,format: format,mono: mono,src: src,dst: &self.grained.at_mut(to).pointee.mutable_span()[0]))
+    }
+    func job(_ entry: Int) -> Int {
+        for i in self.first_job..<self.next_job { if self.jobs.at(i%av1_schedule.ring).pointee.entry == entry { return i } }
+        return -1
+    }
+    mutating func connect(_ j: inout Job) -> Result<(),i32> {
+        let h: *av1_header.Frame = raw.as_const(&j.h); let s: *av1_header.Sequence = raw.as_const(&j.s)
+        for i in 0..<7 {
+            let slot = (*h).refs[i]; let r = self.references[slot]
+            if !r.valid || self.slots[slot] < 0 || r.depth != (*s).depth || r.mono != (*s).mono || r.sub_x != (*s).sub_x || r.sub_y != (*s).sub_y { return .err(media_error.invalid_input) }
+            if 2*(*h).width < r.upscaled || 2*(*h).height < r.height || (*h).width > 16*r.upscaled || (*h).height > 16*r.height { return .err(media_error.invalid_input) }
+            let entry = self.store.at(self.slots[slot]); let format = entry.pointee.format; let pixels: *u8 = &entry.pointee.pixels.span()[0]
+            j.refs[i+1] = self.job(self.slots[slot])
+            var source = av1_inter.source(); source.width = r.upscaled; source.height = r.height
+            for p in 0..<3 { let plane = format.plane(p); source.planes[p] = raw.offset_const(pixels,by: plane.offset); source.strides[p] = plane.stride/format.sample_bytes() }
+            source.scale_x = ((r.upscaled<<14)+(*h).width/2)/(*h).width; source.scale_y = ((r.height<<14)+(*h).height/2)/(*h).height
+            if source.scale_x != 16384 || source.scale_y != 16384 { j.scaled |= 2<<i }
+            j.sources[i+1] = source
+            if (*h).ref_mvs {
+                let same = entry.pointee.mi_cols == (*h).mi_cols && entry.pointee.mi_rows == (*h).mi_rows && r.kind != av1_header.key_frame && r.kind != av1_header.intra_only
+                j.fields[i+1] = av1_motion.Field(data: if same { &entry.pointee.motion.span()[0] } else { nil },hint: r.hint,hints: r.hints,usable: same)
+            }
+        }
+        return .ok(())
+    }
+    @inline(.never) mutating func enlist(_ b: ReadSpan<u8>, _ show: inout Show) -> Result<(),i32> {
+        self.active = false
+        let h = self.frame; let s = self.sequence; let format = av1_header.format(s,h)
+        let last = format.plane(2); let bytes = last.offset+last.stride*format.coded_height/format.sub_y+padding
+        if bytes > picture_limit { return .err(media_error.too_large) }
+        self.staff(format)?
+        let slot = self.free_entry()?
+        var j = Job(h: h,s: s,format: format,bytes: bytes,entry: slot,data: &b[0],noise: av1_schedule.Noise(t: nil,lines: nil,g: nil,format: empty,mono: false,src: nil,dst: nil),
+            sources: [av1_inter.source();8],fields: [av1_motion.Field(data: nil);8],segments: nil)
+        j.stride = av1_state.stride(h)
+        if h.primary != 7 {
+            j.primary = self.slots[h.refs[h.primary]]
+            if j.primary < 0 { return .err(media_error.invalid_input) }
+            j.needs = self.job(j.primary)
+            let entry = self.store.at(j.primary)
+            if h.segmented && entry.pointee.mi_cols == h.mi_cols && entry.pointee.mi_rows == h.mi_rows && entry.pointee.segments.count() > 0 { j.segments = &entry.pointee.segments.span()[0] }
+        }
+        if !h.intra { self.connect(&j)? }
+        let entry = self.store.at_mut(slot)
+        entry.pointee.pixels.release(); entry.pointee.segments.clear()
+        if !av1_storage.renew_dense(&entry.pointee.pixels.bytes,bytes,u8(0)) || !av1_storage.renew_dense(&entry.pointee.motion,j.stride*(h.mi_rows+4)/4,av1_state.Motion()) { return .err(media_error.out_of_memory) }
+        if h.segmented && !av1_storage.renew(&entry.pointee.segments,j.stride*h.mi_rows,u8(0)) { return .err(media_error.out_of_memory) }
+        entry.pointee.format = format; entry.pointee.mi_cols = h.mi_cols; entry.pointee.mi_rows = h.mi_rows
+        self.jobs.at_mut(self.next_job%av1_schedule.ring).pointee = j; self.crew.expect(self.next_job,j.needs); self.next_job += 1
+        let reference = av1_header.reference(s,h)
+        for i in 0..<8 { if (h.refresh>>i)&1 != 0 { self.slots[i] = slot; self.references[i] = reference } }
+        if h.show { show.entry = slot; show.job = self.next_job-1; show.grain = h.grain; show.mono = s.mono }
+        return .ok(())
+    }
+    @inline(.never) mutating func staff(_ format: codec_picture.Format) -> Result<(),i32> {
+        let stride = format.plane(0).stride/format.sample_bytes(); let room = 4*stride+16; let lines = av1_grain.scratch_size(format)
+        if self.parallel && self.crew.lanes() < self.lanes && self.first_job == self.next_job { self.crew.start(self.lanes) }
+        let count = self.crew.lanes()
+        if self.lane.count() >= count && self.filter_lines.count() >= count*room && self.grain_lines.count() >= count*lines && self.contexts.count() >= self.window() { return .ok(()) }
+        self.drain()?
+        while self.lane.count() < count { if case .err(_) = self.lane.try_append(av1_reconstruct.lane()?) { return .err(media_error.out_of_memory) } }
+        while self.contexts.count() < self.window() { if case .err(_) = self.contexts.try_append(context()) { return .err(media_error.out_of_memory) } }
+        if !self.filter.reserve(count) || !av1_storage.renew(&self.filter_lines,count*room,u16(0)) || !av1_storage.renew(&self.grain_lines,count*lines,i16(0)) { return .err(media_error.out_of_memory) }
+        let lanes = self.filter.pointer(); let rows: *mut u16 = &self.filter_lines.mutable_span()[0]
+        for i in 0..<count { (*raw.offset(lanes,by: i)).lines = raw.offset(rows,by: i*room) }
+        return .ok(())
+    }
+    safe func window() -> Int { return if self.crew.lanes() > 1 { av1_state.overlap } else { 1 } }
+    mutating func drain() -> Result<(),i32> {
+        if self.first_job == self.next_job { return .ok(()) }
+        if case .err(let e) = self.finish(self.next_job-1) { self.broken = true; return .err(e) }
+        return .ok(())
+    }
+    mutating func finish(_ goal: Int) -> Result<(),i32> {
+        self.fault = 0
+        let storage = av1_schedule.Room(lanes: &self.lane.mutable_span()[0],filters: self.filter.pointer())
+        let window = self.window()
+        if case .err(let e) = av1_schedule.decode(&self.crew,goal,window,av1_schedule.Opener(context: raw.cast<Decoder,Void>(&self),call: load),storage) { return .err(if self.fault != 0 { self.fault } else { e }) }
+        for n in self.first_job...goal {
+            self.save(n)
+            let j = self.jobs.at(n%av1_schedule.ring); let format = j.pointee.format; let bytes: *mut u8 = &self.store.at_mut(j.pointee.entry).pointee.pixels.bytes.mutable_span()[0]
+            if !j.pointee.s.mono { continue }
+            for p in 1..<3 {
+                let plane = format.plane(p); let size = plane.stride*format.coded_height/format.sub_y; let start = raw.offset(bytes,by: plane.offset)
+                if format.depth == 8 { raw.fill_bytes(start,with: 128,count: size) }
+                else { let wide = raw.cast<u8,u16>(start); for k in 0..<(size/2) { *raw.offset(wide,by: k) = 512 } }
+            }
+        }
+        self.first_job = goal+1
+        return .ok(())
+    }
+    mutating func save(_ n: Int) {
+        if n < self.first_job { return }
+        let j = self.jobs.at_mut(n%av1_schedule.ring); let at = j.pointee.context
+        if at < 0 { return }
+        let c = self.contexts.at_mut(at); j.pointee.context = -1; c.pointee.job = -1
+        if j.pointee.h.save_cdf { core.swap(&c.pointee.base,&c.pointee.tiles.at_mut(j.pointee.h.context_tile).pointee.probabilities) }
+        av1_range.reset_counts(c.pointee.base.mutable_span())
+        core.swap(&self.store.at_mut(j.pointee.entry).pointee.cdf,&c.pointee.base)
+    }
+    @inline(.never) mutating func open(_ n: Int, _ at: Int, _ track: *mut av1_schedule.Track) -> Result<(),i32> {
+        let window = self.window(); let j: *mut Job = &self.jobs.mutable_span()[n%av1_schedule.ring]; let c: *mut Context = &self.contexts.mutable_span()[at]
+        self.save((*c).job); self.save((*j).needs); (*c).job = n; (*j).context = at
+        let h: *av1_header.Frame = raw.as_const(&(*j).h); let s: *av1_header.Sequence = raw.as_const(&(*j).s); let format = (*j).format
+        probabilities(&(*c).base,h,if (*j).primary >= 0 { &self.store.at((*j).primary).pointee.cdf.span()[0] } else { nil })?
+        (*c).f = av1_state.frame()
+        (*c).grids.attach(&(*c).f,*h,*s)?
+        let f: *mut av1_state.Frame = &(*c).f; (*f).h = h; (*f).s = s; (*f).scaled = (*j).scaled; (*f).segments = (*j).segments
+        let entry = self.store.at_mut((*j).entry); var p = av1_schedule.picture()
+        if !(*h).intra {
+            (*f).kept = &entry.pointee.motion.mutable_span()[0]; (*f).spans = av1_motion.spans(h,s)
+            for i in 1..<8 { let m = (*j).refs[i]; if m > n-window && m >= 0 { (*f).late |= 1<<i; (*f).behind[i] = u8(n-m) } }
+            if (*h).ref_mvs {
+                if !av1_storage.renew_dense(&(*c).projected,entry.pointee.motion.count(),av1_state.Motion()) { return .err(media_error.out_of_memory) }
+                p.project = av1_schedule.Project(out: &(*c).projected.mutable_span()[0],fields: raw.as_const(&(*j).fields),parts: av1_motion.parts(h))
+                for i in 1..<8 { if (*j).fields[i].usable && ((*f).late>>i)&1 != 0 { p.project.late |= 1<<Int((*f).behind[i]) } }
+                (*f).motion = raw.as_const(p.project.out)
+            }
+        }
+        let sb = if (*s).sb128 { 32 } else { 16 }; let total = (*h).tile_cols*(*h).tile_rows
+        (*c).runs.clear()
+        if !core.try_resize_buffer(&(*c).runs,count: ((*f).stride/sb)*(((*h).mi_rows+sb-1)/sb),fill: av1_state.Run()) { return .err(media_error.out_of_memory) }
+        divide(&(*c).tiles,total)?
+        for i in 0..<total {
+            let part = self.parts.at(n%av1_schedule.ring).pointee[i]
+            (*c).tiles.at_mut(i).pointee.start(*f,raw.read_span(raw.offset_const((*j).data,by: part.start),count: part.end-part.start),(*c).base.span(),i/(*h).tile_cols,i%(*h).tile_cols)?
+        }
+        let out: *mut u8 = &entry.pointee.pixels.bytes.mutable_span()[0]; var pixels = out
+        if (*h).superres != 8 {
+            if !av1_storage.renew_dense(&(*c).narrow,(*j).bytes,u8(0)) { return .err(media_error.out_of_memory) }
+            pixels = &(*c).narrow.mutable_span()[0]
+        }
+        for i in 0..<3 { let plane = format.plane(i); (*c).picture.planes[i] = raw.offset(pixels,by: plane.offset); (*c).picture.strides[i] = plane.stride/format.sample_bytes() }
+        (*j).sources[0].width = 4*(*h).mi_cols; (*j).sources[0].height = 4*(*h).mi_rows; (*j).sources[0].strides = (*c).picture.strides
+        for i in 0..<3 { (*j).sources[0].planes[i] = raw.as_const((*c).picture.planes[i]) }
+        (*c).view = av1_inter.View(f: raw.as_const(f),sources: raw.as_const(&(*j).sources[0]),wedges: &self.wedges.span()[0])
+        p.f = raw.as_const(f); p.view = raw.as_const(&(*c).view); p.target = raw.as_const(&(*c).picture); p.tiles = &(*c).tiles.mutable_span()[0]; p.runs = &(*c).runs.mutable_span()[0]
+        if (*h).segmented { p.segments = &entry.pointee.segments.mutable_span()[0] }
+        if self.options.filters {
+            (*c).plan = av1_filter.plan(raw.as_const(f)); let plan: *mut av1_filter.Plan = &(*c).plan
+            (*plan).planes = (*c).picture.planes; (*plan).strides = (*c).picture.strides
+            for i in 0..<3 { (*plan).out[i] = raw.offset(out,by: format.plane(i).offset) }
+            let lines = 4*(*plan).stripes*format.sample_bytes()
+            if !av1_storage.renew(&(*c).saved,lines*((*plan).strides[0]+(*plan).strides[1]+(*plan).strides[2])+padding,u8(0)) { return .err(media_error.out_of_memory) }
+            var saved: *mut u8 = &(*c).saved.mutable_span()[0]
+            for i in 0..<3 { (*plan).saved[i] = saved; saved = raw.offset(saved,by: lines*(*plan).strides[i]) }
+            p.plan = raw.as_const(plan)
+        }
+        if (*j).noisy { p.noise = raw.as_const(&(*j).noise) }
+        return if (*track).load(p,self.crew.lanes() > 1) { .ok(()) } else { .err(media_error.out_of_memory) }
+    }
+}
+func load(_ context: *mut Void, _ n: Int, _ at: Int, _ track: *mut av1_schedule.Track) -> Bool {
+    let d = raw.cast<Void,Decoder>(context)
+    if case .err(let e) = (*d).open(n,at,track) { (*d).fault = e; return false }
+    return true
+}
+@inline(.never) func divide(_ tiles: inout core.Buffer<av1_tile.Tile>, _ total: Int) -> Result<(),i32> {
+    while tiles.count() < total { if case .err(_) = tiles.try_append(av1_tile.tile()?) { return .err(media_error.out_of_memory) } }
+    return .ok(())
+}
+
+func probabilities(_ to: inout core.Buffer<u16>, _ h: *av1_header.Frame, _ from: *u16) -> Result<(),i32> {
+    to.clear()
+    if !to.try_reserve(capacity: av1_cdfs.count) { return .err(media_error.out_of_memory) }
+    if from != nil { for i in 0..<av1_cdfs.count { to.append(*raw.offset_const(from,by: i)) }; return .ok(()) }
+    for v in av1_cdfs.mode_defaults { to.append(v) }
+    let group = if (*h).quant <= 20 { 0 } else { if (*h).quant <= 60 { 1 } else { if (*h).quant <= 120 { 2 } else { 3 } } }
+    let n = av1_cdfs.count-av1_cdfs.mode_count
+    for i in 0..<n { to.append(av1_cdfs.coefficient_defaults[group*n+i]) }
+    return .ok(())
+}
+safe func visible(_ g: borrowing av1_header.Grain) -> Bool { return g.apply && (g.y_points > 0 || g.from_luma || g.uv_points[0] > 0 || g.uv_points[1] > 0) }
+safe func accept(_ b: ReadSpan<u8>) -> Result<av1_header.Sequence,i32> {
+    let s = av1_header.sequence(b)?
+    return if s.depth > 10 || (!s.mono && (s.sub_x == 0 || s.sub_y == 0)) { .err(media_error.unsupported) } else { .ok(s) }
+}
+
+public safe func create(parallel: Bool = true, lanes: Int = 6) -> Result<Decoder,i32> { unsafe { return build(parallel,lanes) } }
+func build(_ parallel: Bool, _ count: Int) -> Result<Decoder,i32> {
+    var store = core.buffer<Saved>(capacity: 0)
+    for _ in 0..<9 { if case .err(_) = store.try_append(saved()) { return .err(media_error.out_of_memory) } }
+    // Reserve room now, because tasks keep pointers into these buffers.
+    var lanes = core.buffer<av1_reconstruct.Lane>(capacity: 0); var contexts = core.buffer<Context>(capacity: 0)
+    if !lanes.try_reserve(capacity: 8) || !contexts.try_reserve(capacity: av1_state.overlap) { return .err(media_error.out_of_memory) }
+    var references = core.buffer<av1_header.Reference>(capacity: 0)
+    if !core.try_resize_buffer(&references,count: 8,fill: av1_header.Reference()) { return .err(media_error.out_of_memory) }
+    var units = core.buffer<Unit>(capacity: 0); if !fill_units(&units) { return .err(media_error.out_of_memory) }
+    var jobs = core.buffer<Job>(capacity: 0); var parts = core.buffer<core.Buffer<Part>>(capacity: 0); if !fill_jobs(&jobs,&parts) { return .err(media_error.out_of_memory) }
+    var wedges = core.buffer<av1_inter.Wedges>(capacity: 0)
+    if case .err(_) = wedges.try_append(av1_inter.wedges()) { return .err(media_error.out_of_memory) }
+    return .ok(Decoder(options: Options(),format: empty,sequence: av1_header.Sequence(),references: consume references,store: consume store,
+        units: consume units,jobs: consume jobs,parts: consume parts,frame: av1_header.Frame(),contexts: consume contexts,
+        parallel: parallel,lanes: core.clamp(count,lower: 1,upper: 8),crew: av1_schedule.crew(),lane: consume lanes,wedges: consume wedges,
+        filter: av1_storage.zeroed<av1_filter.Lane>(),filter_lines: core.buffer<u16>(capacity: 0),
+        templates: av1_storage.zeroed<av1_grain.Template>(),grain_lines: core.buffer<i16>(capacity: 0),grained: core.buffer<core.Buffer<u8>>(capacity: 0),nothing: core.buffer<u8>(capacity: 0)))
+}
+@inline(.never) func fill_units(_ units: inout core.Buffer<Unit>) -> Bool {
+    for _ in 0..<unit_limit {
+        var references = core.buffer<av1_header.Reference>(capacity: 0)
+        if !core.try_resize_buffer(&references,count: 8,fill: av1_header.Reference()) { return false }
+        if case .err(_) = units.try_append(Unit(bytes: core.buffer<u8>(capacity: 0),before: state(),references: consume references)) { return false }
+    }
+    return true
+}
+@inline(.never) func fill_jobs(_ jobs: inout core.Buffer<Job>, _ parts: inout core.Buffer<core.Buffer<Part>>) -> Bool {
+    for _ in 0..<av1_schedule.ring {
+        let j = Job(h: av1_header.Frame(),s: av1_header.Sequence(),format: empty,bytes: 0,entry: -1,data: nil,noise: av1_schedule.Noise(t: nil,lines: nil,g: nil,format: empty,mono: false,src: nil,dst: nil),
+            sources: [av1_inter.source();8],fields: [av1_motion.Field(data: nil);8],segments: nil)
+        if case .err(_) = jobs.try_append(j) { return false }
+        if case .err(_) = parts.try_append(core.buffer<Part>(capacity: 0)) { return false }
+    }
+    return true
+}

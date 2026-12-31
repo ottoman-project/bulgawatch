@@ -1,0 +1,104 @@
+import codec_picture
+import core
+import raw
+import sync
+
+@inline(.always)
+public func copy_row<T: BitwiseCopyable>(_ dst: WriteSpan<T>, _ src: ReadSpan<T>) {
+    assert(dst.count == src.count)
+    if src.count == 0 { return }
+    unsafe {
+        raw.move_bytes(raw.cast<T,u8>(&dst[0]),from: raw.cast_const<T,u8>(&src[0]),count: src.count*raw.size_of<T>())
+    }
+}
+
+@inline(.always)
+unsafe func move_rows(_ dst: *mut u8, _ src: *u8, _ stride: Int, _ width: Int, _ height: Int) {
+    for y in 0..<height {
+        let at = y &* stride
+        raw.move_bytes(raw.offset(dst,by: at),from: raw.offset_const(src,by: at),count: width)
+    }
+}
+
+public func copy_block<T: core.UnsignedInteger>(_ dst: WriteSpan<T>, _ src: ReadSpan<T>, _ stride: Int, _ w: Int, _ h: Int) {
+    assert(w > 0 && stride >= w && h > 0)
+    let extent = (h-1)*stride+w
+    assert(extent <= dst.count && extent <= src.count)
+    let step = stride*raw.size_of<T>(); let width = w*raw.size_of<T>()
+    unsafe {
+        let d = raw.cast<T,u8>(&dst[0]); let s = raw.cast_const<T,u8>(&src[0])
+        switch width {
+        case 2: move_rows(d,s,step,2,h)
+        case 4: move_rows(d,s,step,4,h)
+        case 6: move_rows(d,s,step,6,h)
+        case 8: move_rows(d,s,step,8,h)
+        case 12: move_rows(d,s,step,12,h)
+        case 16: move_rows(d,s,step,16,h)
+        case 24: move_rows(d,s,step,24,h)
+        case 32: move_rows(d,s,step,32,h)
+        case 48: move_rows(d,s,step,48,h)
+        case 64: move_rows(d,s,step,64,h)
+        case 96: move_rows(d,s,step,96,h)
+        case 128: move_rows(d,s,step,128,h)
+        default: move_rows(d,s,step,width,h)
+        }
+    }
+}
+// Resize the planes of a picture whose old samples no longer matter. New memory
+// reads as zeros. It is not touched here, so that the workers that fill it
+// share the cost of its first use.
+package func renew(_ planes: inout core.Buffer<u8>, _ bytes: Int) -> Bool {
+    assert(bytes >= 0 && bytes%32 == 0)
+    if planes.capacity() < bytes {
+        planes = core.buffer<u8>(capacity: 0)
+        guard case .some(let fresh) = core.try_buffer_zeroed<u8>(count: bytes,allocator: core.allocator()) else { return false }
+        planes = consume fresh
+    }
+    return core.try_resize_buffer(&planes,count: bytes,fill: u8(0))
+}
+
+public struct Pixels {
+    var planes: codec_picture.PlaneBuffer
+    public mutating func resize(_ bytes: Int) -> Bool { self.planes.release(); return renew(&self.planes.bytes,bytes) }
+    package mutating func shrink(_ bytes: Int) -> Bool {
+        assert(bytes <= self.planes.bytes.count()); return core.try_resize_buffer(&self.planes.bytes,count: bytes,fill: u8(0))
+    }
+    package mutating func install(_ owner: sync.Shared<core.Buffer<u8>>, _ spare: inout core.Buffer<u8>) { self.planes.install_shared(owner,&spare) }
+    package mutating func share_to(_ dest: inout codec_picture.PlaneBuffer, _ limit: Int) -> Bool {
+        return self.planes.capacity() <= limit && self.planes.share_to(&dest)
+    }
+    package mutating func take_shared() -> Optional<sync.Shared<core.Buffer<u8>>> { return self.planes.take_shared() }
+    package mutating func vacant() -> Bool { self.planes.release(); return self.planes.bytes.capacity() == 0 }
+    package mutating func take() -> core.Buffer<u8> { return core.replace(&self.planes.bytes,core.buffer<u8>(capacity: 0)) }
+    package mutating func supply(_ bytes: core.Buffer<u8>) { self.planes.bytes = consume bytes }
+    public func span<T: core.UnsignedInteger>() -> ReadSpan<T> from self {
+        assert(raw.size_of<T>() <= 2)
+        let bytes = self.planes.span(); let n = bytes.count
+        unsafe {
+            let p: *T = if n == 0 { nil } else { raw.cast_const<u8,T>(&bytes[0]) }
+            return raw.anchored_read_span<T,Pixels>(p,anchor: self,count: n/raw.size_of<T>())
+        }
+    }
+    public mutating func mutable_span<T: core.UnsignedInteger>() -> WriteSpan<T> from self {
+        assert(raw.size_of<T>() <= 2)
+        let n = self.planes.bytes.count()
+        unsafe {
+            let p: *mut T = if n == 0 { nil } else { raw.cast<u8,T>(&self.planes.bytes.mutable_span()[0]) }
+            return raw.anchored_write_span<T,Pixels>(p,anchor: &self,count: n/raw.size_of<T>())
+        }
+    }
+}
+public func pixels() -> Pixels { return Pixels(planes: codec_picture.storage()) }
+
+public struct Temporal {
+    public var x: i16 = 0; public var y: i16 = 0
+    public var distance: i32 = 0
+}
+
+package scoped struct Planes<T> {
+    package let y: ReadSpan<T>; package let cb: ReadSpan<T>; package let cr: ReadSpan<T>
+    package func plane(_ k: Int) -> ReadSpan<T> from self { return if k == 0 { self.y } else if k == 1 { self.cb } else { self.cr } }
+}
+package func planes<T>(_ pixels: ReadSpan<T>, _ area: Int) -> Planes<T> from pixels {
+    return Planes(y: pixels[0..<area],cb: pixels[area..<(area+area/4)],cr: pixels[(area+area/4)..<(area+area/2)])
+}

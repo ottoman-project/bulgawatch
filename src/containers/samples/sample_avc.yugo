@@ -1,0 +1,148 @@
+import core
+import avc
+import avc_rolling
+import sample_cursor
+
+let lookahead_bytes: Int = 8*1024*1024
+
+package struct Window {
+    let playback: Bool
+    var cache: avc_rolling.Cache; var rolling: Optional<avc_rolling.Active> = .none
+    var first: Int = -1; var count: Int = 0; var lanes: Int = 0
+    var width: Int = 0; var height: Int = 0
+
+    package mutating func reset() { self.rolling = .none; self.count = 0; self.cache.jobs.clear() }
+    package func has(_ index: Int) -> Bool {
+        if case .some(let r) = borrow self.rolling { return index >= r.pointee.head && index < r.pointee.end }
+        return index > self.first && index < self.first+self.count
+    }
+    package mutating func next(_ cursor: inout sample_cursor.Cursor) -> sample_cursor.Sample {
+        let index = cursor.position
+        if case .some(let r) = inout self.rolling {
+            core.swap(&cursor.packet,&r.pointee.completed(index).pointee.packet)
+        } else { core.swap(&cursor.packet,&self.cache.jobs.at_mut(index-self.first).pointee.packet) }
+        cursor.position += 1
+        return cursor.samples[index]
+    }
+    mutating func reserve_job(_ i: Int) -> Bool {
+        if i < self.cache.jobs.count() { return true }
+        switch self.cache.jobs.try_append(avc.frame_job()) { case .ok(_): return true; case .err(_): return false }
+    }
+    mutating func plan(_ d: inout avc.Decoder, _ cursor: inout sample_cursor.Cursor, _ index: Int) -> Int {
+        if self.width != d.format.coded_width || self.height != d.format.coded_height {
+            self.cache.jobs.clear(); self.width = d.format.coded_width; self.height = d.format.coded_height
+        }
+        let limit = d.frame_budget(); let samples = cursor.samples.columns()
+        if limit < 2 || index+1 >= samples.size.count || cursor.packet.count() > lookahead_bytes { return 0 }
+        var retained = 0
+        for i in 0..<self.cache.jobs.count() { retained += self.cache.jobs.at(i).pointee.input_capacity() }
+        if retained > 2*lookahead_bytes { for i in 0..<self.cache.jobs.count() { self.cache.jobs.at_mut(i).pointee.release_input() } }
+        var plan = d.frame_plan()
+        if !self.reserve_job(0) || !d.prepare_frame(&self.cache.jobs.at_mut(0).pointee,cursor.packet.span(),&plan,!samples.sync[index+1]) { return 0 }
+        var bytes = cursor.packet.count(); var count = 1
+        let large_slices = d.format.coded_width*d.format.coded_height >= 3840*2160 && self.cache.jobs.at(0).pointee.slice_count >= 2
+        var pictures = if plan.chain && !self.playback { 3*limit } else { limit }
+        let rolling = d.rolling_lanes(self.cache.jobs.at(0).pointee)
+        self.lanes = 0
+        if self.playback && (plan.chain || large_slices) {
+            let independent_lead = plan.chain && self.cache.jobs.at(0).pointee.disposable() && d.format.coded_width*d.format.coded_height <= 1920*1088
+            pictures = core.min(if independent_lead { 3 } else { 2 },limit)
+        }
+        let batch = pictures; if rolling > 0 { pictures = rolling+avc.rolling_slack }
+        while count < pictures && index+count < samples.size.count && samples.description[index+count] == samples.description[index] {
+            let at = index+count; let size = samples.size[at]
+            if size < 1 || size > lookahead_bytes-bytes || !self.reserve_job(count) { break }
+            let job = self.cache.jobs.at_mut(count)
+            if !read_job(&job.pointee,d,&cursor,at,size,&plan) ||
+                (rolling == 0 && !d.fits_window(count+1,plan.producers,forward_only: plan.chain && !plan.bidir)) { break }
+            bytes += size; count += 1
+        }
+        if rolling > 0 && count == pictures { self.lanes = rolling; return count }
+        count = core.min(count,batch)
+        while rolling > 0 && count > 1 && !d.fits_window(count,self.cache.jobs.at(count-1).pointee.producers,forward_only: !plan.bidir) { count -= 1 }
+        if count < 2 { return 0 }
+        let lanes = core.min(count,limit)
+        let available = 1+self.cache.workers.prepare(lanes-1)
+        if available < 2 { return 0 }
+        for spare in available..<limit {
+            var best = -1
+            for j in 0..<available {
+                let job = self.cache.jobs.at(j)
+                if !job.pointee.chain && job.pointee.slice_count >= 2 && job.pointee.spare_lane < 0 &&
+                    (best < 0 || job.pointee.packet_bytes > self.cache.jobs.at(best).pointee.packet_bytes) { best = j }
+            }
+            if best < 0 || !self.reserve_job(spare) { break }
+            self.cache.jobs.at_mut(best).pointee.spare_lane = spare
+        }
+        return if available == lanes { count } else { available }
+    }
+    package mutating func decode(_ d: inout avc.Decoder, _ cursor: inout sample_cursor.Cursor, _ index: Int, _ primed: Bool) -> Result<(),i32> {
+        if case .some(let r) = inout self.rolling {
+            if index == r.pointee.head { return self.take_rolling(&d,&cursor,index) }
+            self.cache = r.pointee.join(); self.rolling = .none
+        }
+        if self.has(index) {
+            let at = index-self.first
+            let result = d.finish_frame(&self.cache.jobs.at_mut(at).pointee,false)
+            if at+1 == self.count { self.count = 0 }
+            if case .ok(_) = result { return .ok(()) }
+            self.reset()
+        } else if primed {
+            self.count = self.plan(&d,&cursor,index)
+            if self.count > 1 {
+                self.first = index
+                if self.lanes > 0 {
+                    if let active = avc_rolling.start(&self.cache,&d,index,self.lanes) {
+                        self.rolling = .some(consume active); self.count = 0
+                        return self.take_rolling(&d,&cursor,index)
+                    }
+                    self.reset(); return d.decode(cursor.packet.span())
+                }
+                let jobs = self.cache.jobs.mutable_span()
+                if d.run_frames(inout jobs[0..<jobs.count],self.count,&self.cache.workers) {
+                    if case .ok(_) = d.finish_frame(&jobs[0],true) { return .ok(()) }
+                }
+                self.reset()
+            }
+            self.count = 0
+        }
+        return d.decode(cursor.packet.span())
+    }
+    mutating func take_rolling(_ d: inout avc.Decoder, _ cursor: inout sample_cursor.Cursor, _ index: Int) -> Result<(),i32> {
+        guard case .some(let r) = inout self.rolling else { core.panic("missing AVC ring") }
+        // A failure belongs to this sample. Drain outstanding borrowers before
+        // retrying its original packet against the last committed DPB.
+        if case .err(_) = r.pointee.retire(&d,2*lookahead_bytes) {
+            self.cache = r.pointee.join(); self.rolling = .none
+            return d.decode(cursor.packet.span())
+        }
+        let samples = cursor.samples.columns()
+        while !r.pointee.closed && r.pointee.end-r.pointee.head < r.pointee.capacity {
+            let at = r.pointee.end
+            if at >= samples.size.count || samples.sync[at] || samples.description[at] != samples.description[index] {
+                r.pointee.closed = true; break
+            }
+            let size = samples.size[at]
+            if size < 1 || size > lookahead_bytes { r.pointee.closed = true; break }
+            if size > lookahead_bytes-r.pointee.bytes { break }
+            var plan = r.pointee.plan
+            let job = r.pointee.vacant()
+            if !read_job(&job.pointee,d,&cursor,at,size,&plan) || !d.fits_rolling(job.pointee,r.pointee.lanes) || !r.pointee.admit() {
+                r.pointee.closed = true; break
+            }
+        }
+        if r.pointee.head == r.pointee.end { self.cache = r.pointee.join(); self.rolling = .none }
+        return .ok(())
+    }
+}
+package func window(playback: Bool = false) -> Window { return Window(playback: playback,cache: avc_rolling.cache()) }
+
+func read_job(_ job: inout avc.FrameJob, _ d: borrowing avc.Decoder, _ cursor: inout sample_cursor.Cursor, _ at: Int, _ size: Int, _ plan: inout avc.FramePlan) -> Bool {
+    if !core.try_resize_buffer(&job.packet,count: size,fill: u8(0)) { return false }
+    let sample = cursor.samples[at]
+    if case .err(_) = cursor.read(sample,into: job.packet.mutable_span()) { return false }
+    let packet = core.replace(&job.packet,core.buffer<u8>(capacity: 0))
+    let prepared = d.prepare_frame(&job,packet.span(),&plan,false)
+    job.packet = consume packet
+    return prepared
+}

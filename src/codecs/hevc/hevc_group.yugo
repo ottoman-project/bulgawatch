@@ -1,0 +1,176 @@
+import core
+import raw
+import sync
+import codec_picture
+import codec_ring
+import codec_workers
+import hevc_picture
+import hevc_params
+import hevc_reference
+import hevc_row_reference
+import media_error
+
+typealias Gate = sync.Shared<hevc_row_reference.Gate>
+package struct Header {
+    package var reference: Bool; package var slice: hevc_picture.Slice
+    package var pid: Int; package var tid: Int; package var poc: Int; package var show: Bool
+}
+package struct Job {
+    package var packet: core.Buffer<u8>
+    package var parts: core.Buffer<hevc_picture.Part>; package var slices: Int = 0
+    package var output: Optional<Gate> = .none
+    package var header: Optional<Header> = .none; var decoded: Bool = false
+    package var s: hevc_params.Sequence = hevc_params.Sequence(); package var p: hevc_params.Parameters = hevc_params.Parameters()
+    package var inputs: hevc_row_reference.Inputs
+    package var slot: Int = 0; package var after: hevc_reference.Marking
+    mutating func run(_ dpb: borrowing hevc_reference.Buffer, _ work: inout hevc_picture.Work) {
+        guard case .some(_) = borrow self.header else { core.panic("unplanned HEVC picture") }
+        guard case .some(let gate) = self.output else { core.panic("an HEVC picture has no planes") }
+        work.set_inputs(self.inputs)
+        let parts = self.parts.span()
+        switch work.producer(dpb,self.s,self.p,parts[0..<self.slices],gate) {
+        case .ok(_): self.decoded = true
+        case .err(_): gate.pointee.publish(-1)
+        }
+        work.set_inputs(hevc_row_reference.inputs())
+    }
+    package mutating func clear(_ spares: inout hevc_row_reference.Spares) {
+        for i in 0..<16 { spares.drop_gate(&self.inputs.gates[i]) }
+        self.inputs = hevc_row_reference.inputs(); spares.drop_gate(&self.output); self.header = .none; self.decoded = false
+    }
+}
+func job() -> Job {
+    return Job(packet: core.buffer<u8>(capacity: 0),parts: core.buffer<hevc_picture.Part>(capacity: 0),inputs: hevc_row_reference.inputs(),after: hevc_reference.unmarked())
+}
+
+package struct Size { package let lanes: Int; package let depth: Int }
+let memory: Int = 536870912
+package func size(_ s: borrowing hevc_params.Sequence, _ lanes: Int) -> Size {
+    let area = s.format.coded_width*s.format.coded_height; let bytes = area*3/2*s.format.sample_bytes()
+    let band = s.format.coded_width*core.min(s.format.coded_height,hevc_picture.band_rows<<s.ctb)
+    let worker = band*3/2*(1+s.format.sample_bytes()); let queued = bytes+area/16
+    let depth = core.min(lanes+1,(memory-lanes*worker)/queued-2)
+    return if depth < lanes { Size(lanes: 0,depth: 0) } else { Size(lanes: lanes,depth: depth) }
+}
+package struct Workspace {
+    var jobs: core.Buffer<Job>; var refs: hevc_reference.Buffer
+    var works: core.Buffer<hevc_picture.Work>; var workers: codec_workers.Team
+
+    package func used() -> Bool { return self.jobs.count() > 0 }
+    mutating func prepare(_ n: Size) -> Bool {
+        while self.jobs.count() < n.depth { if case .err(_) = self.jobs.try_append(job()) { return false } }
+        while self.works.count() < n.lanes { if case .err(_) = self.works.try_append(hevc_picture.work()) { return false } }
+        return true
+    }
+    mutating func exchange(_ base: inout hevc_reference.Buffer, _ work: inout hevc_picture.Work) {
+        core.swap(&self.refs,&base); core.swap(&self.works.at_mut(0).pointee,&work)
+    }
+}
+package func workspace() -> Workspace {
+    return Workspace(jobs: core.buffer<Job>(capacity: 0),refs: hevc_reference.buffer(),
+        works: core.buffer<hevc_picture.Work>(capacity: 0),workers: codec_workers.team())
+}
+struct Queue {
+    let jobs: *mut Job; let ring: sync.Shared<codec_ring.Ring>
+    func run(_ dpb: borrowing hevc_reference.Buffer, _ work: inout hevc_picture.Work) {
+        while true {
+            let slot = self.ring.pointee.claim()
+            if slot < 0 { return }
+            unsafe { raw.offset(self.jobs,by: slot).pointee.run(dpb,&work) }
+            self.ring.pointee.finish(slot)
+        }
+    }
+}
+unsafe extension Queue: Sync {}
+typealias Task = (Workspace,Int,sync.Shared<codec_ring.Ring>)
+func run(_ task: Task) -> Workspace {
+    let (owned,lanes,ring) = consume task
+    var storage = consume owned
+    unsafe {
+        let queue = Queue(jobs: &storage.jobs.mutable_span()[0],ring: ring)
+        let works = storage.works.mutable_span()
+        let (caller,helpers) = core.split_write(inout works[0..<lanes],at: 1)
+        let lane = { [q = borrow queue,dpb = borrow storage.refs] (work: inout hevc_picture.Work,index: Int) -> () in
+            q.pointee.run(dpb.pointee,&work)
+        }
+        storage.workers.run(consume helpers,lane,{ [q = borrow queue,dpb = borrow storage.refs,work = inout caller[0]] consuming () -> () in
+            q.pointee.run(dpb.pointee,&work.pointee); return ()
+        })
+    }
+    return consume storage
+}
+
+package struct Active {
+    let jobs: *mut Job; let ring: sync.Shared<codec_ring.Ring>; var thread: Optional<Thread<Workspace>>
+    package let depth: Int; let lanes: Int
+    package var head: Int = 0; package var end: Int = 0
+    package var planned: [Optional<Gate>;16]; var kept: [Optional<Gate>;16]
+    package var planned_tid0: Int; var last: Int; var after: hevc_reference.Marking
+
+    package mutating func place(_ index: Int) -> MutRef<Job> from self {
+        assert(index >= self.head && index < self.head+self.depth)
+        unsafe { return inout raw.anchored_write_span<Job,Active>(raw.offset(self.jobs,by: index%self.depth),anchor: &self,count: 1)[0] }
+    }
+    func shown() -> Ref<hevc_row_reference.Gate> from self {
+        guard case .some(let gate) = borrow self.kept[self.last] else { core.panic("the chain has no picture to show") }
+        return borrow gate.pointee.pointee
+    }
+    package func pixels() -> ReadSpan<u8> from self { return self.shown().pointee.bytes() }
+    package func hold_output(_ dest: inout codec_picture.PlaneBuffer, _ spare: inout core.Buffer<u8>) { self.shown().pointee.share_to(&dest,&spare) }
+    package mutating func submit() { self.end += 1; self.ring.pointee.submit((self.end-1)%self.depth) }
+    package mutating func publish(_ spares: inout hevc_row_reference.Spares) -> Result<Header,i32> {
+        if self.head == self.end { return .err(media_error.invalid_input) }
+        self.ring.pointee.wait_for(self.head%self.depth)
+        let job = self.place(self.head)
+        if !job.pointee.decoded { return .err(media_error.invalid_input) }
+        guard case .some(let header) = job.pointee.header else { return .err(media_error.invalid_input) }
+        let slot = job.pointee.slot; let after = job.pointee.after
+        var gate = core.replace(&job.pointee.output,.none)
+        job.pointee.clear(&spares)
+        core.swap(&self.kept[slot],&gate); spares.drop_gate(&gate)
+        self.last = slot; self.after = after; self.head += 1
+        self.trim(&spares)
+        return .ok(header)
+    }
+    package mutating func trim(_ spares: inout hevc_row_reference.Spares) {
+        for i in 0..<16 { if i != self.last { _ = spares.drop_last(&self.kept[i]) } }
+    }
+    package mutating func finish(_ cache: inout Workspace, _ refs: inout hevc_reference.Buffer,
+        _ work: inout hevc_picture.Work, _ spares: inout hevc_row_reference.Spares) {
+        cache = self.join(); cache.exchange(&refs,&work); work.lanes = self.lanes; work.drop_band()
+        for i in 0..<cache.jobs.count() { cache.jobs.at_mut(i).pointee.clear(&spares) }
+        for i in 0..<16 { spares.drop_gate(&self.planned[i]) }
+        refs.settle(&self.kept,&spares,self.after,self.last)
+    }
+    mutating func join() -> Workspace {
+        self.ring.pointee.stop()
+        guard case .some(let worker) = core.replace(&self.thread,.none) else { core.panic("HEVC chain already joined") }
+        return core.join(consume worker)
+    }
+    deinit {
+        if case .some(_) = borrow self.thread { let _ = self.join() }
+    }
+}
+unsafe extension Active: Send {}
+
+package func start(_ cache: inout Workspace, _ refs: inout hevc_reference.Buffer,
+    _ work: inout hevc_picture.Work, _ wanted: Size, _ tid0: Int, _ spares: inout hevc_row_reference.Spares) -> Result<Active,i32> {
+    if !cache.prepare(wanted) || cache.workers.extend(wanted.lanes-1) != wanted.lanes-1 { return .err(media_error.out_of_memory) }
+    guard case .some(let ring) = codec_ring.ring(wanted.depth) else { return .err(media_error.out_of_memory) }
+    let lanes = work.lanes; let marking = refs.marking; let shown = refs.displayed
+    var gates: [Optional<Gate>;16] = [.none;16]
+    if !refs.lend(&gates) { refs.settle(&gates,&spares,marking,shown); return .err(media_error.out_of_memory) }
+    cache.refs.imitate(refs); cache.exchange(&refs,&work)
+    unsafe {
+        let first = &cache.jobs.mutable_span()[0]
+        let task = (core.replace(&cache,workspace()),wanted.lanes,ring)
+        switch core.try_spawn(run,consume task) {
+        case .ok(let worker):
+            return .ok(Active(jobs: first,ring: ring,thread: .some(consume worker),depth: wanted.depth,lanes: lanes,
+                planned: gates,kept: consume gates,planned_tid0: tid0,last: shown,after: marking))
+        case .err(let returned):
+            let (saved,_,_) = consume returned; cache = consume saved
+            cache.exchange(&refs,&work); refs.settle(&gates,&spares,marking,shown); return .err(media_error.out_of_memory)
+        }
+    }
+}

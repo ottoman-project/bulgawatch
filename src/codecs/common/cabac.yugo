@@ -1,0 +1,173 @@
+import core
+import codec_bits
+import cabac_tables
+import bits
+import raw
+import media_error
+
+package protocol LevelBins {
+    mutating func signed_unit(_ b: ReadSpan<u8>, _ p: inout Int, _ state: inout u8) -> Result<Int,i32>
+}
+
+struct Decision { let bin: Int; let bits: Int }
+
+public struct Engine {
+    private var range_: u32 = 510
+    private var offset_: u64 = 0
+    private var available_: Int = 0
+    public mutating func start(_ b: ReadSpan<u8>, _ p: inout Int) -> Result<(), i32> {
+        self.range_ = 510
+        self.available_ = 0
+        let initial = codec_bits.read(b,&p,9)?
+        self.offset_ = u64(initial) << 32
+        return if initial < 510 { .ok(()) } else { .err(media_error.invalid_input) }
+    }
+    // Lookahead leaves the caller's bit position at the first unconsumed bit.
+    // I_PCM alignment and the slice-end check both depend on that position.
+    private mutating func refill(_ b: ReadSpan<u8>, _ p: Int, _ needed: Int) -> Bool {
+        let at = p >> 3
+        let bytes = core.min(4,b.count-at)
+        let skip = p & 7
+        let available = bytes*8-skip
+        if available < needed { return false }
+        var word = u32(0)
+        if bytes == 4 {
+            word = bits.from_big(raw.read_value<u32>(b, at: at))
+        } else {
+            for i in 0..<bytes { word |= u32(b[at+i]) << u32(24-8*i) }
+        }
+        self.offset_ = (self.offset_ & ~u64(0xffffffff)) | u64(word << u32(skip))
+        self.available_ = available
+        return true
+    }
+    @inline(.always) private mutating func consume_cached(_ p: inout Int, _ n: Int) {
+        self.offset_ <<= u64(truncating: n)
+        self.available_ &-= n; p &+= n
+    }
+    @inline(.always) private mutating func shift(_ b: ReadSpan<u8>, _ p: inout Int, _ n: Int) -> Result<(), i32> {
+        if self.available_ < n && !self.refill(b,p,n) { return .err(media_error.invalid_input) }
+        self.consume_cached(&p,n)
+        return .ok(())
+    }
+    @inline(.always) private mutating func renorm(_ b: ReadSpan<u8>, _ p: inout Int) -> Result<(), i32> {
+        if self.range_ < 256 {
+            let n = core.leading_zeros(self.range_) - 23
+            self.range_ <<= u32(n); self.shift(b,&p,n)?
+        }
+        return .ok(())
+    }
+    @inline(.always) private mutating func interval(_ state: inout u8) -> Decision {
+        let mps = Int(state & 1)
+        let lps = u32(cabac_tables.lps_range[Int(state >> 1)*4+Int((self.range_ >> 6)&3)])
+        let mps_range = self.range_ &- lps
+        let boundary = u64(mps_range) << 32
+        if self.offset_ < boundary {
+            state = cabac_tables.next_state[2*Int(state)]
+            let n = if mps_range < 256 { 1 } else { 0 }
+            self.range_ = mps_range << u32(n)
+            return Decision(bin: mps, bits: n)
+        }
+        self.offset_ &-= boundary
+        state = cabac_tables.next_state[2*Int(state)+1]
+        let n = core.leading_zeros(lps) &- 23
+        self.range_ = lps << u32(truncating: n)
+        return Decision(bin: 1-mps, bits: n)
+    }
+    @inline(.always) public mutating func decision(_ b: ReadSpan<u8>, _ p: inout Int, _ state: inout u8) -> Result<Int, i32> {
+        let d = self.interval(&state)
+        self.shift(b,&p,d.bits)?
+        return .ok(d.bin)
+    }
+    @inline(.always) private mutating func cached_decision(_ p: inout Int, _ state: inout u8) -> Int {
+        let d = self.interval(&state)
+        self.consume_cached(&p,d.bits)
+        return d.bin
+    }
+    package func residual_window_state() -> (u32,u64) {
+        let distance = self.range_ &- 1 &- u32(self.offset_ >> 32)
+        return (self.range_,u64(distance)<<55)
+    }
+    package mutating func resume_residual_window(_ range: u32, _ gap: u64, _ used: Int) {
+        self.range_ = range
+        self.offset_ = (((u64(range)<<55) &- 1) &- gap) >> 23
+        self.available_ = core.min(32,55-used)
+    }
+    // Three successive decisions need at most 21 bits of lookahead. Update
+    // the states in order because two indices may select the same context.
+    @inline(.always) package mutating func three_flags(_ b: ReadSpan<u8>, _ p: inout Int, _ states: WriteSpan<u8>,
+        _ first: Int, _ second: Int, _ third: Int) -> Result<u32,i32> {
+        if self.available_ >= 21 || self.refill(b,p,21) {
+            let high = self.cached_decision(&p,&states[first])
+            let middle = self.cached_decision(&p,&states[second])
+            let low = self.cached_decision(&p,&states[third])
+            return .ok(u32(4*high+2*middle+low))
+        }
+        let high = self.decision(b,&p,&states[first])?
+        let middle = self.decision(b,&p,&states[second])?
+        let low = self.decision(b,&p,&states[third])?
+        return .ok(u32(4*high+2*middle+low))
+    }
+    // Read the second flag only when the first is set, returning 0, 1 or 2.
+    // An interval of 2 needs seven shifts, so 14 cached bits cover both bins.
+    @inline(.always) package mutating func flag_pair(_ b: ReadSpan<u8>, _ p: inout Int, _ states: WriteSpan<u8>,
+        _ first: Int, _ second: Int) -> Result<Int,i32> {
+        if self.available_ >= 14 || self.refill(b,p,14) {
+            if self.cached_decision(&p,&states[first]) == 0 { return .ok(0) }
+            return .ok(1+self.cached_decision(&p,&states[second]))
+        }
+        if self.decision(b,&p,&states[first])? == 0 { return .ok(0) }
+        return .ok(1+self.decision(b,&p,&states[second])?)
+    }
+    @inline(.always) private mutating func bypass_value() -> Int {
+        let boundary = u64(self.range_) << 32
+        if self.offset_ < boundary { return 0 }
+        self.offset_ &-= boundary; return 1
+    }
+    @inline public mutating func bypass(_ b: ReadSpan<u8>, _ p: inout Int) -> Result<Int, i32> {
+        self.shift(b,&p,1)?
+        return .ok(self.bypass_value())
+    }
+    package mutating func bypass_bits(_ b: ReadSpan<u8>, _ p: inout Int, _ n: Int) -> Result<Int,i32> {
+        if n == 1 { return self.bypass(b,&p) }
+        if n >= 2 && n <= 16 && (self.available_ >= n || self.refill(b,p,n)) {
+            // H.265 9.3.4.3.4 keeps the range fixed. After n shifts the
+            // quotient contains the n successive bins and the remainder is
+            // the new offset. The remaining lookahead stays in the low word.
+            self.consume_cached(&p,n)
+            let bins = u32(truncating: self.offset_ >> 32)/self.range_
+            self.offset_ &-= u64(bins*self.range_) << 32
+            return .ok(Int(bins))
+        }
+        var value = 0
+        for _ in 0..<n { value = 2*value+self.bypass(b,&p)? }
+        return .ok(value)
+    }
+    @inline(.always) package mutating func signed_unit(_ b: ReadSpan<u8>, _ p: inout Int, _ state: inout u8) -> Result<Int,i32> {
+        let d = self.interval(&state)
+        if d.bin != 0 { self.shift(b,&p,d.bits)?; return .ok(0) }
+        let total = d.bits+1
+        if self.available_ >= total || self.refill(b,p,total) {
+            self.consume_cached(&p,total)
+            return .ok(1-2*self.bypass_value())
+        }
+        // At a truncated sign the preceding decision may still have completed.
+        self.shift(b,&p,d.bits)?
+        return .err(media_error.invalid_input)
+    }
+    public mutating func terminate(_ b: ReadSpan<u8>, _ p: inout Int) -> Result<Bool, i32> {
+        self.range_ -= 2
+        if self.offset_ >= (u64(self.range_) << 32) { return .ok(true) }
+        self.renorm(b,&p)?; return .ok(false)
+    }
+    public mutating func suffix(_ b: ReadSpan<u8>, _ p: inout Int, order: Int) -> Result<Int, i32> {
+        var k = order; var value = 0
+        while self.bypass(b,&p)? != 0 {
+            if k >= 23 { return .err(media_error.invalid_input) }; value += 1<<k; k += 1
+        }
+        while k > 0 { k -= 1; value += self.bypass(b,&p)? << k }
+        return .ok(value)
+    }
+}
+public func engine() -> Engine { return Engine() }
+
+extension Engine: LevelBins {}

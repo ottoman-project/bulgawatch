@@ -1,0 +1,102 @@
+unsafe module
+import codec_picture
+import core
+import io
+import vp9
+import vp9_header
+import vpx_file
+import matroska
+import matroska_video
+import system
+
+import vpx_output
+import media_error
+import probe_status
+
+func nanos() -> Int uses system.Clock {
+    switch system.Clock.monotonic() { case .ok(let t): return t.seconds*1000000000+t.nanoseconds; case .err(_): return 0 }
+}
+
+func retry_last_tile(_ decoder: inout vp9.Decoder, _ b: ReadSpan<u8>) -> Result<(),i32> {
+    let empty = codec_picture.Format(width: 0,height: 0)
+    var features = vp9_header.Features()
+    let h = vp9_header.parse(b,[empty;8],empty,&features)?
+    if h.tile_x == 0 { return .ok(()) }
+    var at = h.compressed_end
+    for _ in 1..<(1<<(h.tile_x+h.tile_y)) {
+        if b.count-at < 4 { return .err(media_error.invalid_input) }
+        let size = (Int(b[at])<<24)|(Int(b[at+1])<<16)|(Int(b[at+2])<<8)|Int(b[at+3])
+        at += 4+size
+        if at >= b.count { return .err(media_error.invalid_input) }
+    }
+    var damaged = core.buffer<u8>(capacity: 0)
+    if !core.try_append_bytes(&damaged,b) { return .err(media_error.out_of_memory) }
+    damaged.at_mut(at).pointee |= 128
+    if case .ok(_) = decoder.decode(damaged.span()) { return .err(probe_status.verification_failed) }
+    return .ok(())
+}
+func decode_ivf(_ path: ReadSpan<u8>, _ bench: Bool, _ retry: Bool, _ parallel: Bool) -> Result<(),i32> uses system.Clock {
+    var cursor = vpx_file.ivf(path,"VP90")?; var decoder = vp9.create(parallel: parallel)?
+    while let packet = cursor.next()? {
+        let bytes = cursor.bytes.span(); let parts = vp9_header.index(bytes,bytes.count)?
+        for i in 0..<parts.count {
+            let b = bytes[parts.start(i)..<parts.ends[i]]
+            if retry {
+                var previous = core.buffer<u8>(capacity: 0)
+                if !core.try_append_bytes(&previous,decoder.pixels()) { return .err(media_error.out_of_memory) }
+                let tag = vp9_header.prefix(b)?
+                if tag.key { retry_last_tile(&decoder,b)? }
+                let cut = if tag.existing >= 0 { 0 } else { b.count/2 }
+                if case .ok(_) = decoder.decode(b[0..<cut]) { return .err(probe_status.verification_failed) }
+                if !core.bytes_equal(previous.span(),decoder.pixels()) { return .err(probe_status.verification_failed) }
+            }
+            let start = if bench { nanos() } else { 0 }
+            let frame = decoder.decode(b)?
+            if bench { let elapsed = nanos()-start; print("\(packet.pts) \(frame.show) \(elapsed)") }
+            else if frame.show { vpx_output.emit(decoder.pixels(),frame.format)? }
+        }
+    }
+    return .ok(())
+}
+func decode_webm(_ path: ReadSpan<u8>, _ target: Int, _ timing: Bool, _ warm: Bool, _ parallel: Bool) -> Result<(),i32> {
+    var stream = matroska_video.open(matroska.open(path)?,.vp9,parallel: parallel)?
+    if warm {
+        var ended = false
+        while !ended { if case .end = stream.step()? { ended = true } }
+    }
+    if target >= 0 { stream.seek(f64(target)/1000.0)? }
+    while true {
+        switch stream.step()? { case .end: return .ok(()); case .again: continue; case .frame: }
+        if target >= 0 && stream.pts < target*1000000 { continue }
+        if timing { print("\(stream.pts) \(stream.duration) \(stream.format.width) \(stream.format.height)") }
+        else { vpx_output.emit(stream.pixels(),stream.format)? }
+    }
+}
+func run() -> Result<Int, i32> uses system.Environment, system.Clock {
+    let args = probe_status.arguments()?
+    if args.count() < 2 || args.count() > 4 { return .ok(probe_status.usage) }
+    let flag = args[1].span(); var target = -1
+    let serial = args.count() == 3 && core.bytes_equal(flag,core.string_bytes("--benchmark-serial"))
+    let serial_retry = args.count() == 3 && core.bytes_equal(flag,core.string_bytes("--retry-serial"))
+    let raw_serial = serial_retry || (args.count() == 3 && core.bytes_equal(flag,core.string_bytes("--serial")))
+    let bench = serial || (args.count() == 3 && core.bytes_equal(flag,core.string_bytes("--benchmark")))
+    let retry = serial_retry || (args.count() == 3 && core.bytes_equal(flag,core.string_bytes("--retry")))
+    let timing = args.count() == 3 && core.bytes_equal(flag,core.string_bytes("--timestamps"))
+    let warm = args.count() == 4 && core.bytes_equal(flag,core.string_bytes("--warm-seek-ms"))
+    if warm || (args.count() == 4 && core.bytes_equal(flag,core.string_bytes("--seek-ms"))) {
+        let value = args[2].span(); if value.count == 0 || value.count > 12 { return .ok(probe_status.usage) }
+        target = 0
+        for c in value { if c < 48 || c > 57 { return .ok(probe_status.usage) }; target = 10*target+Int(c)-48 }
+    } else if args.count() != 2 && !bench && !retry && !timing && !raw_serial { return .ok(probe_status.usage) }
+    let path = args[args.count()-1].span()
+    if matroska.matches(path)? {
+        if retry || bench { return .ok(probe_status.usage) }
+        decode_webm(path,target,timing,warm,!raw_serial)?
+    } else {
+        if timing || target >= 0 { return .ok(probe_status.usage) }
+        decode_ivf(path,bench,retry,!serial && !raw_serial)?
+    }
+    return .ok(probe_status.success)
+}
+
+func main() -> Int { return probe_status.exit_code(run()) }

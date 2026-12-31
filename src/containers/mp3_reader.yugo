@@ -1,0 +1,85 @@
+import core
+import media_file
+import mp3_file
+import mp3_frame
+import packet_stream
+import timestamps
+import media_error
+
+struct Reader: packet_stream.Reader {
+    var file: media_file.File; let start: Int; let end: Int; let free: Int; let format: mp3_frame.Header
+    var skip: Int = 0; var stop: Int = -1
+    var pos: Int; var frame: Int = 0; var points: core.Buffer<Int>
+    let info: core.Buffer<packet_stream.StreamInfo>; var data: core.Buffer<u8>; var length: f64 = 0
+    func streams() -> ReadSpan<packet_stream.StreamInfo> from self { return self.info.span() }
+    func bytes() -> ReadSpan<u8> from self { return self.data.span() }
+    func duration() -> f64 { return self.length }
+    mutating func size(_ at: Int) -> Int {
+        guard case .ok(let h) = mp3_file.header(&self.file,at) else { return 0 }
+        if h.rate != self.format.rate || h.samples() != self.format.samples() || (h.bytes == 0) != (self.free > 0) { return 0 }
+        let n = if h.bytes == 0 { self.free+h.padding } else { h.bytes }
+        return if n < h.side_start()+h.side_bytes() || n > self.end-at { 0 } else { n }
+    }
+    mutating func locate() -> Result<Int,i32> {
+        while self.pos <= self.end-4 {
+            let n = self.size(self.pos)
+            if n > 0 {
+                if self.frame%256 == 0 && self.frame/256 == self.points.count() {
+                    if case .err(_) = self.points.try_append(self.pos) { return .err(media_error.out_of_memory) }
+                }
+                return .ok(n)
+            }
+            self.pos += 1
+            while self.pos <= self.end-4 {
+                let first = self.size(self.pos)
+                if first > 0 && (self.pos+first == self.end || self.size(self.pos+first) > 0) { break }
+                self.pos += 1
+            }
+        }
+        return .ok(0)
+    }
+    mutating func next() -> Result<Optional<packet_stream.Packet>,i32> {
+        let n = self.locate()?
+        if n == 0 { return .ok(.none) }
+        self.file.packet(self.pos,n,&self.data)?
+        let samples = self.format.samples(); let at = self.frame*samples; self.pos += n; self.frame += 1
+        let extra = if self.stop < 0 { 0 } else { core.min(samples,core.max(0,at+samples-self.stop)) }
+        return .ok(.some(packet_stream.Packet(pts: at-self.skip,duration: samples,key: true,discard_ns: timestamps.rescale(extra,1000000000,self.format.rate)?)))
+    }
+    mutating func skip_to(_ frame: Int) -> Result<(),i32> {
+        let point = core.min(frame/256,self.points.count()-1)
+        if point < 0 { self.pos = self.start; self.frame = 0 }
+        else if self.frame > frame || self.frame < point*256 { self.pos = self.points.at(point).pointee; self.frame = point*256 }
+        while self.frame < frame {
+            let n = self.locate()?
+            if n == 0 { return .ok(()) }
+            self.pos += n; self.frame += 1
+        }
+        return .ok(())
+    }
+    mutating func seek(_ seconds: f64) -> Result<(),i32> {
+        if !core.is_finite(seconds) || seconds < 0 || seconds >= 9e9 { return .err(media_error.invalid_input) }
+        return self.skip_to(if seconds == 0 { 0 } else { (Int(seconds*f64(self.format.rate))+self.skip)/self.format.samples() })
+    }
+}
+public func open(_ input: media_file.File) -> Result<Unique<any packet_stream.Reader & Send>,i32> {
+    var file = consume input
+    let i = mp3_file.info(&file)?; let h = i.format; var data = core.buffer<u8>(capacity: 0)
+    let first = if h.bytes > 0 { h.bytes } else { i.free_size+h.padding }
+    file.packet(i.first,first,&data)?
+    let trim = mp3_file.presentation(data.span(),h); let start = i.first+(if trim.present { first } else { 0 })
+    var info = packet_stream.info(.mp3,1,h.rate)
+    info.audio.rate = h.rate; info.audio.channels = h.channels; info.duration = h.samples(); info.audio.delay = trim.skip
+    var streams = core.buffer<packet_stream.StreamInfo>(capacity: 1); streams.append(consume info)
+    var out = Reader(file: consume file,start: start,end: i.end,free: i.free_size,format: h,skip: trim.skip,stop: trim.stop,
+        pos: start,points: core.buffer<Int>(capacity: 0),info: consume streams,data: consume data)
+    let whole = i.end <= 268435456
+    out.skip_to(if whole { Int.max_value } else { 4096 })?
+    let frames = if whole { f64(out.frame) } else { f64(out.frame)*f64(i.end-start)/f64(core.max(1,out.pos-start)) }
+    if out.stop < 0 && trim.padding >= 0 && whole { out.stop = out.frame*h.samples()-trim.padding+529 }
+    var samples = frames*f64(h.samples())
+    if out.stop >= 0 { samples = core.min(samples,f64(out.stop)) }
+    out.length = core.max(0.0,samples-f64(out.skip))/f64(h.rate)
+    out.pos = start; out.frame = 0
+    return .ok(Unique<any packet_stream.Reader & Send>(core.unique(consume out)))
+}

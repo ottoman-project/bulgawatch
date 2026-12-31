@@ -1,0 +1,38 @@
+// The Vulkan profile accepts these entries during checking but cannot emit SPIR-V for them.
+import gpu
+import simd
+
+struct Corner {
+    @position var clip: simd.Vector<f32, 4>
+    @no_perspective var uv: simd.Vector<f32, 2>
+}
+
+struct Settings {
+    var weights: [f32; 12]
+    var strength: f32
+}
+
+@vertex
+func corner(_ info: gpu.VertexInfo) -> Corner {
+    let x: f32 = if info.vertex_index == 1 { 3.0 } else { -1.0 }
+    let y: f32 = if info.vertex_index == 2 { 3.0 } else { -1.0 }
+    return Corner(clip: [x, y, 0.0, 1.0], uv: [(x + 1.0) * 0.5, (1.0 - y) * 0.5])
+}
+
+@fragment
+func color(_ info: gpu.FragmentInfo, _ vertex: Corner, _ plane: ReadSpan<u8>, _ ranks: ReadSpan<u16>,
+           _ image: gpu.TextureRead<gpu.Rgba16Float>, _ single: gpu.TextureRead<gpu.R32Float>,
+           _ s: Settings) -> simd.Vector<f32, 4> {
+    let x = Int(info.x)
+    let filtered = image.sample(gpu.LinearClampToEdge(), at: vertex.uv)
+    let noise = f32(plane[x % plane.count]) + f32(ranks[x % ranks.count]) + single.read(0, 0)
+    return filtered * s.weights[x % 12] + [noise * s.strength; 4]
+}
+
+@kernel
+func histogram(_ t: gpu.ThreadInfo, _ pixels: ReadSpan<simd.Vector<f32, 4>>, _ bins: gpu.AtomicSpan<u32>) {
+    let pixel = pixels[Int(t.position.x)]
+    _ = bins.fetch_add(Int(pixel[0] * 255.0), 1)
+}
+
+func main() -> Int { return 0 }

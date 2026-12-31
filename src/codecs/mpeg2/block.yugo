@@ -1,0 +1,187 @@
+import core
+import simd
+import bits
+import raw
+import codec_bits
+import codec_kernels
+import media_error
+
+@inline(.always) func take(_ b: ReadSpan<u8>, _ p: inout Int, _ width: Int) -> Result<Int,i32> {
+    let at = p >> 3
+    if width == 0 { return .ok(0) }
+    if p >= 0 && width > 0 && width <= 12 && at <= b.count-4 {
+        let word = bits.from_big(raw.read_value<u32>(b,at: at)) << u32(p & 7)
+        p += width
+        return .ok(Int(word >> u32(32-width)))
+    }
+    return codec_bits.read(b,&p,width)
+}
+@inline(.always) func symbol(_ b: ReadSpan<u8>, _ p: inout Int, _ book: Int) -> Result<Int,i32> {
+    let at = p >> 3
+    if p >= 0 && at <= b.count-4 {
+        let window = bits.from_big(raw.read_value<u32>(b,at: at)) << u32(p & 7)
+        let entry = Int(prefix[book*64+Int(window >> 26)])
+        if entry < 0 {
+            p += entry & 7
+            return .ok(-1-(entry >> 3))
+        }
+    }
+    return codec_bits.vlc(b,&p,book,core.read_span(prefix),core.read_span(nodes))
+}
+
+@inline(.always) func transform(_ a: inout [Int;64], _ i: Int, _ s: Int, _ shift: Int) {
+    let x0 = a[i]; let x1 = a[i+s]; let x2 = a[i+2*s]; let x3 = a[i+3*s]
+    let x4 = a[i+4*s]; let x5 = a[i+5*s]; let x6 = a[i+6*s]; let x7 = a[i+7*s]
+    let r = if shift == 0 { 0 } else { 1 << (shift-1) }
+    let even0 = (x0 &+ x4) &* 370728 &+ r; let even1 = (x0 &- x4) &* 370728 &+ r
+    let even2 = x2 &* 484379 &+ x6 &* 200636; let even3 = x2 &* 200636 &- x6 &* 484379
+    let odd0 = x1 &* 514214 &+ x3 &* 435930 &+ x5 &* 291279 &+ x7 &* 102284
+    let odd1 = x1 &* 435930 &- x3 &* 102284 &- x5 &* 514214 &- x7 &* 291279
+    let odd2 = x1 &* 291279 &- x3 &* 514214 &+ x5 &* 102284 &+ x7 &* 435930
+    let odd3 = x1 &* 102284 &- x3 &* 291279 &+ x5 &* 435930 &- x7 &* 514214
+    a[i] = (even0 &+ even2 &+ odd0) >> shift
+    a[i+7*s] = (even0 &+ even2 &- odd0) >> shift
+    a[i+s] = (even1 &+ even3 &+ odd1) >> shift
+    a[i+6*s] = (even1 &+ even3 &- odd1) >> shift
+    a[i+2*s] = (even1 &- even3 &+ odd2) >> shift
+    a[i+5*s] = (even1 &- even3 &- odd2) >> shift
+    a[i+3*s] = (even0 &- even2 &+ odd3) >> shift
+    a[i+4*s] = (even0 &- even2 &- odd3) >> shift
+}
+package func idct(_ a: inout [Int;64]) {
+    for i in 0..<8 { transform(&a,i*8,1,0) }
+    for i in 0..<8 { transform(&a,i,8,40) }
+}
+let scales: [Int;32] = [
+    0,1,2,3,4,5,6,7,8,10,12,14,16,18,20,22,
+    24,28,32,36,40,44,48,52,56,64,72,80,88,96,104,112
+]
+func scale(_ b: ReadSpan<u8>, _ p: inout Int, _ nonlinear: Bool) -> Result<Int,i32> {
+    let n = take(b,&p,5)?
+    if n == 0 { return .err(media_error.invalid_input) }
+    return .ok(if nonlinear { scales[n] } else { 2*n })
+}
+// At the end of a slice, pad only for lookahead. The caller checks the
+// consumed length against the original slice for every coefficient and EOB.
+@inline(.always) func ac_window(_ data: ReadSpan<u8>, _ at: Int) -> u64 {
+    if at <= data.count-8 {
+        return bits.from_big(raw.read_value<u64>(data,at: at))
+    }
+    var word = u64(0)
+    for i in at..<data.count { word |= u64(data[i]) << u64(56-8*(i-at)) }
+    return word
+}
+@inline(.always) func ac_entry(_ word: u32, _ book: Int, _ first: Bool) -> Int {
+    let top = Int(word >> 24)
+    // Table B.14 uses 1s in place of 11s for the first non-intra coefficient.
+    if first && top >= 128 { return 1 << 4 }
+    let slot = if top >= 4 { top }
+        else if top != 0 { 256+Int(word >> 20) }
+        else { 320+Int(word >> 16) }
+    return Int(coefficients[book+slot])
+}
+func block(_ data: ReadSpan<u8>, _ p: inout Int, _ s: borrowing Sequence, _ h: borrowing Header,
+    _ dc: inout Int, _ luma: Bool, _ intra: Bool, _ q: Int,
+    _ dst: WriteSpan<u8>, _ start: Int, _ stride: Int) -> Result<(),i32> {
+    var a = [0;64]
+    var index = -1
+    if intra {
+        let width = symbol(data,&p,if luma { luma_book } else { chroma_book })?
+        if width > 0 {
+            let v = take(data,&p,width)?
+            dc += if v >= (1 << (width-1)) { v } else { v+1-(1 << width) }
+        }
+        a[0] = core.clamp(dc << (3-h.precision),lower: -2048,upper: 2047)
+        index = 0
+    }
+    var wide = false
+    var parity = a[0]
+    let book = if intra && h.intra_vlc { ac_one } else { ac_zero }
+    let limit = data.count*8
+    var origin = 0
+    var cache = u64(0)
+    var refill = 0
+    while true {
+        if p >= refill {
+            origin = p & ~7
+            refill = origin+41
+            cache = ac_window(data,p >> 3)
+        }
+        let word = u32(truncating: (cache << u64(p-origin)) >> 32)
+        let entry = ac_entry(word,book,index == -1)
+        let width = (entry & 15)+1
+        let code = entry >> 4
+        if code == 0 {
+            p += width
+            if entry == 0 || p > limit { return .err(media_error.invalid_input) }
+            break
+        }
+        var level = 0
+        if code == 64 {
+            p += 24
+            index += Int((word >> 20) & 63)+1
+            level = Int((word >> 8) & 4095)
+            if level == 0 || level == 2048 { return .err(media_error.invalid_input) }
+            if level >= 2048 { level -= 4096 }
+        } else {
+            p += width+1
+            index += (code >> 6)+1
+            level = code & 63
+            if ((word >> u32(31-width)) & 1) != 0 { level = -level }
+        }
+        if index > 63 || p > limit { return .err(media_error.invalid_input) }
+        let at = if h.alt { alternate[index] } else { zigzag[index] }
+        let weight = if intra { Int(s.intra[at]) } else { Int(s.inter[at]) }
+        let bias = if intra { 0 } else { if level > 0 { 1 } else { -1 } }
+        let v = core.clamp((2*level+bias)*weight*q/32,lower: -2048,upper: 2047)
+        a[at] = v
+        const if codec_kernels.arm64_enabled || codec_kernels.x64_enabled {
+            if v < -512 || v > 511 { wide = true }
+        }
+        parity ^= v
+    }
+    // For integer DC samples the mismatch bit at (7,7) contributes
+    // less than a quarter sample, so rounding always yields the DC value.
+    if intra && index == 0 && (a[0] & 7) == 0 {
+        let value = u8(core.clamp(a[0] >> 3,lower: 0,upper: 255))
+        for y in 0..<8 {
+            let pos = start+y*stride
+            let row = inout dst[pos..<(pos+8)]
+            for x in 0..<8 { row[x] = value }
+        }
+        return .ok(())
+    }
+    a[63] ^= 1-(parity & 1)
+    reconstruct_block(&a,wide,inout dst[start..<(start+7*stride+8)],stride,intra)
+    return .ok(())
+}
+
+package func reconstruct_block(_ a: inout [Int;64], _ wide: Bool, _ dst: WriteSpan<u8>, _ stride: Int, _ intra: Bool) {
+    assert(stride >= 8 && 7*stride+8 <= dst.count)
+    const if codec_kernels.arm64_enabled {
+        if !wide {
+            unsafe { idct_pixels(core.read_span(a),core.read_span(cosine_weights),consume dst,stride,intra) }
+            return
+        }
+    }
+    const if codec_kernels.x64_enabled {
+        if !wide && codec_kernels.has_avx2() {
+            unsafe { idct_kernel(&a[0],&transform_weights,&dst[0],stride,if intra { 1 } else { 0 }) }
+            return
+        }
+    }
+    idct(&a)
+    // The absolute weights in each Q20 transform row sum to 2770178.
+    // Rounding 2048*2770178^2 / 2^40 bounds the residual at 14294, so
+    // adding an unsigned byte still fits in a signed 16-bit lane.
+    for y in 0..<8 {
+        let pos = y*stride
+        var row: simd.Vector<u8,8> = [u8(0);8]
+        if !intra { row = simd.load<u8,8>(core.read_only(inout dst[0..<dst.count]),at: pos) }
+        for x in 0..<8 {
+            let sum = i16(truncating: a[y*8+x]) &+ i16(row.lanes[x])
+            row.lanes[x] = u8(core.clamp(sum,lower: i16(0),upper: i16(255)))
+        }
+        simd.store<u8,8>(row,into: inout dst[0..<dst.count],at: pos)
+    }
+}

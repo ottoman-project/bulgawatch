@@ -1,0 +1,301 @@
+asm func vp9_split(range: x, value: x, p: x, bias: x, remainder: x) {
+    // A bias of 256 folds the final +1 into the multiply-add.
+    sub remainder.w, range.w, #1
+    madd p.w, remainder.w, p.w, bias.w
+    lsr p.w, p.w, #8
+    sub range.w, range.w, p.w
+    subs remainder, value, p, lsl #56
+}
+asm func vp9_normalize(range: x, value: x, available: x, part: x, bits: x) {
+    var shift: x
+    clz shift.w, part.w
+    and shift.w, shift.w, #7
+    lsl range.w, part.w, shift.w
+    lsl value, bits, shift
+    sub available, available, shift
+}
+// Magnitude bits accumulated with ADC need the carry after normalization.
+asm func vp9_decide(range: x, value: x, available: x, p: x, bias: x) {
+    var remainder: x
+    vp9_split(range,value,p,bias,remainder)
+    csel range.w, range.w, p.w, hs
+    csel value, remainder, value, hs
+    vp9_normalize(range,value,available,range,value)
+}
+// A magnitude split leaves at most 254. Shifting a smaller part gives an even
+// range, so the normalized range is 128..254. Both sign outcomes consume one
+// bit and round that range up (zero) or down (one) to even.
+asm func vp9_sign(range: x, value: x, available: x, mag: x) {
+    var low, remainder: x
+    add low.w, range.w, #1
+    and low.w, low.w, #0xfe
+    and range.w, range.w, #0xfe
+    subs remainder, value, low, lsl #55
+    csel range.w, range.w, low.w, hs
+    csel value, remainder, value, hs
+    cneg mag, mag, hs
+    lsl value, value, #1
+    sub available, available, #1
+}
+
+asm func vp9_reserve(value: x, available: x, cursor: x, params: x, bytes: x, const need: Int) {
+    var word, left: x
+    cmp available, #need
+    b.ge ready
+    ldr left, [params, #24]
+    sub left, left, cursor
+    cmp left, #4
+    b.lt tail
+    ldr word.w, [bytes, cursor]
+    rev word.w, word.w
+    b append
+tail:
+    mov word, #0
+    cmp left, #0
+    b.le append
+    cmp left, #2
+    b.lt one_byte
+    ldrh word.w, [bytes, cursor]
+    rev word.w, word.w
+    b.eq append
+    add left, bytes, cursor
+    ldrb left.w, [left, #2]
+    orr word.w, word.w, left.w, lsl #8
+    b append
+one_byte:
+    ldrb word.w, [bytes, cursor]
+    lsl word.w, word.w, #24
+append:
+    mov left, #24
+    sub left, left, available
+    lsl word, word, left
+    orr value, value, word
+    add available, available, #32
+    add cursor, cursor, #4
+ready:
+}
+asm func vp9_large_token(range: x, value: x, available: x, cursor: x, params: x, bytes: x,
+    table: x, p: x, bias: x, tmp: x, mag: x, energy: x, cat: x, n: x) {
+    vp9_normalize(range,value,available,range,tmp)
+    vp9_reserve(value,available,cursor,params,bytes,21)
+    ldrb p.w, [table]
+    vp9_split(range,value,p,bias,tmp)
+    b.hs category
+    vp9_normalize(range,value,available,p,value)
+    mov mag, #2
+    mov energy, #2
+    ldrb p.w, [table, #1]
+    vp9_split(range,value,p,bias,tmp)
+    b.lo magnitude_two
+    vp9_normalize(range,value,available,range,tmp)
+    mov energy, #3
+    ldrb p.w, [table, #2]
+    vp9_decide(range,value,available,p,bias)
+    adc mag, energy, xzr
+    b reserve_sign
+magnitude_two:
+    vp9_normalize(range,value,available,p,value)
+    b reserve_sign
+category:
+    vp9_normalize(range,value,available,range,tmp)
+    ldrb p.w, [table, #3]
+    vp9_split(range,value,p,bias,tmp)
+    b.hs large_cat
+    vp9_normalize(range,value,available,p,value)
+    mov energy, #4
+    ldrb p.w, [table, #4]
+    vp9_decide(range,value,available,p,bias)
+    cset cat, hs
+    b extras_start
+large_cat:
+    vp9_normalize(range,value,available,range,tmp)
+    mov energy, #5
+    ldrb p.w, [table, #5]
+    vp9_decide(range,value,available,p,bias)
+    cset cat, hs
+    add tmp, table, cat
+    ldrb p.w, [tmp, #6]
+    vp9_reserve(value,available,cursor,params,bytes,7)
+    vp9_decide(range,value,available,p,bias)
+    adc cat, cat, cat
+    add cat, cat, #2
+extras_start:
+    add n, cat, #1
+    mul tmp, cat, n
+    lsr tmp, tmp, #1
+    cmp cat, #5
+    b.ne extra_pointer
+    ldr n, [params, #16]
+    add n, n, #6
+    mov tmp, #33
+    sub tmp, tmp, n
+extra_pointer:
+    ldr table, [params, #48]
+    add table, table, tmp
+    mov mag, #0
+extra_loop:
+    vp9_reserve(value,available,cursor,params,bytes,7)
+    ldrb p.w, [table], #1
+    vp9_decide(range,value,available,p,bias)
+    adc mag, mag, mag
+    subs n, n, #1
+    b.ne extra_loop
+    mov tmp, #2
+    lsl tmp, tmp, cat
+    add mag, mag, #3
+    add mag, mag, tmp
+reserve_sign:
+    vp9_reserve(value,available,cursor,params,bytes,1)
+}
+
+@repr("C") struct TokenParams {
+    let dc: Int; let ac: Int; let depth: Int; let end: Int; let context: Int
+    let state: *mut u64; let extras: *u8
+}
+
+package unsafe func vp9_uncounted_tokens<const TX: Int>(_ state: inout [u64;4], _ b: ReadSpan<u8>, _ end: Int,
+    _ group: ReadSpan<u32>, _ scan: ReadSpan<VP9Scan>, _ coeff: WriteSpan<i32>, _ cache: WriteSpan<u8>,
+    _ pareto: ReadSpan<u8>, _ extras: ReadSpan<u8>, _ context: Int, _ dc: Int, _ ac: Int, _ depth: Int, _ use_prefix: Bool) -> Int {
+    const COUNT = 16<<(2*TX)
+    assert(group.count == 72 && scan.count == COUNT && coeff.count == COUNT && cache.count == COUNT &&
+        pareto.count == 2048 && extras.count == 33 && end >= 0 && end <= b.count &&
+        context >= 0 && context <= 2 && (depth == 8 || depth == 10 || depth == 12))
+    let first_entry = &scan[0]
+    let settings = TokenParams(dc: dc,ac: ac,depth: depth,end: end,context: context,
+        state: &state[0],extras: &extras[0])
+    let settings_ptr = &settings
+    let last = asm -> (last: Int) {
+        let params: x = settings_ptr
+        let output: x = coeff
+        let pivot_table: x = pareto
+        let entries: x = first_entry
+        let probabilities: x = group
+        let energies: x = cache
+        let bytes: x = b
+        var range, value, available, cursor, index, model, p, energy, mag, pos, table, cat, n, tmp, bias: x
+        mov bias, #256
+        ldr tmp, [params, #40]
+        ldp value, available, [tmp]
+        ldp cursor, range, [tmp, #16]
+        mov pos, #0
+        mov index, #0
+        mov last, #0
+        ldr energy, [params, #32]
+        add tmp, energy, energy
+        ldr model.w, [probabilities, tmp, lsl #2]
+        // The caller has read the first EOB. Each later EOB/ZERO/ONE/sign
+        // sequence needs at most three 7-bit shifts and one fair bit.
+        const if TX == 1 {
+            cbz use_prefix, generic_dc
+            vp9_prefix_token(range,value,available,cursor,params,bytes,probabilities,energies,model,
+                p,bias,tmp,mag,energy,last,pos,table,index,output,pivot_table,0,end_of_block,prefix_large)
+        prefix_1:
+            vp9_prefix_token(range,value,available,cursor,params,bytes,probabilities,energies,model,
+                p,bias,tmp,mag,energy,last,pos,table,index,output,pivot_table,1,end_of_block,prefix_large)
+        prefix_2:
+            vp9_prefix_token(range,value,available,cursor,params,bytes,probabilities,energies,model,
+                p,bias,tmp,mag,energy,last,pos,table,index,output,pivot_table,2,end_of_block,prefix_large)
+        prefix_3:
+            vp9_prefix_token(range,value,available,cursor,params,bytes,probabilities,energies,model,
+                p,bias,tmp,mag,energy,last,pos,table,index,output,pivot_table,3,end_of_block,prefix_large)
+        prefix_4:
+            vp9_prefix_token(range,value,available,cursor,params,bytes,probabilities,energies,model,
+                p,bias,tmp,mag,energy,last,pos,table,index,output,pivot_table,4,end_of_block,prefix_large)
+        prefix_5:
+            vp9_prefix_token(range,value,available,cursor,params,bytes,probabilities,energies,model,
+                p,bias,tmp,mag,energy,last,pos,table,index,output,pivot_table,5,end_of_block,prefix_large)
+        prefix_6:
+            vp9_prefix_token(range,value,available,cursor,params,bytes,probabilities,energies,model,
+                p,bias,tmp,mag,energy,last,pos,table,index,output,pivot_table,6,end_of_block,prefix_large)
+        prefix_7:
+            vp9_prefix_token(range,value,available,cursor,params,bytes,probabilities,energies,model,
+                p,bias,tmp,mag,energy,last,pos,table,index,output,pivot_table,7,end_of_block,prefix_large)
+        prefix_done:
+            mov index, #7
+            b next
+        prefix_large:
+            vp9_large_token(range,value,available,cursor,params,bytes,table,p,bias,tmp,mag,energy,cat,n)
+            strb energy.w, [energies, pos]
+            cmp last, #0
+            cset tmp, ne
+            ldr p, [params, tmp, lsl #3]
+            mul mag, mag, p
+            vp9_sign(range,value,available,mag)
+            str mag.w, [output, pos, lsl #2]
+            cmp last, #3
+            b.hi upper
+            b.eq prefix_4
+            cmp last, #1
+            b.lo prefix_1
+            b.eq prefix_2
+            b prefix_3
+        upper:
+            cmp last, #5
+            b.lo prefix_5
+            b.eq prefix_6
+            cmp last, #6
+            b.eq prefix_7
+            b prefix_done
+        }
+    generic_dc:
+        vp9_reserve(value,available,cursor,params,bytes,22)
+        b zero_test
+    next:
+        add index, index, #1
+        cmp index, #COUNT
+        b.hs finish
+        ldr table, [entries, index, lsl #3]
+        ubfx p, table, #16, #16
+        ubfx tmp, table, #32, #16
+        and pos, table, #0xffff
+        ldrb p.w, [energies, p]
+        ldrb tmp.w, [energies, tmp]
+        add p.w, p.w, tmp.w
+        add p, p, table, lsr #56
+        ldr model.w, [probabilities, p, lsl #2]
+        vp9_reserve(value,available,cursor,params,bytes,22)
+        cbz energy, zero_test
+        and p.w, model.w, #0xff
+        vp9_split(range,value,p,bias,tmp)
+        b.lo end_of_block
+        vp9_normalize(range,value,available,range,tmp)
+    zero_test:
+        ubfx p.w, model.w, #8, #8
+        vp9_split(range,value,p,bias,tmp)
+        b.hs nonzero
+        vp9_normalize(range,value,available,p,value)
+        mov energy, #0
+        strb energy.w, [energies, pos]
+        b next
+    nonzero:
+        vp9_normalize(range,value,available,range,tmp)
+        mov last, index
+        lsr p.w, model.w, #16
+        add table, pivot_table, p, lsl #3
+        vp9_split(range,value,p,bias,tmp)
+        b.hs larger
+        vp9_normalize(range,value,available,p,value)
+        mov mag, #1
+        mov energy, #1
+        b sign
+    larger:
+        vp9_large_token(range,value,available,cursor,params,bytes,table,p,bias,tmp,mag,energy,cat,n)
+    sign:
+        strb energy.w, [energies, pos]
+        cmp index, #0
+        cset tmp, ne
+        ldr p, [params, tmp, lsl #3]
+        mul mag, mag, p
+        const if TX == 3 { lsr mag, mag, #1 }
+        vp9_sign(range,value,available,mag)
+        str mag.w, [output, pos, lsl #2]
+        b next
+    end_of_block:
+        vp9_normalize(range,value,available,p,value)
+    finish:
+        ldr tmp, [params, #40]
+        stp value, available, [tmp]
+        stp cursor, range, [tmp, #16]
+    }
+    return last
+}

@@ -1,0 +1,5 @@
+@extern("C") public unsafe func puts(_ message: *i8) -> i32
+
+@extern("C") public unsafe func getcwd(_ out: *mut i8, _ size: UInt) -> *mut i8
+
+@extern("C") public unsafe func getpid() -> i32

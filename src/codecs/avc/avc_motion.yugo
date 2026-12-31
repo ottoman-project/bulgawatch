@@ -1,0 +1,702 @@
+import core
+import raw
+import simd
+import avc_interpolation
+import avc_kernels
+import codec_kernels
+import codec_picture
+import avc_rows
+import codec_bits
+import avc_reference
+import avc_cabac
+import media_error
+
+public struct Vector {
+    public var x: i16 = 0; public var y: i16 = 0
+    public var ref: i8 = -2; public var slot: i8 = -1
+    // CABAC uses only the predicate ref_idx > 0 and a horizontal difference
+    // capped at 33. Sharing a byte keeps the complete grid record at 8 bytes.
+    package var x_context: u8 = 0; package var abs_dy: u8 = 0
+    func listed() -> Int { return Int(self.x_context >> 7) }
+    func abs_dx() -> Int { return Int(self.x_context & 63) }
+}
+public struct Context {
+    public let cols: Int; public let rows: Int; public var first: Int
+    public var row_origin: Int = 0; public let refs: avc_reference.List
+    public let backward: avc_reference.List; public let bidir: Bool; public let spatial: Bool
+    public let direct8: Bool; public let bipred: Int; public let poc: Int
+    package var can_batch_b_skips: Bool = false
+    package var primary_blend: Blend = Blend()
+
+    package mutating func prepare_blend(_ state: borrowing avc_reference.State) {
+        let a = self.refs.slots[0]; let b = self.backward.slots[0]
+        if a >= 0 && b >= 0 {
+            self.primary_blend = blend_for(self,state,Vector(ref: 0,slot: i8(a)),Vector(ref: 0,slot: i8(b)))
+            self.can_batch_b_skips = convex(self.primary_blend,0) &&
+                convex(self.primary_blend,1) && convex(self.primary_blend,2)
+        }
+    }
+}
+// All six fields occupy one eight-byte record. Preserve their native layout
+// and use unaligned access because Vector only requires two-byte alignment.
+func record_word(_ value: Vector) -> u64 {
+    assert(raw.size_of<Vector>() == 8 && raw.stride_of<Vector>() == 8)
+    unsafe { return raw.read_unaligned<u64>(raw.cast_const<Vector,u64>(&value)) }
+}
+func fill_four(_ row: WriteSpan<Vector>, _ word: u64) {
+    assert(row.count == 4)
+    unsafe { raw.write_unaligned<[u64;4]>(raw.cast<Vector,[u64;4]>(&row[0]),value: [word;4]) }
+}
+public func reset_grid(_ grid: inout core.Buffer<Vector>, count: Int) -> Bool {
+    if !core.try_resize_buffer(&grid,count: count,fill: Vector()) { return false }
+    clear_grid(grid.mutable_span())
+    return true
+}
+
+package func clear_grid(_ cells: WriteSpan<Vector>) {
+    assert(cells.count%4 == 0)
+    let word = record_word(Vector())
+    for i in 0..<(cells.count/4) { fill_four(inout cells[(4*i)..<(4*i+4)],word) }
+}
+func fill_partition(_ grid: WriteSpan<Vector>, _ stride: Int, _ x: Int, _ y: Int,
+    _ w: Int, _ h: Int, _ value: Vector) {
+    let word = record_word(value)
+    for j in 0..<h {
+        let start = (y+j)*stride+x
+        let row = inout grid[start..<(start+w)]
+        if w == 4 { fill_four(consume row,word); continue }
+        unsafe {
+            if w == 2 {
+                raw.write_unaligned<[u64;2]>(raw.cast<Vector,[u64;2]>(&row[0]),value: [word;2])
+            } else {
+                assert(w == 1)
+                raw.write_unaligned<u64>(raw.cast<Vector,u64>(&row[0]),value: word)
+            }
+        }
+    }
+}
+func median(_ a: i16, _ b: i16, _ c: i16) -> i16 { return core.max(core.min(a,b),core.min(core.max(a,b),c)) }
+@inline(.always) func lookup(_ grid: WriteSpan<Vector>, _ stride: Int, _ x: Int, _ y: Int, _ first: Int) -> Vector {
+    if x < 0 || x >= stride || y < 0 || (y/4)*(stride/4)+x/4 < first { return Vector() }
+    return grid[y*stride+x]
+}
+@inline(.always) func diagonal(_ grid: WriteSpan<Vector>, _ stride: Int, _ x: Int, _ y: Int, _ w: Int, _ first: Int) -> Vector {
+    let c = lookup(inout grid[0..<grid.count],stride,x+w,y-1,first)
+    if c.ref == -2 { return lookup(consume grid,stride,x-1,y-1,first) }
+    return c
+}
+func zero_skip_neighbor(_ v: Vector) -> Bool {
+    return v.ref == -2 || (v.ref == 0 && v.x == 0 && v.y == 0)
+}
+func predict(_ a: Vector, _ upper: Vector, _ diagonal: Vector, _ x: Int, _ y: Int, _ w: Int, _ h: Int, _ ref: i8) -> Vector {
+    var b = upper; var c = diagonal
+    if w == 4 && h == 2 {
+        if (y&3) == 0 && b.ref == ref { return b }; if (y&3) == 2 && a.ref == ref { return a }
+    }
+    if h == 4 && w == 2 {
+        if (x&3) == 0 && a.ref == ref { return a }; if (x&3) == 2 && c.ref == ref { return c }
+    }
+    if b.ref == -2 && c.ref == -2 { b = a; c = a }
+    if a.ref == ref && b.ref != ref && c.ref != ref { return a }
+    if b.ref == ref && a.ref != ref && c.ref != ref { return b }
+    if c.ref == ref && a.ref != ref && b.ref != ref { return c }
+    return Vector(x: median(a.x,b.x,c.x), y: median(a.y,b.y,c.y), ref: ref)
+}
+
+func weighted_row(_ dst: WriteSpan<u8>, _ src: ReadSpan<u8>, _ scale: Int, _ shift: Int, _ offset: Int) {
+    let round = (1<<shift)>>1
+    let factor = i16(scale); let bias = i16(round); let adjust = i16(offset); let bits = i16(shift & 7)
+    var i = 0
+    while i+8 <= src.count {
+        let bytes = simd.load<u8,8>(src,at: i)
+        var result: simd.Vector<u8,8> = [u8(0);8]
+        for k in 0..<8 {
+            // The parsed weight is -128..128. The largest product is 32640.
+            // The round and offset also fit in a signed lane at every valid shift.
+            let scaled = (i16(bytes.lanes[k]) &* factor) &+ bias
+            let value = (scaled >> bits) &+ adjust
+            result.lanes[k] = u8(core.clamp(value,lower: i16(0),upper: i16(255)))
+        }
+        simd.store<u8,8>(result,into: inout dst[0..<dst.count],at: i); i += 8
+    }
+    while i < src.count {
+        dst[i] = u8(core.clamp(((Int(src[i])*scale+round)>>shift)+offset,lower: 0,upper: 255)); i += 1
+    }
+}
+package struct Blend {
+    var active: Bool = false
+    var forward: [Int;3] = [1;3]; var backward: [Int;3] = [1;3]
+    var shift: [Int;3] = [1;3]; var offset: [Int;3] = [0;3]
+}
+
+func convex(_ mix: borrowing Blend, _ plane: Int) -> Bool {
+    let a = mix.forward[plane]; let b = mix.backward[plane]
+    return mix.active && a >= 0 && b >= 0 && a+b == (1<<mix.shift[plane]) && mix.offset[plane] == 0
+}
+
+func store_rows<const N: Int>(_ dst: WriteSpan<u8>, _ dst_stride: Int, _ src: ReadSpan<u8>, _ src_stride: Int,
+    _ h: Int, _ mix: Bool, _ w0: Int, _ w1: Int, _ shift: Int) {
+    if (N == 8 || N == 16) && (!mix || w0 == w1) {
+        codec_kernels.copy_or_average(inout dst[0..<dst.count],dst_stride,src,src_stride,N,h,mix)
+        return
+    }
+    let a = i16(w0); let b = i16(w1); let bias = i16(1<<(shift-1)); let bits = i16(shift)
+    for j in 0..<h {
+        let at = j*dst_stride
+        var next = simd.load<u8,N>(src,at: j*src_stride)
+        if mix {
+            let prev = simd.load<u8,N>(core.read_only(inout dst[0..<dst.count]),at: at)
+            for k in 0..<N {
+                if a == b { next.lanes[k] = u8(truncating: (u16(prev.lanes[k]) &+ u16(next.lanes[k]) &+ 1) >> 1) }
+                else {
+                    let sum = (i16(prev.lanes[k]) &* a) &+ (i16(next.lanes[k]) &* b) &+ bias
+                    next.lanes[k] = u8(truncating: sum >> bits)
+                }
+            }
+        }
+        simd.store<u8,N>(next,into: inout dst[0..<dst.count],at: at)
+    }
+}
+
+struct Origin { let luma: Int; let chroma: Int }
+func origin(_ x: Int, _ y: Int, _ stride: Int) -> Origin {
+    return Origin(luma: 4*y*stride+2*x,chroma: y*stride+x)
+}
+func integer_origin(_ x: Int, _ y: Int, _ mv: Vector, _ stride: Int, _ height: Int) -> Optional<Origin> {
+    if ((mv.x | mv.y) & 7) != 0 { return .none }
+    let sx = x+(Int(mv.x)>>3); let sy = y+(Int(mv.y)>>3)
+    if sx < 0 || sx > stride-8 || sy < 0 || sy > height-8 { return .none }
+    return .some(origin(sx,sy,stride))
+}
+func copy_mb(_ dst: WriteSpan<u8>, _ src: borrowing avc_rows.Planes, _ ctx: borrowing Context, _ x: Int, _ y: Int,
+    _ mv: Vector, _ refs: borrowing avc_reference.List, _ raw_prediction: Bool) -> Bool {
+    let stride = ctx.cols*8; let height = ctx.rows*8
+    guard case .some(let source) = integer_origin(2*x,2*y+8*ctx.row_origin,mv,stride,height) else { return false }
+    if !raw_prediction && refs.is_weighted(Int(mv.ref)) { return false }
+    let out = origin(2*x,2*y,stride)
+    codec_kernels.copy_or_average(inout dst[out.luma..<dst.count],2*stride,src.y[source.luma..<src.y.count],2*stride,16,16,false)
+    for plane in 1..<3 {
+        let dst_base = (3+plane)*(dst.count/6)
+        let chroma = src.plane(plane)
+        codec_kernels.copy_or_average(inout dst[(dst_base+out.chroma)..<dst.count],stride,chroma[source.chroma..<chroma.count],stride,8,8,false)
+    }
+    return true
+}
+func equal_blend(_ mix: borrowing Blend) -> Bool {
+    for plane in 0..<3 { if mix.forward[plane] != mix.backward[plane] || !convex(mix,plane) { return false } }
+    return true
+}
+
+func compensate_interior(_ dst: WriteSpan<u8>, _ src: borrowing avc_rows.Planes, _ ctx: borrowing Context, _ bx: Int, _ by: Int,
+    _ bw: Int, _ bh: Int, _ mv: Vector, _ average: Bool) -> Bool {
+    let mx = Int(mv.x); let my = Int(mv.y); let w = 16*ctx.cols; let h = 16*ctx.rows
+    let width = 4*bw; let height = 4*bh
+    let x = 4*bx+(mx>>2); let y = 4*(by+4*ctx.row_origin)+(my>>2)
+    if x < 2 || x+width+3 > w || y < 2 || y+height+3 > h { return false }
+    let fx = mx&3; let fy = my&3; let at = y*w+x; let out = 4*(by*w+bx)
+    if (fx|fy) != 0 {
+        let weights = if average { avc_interpolation.Weights(previous: 1,current: 1,shift: 1) } else { avc_interpolation.Weights() }
+        avc_interpolation.luma(src.y,w,at,fx,fy,inout dst[out..<dst.count],width,height,w,weights)
+    } else if width >= 8 {
+        codec_kernels.copy_or_average(inout dst[out..<dst.count],w,src.y[at..<src.y.count],w,width,height,average)
+    } else { store_rows<4>(inout dst[out..<dst.count],w,src.y[at..<src.y.count],w,height,average,1,1,1) }
+    let pitch = w/2; let base = dst.count/6; let place = 2*(by*pitch+bx); let from = (y>>1)*pitch+(x>>1)
+    let (cb,cr) = core.split_write(inout dst[(4*base+place)..<dst.count],at: base)
+    avc_interpolation.chroma_pair(src.cb,src.cr,from,pitch,mx&7,my&7,consume cb,consume cr,width/2,height/2,average)
+    return true
+}
+func compensate(_ dst: WriteSpan<u8>, _ src: borrowing avc_rows.Planes, _ ctx: borrowing Context, _ bx: Int, _ by: Int,
+    _ bw: Int, _ bh: Int, _ mv: Vector, _ refs: borrowing avc_reference.List, _ raw: Bool = false, _ blend: borrowing Blend = Blend()) {
+    if bw == 4 && bh == 4 && !blend.active &&
+        copy_mb(inout dst[0..<dst.count],src,ctx,bx,by,mv,refs,raw) { return }
+    let average = blend.active
+    if (if average { equal_blend(blend) } else { raw || !refs.is_weighted(Int(mv.ref)) }) &&
+        compensate_interior(inout dst[0..<dst.count],src,ctx,bx,by,bw,bh,mv,average) { return }
+    for plane in 0..<3 {
+        let unit = if plane == 0 { 4 } else { 2 }; let shift = if plane == 0 { 2 } else { 3 }
+        let w = ctx.cols*unit*4; let h = ctx.rows*unit*4
+        let pic = src.plane(plane)
+        let mx = Int(mv.x); let my = Int(mv.y)
+        let mask = (1 << shift)-1; let fx = mx&mask; let fy = my&mask
+        let source_x = bx*unit + (mx >> shift); let source_y = (by+4*ctx.row_origin)*unit + (my >> shift)
+        let width = bw*unit; let height = bh*unit
+        let shift_weight = refs.shift[plane]; let scale = refs.weights[Int(mv.ref)].scale[plane]
+        let offset = refs.weights[Int(mv.ref)].offset[plane]
+        let weighted = !raw && (scale != (1 << shift_weight) || offset != 0)
+        let w0 = blend.forward[plane]; let w1 = blend.backward[plane]; let denom = blend.shift[plane]
+        let out_base = if plane == 0 { 0 } else { (3+plane)*(dst.count/6) }
+        let target = inout dst[(out_base+by*unit*w+bx*unit)..<dst.count]
+        if plane == 0 && (fx|fy) != 0 {
+            let weights = if blend.active {
+                avc_interpolation.Weights(previous: w0,current: w1,shift: denom,offset: blend.offset[plane])
+            } else if weighted { avc_interpolation.Weights(current: scale,shift: shift_weight,offset: offset) }
+            else { avc_interpolation.Weights() }
+            avc_interpolation.luma_into(pic,w,h,source_x,source_y,fx,fy,consume target,w,width,height,weights)
+            continue
+        }
+        let blend_rows = denom <= 6 && convex(blend,plane)
+        if plane != 0 && (fx|fy) != 0 && (if blend.active { blend_rows && w0 == w1 } else { !weighted }) &&
+            avc_interpolation.chroma_into(pic,w,h,source_x,source_y,fx,fy,inout target[0..<target.count],w,width,height,blend.active) { continue }
+        let integer = fx == 0 && fy == 0 && source_x >= 0 && source_x <= w-width && source_y >= 0 && source_y <= h-height
+        var block = [u8(0);256]
+        if !integer { avc_interpolation.block(pic,w,h,source_x,source_y,fx,fy,core.write_span(&block),width,height,plane == 0) }
+        let local = core.read_span(block)
+        let source = if integer { pic[(source_y*w+source_x)..<pic.count] } else { local }
+        let stride = if integer { w } else { width }
+        if blend_rows || (!blend.active && !weighted) {
+            if width == 16 { store_rows<16>(consume target,w,source,stride,height,blend_rows,w0,w1,denom) }
+            else if width == 8 { store_rows<8>(consume target,w,source,stride,height,blend_rows,w0,w1,denom) }
+            else if width == 4 { store_rows<4>(consume target,w,source,stride,height,blend_rows,w0,w1,denom) }
+            else { store_rows<2>(consume target,w,source,stride,height,blend_rows,w0,w1,denom) }
+        } else {
+            for j in 0..<height {
+                let start = j*stride; let at = j*w; let row = source[start..<(start+width)]
+                if blend.active {
+                    let bias = 1<<(denom-1)
+                    for i in 0..<width {
+                        let sum = Int(target[at+i])*w0+Int(row[i])*w1+bias
+                        target[at+i] = u8(core.clamp((sum>>denom)+blend.offset[plane],lower: 0,upper: 255))
+                    }
+                } else { weighted_row(inout target[at..<(at+width)],row,scale,shift_weight,offset) }
+            }
+        }
+    }
+}
+func ref_index(_ bits: ReadSpan<u8>, _ p: inout Int, _ entropy: inout avc_cabac.Reader,
+    _ grid: WriteSpan<Vector>, _ ctx: borrowing Context, _ x: Int, _ y: Int, _ w: Int, _ h: Int, _ count: Int) -> Result<Int, i32> {
+    if count == 1 { return .ok(0) }
+    if entropy.enabled {
+        let stride = 4*ctx.cols
+        let a = lookup(inout grid[0..<grid.count],stride,x-1,y,ctx.first)
+        let z = lookup(inout grid[0..<grid.count],stride,x,y-1,ctx.first)
+        let inc = a.listed() + 2*z.listed()
+        var n = 0
+        if entropy.bin(bits,&p,54+inc)? != 0 {
+            n = 1
+            while entropy.bin(bits,&p,if n == 1 { 58 } else { 59 })? != 0 {
+                n += 1; if n >= count { return .err(media_error.invalid_input) }
+            }
+        }
+        let flag = if n > 0 { u8(128) } else { u8(0) }
+        for j in 0..<h { for i in 0..<w {
+            let at = (y+j)*stride+x+i
+            grid[at].x_context = (grid[at].x_context & 63) | flag
+        } }
+        return .ok(n)
+    }
+    if count == 2 { return .ok(1-codec_bits.read(bits, &p, 1)?) }
+    let index = codec_bits.ue(bits, &p)?
+    return if index < count { .ok(index) } else { .err(media_error.invalid_input) }
+}
+func decode_vector(_ bits: ReadSpan<u8>, _ p: inout Int, _ entropy: inout avc_cabac.Reader,
+    _ grid: WriteSpan<Vector>, _ ctx: borrowing Context, _ x: Int, _ y: Int, _ w: Int, _ h: Int,
+    _ ref: Int, _ slot: Int, _ skip: Bool) -> Result<Vector,i32> {
+    if slot < 0 { return .err(media_error.invalid_input) }
+    let stride = 4*ctx.cols
+    let a = lookup(inout grid[0..<grid.count],stride,x-1,y,ctx.first)
+    let b = lookup(inout grid[0..<grid.count],stride,x,y-1,ctx.first)
+    var mv = Vector(ref: 0)
+    if !skip || !(zero_skip_neighbor(a) || zero_skip_neighbor(b)) {
+        let c = diagonal(inout grid[0..<grid.count],stride,x,y,w,ctx.first)
+        mv = predict(a,b,c,x,y,w,h,i8(ref))
+    }
+    mv.ref = i8(ref); mv.slot = i8(slot)
+    mv.x_context = if ref > 0 { 128 } else { 0 }; mv.abs_dy = 0
+    if !skip {
+        var dx = 0; var dy = 0
+        if entropy.enabled {
+            dx = entropy.motion_delta(bits,&p,40,a.abs_dx()+b.abs_dx())?
+            dy = entropy.motion_delta(bits,&p,47,Int(a.abs_dy)+Int(b.abs_dy))?
+            mv.x_context |= u8(core.min(33,core.max(dx,-dx))); mv.abs_dy = u8(core.min(33,core.max(dy,-dy)))
+        } else { dx = codec_bits.se(bits,&p)?; dy = codec_bits.se(bits,&p)? }
+        let mx = Int(mv.x)+dx; let my = Int(mv.y)+dy
+        if mx < -32768 || mx > 32767 || my < -32768 || my > 32767 { return .err(media_error.unsupported) }
+        mv.x = i16(mx); mv.y = i16(my)
+    }
+    fill_partition(consume grid,stride,x,y,w,h,mv)
+    return .ok(mv)
+}
+func partition<const Rows: Int>(_ links: borrowing avc_rows.Links, _ seen: inout [Int;16], _ bits: ReadSpan<u8>, _ p: inout Int, _ entropy: inout avc_cabac.Reader, _ grid: WriteSpan<Vector>, _ dst: WriteSpan<u8>,
+    _ pictures: borrowing core.Buffer<codec_picture.PlaneBuffer>, _ ctx: borrowing Context, _ x: Int, _ y: Int,
+    _ w: Int, _ h: Int, _ ref: Int, _ skip: Bool) -> Result<(), i32> {
+    let slot = ctx.refs.slots[ref]
+    let mv = decode_vector(bits,&p,&entropy,consume grid,ctx,x,y,w,h,ref,slot,skip)?
+    if Rows != 0 {
+        if case .some(let g) = borrow links.inputs[slot] {
+            let need = avc_rows.needed(4*(y+h)+16*ctx.row_origin,Int(mv.y),16*ctx.rows)
+            let src = g.pointee.pointee.read(need,&seen[slot])?
+            compensate(consume dst,src,ctx,x,y,w,h,mv,ctx.refs)
+            return .ok(())
+        }
+    }
+    compensate(consume dst,avc_rows.planes(pictures.at(slot).pointee.span()),ctx,x,y,w,h,mv,ctx.refs)
+    return .ok(())
+}
+public func predict_mb(_ bits: ReadSpan<u8>, _ p: inout Int, _ entropy: inout avc_cabac.Reader, _ grid: WriteSpan<Vector>, _ dst: WriteSpan<u8>,
+    _ pictures: borrowing core.Buffer<codec_picture.PlaneBuffer>, _ ctx: borrowing Context, _ mb: Int, _ kind: Int) -> Result<Bool,i32> {
+    var ready = [-1;16]
+    return predict_p<0>(avc_rows.links(),&ready,bits,&p,&entropy,consume grid,consume dst,pictures,ctx,mb,kind)
+}
+package func predict_p<const Rows: Int>(_ links: borrowing avc_rows.Links, _ seen: inout [Int;16], _ bits: ReadSpan<u8>, _ p: inout Int, _ entropy: inout avc_cabac.Reader, _ grid: WriteSpan<Vector>, _ dst: WriteSpan<u8>,
+    _ pictures: borrowing core.Buffer<codec_picture.PlaneBuffer>, _ ctx: borrowing Context, _ mb: Int, _ kind: Int) -> Result<Bool, i32> {
+    let x = (mb%ctx.cols)*4; let y = (mb/ctx.cols)*4
+    var refs = [0; 4]; var allow8 = true
+    if kind < 3 {
+        let w = if kind == 2 { 2 } else { 4 }; let h = if kind == 1 { 2 } else { 4 }
+        if kind >= 0 { for k in 0..<(16/(w*h)) { refs[k] = ref_index(bits,&p,&entropy,inout grid[0..<grid.count],ctx,x+(k%(4/w))*w,y+(k/(4/w))*h,w,h,ctx.refs.count)? } }
+        for j in 0..<(4/h) { for i in 0..<(4/w) {
+            partition<Rows>(links,&seen,bits,&p,&entropy,inout grid[0..<grid.count],inout dst[0..<dst.count],pictures,ctx,
+                x+i*w,y+j*h,w,h,refs[j*(4/w)+i],kind < 0)?
+        } }
+    } else {
+        var types = [0; 4]
+        for k in 0..<4 { types[k] = if entropy.enabled { entropy.sub_type(bits,&p)? } else { codec_bits.ue(bits,&p)? }; if types[k] > 3 { return .err(media_error.invalid_input) }; if types[k] != 0 { allow8 = false } }
+        if kind == 3 { for k in 0..<4 { refs[k] = ref_index(bits,&p,&entropy,inout grid[0..<grid.count],ctx,x+(k%2)*2,y+(k/2)*2,2,2,ctx.refs.count)? } }
+        for k in 0..<4 {
+            let w = if types[k] < 2 { 2 } else { 1 }; let h = if (types[k]&1) == 0 { 2 } else { 1 }
+            for j in 0..<(2/h) { for i in 0..<(2/w) {
+                partition<Rows>(links,&seen,bits,&p,&entropy,inout grid[0..<grid.count],inout dst[0..<dst.count],pictures,ctx,
+                    x+(k%2)*2+i*w,y+(k/2)*2+j*h,w,h,refs[k],false)?
+            } }
+        }
+    }
+    return .ok(allow8)
+}
+
+public typealias Colocated = avc_rows.Colocated
+struct Part {
+    var x: Int = 0; var y: Int = 0; var w: Int = 4; var h: Int = 4
+    var sw: Int = 4; var sh: Int = 4; var mask: Int = 0
+    var refs: [Int;2] = [0;2]
+}
+func parts(_ b: ReadSpan<u8>, _ p: inout Int, _ entropy: inout avc_cabac.Reader, _ kind: Int,
+    _ x: Int, _ y: Int, _ direct8: Bool, _ out: inout [Part;4]) -> Result<Int,i32> {
+    let count = if kind == 22 { 4 } else { if kind >= 4 { 2 } else { 1 } }
+    let a = [1,2,1,2,1,2,3,3,3]; let z = [1,2,2,1,3,3,1,2,3]
+    for i in 0..<count {
+        var v = Part(); v.x = x; v.y = y
+        if count == 1 { v.mask = kind }
+        else if count == 2 {
+            let n = (kind-4)/2; v.mask = if i == 0 { a[n] } else { z[n] }
+            if (kind&1) == 0 { v.h = 2; v.y += i*2 } else { v.w = 2; v.x += i*2 }
+        } else {
+            let sub = if entropy.enabled { entropy.b_sub_type(b,&p)? } else { codec_bits.ue(b,&p)? }
+            if sub > 12 { return .err(media_error.invalid_input) }
+            let masks = [0,1,2,3,1,1,2,2,3,3,1,2,3]
+            v.mask = masks[sub]; v.x += 2*(i&1); v.y += 2*(i/2); v.w = 2; v.h = 2
+            v.sw = if sub >= 10 || sub == 5 || sub == 7 || sub == 9 { 1 } else { 2 }
+            v.sh = if sub >= 10 || sub == 4 || sub == 6 || sub == 8 { 1 } else { 2 }
+        }
+        if count != 4 { v.sw = v.w; v.sh = v.h }
+        if v.mask == 0 { v.sw = if direct8 { 2 } else { 1 }; v.sh = v.sw }
+        out[i] = v
+    }
+    return .ok(count)
+}
+func spatial_base(_ grid: WriteSpan<Vector>, _ ctx: borrowing Context, _ x: Int, _ y: Int) -> Vector {
+    let stride = 4*ctx.cols
+    let a = lookup(inout grid[0..<grid.count],stride,x-1,y,ctx.first)
+    let b = lookup(inout grid[0..<grid.count],stride,x,y-1,ctx.first)
+    if a.ref == 0 && b.ref == 0 && a.x == b.x && a.y == b.y { return Vector(x: a.x,y: a.y,ref: 0) }
+    let c = diagonal(consume grid,stride,x,y,4,ctx.first)
+    var ref: i8 = 32
+    if a.ref >= 0 { ref = a.ref }; if b.ref >= 0 { ref = core.min(ref,b.ref) }; if c.ref >= 0 { ref = core.min(ref,c.ref) }
+    if ref == 32 { return Vector(ref: -1) }
+    let pred = predict(a,b,c,x,y,4,4,ref)
+    return Vector(x: pred.x,y: pred.y,ref: ref)
+}
+func scale_factor(_ current: Int, _ first: Int, _ second: Int) -> Int {
+    let td = core.clamp(second-first,lower: -128,upper: 127)
+    let tb = core.clamp(current-first,lower: -128,upper: 127)
+    let tx = (16384+core.max(td,-td)/2)/td
+    return core.clamp((tb*tx+32)>>6,lower: -1024,upper: 1023)
+}
+func direct_pair(_ col: Colocated, _ ctx: borrowing Context, _ state: borrowing avc_reference.State,
+    _ spatial: [Vector;2]) -> Result<[Vector;2],i32> {
+    let future = ctx.backward.slots[0]
+    if future < 0 { return .err(media_error.invalid_input) }
+    var mv = spatial
+    if ctx.spatial {
+        let zero = col.identity < 0 && state.long_term[future] < 0 &&
+            col.x >= -1 && col.x <= 1 && col.y >= -1 && col.y <= 1
+        for i in 0..<2 { if zero && mv[i].ref == 0 { mv[i].x = 0; mv[i].y = 0 } }
+    } else {
+        var ref = 0
+        if col.identity != 0 {
+            let id = core.max(Int(col.identity),-Int(col.identity))
+            while ref < ctx.refs.count {
+                let slot = ctx.refs.slots[ref]
+                if slot >= 0 && state.identity[slot] == id { break }
+                ref += 1
+            }
+            if ref == ctx.refs.count { return .err(media_error.invalid_input) }
+        }
+        let past = ctx.refs.slots[ref]
+        if past < 0 { return .err(media_error.invalid_input) }
+        var mx = Int(col.x); var my = Int(col.y)
+        if state.long_term[past] < 0 && state.poc[past] != state.poc[future] {
+            let scale = scale_factor(ctx.poc,state.poc[past],state.poc[future])
+            mx = (scale*mx+128)>>8; my = (scale*my+128)>>8
+        }
+        let dx = mx-Int(col.x); let dy = my-Int(col.y)
+        if mx < -32768 || mx > 32767 || my < -32768 || my > 32767 ||
+            dx < -32768 || dx > 32767 || dy < -32768 || dy > 32767 { return .err(media_error.invalid_input) }
+        mv = [Vector(x: i16(mx),y: i16(my),ref: i8(ref)),Vector(x: i16(dx),y: i16(dy),ref: 0)]
+    }
+    for i in 0..<2 {
+        if mv[i].ref < 0 { continue }
+        let slot = if i == 0 { ctx.refs.slots[Int(mv[i].ref)] } else { ctx.backward.slots[Int(mv[i].ref)] }
+        if slot < 0 { return .err(media_error.invalid_input) }; mv[i].slot = i8(slot)
+    }
+    return .ok(mv)
+}
+func blend_for(_ ctx: borrowing Context, _ state: borrowing avc_reference.State, _ a: Vector, _ b: Vector) -> Blend {
+    var mix = Blend(); mix.active = true
+    if ctx.bipred == 1 {
+        let l0 = ctx.refs.weights[Int(a.ref)]; let l1 = ctx.backward.weights[Int(b.ref)]
+        mix.forward = l0.scale; mix.backward = l1.scale
+        for i in 0..<3 { mix.shift[i] = ctx.refs.shift[i]+1; mix.offset[i] = (l0.offset[i]+l1.offset[i]+1)>>1 }
+    } else if ctx.bipred == 2 {
+        let s0 = Int(a.slot); let s1 = Int(b.slot)
+        if state.long_term[s0] < 0 && state.long_term[s1] < 0 && state.poc[s0] != state.poc[s1] {
+            let w = scale_factor(ctx.poc,state.poc[s0],state.poc[s1])>>2
+            if w >= -64 && w <= 128 { mix.forward = [64-w;3]; mix.backward = [w;3]; mix.shift = [6;3] }
+        }
+    }
+    return mix
+}
+func col_at(_ data: ReadSpan<Colocated>, _ ctx: borrowing Context, _ x: Int, _ local_y: Int) -> Colocated {
+    let y = local_y&3
+    if data.count == 0 { return Colocated() }
+    if data.count == ctx.cols*4 { return data[(y/2)*ctx.cols*2+x/2] }
+    let sx = if ctx.direct8 { (x & ~3)+3*((x&3)/2) } else { x }
+    let sy = if ctx.direct8 { (y & ~3)+3*((y&3)/2) } else { y }
+    return data[sy*ctx.cols*4+sx]
+}
+
+func blend_square<const N: Int>(_ dst: WriteSpan<u8>, _ first: ReadSpan<u8>, _ second: ReadSpan<u8>,
+    _ stride: Int, _ out: Int, _ a: Int, _ b: Int, _ mix: borrowing Blend, _ plane: Int) {
+    avc_kernels.blend(inout dst[out..<dst.count],first[a..<first.count],second[b..<second.count],
+        stride,N,N,mix.forward[plane],mix.backward[plane],mix.shift[plane])
+}
+func integer_bipred(_ dst: WriteSpan<u8>, _ first: borrowing avc_rows.Planes, _ second: borrowing avc_rows.Planes, _ ctx: borrowing Context,
+    _ x: Int, _ y: Int, _ a: Vector, _ b: Vector, _ mix: borrowing Blend) -> Bool {
+    let stride = 8*ctx.cols; let height = 8*ctx.rows
+    guard case .some(let s0) = integer_origin(2*x,2*y+8*ctx.row_origin,a,stride,height) else { return false }
+    guard case .some(let s1) = integer_origin(2*x,2*y+8*ctx.row_origin,b,stride,height) else { return false }
+    if !convex(mix,0) || !convex(mix,1) || !convex(mix,2) { return false }
+    let out = origin(2*x,2*y,stride)
+    blend_square<16>(inout dst[0..<dst.count],first.y,second.y,2*stride,out.luma,s0.luma,s1.luma,mix,0)
+    for plane in 1..<3 {
+        let dst_base = (3+plane)*(dst.count/6)
+        blend_square<8>(inout dst[0..<dst.count],first.plane(plane),second.plane(plane),stride,dst_base+out.chroma,s0.chroma,s1.chroma,mix,plane)
+    }
+    return true
+}
+
+package scoped struct Sources {
+    package let pictures: Ref<core.Buffer<codec_picture.PlaneBuffer>>; package let links: Ref<avc_rows.Links>
+    package let history: ReadSpan<Colocated>
+    func motion_row<const Rows: Int>(_ slot: Int, _ row: Int, _ rows: Int, _ seen: inout [Int;16]) -> Result<ReadSpan<Colocated>,i32> from self {
+        if Rows != 0 {
+            if case .some(let gate) = borrow self.links.pointee.inputs[slot] { return gate.pointee.pointee.motion_row(row,&seen[slot]) }
+        }
+        let per = self.history.count/rows
+        return .ok(self.history[(row*per)..<((row+1)*per)])
+    }
+    package func temporal_zero_skip<const Rows: Int>(_ ctx: borrowing Context, _ mb: Int, _ primary: Int, _ seen: inout [Int;16]) -> Result<Bool,i32> {
+        let row = self.motion_row<Rows>(ctx.backward.slots[0],mb/ctx.cols+ctx.row_origin,ctx.rows,&seen)?
+        if row.count == 0 { return .ok(true) }
+        if row.count != 4*ctx.cols { return .ok(false) }
+        let at = 2*(mb%ctx.cols); let below = at+2*ctx.cols
+        return .ok(zero_at_primary(row[at],primary) && zero_at_primary(row[at+1],primary) &&
+            zero_at_primary(row[below],primary) && zero_at_primary(row[below+1],primary))
+    }
+    @inline(.always) func planes<const Rows: Int>(_ slot: Int, _ bottom: Int, _ dy: Int, _ height: Int, _ seen: inout [Int;16]) -> Result<avc_rows.Planes,i32> from self {
+        if Rows != 0 {
+            if case .some(let gate) = borrow self.links.pointee.inputs[slot] {
+                return gate.pointee.pointee.read(avc_rows.needed(bottom,dy,height),&seen[slot])
+            }
+        }
+        return .ok(avc_rows.planes(self.pictures.pointee.at(slot).pointee.span()))
+    }
+}
+func zero_at_primary(_ col: Colocated, _ primary: Int) -> Bool {
+    let id = Int(col.identity)
+    return (col.x | col.y) == 0 && (id == 0 || id == -primary || id == primary)
+}
+
+package func finish_skips<const Rows: Int>(_ sources: borrowing Sources, _ seen: inout [Int;16], _ grid: WriteSpan<Vector>, _ back: WriteSpan<Vector>, _ dst: WriteSpan<u8>,
+    _ ctx: borrowing Context, _ end: Int, _ pending: inout Int) -> Result<(),i32> {
+    let count = pending; pending = 0
+    let mb = end-count
+    let col = mb%ctx.cols; let row = mb/ctx.cols
+    let slot0 = ctx.refs.slots[0]
+    assert(count > 0 && count <= ctx.cols-col && slot0 >= 0 && (!ctx.bidir || ctx.can_batch_b_skips))
+    let forward = record_word(Vector(ref: 0,slot: i8(slot0)))
+    let bottom = 16*(row+ctx.row_origin+1); let height = 16*ctx.rows
+    let first = sources.planes<Rows>(slot0,bottom,0,height,&seen)?
+    if !ctx.bidir {
+        for j in 0..<4 {
+            let at = (4*row+j)*4*ctx.cols+4*col
+            let cells = inout grid[at..<(at+4*count)]
+            for k in 0..<count { fill_four(inout cells[(4*k)..<(4*k+4)],forward) }
+        }
+        for plane in 0..<3 {
+            let n = if plane == 0 { 16 } else { 8 }; let stride = n*ctx.cols
+            let width = n*count; let base = if plane == 0 { 0 } else { (3+plane)*(dst.count/6) }
+            let src = first.plane(plane); let shift = ctx.refs.shift[plane]
+            let scale = ctx.refs.weights[0].scale[plane]; let offset = ctx.refs.weights[0].offset[plane]
+            let start = n*(row+ctx.row_origin)*stride+n*col; let out = base+n*row*stride+n*col
+            for j in 0..<n {
+                let y = j*stride; let input = src[(start+y)..<(start+y+width)]
+                let target = inout dst[(out+y)..<(out+y+width)]
+                if scale == (1<<shift) && offset == 0 { _ = core.copy_bytes(consume target,from: input) }
+                else { weighted_row(consume target,input,scale,shift,offset) }
+            }
+        }
+        return .ok(())
+    }
+    let slot1 = ctx.backward.slots[0]
+    let backward = record_word(Vector(ref: 0,slot: i8(slot1)))
+    let second = sources.planes<Rows>(slot1,bottom,0,height,&seen)?
+    for j in 0..<4 {
+        let at = (4*row+j)*4*ctx.cols+4*col
+        let a = inout grid[at..<(at+4*count)]; let b = inout back[at..<(at+4*count)]
+        for k in 0..<count {
+            fill_four(inout a[(4*k)..<(4*k+4)],forward)
+            fill_four(inout b[(4*k)..<(4*k+4)],backward)
+        }
+    }
+    for plane in 0..<3 {
+        let n = if plane == 0 { 16 } else { 8 }; let stride = n*ctx.cols
+        let width = n*count
+        let dst_base = if plane == 0 { 0 } else { (3+plane)*(dst.count/6) }
+        let a = first.plane(plane); let b = second.plane(plane)
+        let out = dst_base+n*row*stride+n*col
+        let src = n*(row+ctx.row_origin)*stride+n*col
+        avc_kernels.blend(inout dst[out..<dst.count],a[src..<a.count],b[src..<b.count],
+            stride,width,n,ctx.primary_blend.forward[plane],ctx.primary_blend.backward[plane],ctx.primary_blend.shift[plane])
+    }
+    return .ok(())
+}
+func draw<const Rows: Int>(_ sources: borrowing Sources, _ seen: inout [Int;16], _ dst: WriteSpan<u8>, _ ctx: borrowing Context,
+    _ state: borrowing avc_reference.State, _ x: Int, _ y: Int, _ w: Int, _ h: Int, _ a: Vector, _ z: Vector) -> Result<(),i32> {
+    let bottom = 4*(y+h)+16*ctx.row_origin; let height = 16*ctx.rows
+    var mix = Blend()
+    if a.ref >= 0 {
+        let first = sources.planes<Rows>(Int(a.slot),bottom,Int(a.y),height,&seen)?
+        if z.ref < 0 {
+            compensate(consume dst,first,ctx,x,y,w,h,a,ctx.refs)
+            return .ok(())
+        }
+        let second = sources.planes<Rows>(Int(z.slot),bottom,Int(z.y),height,&seen)?
+        mix = if a.ref == 0 && z.ref == 0 && ctx.primary_blend.active { ctx.primary_blend } else { blend_for(ctx,state,a,z) }
+        if w == 4 && h == 4 && integer_bipred(inout dst[0..<dst.count],first,second,ctx,x,y,a,z,mix) { return .ok(()) }
+        compensate(inout dst[0..<dst.count],first,ctx,x,y,w,h,a,ctx.refs,true)
+        compensate(consume dst,second,ctx,x,y,w,h,z,ctx.backward,false,mix)
+    } else if z.ref >= 0 {
+        let second = sources.planes<Rows>(Int(z.slot),bottom,Int(z.y),height,&seen)?
+        compensate(consume dst,second,ctx,x,y,w,h,z,ctx.backward)
+    }
+    return .ok(())
+}
+func same_mv(_ a: Vector, _ b: Vector) -> Bool { return a.ref == b.ref && a.x == b.x && a.y == b.y }
+func b_list(_ b: ReadSpan<u8>, _ p: inout Int, _ entropy: inout avc_cabac.Reader, _ grid: WriteSpan<Vector>,
+    _ ctx: borrowing Context, _ state: borrowing avc_reference.State, _ colocated: ReadSpan<Colocated>,
+    _ groups: borrowing [Part;4], _ count: Int, _ list: Int, _ spatial: [Vector;2]) -> Result<(),i32> {
+    let stride = ctx.cols*4
+    for k in 0..<count {
+        let v = groups[k]
+        for j in 0..<(v.h/v.sh) { for i in 0..<(v.w/v.sw) {
+            let x = v.x+i*v.sw; let y = v.y+j*v.sh
+            var mv = Vector(ref: -1)
+            if v.mask == 0 {
+                let pair = direct_pair(col_at(colocated,ctx,x,y),ctx,state,spatial)?; mv = pair[list]
+            } else if (v.mask & (1<<list)) != 0 {
+                let ref = v.refs[list]
+                let slot = if list == 0 { ctx.refs.slots[ref] } else { ctx.backward.slots[ref] }
+                _ = decode_vector(b,&p,&entropy,inout grid[0..<grid.count],ctx,x,y,v.sw,v.sh,ref,slot,false)?
+                continue
+            }
+            fill_partition(inout grid[0..<grid.count],stride,x,y,v.sw,v.sh,mv)
+        } }
+    }
+    return .ok(())
+}
+public func predict_b(_ b: ReadSpan<u8>, _ p: inout Int, _ entropy: inout avc_cabac.Reader,
+    _ grid: WriteSpan<Vector>, _ backward: WriteSpan<Vector>, _ dst: WriteSpan<u8>,
+    _ pictures: borrowing core.Buffer<codec_picture.PlaneBuffer>, _ ctx: borrowing Context, _ state: borrowing avc_reference.State,
+    _ colocated: ReadSpan<Colocated>, _ mb: Int, _ kind: Int) -> Result<Bool,i32> {
+    var seen = [-1;16]; let links = avc_rows.links()
+    let sources = Sources(pictures: borrow pictures,links: borrow links,history: colocated)
+    return predict_b_rows<0>(sources,&seen,b,&p,&entropy,consume grid,consume backward,consume dst,ctx,state,mb,kind)
+}
+package func predict_b_rows<const Rows: Int>(_ sources: borrowing Sources, _ seen: inout [Int;16],
+    _ b: ReadSpan<u8>, _ p: inout Int, _ entropy: inout avc_cabac.Reader, _ grid: WriteSpan<Vector>, _ backward: WriteSpan<Vector>,
+    _ dst: WriteSpan<u8>, _ ctx: borrowing Context, _ state: borrowing avc_reference.State,
+    _ mb: Int, _ kind: Int) -> Result<Bool,i32> {
+    let x = 4*(mb%ctx.cols); let y = 4*(mb/ctx.cols); let stride = ctx.cols*4
+    var spatial = [Vector(ref: -1);2]
+    if ctx.spatial && (kind <= 0 || kind == 22) {
+        spatial[0] = spatial_base(inout grid[0..<grid.count],ctx,x,y)
+        spatial[1] = spatial_base(inout backward[0..<backward.count],ctx,x,y)
+        if spatial[0].ref < 0 && spatial[1].ref < 0 { spatial = [Vector(ref: 0);2] }
+    }
+    let constant = ctx.spatial && kind <= 0 && spatial[0].x == 0 && spatial[0].y == 0 && spatial[1].x == 0 && spatial[1].y == 0
+    if constant {
+        let pair = direct_pair(Colocated(),ctx,state,spatial)?
+        fill_partition(consume grid,stride,x,y,4,4,pair[0])
+        fill_partition(consume backward,stride,x,y,4,4,pair[1])
+        draw<Rows>(sources,&seen,consume dst,ctx,state,x,y,4,4,pair[0],pair[1])?
+        return .ok(true)
+    }
+    let colocated = if kind <= 0 || kind == 22 {
+        sources.motion_row<Rows>(ctx.backward.slots[0],mb/ctx.cols+ctx.row_origin,ctx.rows,&seen)?
+    } else { sources.history[0..<0] }
+    if kind <= 0 {
+        let unit = if ctx.direct8 { 2 } else { 1 }
+        let first = direct_pair(col_at(colocated,ctx,x,y),ctx,state,spatial)?
+        var uniform = true
+        for j in 0..<(4/unit) { for i in 0..<(4/unit) {
+            let px = x+i*unit; let py = y+j*unit
+            var pair = first
+            if i != 0 || j != 0 {
+                pair = direct_pair(col_at(colocated,ctx,px,py),ctx,state,spatial)?
+                if !same_mv(pair[0],first[0]) || !same_mv(pair[1],first[1]) { uniform = false }
+            }
+            for dy in 0..<unit { for dx in 0..<unit {
+                let at = (py+dy)*stride+px+dx; grid[at] = pair[0]; backward[at] = pair[1]
+            } }
+        } }
+        if uniform { draw<Rows>(sources,&seen,inout dst[0..<dst.count],ctx,state,x,y,4,4,first[0],first[1])? }
+        else {
+            for j in 0..<(4/unit) { for i in 0..<(4/unit) {
+                let px = x+i*unit; let py = y+j*unit; let at = py*stride+px
+                draw<Rows>(sources,&seen,inout dst[0..<dst.count],ctx,state,px,py,unit,unit,grid[at],backward[at])?
+            } }
+        }
+        return .ok(if kind < 0 { uniform } else { ctx.direct8 })
+    }
+    var groups = [Part();4]
+    let count = parts(b,&p,&entropy,kind,x,y,ctx.direct8,&groups)?
+    for list in 0..<2 { for k in 0..<count {
+        let v = groups[k]; if (v.mask & (1<<list)) == 0 { continue }
+        if list == 0 {
+            groups[k].refs[0] = ref_index(b,&p,&entropy,inout grid[0..<grid.count],ctx,v.x,v.y,v.w,v.h,ctx.refs.count)?
+        } else {
+            groups[k].refs[1] = ref_index(b,&p,&entropy,inout backward[0..<backward.count],ctx,v.x,v.y,v.w,v.h,ctx.backward.count)?
+        }
+    } }
+    b_list(b,&p,&entropy,inout grid[0..<grid.count],ctx,state,colocated,groups,count,0,spatial)?
+    b_list(b,&p,&entropy,inout backward[0..<backward.count],ctx,state,colocated,groups,count,1,spatial)?
+    var allow8 = true
+    for k in 0..<count {
+        let v = groups[k]; if v.sw < 2 || v.sh < 2 { allow8 = false }
+        for j in 0..<(v.h/v.sh) { for i in 0..<(v.w/v.sw) {
+            let px = v.x+i*v.sw; let py = v.y+j*v.sh; let at = py*stride+px
+            draw<Rows>(sources,&seen,inout dst[0..<dst.count],ctx,state,px,py,v.sw,v.sh,grid[at],backward[at])?
+        } }
+    }
+    return .ok(allow8)
+}

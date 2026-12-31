@@ -1,0 +1,94 @@
+import codec_picture
+import core
+import media_error
+
+public struct Sample: core.Columnar {
+    public let offset: Int; public let size: Int
+    public let dts: Int; public let pts: Int; public let duration: Int
+    public let description: Int; public let sync: Bool
+    public let discard: Int = 0
+}
+public enum AudioStep { case again; case frame; case end }
+public enum Fill: core.Equatable { case ready; case pending }
+// Samples kept beyond the position while the table is still growing. H.264 and
+// HEVC pictures wait for at most 16 others, so this also settles output order.
+public let ahead: Int = 64
+public let ahead_bytes: Int = 67108864
+public let settle: Int = 32
+
+public protocol Feed {
+    func timescale() -> Int
+    func descriptions() -> Int
+    func coding(_ description: Int) -> Int
+    func config(_ description: Int) -> ReadSpan<u8> from self
+    mutating func read(_ sample: Sample, _ at: Int, _ out: WriteSpan<u8>) -> Result<(),i32>
+    func available(_ sample: Sample) -> Bool { return true }
+    func complete() -> Bool
+    // Whether decoding can start at a sample although it holds no IDR picture,
+    // because the pictures that would need earlier ones are left out.
+    func recovers(_ index: Int) -> Bool { return false }
+    func adjust(_ format: inout codec_picture.Format) {}
+    mutating func fill(_ samples: inout core.Columns<Sample>, _ position: inout Int) -> Result<Fill,i32>
+    mutating func seek(_ samples: inout core.Columns<Sample>, _ tick: Int) -> Int
+    mutating func retreat(_ samples: inout core.Columns<Sample>) -> Bool
+}
+
+public struct Cursor {
+    public var feed: Unique<any Feed & Send>
+    public var samples: core.Columns<Sample>
+    public var position: Int = 0
+    public var packet: core.Buffer<u8>
+    public let length: f64
+    public var resolution: Int = 0
+    public func timescale() -> Int { return self.feed.pointee.timescale() }
+    public func duration() -> f64 { return self.length }
+    public func coding(_ description: Int) -> Int { return self.feed.pointee.coding(description) }
+    public func config(_ description: Int) -> ReadSpan<u8> from self { return self.feed.pointee.config(description) }
+    public func complete() -> Bool { return self.feed.pointee.complete() }
+    public mutating func read(_ sample: Sample, into bytes: WriteSpan<u8>) -> Result<(),i32> {
+        if sample.size != bytes.count { return .err(media_error.invalid_input) }
+        return self.feed.pointee.read(sample,0,consume bytes)
+    }
+    public mutating func read_part(_ sample: Sample, _ at: Int, into bytes: WriteSpan<u8>) -> Result<(),i32> {
+        if at < 0 || at > sample.size-bytes.count { return .err(media_error.invalid_input) }
+        return self.feed.pointee.read(sample,at,consume bytes)
+    }
+    public mutating func fill() -> Result<Fill,i32> { return self.feed.pointee.fill(&self.samples,&self.position) }
+    public mutating func next() -> Result<Optional<Sample>,i32> {
+        while self.fill()? == .pending {}
+        if self.position >= self.samples.count() { return .ok(.none) }
+        let s = self.samples[self.position]
+        if s.size > 67108864 { return .err(media_error.too_large) }
+        if !core.try_resize_buffer(&self.packet,count: s.size,fill: u8(0)) { return .err(media_error.out_of_memory) }
+        self.feed.pointee.read(s,0,self.packet.mutable_span())?
+        self.position += 1
+        return .ok(.some(s))
+    }
+    public func span(_ pts: Int, _ known: Int) -> Int {
+        if known > 0 || self.complete() { return known }
+        let table = self.samples.columns().pts; var next = 0; var last = 0
+        for i in core.max(0,self.position-17)..<table.count {
+            if table[i] > pts && (next == 0 || table[i]-pts < next) { next = table[i]-pts }
+            if table[i] < pts && (last == 0 || pts-table[i] < last) { last = pts-table[i] }
+        }
+        return if next > 0 { next } else { last }
+    }
+    package mutating func load(_ s: Sample) -> Bool {
+        if !self.feed.pointee.available(s) || !core.try_resize_buffer(&self.packet,count: s.size,fill: u8(0)) { return false }
+        if case .err(_) = self.feed.pointee.read(s,0,self.packet.mutable_span()) { return false }
+        return true
+    }
+    public mutating func seek(_ tick: Int, preroll: Int = 0) {
+        self.position = core.max(0,self.feed.pointee.seek(&self.samples,tick)-preroll)
+    }
+    public mutating func back_up(_ index: Int) -> Bool {
+        var at = index-1
+        while at > 0 && !self.samples[at].sync { at -= 1 }
+        if at >= 0 && (self.complete() || self.samples[at].sync) && self.feed.pointee.available(self.samples[at]) { self.position = at; return true }
+        if !self.complete() && self.feed.pointee.retreat(&self.samples) { self.position = 0; return true }
+        return false
+    }
+}
+public func cursor<F: Feed & Send>(_ feed: F, _ samples: core.Columns<Sample>, _ length: f64) -> Cursor {
+    return Cursor(feed: Unique<any Feed & Send>(core.unique(consume feed)),samples: consume samples,packet: core.buffer<u8>(capacity: 0),length: length)
+}

@@ -1,0 +1,26 @@
+unsafe module
+import audio_session
+import core
+import osd_notice
+import osd_text
+
+public func notice(
+    _ audio: borrowing audio_session.Session,
+    _ index: Int,
+    pending: Bool,
+    failed: Bool
+) -> core.Buffer<u8> {
+    var result = osd_notice.text(
+        if pending {
+            "Switching audio ["
+        } else if failed { "Audio switch failed; restored [" } else { "Audio [" }
+    )
+    osd_text.integer(&result, index)
+    osd_text.literal(&result, "]: ")
+    if let track = audio.track(index) {
+        for i in 0..<track.length {
+            result.append(track.label[i])
+        }
+    }
+    return consume result
+}

@@ -1,0 +1,63 @@
+import io
+import matroska
+import matroska_audio
+import matroska_metadata
+
+func kind_name(_ kind: Int) -> StaticString {
+    switch kind {
+        case 1:
+            return "video"
+        case 2:
+            return "audio"
+        case 17:
+            return "subtitle"
+        case 33:
+            return "metadata"
+        default:
+            return "other"
+    }
+}
+
+public func list(_ cursor: inout matroska.Cursor) -> Result<(), i32> {
+    cursor.index_metadata()?
+    for i in 0..<cursor.tracks.count() {
+        let track = cursor.tracks.at(i).pointee
+        let codec_id = matroska_metadata.label(&cursor, track.codec_id)?
+        let name = matroska_metadata.label(&cursor, track.name_element)?
+        let language = matroska_metadata.label(&cursor, track.language_element, missing: "eng")?
+        let kind = kind_name(track.kind)
+        print(
+            "[\(i)] \(kind) codec=\(track.codec) track_id=\(track.number) demuxer=native-\(cursor.profile) codec_id=\(codec_id) uid=\(track.uid)"
+        )
+        print(
+            "    language=\(language) title=\(name) enabled=\(track.enabled) default=\(track.default_track) forced=\(track.forced)"
+        )
+        if track.kind == 2 {
+            if matroska_audio.eligible(&cursor, i)? {
+                print("    selectable with --aid")
+            } else {
+                print("    audio requires provider playback")
+            }
+        }
+    }
+    for i in 0..<cursor.sections.count() {
+        let section = cursor.sections.at(i).pointee
+        if section.id != 0x1941a469 {
+            continue
+        }
+        var pos = section.body
+        while pos < section.end {
+            let entry = cursor.child(section, pos)?
+            pos = entry.end
+            if entry.id != 0x61a7 {
+                continue
+            }
+            let file = matroska_metadata.attachment(&cursor, entry)?
+            let name = matroska_metadata.label(&cursor, .some(file.name))?
+            let mime = matroska_metadata.label(&cursor, .some(file.media_type))?
+            let size = file.data.end - file.data.body
+            print("attachment uid=\(file.uid) name=\(name) type=\(mime) bytes=\(size)")
+        }
+    }
+    return .ok(())
+}

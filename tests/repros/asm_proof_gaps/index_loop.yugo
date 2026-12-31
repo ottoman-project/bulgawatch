@@ -1,0 +1,22 @@
+// yugoc --verify: the solver gives up on an index that grows by a stride.
+import core
+@verify unsafe func f(_ dst: WriteSpan<u8>, _ first: ReadSpan<u8>, _ stride: Int, _ width: Int, _ height: Int)
+    requires width >= 8 && height > 0 && stride >= width
+    requires MathInt(dst.count) >= (MathInt(height)-1)*MathInt(stride)+MathInt(width)
+    requires MathInt(first.count) >= (MathInt(height)-1)*MathInt(stride)+MathInt(width)
+    modifies dst
+{ asm {
+        var a: v
+        var at: x
+        var left: x = height
+        mov at, #0
+    s: invariant left > 0 && MathInt(left) <= MathInt(height)
+            invariant MathInt(at) == (MathInt(height)-MathInt(left))*MathInt(stride)
+            decreases MathInt(left)
+        ldr a.d, [first, at]
+        str a.d, [dst, at]
+        add at, at, stride
+        subs left, left, #1
+        b.ne s
+} }
+func main() { }

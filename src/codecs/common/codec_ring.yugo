@@ -1,0 +1,44 @@
+import core
+import sync
+
+struct Queue {
+    var next: Int = 0; var end: Int; var stop: Bool = false; var done: Int = 0
+}
+package struct Ring {
+    package let capacity: Int
+    let queue: Mutex<Queue>; let work: sync.Condvar; let completed: sync.Condvar
+    package func claim() -> Int {
+        var empty = { [] mutating (q: borrowing Queue) -> Bool in return !q.stop && q.next == q.end }
+        let q = self.work.wait_while(core.lock_mutex(self.queue),self.queue,&empty)
+        if q.pointee.stop { return -1 }
+        let i = q.pointee.next; q.pointee.next += 1; return i%self.capacity
+    }
+    package func finish(_ slot: Int) {
+        let q = core.lock_mutex(self.queue); q.pointee.done |= 1<<slot
+        drop(q); self.completed.notify_one()
+    }
+    package func wait_for(_ slot: Int) {
+        var busy = { [slot] mutating (q: borrowing Queue) -> Bool in return (q.done & (1<<slot)) == 0 }
+        let held = self.completed.wait_while(core.lock_mutex(self.queue),self.queue,&busy)
+        drop(held)
+    }
+    package func submit(_ slot: Int) {
+        let q = core.lock_mutex(self.queue); assert(slot == q.pointee.end%self.capacity)
+        q.pointee.done &= ~(1<<slot); q.pointee.end += 1
+        drop(q); self.work.notify_one()
+    }
+    // Pictures that nobody has claimed yet are dropped. Claimed ones only
+    // depend on earlier claims and finish normally.
+    package func stop() {
+        let q = core.lock_mutex(self.queue); q.pointee.stop = true
+        drop(q); self.work.notify_all()
+    }
+}
+
+package func ring(_ capacity: Int, queued: Int = 0) -> Optional<sync.Shared<Ring>> {
+    assert(capacity > 0 && capacity < 64 && queued <= capacity)
+    guard case .ok(let queue) = core.try_mutex(Queue(end: queued),allocator: core.allocator()) else { return .none }
+    let r = Ring(capacity: capacity,queue: consume queue,work: sync.condvar(),completed: sync.condvar())
+    guard case .ok(let shared) = sync.try_shared(consume r,allocator: core.allocator()) else { return .none }
+    return .some(consume shared)
+}

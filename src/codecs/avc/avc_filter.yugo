@@ -1,0 +1,247 @@
+import raw
+import core
+import avc_deblock
+import avc_block
+import avc_macro
+import avc_motion
+import avc_tables
+
+func dist(_ a: Int, _ b: Int) -> Int { return if a > b { a-b } else { b-a } }
+public struct Slice {
+    public let first: Int; public let end: Int; public let across: Bool
+    public let chroma: [Int; 2]; public let alpha: Int; public let beta: Int
+}
+
+public struct Block: core.Columnar {
+    public var qp: u8 = 0
+    public var flags: u8 = 0
+    public var coded: u16 = 0
+}
+let intra: u8 = 1
+let wide: u8 = 2
+public let uniform_motion: u8 = 4
+package let quadrant_motion: u8 = 32
+let zero_l0: u8 = 8
+let zero_l1: u8 = 16
+let list_mask: u8 = zero_l0 | zero_l1
+package let zero_forward_skip: u8 = uniform_motion | zero_l0
+package let zero_bipred_skip: u8 = uniform_motion | list_mask
+package func skip_flags(_ forward: avc_motion.Vector, _ backward: avc_motion.Vector) -> u8 {
+    if forward.ref > 0 || backward.ref > 0 || (forward.x | forward.y | backward.x | backward.y) != 0 { return uniform_motion }
+    return uniform_motion | (if forward.ref == 0 { zero_l0 } else { u8(0) }) | (if backward.ref == 0 { zero_l1 } else { u8(0) })
+}
+public func block(_ m: borrowing avc_macro.Info, _ qp: Int, _ single_partition: Bool) -> Block {
+    let flags = (if m.intra { intra } else { u8(0) }) | (if m.transform8 { wide } else { u8(0) }) |
+        (if single_partition { uniform_motion } else { u8(0) })
+    var mask = u16(0)
+    if !m.intra && (m.cbp & 15) != 0 {
+        if m.transform8 {
+            let quadrants = [u16(0x0033),0x00cc,0x3300,0xcc00]
+            for i in 0..<4 { if (m.nonzero8 & u8(1<<i)) != 0 { mask |= quadrants[i] } }
+        } else {
+            for i in 0..<16 { if m.nonzero[i] != 0 { mask |= u16(1<<i) } }
+        }
+    }
+    return Block(qp: u8(qp), flags: flags, coded: mask)
+}
+
+let strong_edge: Int = 0x100
+let motion_bits: Int = 0x55
+let segment_bits: [u8;16] = [0,1,4,5,16,17,20,21,64,65,68,69,80,81,84,85]
+
+const func make_limit_pairs(_ tc: borrowing [i16;208]) -> [u32;832] {
+    var pairs = [u32(0);832]
+    for a in 0..<52 { for pair in 0..<16 {
+        let first = pair&3; let second = pair>>2
+        let lo = if first == 0 { u32(255) } else { u32(tc[4*a+first]) }
+        let hi = if second == 0 { u32(255) } else { u32(tc[4*a+second]) }
+        pairs[16*a+pair] = (lo | (hi<<16))*0x0101
+    } }
+    return pairs
+}
+let chroma_pairs: [u32;832] = make_limit_pairs(avc_tables.tc0)
+const func make_luma_pairs(_ chroma: borrowing [u32;832]) -> [u64;832] {
+    var pairs = [u64(0);832]
+    for i in 0..<832 {
+        let c = u64(chroma[i])
+        let halves = (c&0xffff) | ((c>>16)<<32)
+        pairs[i] = halves | (halves<<16)
+    }
+    return pairs
+}
+let luma_pairs: [u64;832] = make_luma_pairs(chroma_pairs)
+unsafe func filter_luma(_ dst: *mut u8, _ first: Int, _ stride: Int, _ vertical: Bool,
+    _ a: Int, _ beta_index: Int, _ strengths: Int) {
+    let alpha = Int(avc_tables.alpha[a]); let beta = Int(avc_tables.beta[beta_index])
+    if alpha == 0 || beta == 0 { return }
+    if !vertical && strengths != strong_edge && (strengths&15) != 0 && (strengths>>4) != 0 {
+        let low = luma_pairs[16*a+(strengths&15)]
+        let high = luma_pairs[16*a+(strengths>>4)]
+        avc_deblock.normal_horizontal_at(raw.offset(dst,by: first),stride,alpha,beta,low,high)
+        return
+    }
+    let along = if vertical { stride } else { 1 }
+    for group in 0..<2 {
+        let at = first+group*8*along
+        if strengths == strong_edge {
+            avc_deblock.filter_at(raw.offset(dst,by: at),stride,vertical,false,alpha,beta,0,true)
+        } else {
+            let pair = (strengths>>(4*group))&15
+            if pair == 0 { continue }
+            let limits = luma_pairs[16*a+pair]
+            avc_deblock.filter_at(raw.offset(dst,by: at),stride,vertical,false,alpha,beta,limits,false)
+        }
+    }
+}
+unsafe func filter_chroma(_ dst: *mut u8, _ first: Int, _ stride: Int, _ vertical: Bool,
+    _ a: Int, _ beta_index: Int, _ strengths: Int, _ plane_size: Int, _ planes: Int) {
+    let alpha = Int(avc_tables.alpha[a]); let beta = Int(avc_tables.beta[beta_index])
+    if alpha == 0 || beta == 0 { return }
+    if strengths == strong_edge {
+        for i in 0..<planes {
+            let at = first+i*plane_size
+            avc_deblock.filter_at(raw.offset(dst,by: at),stride,vertical,true,alpha,beta,0,true)
+        }
+    } else {
+        let low = chroma_pairs[16*a+(strengths&15)]
+        let high = chroma_pairs[16*a+(strengths>>4)]
+        let limits = u64(low) | (u64(high)<<32)
+        for i in 0..<planes {
+            let at = first+i*plane_size
+            avc_deblock.filter_at(raw.offset(dst,by: at),stride,vertical,true,alpha,beta,limits,false)
+        }
+    }
+}
+
+func coded_edge(_ current: u16, _ previous: u16, _ edge: Int, _ vertical: Bool) -> Int {
+    let prev_edge = (edge+3)&3
+    if vertical {
+        let column = ((Int(current)>>edge) | (Int(previous)>>prev_edge)) & 0x1111
+        return ((column*0x1248)>>12)&15
+    }
+    return ((Int(current)>>(4*edge)) | (Int(previous)>>(4*prev_edge))) & 15
+}
+func matches(_ a: avc_motion.Vector, _ b: avc_motion.Vector) -> Bool {
+    return a.slot == b.slot && (a.slot < 0 || (dist(Int(a.x),Int(b.x)) < 4 && dist(Int(a.y),Int(b.y)) < 4))
+}
+func motion_strength(_ motion: ReadSpan<avc_motion.Vector>, _ backward: ReadSpan<avc_motion.Vector>,
+    _ k: Int, _ n: Int) -> Int {
+    let a = motion[k]; let b = motion[n]
+    if backward.count == 0 { return if matches(a,b) { 0 } else { 1 } }
+    let c = backward[k]; let d = backward[n]
+    return if (matches(a,b) && matches(c,d)) || (matches(a,d) && matches(c,b)) { 0 } else { 1 }
+}
+@inline(.always) func inter_strengths(_ mask: Int, _ current: u8, _ previous: u8, _ edge: Int,
+    _ vertical: Bool, _ grid: Int, _ stride4: Int,
+    _ motion: ReadSpan<avc_motion.Vector>, _ backward: ReadSpan<avc_motion.Vector>) -> Int {
+    if mask == 15 { return 0xaa }
+    let segments = Int(segment_bits[mask])
+    var strengths = segments<<1
+    let across = if vertical { 1 } else { stride4 }
+    if (current & previous & uniform_motion) != 0 || ((edge&1) != 0 && (current & quadrant_motion) != 0) {
+        if edge == 0 && motion_strength(motion,backward,grid,grid-across) != 0 {
+            strengths |= motion_bits ^ segments
+        }
+        return strengths
+    }
+    if motion.count == 0 { return strengths }
+    let start = grid + edge*across
+    let along = if vertical { stride4 } else { 1 }
+    if (current & (uniform_motion|quadrant_motion)) != 0 && (previous & (uniform_motion|quadrant_motion)) != 0 {
+        for half in 0..<2 {
+            let uncoded = (5<<(4*half)) & ~segments
+            if uncoded == 0 { continue }
+            let k = start+2*half*along
+            if motion_strength(motion,backward,k,k-across) != 0 { strengths |= uncoded }
+        }
+    } else {
+        for part in 0..<4 {
+            if (mask & (1<<part)) != 0 { continue }
+            let k = start+part*along
+            strengths |= motion_strength(motion,backward,k,k-across)<<(2*part)
+        }
+    }
+    return strengths
+}
+public func slice(_ dst: WriteSpan<u8>, _ cols: Int, _ mbs: borrowing core.ColumnsRead<Block>,
+    _ motion: ReadSpan<avc_motion.Vector>, _ backward: ReadSpan<avc_motion.Vector>, _ filter: Slice) {
+    filter_range(consume dst,cols,mbs.qp,mbs.flags,mbs.coded,motion,backward,filter,filter.first,filter.end)
+}
+package func filter_range(_ dst: WriteSpan<u8>, _ cols: Int, _ qp_values: ReadSpan<u8>, _ flags: ReadSpan<u8>,
+    _ coded: ReadSpan<u16>, _ motion: ReadSpan<avc_motion.Vector>, _ backward: ReadSpan<avc_motion.Vector>,
+    _ filter: Slice, _ start_mb: Int, _ end_mb: Int) {
+    if start_mb >= end_mb { return }
+    let total = qp_values.count
+    assert(cols > 0 && cols <= total && total % cols == 0)
+    assert(start_mb >= 0 && end_mb <= total && total <= dst.count/384)
+    let stride4 = cols &* 4; let luma_stride = cols &* 16; let chroma_stride = cols &* 8
+    let plane_size = total &* 64
+    // Both threshold tables are zero below index 16. Chroma QP never
+    // exceeds luma QP plus the largest positive chroma offset, even when
+    // the two boundary QPs are mapped separately before averaging.
+    let min_plane_qp = 16-core.clamp(core.min(filter.alpha,filter.beta),lower: -51,upper: 51)
+    let min_filter_qp = min_plane_qp-core.clamp(core.max(filter.chroma[0],filter.chroma[1]),lower: 0,upper: 51)
+    extent blocks of (qp_values, flags, coded) {
+        var row = start_mb - start_mb%cols
+        while row < end_mb {
+            let row_end = row &+ cols
+            for mb in core.max(row,start_mb)..<core.min(row_end,end_mb) {
+                let mb_x = mb &- row
+                guard let current_mb = blocks.index(mb) else { core.panic("invalid macroblock index") }
+                let current_flags = flags[current_mb]
+                let lists = current_flags & list_mask
+                if lists != 0 && mb_x > 0 && mb-cols >= filter.first &&
+                    (flags[mb-1]&list_mask) == lists && (flags[mb-cols]&list_mask) == lists { continue }
+                let grid = (row &* 16) &+ (mb_x &* 4)
+                let current_qp = Int(qp_values[current_mb])
+                let current_cb = avc_block.chroma_qp(current_qp,filter.chroma[0])
+                let shared = filter.chroma[0] == filter.chroma[1]
+                let current_cr = if shared { current_cb } else { avc_block.chroma_qp(current_qp,filter.chroma[1]) }
+                // Internal edges use current_qp. A boundary can still pass on its mean QP.
+                let edges = if current_qp < min_filter_qp || ((current_flags & uniform_motion) != 0 && coded[current_mb] == 0) { 1 } else { 4 }
+                for direction in 0..<2 { for edge in 0..<edges {
+                    if (current_flags & wide) != 0 && (edge&1) != 0 { continue }
+                    let vertical = direction == 0
+                    if edge == 0 && (if vertical { mb_x == 0 } else { row == 0 }) { continue }
+                    let prev = if edge > 0 { mb } else { mb - (if vertical { 1 } else { cols }) }
+                    if !filter.across && prev < filter.first { continue }
+                    guard let previous_mb = blocks.index(prev) else { core.panic("invalid neighboring macroblock index") }
+                    if edge == 0 && lists != 0 && prev >= filter.first && (flags[previous_mb]&list_mask) == lists { continue }
+                    let previous_qp = if edge == 0 { Int(qp_values[previous_mb]) } else { current_qp }
+                    let qp = (previous_qp+current_qp+1)>>1
+                    if qp < min_filter_qp { continue }
+                    let previous_flags = flags[previous_mb]
+                    var strengths = 0
+                    if ((current_flags | previous_flags) & intra) != 0 {
+                        strengths = if edge == 0 { strong_edge } else { 0xff }
+                    } else {
+                        let mask = coded_edge(coded[current_mb],coded[previous_mb],edge,vertical)
+                        strengths = inter_strengths(mask,current_flags,previous_flags,edge,vertical,grid,stride4,motion,backward)
+                    }
+                    if strengths == 0 { continue }
+                    let y_step = if vertical { 1 } else { luma_stride }; let c_step = if vertical { 1 } else { chroma_stride }
+                    let y = (row &* 256) &+ (mb_x &* 16) &+ ((4*edge-4) &* y_step)
+                    unsafe {
+                        filter_luma(&dst[0],y,luma_stride,vertical,core.clamp(qp+filter.alpha,lower: 0,upper: 51),
+                            core.clamp(qp+filter.beta,lower: 0,upper: 51),strengths)
+                    }
+                    if (edge&1) != 0 { continue }
+                    let cb = (4 &* plane_size) &+ (row &* 64) &+ (mb_x &* 8) &+ ((2*edge-4) &* c_step)
+                    let groups = if shared { 1 } else { 2 }
+                    let planes = if shared { 2 } else { 1 }
+                    for i in 0..<groups {
+                        let offset = filter.chroma[i]
+                        let current = if i == 0 { current_cb } else { current_cr }
+                        let cqp = if previous_qp == current_qp { current } else { (avc_block.chroma_qp(previous_qp,offset)+current+1)>>1 }
+                        unsafe {
+                            filter_chroma(&dst[0],cb+i*plane_size,chroma_stride,vertical,
+                                core.clamp(cqp+filter.alpha,lower: 0,upper: 51),core.clamp(cqp+filter.beta,lower: 0,upper: 51),
+                                strengths,plane_size,planes)
+                        }
+                    }
+                } }
+            }
+            row = row_end
+        }
+    }
+}

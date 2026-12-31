@@ -1,0 +1,25 @@
+// yugoc --verify: index_loop.yugo with address registers is proved.
+import core
+@verify unsafe func f(_ dst: WriteSpan<u8>, _ first: ReadSpan<u8>, _ stride: Int, _ width: Int, _ height: Int)
+    requires width >= 8 && height > 0 && stride >= width
+    requires MathInt(dst.count) >= (MathInt(height)-1)*MathInt(stride)+MathInt(width)
+    requires MathInt(first.count) >= (MathInt(height)-1)*MathInt(stride)+MathInt(width)
+    modifies dst
+{ asm {
+        var a: v
+        var to, from: x
+        var left: x = height
+        mov to, dst
+        mov from, first
+    s: invariant left > 0 && MathInt(left) <= MathInt(height)
+            invariant MathInt(to) == (MathInt(height)-MathInt(left))*MathInt(stride)
+            invariant MathInt(from) == (MathInt(height)-MathInt(left))*MathInt(stride)
+            decreases MathInt(left)
+        ldr a.d, [from]
+        str a.d, [to]
+        add to, to, stride
+        add from, from, stride
+        subs left, left, #1
+        b.ne s
+} }
+func main() { }

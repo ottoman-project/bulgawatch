@@ -1,0 +1,13 @@
+unsafe module
+import core
+import raw
+func main() -> Int {
+    var from = core.buffer_repeating(u8(1),count: 16384); var to = core.buffer_repeating(u8(0),count: 16384); var sum = 0
+    let a: *mut u8 = &from.mutable_span()[0]; let b: *mut u8 = &to.mutable_span()[0]
+    for i in 0..<100000000 {
+        let at = (i*37)&8191
+        raw.copy_elements(raw.offset(b,by: at),from: raw.as_const(raw.offset(a,by: at)),count: 20+(i&63))
+        sum += Int(*raw.offset(b,by: at))
+    }
+    return if sum > 0 { 0 } else { 1 }
+}

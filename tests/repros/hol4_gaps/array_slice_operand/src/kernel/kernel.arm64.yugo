@@ -1,0 +1,5 @@
+// Fails to build with E0901, invalid MIR: a slice of a borrowed array written directly as an asm operand.
+// It builds when the slice is first bound with `let` outside the block.
+public func first(_ table: borrowing [u64; 4]) -> u64 {
+    unsafe { return asm -> (value: u64) { let data: x = table[0..<4]; ldr value, [data] } }
+}

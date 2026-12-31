@@ -1,0 +1,138 @@
+import core
+import vvc_params
+import media_error
+
+public struct Filters {
+    public var valid: Bool = false; public var luma: Bool = false; public var chroma: Bool = false
+    public var coef: [[i8;12];25] = [[i8(0);12];25]; public var clip: [[u8;12];25] = [[u8(0);12];25]
+    public var clipped: Bool = false; public var chroma_clipped: Bool = false
+    public var choices: Int = 0; public var chroma_coef: [[i8;6];8] = [[i8(0);6];8]; public var chroma_clip: [[u8;6];8] = [[u8(0);6];8]
+    public var cross_count: [Int;2] = [0;2]; public var cross: [[[i8;7];4];2] = [[[i8(0);7];4];2]
+}
+
+public struct Mapping {
+    public var valid: Bool = false; public var low: Int = 0; public var high: Int = 15
+    public var delta: [i32;16] = [i32(0);16]; public var chroma: Int = 0
+}
+public struct Scaling {
+    public var valid: Bool = false
+    public var matrix: [[u8;64];28] = [[u8(16);64];28]; public var dc: [u8;14] = [u8(16);14]
+}
+public enum Kind { case filters; case mapping; case scaling; case other }
+
+func signed(_ b: inout vvc_params.Bits, _ limit: Int) -> Result<Int,i32> {
+    let v = b.up_to(limit)?
+    return .ok(if v != 0 && b.flag()? { -v } else { v })
+}
+func filters(_ b: inout vvc_params.Bits, _ has_chroma: Bool) -> Result<Filters,i32> {
+    var f = Filters(); f.luma = b.flag()?; var cross = [false;2]
+    if has_chroma { f.chroma = b.flag()?; cross[0] = b.flag()?; cross[1] = b.flag()? }
+    if f.luma {
+        f.clipped = b.flag()?; let count = b.up_to(24)?+1; var which = [0;25]
+        if count > 1 {
+            let n = vvc_params.bits_for(count)
+            for i in 0..<25 { which[i] = b.u(n)?; if which[i] >= count { return .err(media_error.invalid_input) } }
+        }
+        var coef = [[i8(0);12];25]; var clip = [[u8(0);12];25]
+        for i in 0..<count { for j in 0..<12 {
+            let v = signed(&b,128)?
+            if v > 127 { return .err(media_error.invalid_input) }
+            coef[i][j] = i8(v)
+        } }
+        if f.clipped { for i in 0..<count { for j in 0..<12 { clip[i][j] = u8(b.u(2)?) } } }
+        for i in 0..<25 { f.coef[i] = coef[which[i]]; f.clip[i] = clip[which[i]] }
+    }
+    if f.chroma {
+        f.chroma_clipped = b.flag()?; f.choices = b.up_to(7)?+1
+        for i in 0..<f.choices {
+            for j in 0..<6 {
+                let v = signed(&b,128)?
+                if v > 127 { return .err(media_error.invalid_input) }
+                f.chroma_coef[i][j] = i8(v)
+            }
+            if f.chroma_clipped { for j in 0..<6 { f.chroma_clip[i][j] = u8(b.u(2)?) } }
+        }
+    }
+    for c in 0..<2 {
+        if !cross[c] { continue }
+        f.cross_count[c] = b.up_to(3)?+1
+        for k in 0..<f.cross_count[c] { for j in 0..<7 {
+            let n = b.u(3)?
+            if n > 0 { let v = 1<<(n-1); f.cross[c][k][j] = i8(if b.flag()? { -v } else { v }) }
+        } }
+    }
+    f.valid = true
+    return .ok(f)
+}
+func mapping(_ b: inout vvc_params.Bits, _ has_chroma: Bool) -> Result<Mapping,i32> {
+    var m = Mapping(); m.low = b.up_to(15)?; m.high = 15-b.up_to(15)?
+    if m.high < m.low { return .err(media_error.invalid_input) }
+    let n = b.up_to(14)?+1
+    for i in m.low..<(m.high+1) { let v = b.u(n)?; m.delta[i] = i32(if v > 0 && b.flag()? { -v } else { v }) }
+    if has_chroma { let v = b.u(3)?; m.chroma = if v > 0 && b.flag()? { -v } else { v } }
+    m.valid = true
+    return .ok(m)
+}
+
+func deltas(_ b: inout vvc_params.Bits, _ size: Int, _ first: Int, _ corner: Bool, _ m: inout [u8;64]) -> Result<(),i32> {
+    var next = first; var x = 0; var y = 0
+    for _ in 0..<(size*size) {
+        if !(corner && x >= 4 && y >= 4) { next += b.within(-128,127)? }
+        let at = y*size+x; let v = (Int(m[at])+next)&255
+        if v == 0 { return .err(media_error.invalid_input) }
+        m[at] = u8(v)
+        while true {
+            x += 1; y -= 1
+            if y < 0 { y = x; x = 0 }
+            if (x < size && y < size) || (x >= size && y >= size) { break }
+        }
+    }
+    return .ok(())
+}
+
+func matrix(_ b: inout vvc_params.Bits, _ id: Int, _ prior: ReadSpan<[u8;64]>, _ prior_dc: ReadSpan<u8>, _ m: inout [u8;64]) -> Result<Int,i32> {
+    let copy = b.flag()?; let predicted = !copy && b.flag()?; let family = if id < 2 { 0 } else { if id < 8 { 2 } else { 8 } }
+    var dc = if copy || predicted { 16 } else { 8 }; m = [u8(dc);64]
+    if (copy || predicted) && id != family {
+        let back = b.up_to(id-family)?
+        if back > 0 { m = prior[id-back]; dc = if id-back > 13 { Int(prior_dc[id-back-14]) } else { Int(m[0]) } }
+    }
+    if !copy {
+        var first = 0
+        if id > 13 { first = b.within(-128,127)?; dc = (dc+first)&255 }
+        deltas(&b,if id < 2 { 2 } else { if id < 8 { 4 } else { 8 } },first,id > 25,&m)?
+    }
+    return if dc == 0 { .err(media_error.invalid_input) } else { .ok(dc) }
+}
+// This stays short because the compiler's borrow analysis grows with the
+// number of matrix elements times the number of steps.
+func scaling(_ b: inout vvc_params.Bits, _ has_chroma: Bool, _ s: inout Scaling) -> Result<(),i32> {
+    for id in 0..<28 {
+        if !(has_chroma || id%3 == 2 || id == 27) { continue }
+        var m = [u8(16);64]; let dc = matrix(&b,id,core.read_span(s.matrix),core.read_span(s.dc),&m)?
+        s.matrix[id] = m
+        if id > 13 { s.dc[id-14] = u8(dc) }
+    }
+    s.valid = true
+    return .ok(())
+}
+
+public struct Sets {
+    public var filters: [Filters;8] = [Filters();8]; public var mappings: [Mapping;4] = [Mapping();4]; public var scalings: [Scaling;8] = [Scaling();8]
+    public mutating func add(_ rbsp: ReadSpan<u8>) -> Result<Kind,i32> {
+        var b = vvc_params.Bits(bytes: rbsp); let kind = b.u(3)?; let id = b.u(5)?; let chroma = b.flag()?
+        if kind == 0 {
+            if id > 7 { return .err(media_error.invalid_input) }
+            let f = filters(&b,chroma)?; self.filters[id] = f; return .ok(.filters)
+        }
+        if kind == 1 {
+            if id > 3 { return .err(media_error.invalid_input) }
+            let m = mapping(&b,chroma)?; self.mappings[id] = m; return .ok(.mapping)
+        }
+        if kind == 2 {
+            if id > 7 { return .err(media_error.invalid_input) }
+            var s = Scaling(); scaling(&b,chroma,&s)?; self.scalings[id] = s; return .ok(.scaling)
+        }
+        return .ok(.other)
+    }
+}

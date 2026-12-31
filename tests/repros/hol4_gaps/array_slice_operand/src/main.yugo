@@ -1,0 +1,5 @@
+import kernel
+func main() -> Int {
+    let table: [u64; 4] = [0, 1, 2, 3]
+    return Int(kernel.first(table))
+}

@@ -1,0 +1,234 @@
+unsafe module
+import core
+import osd_notice
+import osd_text
+import subtitle_files
+import subtitle_input
+import subtitle_session
+import subtitles
+
+public enum Choice: core.Equatable {
+    case off
+    case embedded
+    case file
+}
+
+public struct Controls {
+    public var choice: Choice
+    public var index: Int
+    public var language: [u8; 16]
+    public var files: core.Buffer<subtitle_files.File>
+    let path: core.Array<u8>
+    let origin: f64
+    var feeds: core.Buffer<subtitle_session.Session>
+    var pending: core.Buffer<subtitle_input.Event>
+    var offset: Int
+    var trials: core.Buffer<subtitle_session.Session>
+    var trial: Choice
+    var trial_index: Int
+    var switching: Bool
+    var named: Bool
+    public var refused: Bool
+    var held: Bool
+
+    public mutating func attach(_ session: subtitle_session.Session, _ choice: Choice, _ index: Int) {
+        self.feeds.clear()
+        self.feeds.append(consume session)
+        self.pending.clear()
+        self.offset = 0
+        self.held = false
+        self.choice = choice
+        self.index = index
+    }
+    public mutating func deliver(_ track: borrowing subtitles.Track, _ limit: Int) -> Result<Int, i32> {
+        if self.feeds.count() == 0 {
+            return .ok(0)
+        }
+        if self.offset == self.pending.count() {
+            let status = self.feeds[0].snapshot()
+            self.pending = self.feeds[0].take_events()
+            self.offset = 0
+            if self.pending.count() == 0 && status.state != .loading && status.state != .ready {
+                self.feeds.clear()
+                return if status.state == .failed { .err(status.error) } else { .ok(0) }
+            }
+        }
+        let end = core.min(self.pending.count(), self.offset + limit)
+        let count = end - self.offset
+        while self.offset < end {
+            if case .err(let code) = track.append(self.pending[self.offset]) {
+                self.feeds.clear()
+                self.pending.clear()
+                self.offset = 0
+                return .err(code)
+            }
+            self.offset += 1
+        }
+        return .ok(count)
+    }
+    public func reading() -> Bool {
+        return self.feeds.count() > 0
+    }
+    public func seek(_ seconds: f64) {
+        for i in 0..<self.feeds.count() {
+            self.feeds[i].seek(seconds)
+        }
+        for i in 0..<self.trials.count() {
+            self.trials[i].seek(seconds)
+        }
+    }
+    public mutating func hold(_ held: Bool) {
+        if held != self.held && self.feeds.count() > 0 {
+            self.held = held
+            self.feeds[0].hold(held)
+        }
+    }
+    mutating func attempt(_ choice: Choice, _ index: Int, _ seconds: f64) {
+        self.trials.clear()
+        self.named = false
+        self.trial = choice
+        self.trial_index = index
+        if choice == .embedded {
+            self.trials.append(
+                subtitle_session.start(
+                    self.path.span(),
+                    stream: subtitle_input.after(index),
+                    origin: self.origin,
+                    begin: seconds
+                )
+            )
+        } else if choice == .file {
+            self.trials.append(
+                subtitle_session.start(
+                    self.files[index].path.span(),
+                    stream: subtitle_input.external_file,
+                    origin: 0.0
+                )
+            )
+        }
+    }
+    mutating func attempt_file(_ index: Int, _ seconds: f64) {
+        self.attempt(if index < self.files.count() { .file } else { .off }, index, seconds)
+    }
+    public mutating func next(_ seconds: f64) {
+        if self.switching {
+            return
+        }
+        self.switching = true
+        if self.choice == .file {
+            self.attempt_file(self.index + 1, seconds)
+        } else {
+            self.attempt(.embedded, if self.choice == .off { -1 } else { self.index }, seconds)
+        }
+    }
+    public mutating func add(_ path: ReadSpan<u8>, _ seconds: f64) {
+        let known = self.files.count()
+        let place = subtitle_files.include(&self.files, path)
+        if self.files.count() > known && self.choice == .file {
+            self.index += 1
+        }
+        self.switching = true
+        self.attempt(.file, place, seconds)
+        self.named = true
+    }
+    func file_name() -> core.Buffer<u8> {
+        var result = osd_notice.text("Subtitles: ")
+        osd_text.file_name(&result, self.files[self.index].path.span())
+        return consume result
+    }
+    public mutating func poll(_ track: inout subtitles.Track, _ seconds: f64) -> Optional<core.Buffer<u8>> {
+        if !self.switching {
+            return .none
+        }
+        self.refused = false
+        if self.trials.count() == 0 {
+            let had = self.choice != .off
+            self.feeds.clear()
+            self.pending.clear()
+            self.offset = 0
+            self.choice = .off
+            self.index = -1
+            self.switching = false
+            let delay = track.delay_ms()
+            track = subtitles.empty()
+            track.set_delay(delay)
+            return .some(osd_notice.text(if had { "Subtitles: off" } else { "No subtitle tracks" }))
+        }
+        let status = self.trials[0].snapshot()
+        if status.state == .loading || (status.state == .ready && self.trial == .file) {
+            return .none
+        }
+        if status.state != .failed {
+            if let header = self.trials[0].take_header() {
+                if case .ok(let prepared) = subtitles.prepare(header.bytes.span(), header.fonts) {
+                    let delay = track.delay_ms()
+                    track = consume prepared
+                    track.set_delay(delay)
+                    if let session = self.trials.pop() {
+                        let choice = self.trial
+                        let index = if choice == .file { self.trial_index } else { header.stream }
+                        self.attach(consume session, choice, index)
+                        self.switching = false
+                    }
+                    if self.choice == .file {
+                        return .some(self.file_name())
+                    }
+                    self.language = header.label.language
+                    var message = osd_notice.text("Subtitles [")
+                    osd_text.integer(&message, self.index)
+                    osd_text.literal(&message, "]: ")
+                    for i in 0..<header.label.length {
+                        message.append(header.label.label[i])
+                    }
+                    return .some(consume message)
+                }
+            }
+        }
+        if self.named {
+            self.trials.clear()
+            self.named = false
+            self.switching = false
+            self.refused = true
+            var message = osd_notice.text("Could not load ")
+            osd_text.file_name(&message, self.files[self.trial_index].path.span())
+            return .some(consume message)
+        }
+        self.attempt_file(if self.trial == .file { self.trial_index + 1 } else { 0 }, seconds)
+        return .none
+    }
+    public mutating func clear(_ track: inout subtitles.Track) {
+        self.stop()
+        self.pending.clear()
+        self.offset = 0
+        self.choice = .off
+        self.index = -1
+        track = subtitles.empty()
+    }
+    public mutating func stop() {
+        self.trials.clear()
+        self.feeds.clear()
+    }
+}
+
+public func create(_ path: ReadSpan<u8>, _ origin: f64, _ files: core.Buffer<subtitle_files.File>) -> Controls {
+    var name = core.buffer<u8>(capacity: path.count)
+    let _ = core.try_append_bytes(&name, path)
+    return Controls(
+        choice: .off,
+        index: -1,
+        language: [0; 16],
+        files: consume files,
+        path: core.freeze(consume name),
+        origin: origin,
+        feeds: core.buffer<subtitle_session.Session>(capacity: 1),
+        pending: core.buffer<subtitle_input.Event>(capacity: 0),
+        offset: 0,
+        trials: core.buffer<subtitle_session.Session>(capacity: 1),
+        trial: .off,
+        trial_index: -1,
+        switching: false,
+        named: false,
+        refused: false,
+        held: false
+    )
+}

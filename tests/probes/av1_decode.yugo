@@ -1,0 +1,110 @@
+unsafe module
+import av1
+import av1_header
+import codec_picture
+import core
+import io
+import matroska
+import matroska_video
+import mp4
+import mp4_cursor
+import sample_video
+import isobmff
+import probe_status
+import media_error
+import system
+import vpx_file
+import vpx_output
+
+func nanos() -> Int uses system.Clock {
+    switch system.Clock.monotonic() { case .ok(let t): return t.seconds*1000000000+t.nanoseconds; case .err(_): return 0 }
+}
+func has(_ args: borrowing core.Array<core.Array<u8>>, _ name: StaticString) -> Bool {
+    for i in 1..<args.count() { if core.bytes_equal(args[i].span(),core.string_bytes(name)) { return true } }
+    return false
+}
+func number(_ args: borrowing core.Array<core.Array<u8>>, _ name: StaticString) -> Int {
+    for i in 1..<(args.count()-1) {
+        if !core.bytes_equal(args[i].span(),core.string_bytes(name)) { continue }
+        var n = 0
+        for c in args[i+1].span() { if c < 48 || c > 57 || n > 1000000000 { return -1 }; n = 10*n+Int(c)-48 }
+        return n
+    }
+    return -1
+}
+
+func damage(_ d: inout av1.Decoder, _ b: ReadSpan<u8>, _ round: Int) -> Result<(),i32> {
+    var bad = core.buffer<u8>(capacity: 0)
+    if !core.try_append_bytes(&bad,b[0..<(b.count-1-(b.count*(round%7))/8)]) { return .err(media_error.out_of_memory) }
+    reject(&d,bad.span(),bad.count() > 2)?
+    bad.clear()
+    if !shorten(b,&bad)? { return .ok(()) }
+    return reject(&d,bad.span(),true)
+}
+func reject(_ d: inout av1.Decoder, _ bad: ReadSpan<u8>, _ certain: Bool) -> Result<(),i32> {
+    var before = core.buffer<u8>(capacity: 0)
+    if !core.try_append_bytes(&before,d.pixels()) { return .err(media_error.out_of_memory) }
+    if case .ok(_) = d.decode(bad) { if certain { return .err(probe_status.verification_failed) } }
+    return if core.bytes_equal(before.span(),d.pixels()) { .ok(()) } else { .err(probe_status.verification_failed) }
+}
+// Drop half of the last frame's data and correct its size field. The headers
+// stay valid, so decoding only fails once the samples run out. False when the
+// unit does not end in a frame large enough for that.
+func shorten(_ b: ReadSpan<u8>, _ out: inout core.Buffer<u8>) -> Result<Bool,i32> {
+    var at = 0; var first = 0; var start = 0; var end = 0; var kind = 0
+    while at < b.count { first = at; let o = av1_header.next_obu(b,&at)?; start = o.start; end = o.end; kind = o.kind }
+    if kind != av1_header.obu_frame || end != b.count || end-start < 400 { return .ok(false) }
+    var size = (end-start)/2; let field = first+(if (b[first]&4) != 0 { 2 } else { 1 })
+    if !core.try_append_bytes(&out,b[0..<(start+size)]) { return .err(media_error.out_of_memory) }
+    for i in field..<start { out[i] = u8((size&127)|(if i+1 < start { 128 } else { 0 })); size = size>>7 }
+    return .ok(true)
+}
+func webm(_ args: borrowing core.Array<core.Array<u8>>, _ target: Int) -> Result<(),i32> {
+    var s = matroska_video.open(matroska.open(args[args.count()-1].span())?,.av1,parallel: !has(args,"--serial"))?
+    if has(args,"--warm") { var ended = false; while !ended { if case .end = s.step()? { ended = true } } }
+    if target >= 0 { s.seek(f64(target)/1000.0)? }
+    while true {
+        switch s.step()? { case .end: return .ok(()); case .again: continue; case .frame: }
+        if target >= 0 && s.pts < target*1000000 { continue }
+        if has(args,"--timestamps") { print("\(s.pts) \(s.duration) \(s.format.width) \(s.format.height) \(s.format.max_cll) \(s.format.mastering_max)") } else { vpx_output.emit(s.pixels(),s.format)? }
+    }
+}
+func movie(_ args: borrowing core.Array<core.Array<u8>>, _ target: Int) -> Result<(),i32> {
+    var s = sample_video.open(mp4_cursor.select(mp4.open(args[args.count()-1].span())?,isobmff.tag("vide"))?)?; let scale = s.cursor.timescale()
+    if has(args,"--warm") { var ended = false; while !ended { if case .end = s.step()? { ended = true } } }
+    if target >= 0 { s.seek(target*scale/1000) }
+    while true {
+        switch s.step()? { case .end: return .ok(()); case .again: continue; case .frame: }
+        if target >= 0 && s.pts*1000 < target*scale { continue }
+        if has(args,"--timestamps") { print("\(s.pts*1000/scale) \(s.duration*1000/scale) \(s.format.width) \(s.format.height)") } else { vpx_output.emit(s.pixels(),s.format)? }
+    }
+}
+
+func run() -> Result<Int, i32> uses system.Environment, system.Clock {
+    let args = probe_status.arguments()?
+    if args.count() < 2 { return .ok(probe_status.usage) }
+    let path = args[args.count()-1].span(); let target = number(args,"--seek-ms")
+    if matroska.matches(path)? { webm(args,target)?; return .ok(probe_status.success) }
+    if path.count > 4 && core.bytes_equal(path[(path.count-4)..<path.count],core.string_bytes(".mp4")) { movie(args,target)?; return .ok(probe_status.success) }
+    let bench = has(args,"--benchmark"); let retry = has(args,"--retry")
+    var cursor = vpx_file.ivf(path,"AV01")?; var decoder = av1.create(parallel: !has(args,"--serial"),lanes: if has(args,"--four-lanes") { 4 } else { 6 })?
+    decoder.options.filters = !has(args,"--no-filters"); decoder.options.grain = !has(args,"--no-grain")
+    let ahead = !retry && !has(args,"--single")
+    let start = nanos(); var count = 0; var unit = 0; var ended = false
+    while true {
+        while !ended && decoder.queued() < 12 && (if ahead { decoder.hungry() } else { decoder.queued() == 0 }) {
+            guard let _ = cursor.next()? else { ended = true; break }
+            if retry { damage(&decoder,cursor.bytes.span(),unit)? }
+            decoder.queue(cursor.bytes.span())?; unit += 1
+        }
+        if decoder.queued() == 0 { break }
+        switch decoder.next() {
+        case .ok(let frame): if frame.show { count += 1; if !bench { vpx_output.emit(decoder.pixels(),frame.format)? } }
+        case .err(let e): if !has(args,"--resume") { return .err(e) }
+        }
+    }
+    if bench { let elapsed = nanos()-start; print("\(count) \(elapsed)") }
+    return .ok(probe_status.success)
+}
+
+func main() -> Int { return probe_status.exit_code(run()) }

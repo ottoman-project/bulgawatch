@@ -1,0 +1,13 @@
+unsafe module
+import simd
+import raw
+typealias W = simd.Vector<i32,4>
+@inline(.always) func wide(_ v: i32) -> W { return [v;4] }
+@inline(.never) func repeated(_ p: *mut W, _ n: Int, _ v: i32) {
+    for i in 0..<n {
+        var a = wide(v); let b = raw.read_unaligned(raw.as_const(raw.offset(p,by: i)))
+        for k in 0..<4 { a.lanes[k] = a.lanes[k] &+ b.lanes[k] &* 3 }
+        raw.write_unaligned(raw.offset(p,by: i),value: a)
+    }
+}
+func main() -> Int { var x: [W;8] = [[i32(1);4];8]; repeated(&x[0],8,5); return Int(x[3].lanes[2])-8 }

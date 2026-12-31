@@ -1,0 +1,232 @@
+unsafe module
+import core
+import raw
+import media_error
+import codec_picture
+import codec_row_progress
+import vvc_aps
+import vvc_cabac
+import vvc_deblock
+import vvc_grids
+import vvc_header
+import vvc_loop
+import vvc_mapping
+import vvc_motion
+import vvc_params
+import vvc_predict
+import vvc_reconstruct
+import vvc_records
+import vvc_reference
+import vvc_residual
+import vvc_slice
+import vvc_tree
+
+typealias Rows = codec_row_progress.Rows
+package struct Source { var bytes: core.Buffer<u8>; var ends: core.Buffer<u32>; var data: Int; var initial: vvc_cabac.Models; var rules: vvc_tree.Rules; package var wavefront: Bool; package var moving: Bool }
+
+package struct Chain { package var first: Int = 0; package var count: Int = 0; var last: Bool = false; package var follows: Bool = false }
+
+package struct Pause { var next: Int = 0; var spot: vvc_cabac.Spot; var models: vvc_cabac.Models = [u32(0);366]; var qp: Int = 0 }
+
+package struct Frame {
+    package var format: codec_picture.Format = codec_picture.Format(width: 0,height: 0); package var surface: vvc_reference.Surface; package var past: *mut vvc_motion.Past; package var past_stride: Int = 0
+    package var width: Int = 0; package var height: Int = 0; package var ctb: Int = 7; package var chroma: Bool = true; package var scaling: Int = 0
+    package var stride: Int = 0; package var shape: core.Buffer<u16>; package var chroma_shape: core.Buffer<u16>; package var modes: core.Buffer<u8>; package var qps: core.Buffer<i8>
+    package var fields: core.Buffer<vvc_motion.Field>; package var origins: core.Buffer<u32>; package var models: core.Buffer<vvc_motion.Model>; package var wide: Int = 0; package var high: Int = 0; package var ctus: core.Buffer<vvc_records.Ctu>
+    package var settings: core.Buffer<vvc_reconstruct.Setting>; package var sets: core.Buffer<vvc_aps.Sets>; package var mapping: core.Buffer<vvc_mapping.Tables>
+    package var parts: core.Buffer<vvc_slice.Part>; package var owners: core.Buffer<u16>; package var strips: core.Buffer<vvc_records.Strip>; package var sources: core.Buffer<Source>; package var chains: core.Buffer<Chain>
+    var pauses: core.Buffer<Pause>; package var kept: core.Buffer<vvc_cabac.Models>; package var reach: core.Buffer<i32>
+    package var scenes: core.Buffer<vvc_predict.Scene>; package var moves: core.Buffer<core.Buffer<vvc_motion.Move>>
+    package var luma: core.Buffer<u16>; package var others: core.Buffer<u16>; package var other_qps: core.Buffer<u16>; package var zones: core.Buffer<vvc_grids.Zone>; package var saved: core.Buffer<i16>; package var edges: core.Buffer<i16>
+    package var across_slices: Bool = true; package var across_tiles: Bool = true; package var lines: vvc_params.Lines = vvc_params.Lines()
+    package var sao: Bool = false; package var alf: Bool = false
+    var covered: Int = 0; package var pinned: core.Buffer<u8>
+    var wants: core.Buffer<Int>
+}
+package func frame() -> Frame {
+    return Frame(surface: vvc_reference.Surface(planes: [nil,nil,nil]),past: nil,shape: core.buffer<u16>(capacity: 0),chroma_shape: core.buffer<u16>(capacity: 0),modes: core.buffer<u8>(capacity: 0),qps: core.buffer<i8>(capacity: 0),
+        fields: core.buffer<vvc_motion.Field>(capacity: 0),origins: core.buffer<u32>(capacity: 0),models: core.buffer<vvc_motion.Model>(capacity: 0),ctus: core.buffer<vvc_records.Ctu>(capacity: 0),settings: core.buffer<vvc_reconstruct.Setting>(capacity: 0),
+        sets: core.buffer<vvc_aps.Sets>(capacity: 0),mapping: core.buffer<vvc_mapping.Tables>(capacity: 0),parts: core.buffer<vvc_slice.Part>(capacity: 0),owners: core.buffer<u16>(capacity: 0),
+        strips: core.buffer<vvc_records.Strip>(capacity: 0),sources: core.buffer<Source>(capacity: 0),chains: core.buffer<Chain>(capacity: 0),pauses: core.buffer<Pause>(capacity: 0),kept: core.buffer<vvc_cabac.Models>(capacity: 0),reach: core.buffer<i32>(capacity: 0),
+        scenes: core.buffer<vvc_predict.Scene>(capacity: 0),moves: core.buffer<core.Buffer<vvc_motion.Move>>(capacity: 0),
+        luma: core.buffer<u16>(capacity: 0),others: core.buffer<u16>(capacity: 0),other_qps: core.buffer<u16>(capacity: 0),zones: core.buffer<vvc_grids.Zone>(capacity: 0),saved: core.buffer<i16>(capacity: 0),edges: core.buffer<i16>(capacity: 0),pinned: core.buffer<u8>(capacity: 0),wants: core.buffer<Int>(capacity: 0))
+}
+package func prepare(_ f: inout Frame, _ s: borrowing vvc_params.Sequence, _ p: borrowing vvc_params.Parameters, _ l: borrowing vvc_header.Layout, _ h: borrowing vvc_header.Picture, _ m: inout vvc_reference.Image) -> Result<(),i32> {
+    f.format = m.format; f.surface = vvc_reference.surface(&m); f.past = &m.past.mutable_span()[0]; f.past_stride = m.past_stride
+    f.width = p.width; f.height = p.height; f.ctb = s.ctb; f.chroma = s.chroma; f.stride = (p.width+3)>>2; f.wide = l.width; f.high = l.height
+    let cells = f.stride*((p.height+3)>>2); let blocks = ((p.width+7)>>3)*((p.height+7)>>3); let ctus = l.width*l.height
+    if !core.try_resize_buffer(&f.origins,count: cells,fill: 0) || !core.try_resize_buffer(&f.models,count: blocks,fill: vvc_motion.Model(points: [[vvc_motion.Vector();3];2],steps: [[0;4];2],lw: 0,lh: 0,prof: [false;2])) ||
+        !core.try_resize_buffer(&f.shape,count: cells,fill: 0) || !core.try_resize_buffer(&f.chroma_shape,count: cells,fill: 0) || !core.try_resize_buffer(&f.modes,count: cells,fill: 0) ||
+        !core.try_resize_buffer(&f.qps,count: cells,fill: 0) || !core.try_resize_buffer(&f.fields,count: cells,fill: vvc_motion.Field()) || !core.try_resize_buffer(&f.ctus,count: ctus,fill: vvc_records.Ctu()) ||
+        !core.try_resize_buffer(&f.sets,count: 1,fill: vvc_aps.Sets()) || !core.try_resize_buffer(&f.mapping,count: 1,fill: vvc_mapping.Tables()) ||
+        !core.try_resize_buffer(&f.luma,count: cells,fill: 0) || !core.try_resize_buffer(&f.others,count: cells,fill: 0) || !core.try_resize_buffer(&f.other_qps,count: cells,fill: 0) || !core.try_resize_buffer(&f.zones,count: ctus,fill: vvc_grids.Zone()) ||
+        !core.try_resize_buffer(&f.saved,count: 18*p.width,fill: 0) || !core.try_resize_buffer(&f.edges,count: vvc_loop.strip_rows*p.width*l.height,fill: 0) { return .err(media_error.out_of_memory) }
+    f.settings.clear(); f.scenes.clear(); f.sources.clear(); f.chains.clear(); f.parts.clear(); f.owners.clear(); f.wants.clear(); f.covered = 0; f.scaling = 0
+    f.sao = s.sao; f.alf = s.alf; f.across_slices = p.across_slices || p.slice_count == 1 && p.rectangular && !p.by_subpicture; f.across_tiles = p.across_tiles || l.cols*l.rows == 1; f.lines = h.lines
+    for i in 0..<ctus { f.ctus.at_mut(i).pointee.slice = 65535 }
+    for y in 0..<l.height { for x in 0..<l.width { let z = f.zones.at_mut(y*l.width+x); z.pointee.tile = u16(l.tile_row(y)*l.cols+l.tile_col(x)); z.pointee.subpicture = 0; z.pointee.open = true } }
+    for i in 0..<s.subpicture_count {
+        let q = s.subpictures[i]; if !s.subpicture_info { break }
+        for y in Int(q.y)..<core.min(l.height,Int(q.y+q.h)) { for x in Int(q.x)..<core.min(l.width,Int(q.x+q.w)) { let z = f.zones.at_mut(y*l.width+x); z.pointee.subpicture = u8(i); z.pointee.open = q.filter } }
+    }
+    return .ok(())
+}
+
+package func slice(_ f: inout Frame, _ s: borrowing vvc_params.Sequence, _ p: borrowing vvc_params.Parameters, _ l: borrowing vvc_header.Layout, _ h: borrowing vvc_header.Picture,
+    _ q: borrowing vvc_header.Slice, _ sets: borrowing vvc_aps.Sets, _ bytes: core.Buffer<u8>, _ ends: ReadSpan<u32>,
+    _ slots: borrowing vvc_reference.Slots, _ store: inout vvc_reference.Store, _ slot: Int) -> Result<(),i32> {
+    let index = f.settings.count(); if index > 60000 { return .err(media_error.invalid_input) }; vvc_records.push(&f.settings,vvc_reconstruct.Setting())?
+    f.sets.at_mut(0).pointee = sets
+    let setting: *mut vvc_reconstruct.Setting = &f.settings.mutable_span()[index]; vvc_reconstruct.setting(s,p,h,q,setting)
+    if q.scaling && h.scaling >= 0 { if !sets.scalings[h.scaling].valid { return .err(media_error.invalid_input) }; (*setting).scaled = true; f.scaling = h.scaling }
+    if q.lmcs && h.lmcs >= 0 {
+        let table: *mut vvc_mapping.Tables = &f.mapping.mutable_span()[0]
+        if !sets.mappings[h.lmcs].valid || !vvc_mapping.build(sets.mappings[h.lmcs],s.depth,table) { return .err(media_error.invalid_input) }
+        (*setting).mapped = true
+    }
+    vvc_records.push(&f.scenes,vvc_predict.scene())?; let scene: *mut vvc_predict.Scene = &f.scenes.mutable_span()[index]
+    if !vvc_predict.prepare(scene,s,p,h,q,slots,&store,slot) { return .err(media_error.invalid_input) }
+    for x in 0..<2 { for i in 0..<16 {
+        if i >= q.active[x] || q.kind == .i { vvc_records.push(&f.wants,-1)?; continue }
+        let at = slots.slot[x][i]; vvc_records.push(&f.pinned,u8(at))?; let m = store.images.at_mut(Int(at)); m.pointee.pins += 1; vvc_records.push(&f.wants,m.pointee.job)?
+    } }
+    vvc_records.push(&f.wants,if (*scene).lists.temporal { store.images.at(Int(slots.slot[if q.collocated_l0 { 0 } else { 1 }][q.collocated])).pointee.job } else { -1 })?
+    var r = vvc_tree.rules(s,p,h,q); r.slice = index; r.symmetric = s.smvd && (*scene).lists.symmetric[0] >= 0; r.backward = !(*scene).lists.forward
+    if q.alf.chroma < 8 { r.alternatives = core.max(1,sets.filters[q.alf.chroma].choices) }
+    for i in 0..<2 { if q.alf.cross[i] >= 0 { r.cross[i] = sets.filters[q.alf.cross[i]].cross_count[i] } }
+    var list = core.buffer<vvc_slice.Part>(capacity: 0); vvc_slice.parts(l,q,s.wavefront,&list)?; let n = list.count(); let size = bytes.count()
+    for i in 0..<n {
+        let part = list.at(i).pointee
+        for x in part.x0..<part.x1 { let c = f.ctus.at_mut(part.y*f.wide+x); if c.pointee.slice != 65535 { return .err(media_error.invalid_input) }; c.pointee.slice = u16(index) }
+        f.covered += part.x1-part.x0
+        if part.starts {
+            let from = if part.piece == 0 { q.data } else { if part.piece > ends.count { size } else { Int(ends[part.piece-1]) } }; let to = if part.piece < ends.count { Int(ends[part.piece]) } else { size }
+            if from >= to || to > size { return .err(media_error.invalid_input) }
+            vvc_records.push(&f.chains,Chain(first: f.parts.count(),count: 0,last: false,follows: s.wavefront && !part.top))?
+        }
+        let c = f.chains.at_mut(f.chains.count()-1); c.pointee.count += 1; if i == n-1 { c.pointee.last = true }
+        vvc_records.push(&f.parts,part)?; vvc_records.push(&f.owners,u16(index))?
+    }
+    var initial: vvc_cabac.Models = [u32(0);366]; vvc_cabac.models(if q.kind == .i { 0 } else { if (q.kind == .p) != q.cabac_init { 1 } else { 2 } },q.qp,&initial)
+    var copy = core.buffer<u32>(capacity: 0); for i in 0..<ends.count { vvc_records.push(&copy,ends[i])? }
+    if case .err(_) = f.sources.try_append(Source(bytes: consume bytes,ends: consume copy,data: q.data,initial: initial,rules: r,wavefront: s.wavefront,moving: q.kind != .i || s.ibc_count > 0)) { return .err(media_error.out_of_memory) }
+    return .ok(())
+}
+
+package struct Plan {
+    var picture: vvc_reconstruct.Picture; var board: vvc_motion.Board; var view: vvc_loop.View; var saved: vvc_loop.Saved
+    var settings: *vvc_reconstruct.Setting; package var scenes: *vvc_predict.Scene; package var sources: *Source; package var chains: *Chain; package var parts: *vvc_slice.Part; package var owners: *u16
+    var strips: *mut vvc_records.Strip; var moves: *mut core.Buffer<vvc_motion.Move>; var kept: *mut vvc_cabac.Models; package var reach: *mut i32; var wants: *Int; var pauses: *mut Pause
+    var shape: *mut u16; var chroma_shape: *mut u16; var modes: *mut u8; var qps: *mut i8; var ctus: *mut vvc_records.Ctu; var sets: *vvc_aps.Sets
+    var cells: Int = 0; var stride: Int = 0; package var wide: Int = 0; package var high: Int = 0; package var ctb: Int = 7; package var height: Int = 0; package var part_count: Int = 0; package var chain_count: Int = 0; package var deep: Bool = true; var sao: Bool = false; var alf: Bool = false
+}
+package func plan() -> Plan {
+    let grids = vvc_grids.Grids(luma: nil,chroma: nil,chroma_qp: nil,qps: nil,fields: nil,shape: nil,ctus: nil,zones: nil)
+    return Plan(picture: vvc_reconstruct.Picture(planes: [nil,nil,nil],scaling: nil,mapping: nil,grids: grids),board: vvc_motion.Board(fields: nil,origins: nil,models: nil,past: nil),view: vvc_loop.View(planes: [nil,nil,nil],strides: [0;3],width: 0,height: 0,depth: 8,chroma: true),
+        saved: vvc_loop.Saved(rows: nil,edges: nil),settings: nil,scenes: nil,sources: nil,chains: nil,parts: nil,owners: nil,strips: nil,moves: nil,kept: nil,reach: nil,wants: nil,pauses: nil,shape: nil,chroma_shape: nil,modes: nil,qps: nil,ctus: nil,sets: nil)
+}
+
+package let lines_per_part: Int = 32
+package func seal(_ f: inout Frame) -> Result<Plan,i32> {
+    let n = f.parts.count(); if f.covered != f.wide*f.high || n == 0 { return .err(media_error.invalid_input) }
+    while f.strips.count() < n { if case .err(_) = f.strips.try_append(vvc_records.strip()) { return .err(media_error.out_of_memory) } }
+    while f.moves.count() < n { if case .err(_) = f.moves.try_append(core.buffer<vvc_motion.Move>(capacity: 0)) { return .err(media_error.out_of_memory) } }
+    if !core.try_resize_buffer(&f.pauses,count: f.chains.count(),fill: Pause(spot: vvc_cabac.spot())) || !core.try_resize_buffer(&f.kept,count: n,fill: [u32(0);366]) || !core.try_resize_buffer(&f.reach,count: n*lines_per_part,fill: 0) { return .err(media_error.out_of_memory) }
+    var q = plan(); let depth = f.format.depth
+    q.picture.grids = vvc_grids.Grids(stride: f.stride,rows: (f.height+3)>>2,luma: &f.luma.mutable_span()[0],chroma: &f.others.mutable_span()[0],chroma_qp: &f.other_qps.mutable_span()[0],qps: &f.qps.span()[0],fields: &f.fields.span()[0],shape: &f.shape.span()[0],
+        ctus: &f.ctus.span()[0],zones: &f.zones.span()[0],wide: f.wide,high: f.high,ctb: f.ctb,across_slices: f.across_slices,across_tiles: f.across_tiles,lines: f.lines)
+    q.picture.planes = f.surface.planes; q.picture.strides = f.surface.strides; q.picture.width = f.width; q.picture.height = f.height; q.picture.scaling = &f.sets.span()[0].scalings[f.scaling]; q.picture.mapping = &f.mapping.span()[0]
+    q.board = vvc_motion.Board(fields: &f.fields.mutable_span()[0],origins: &f.origins.mutable_span()[0],models: &f.models.mutable_span()[0],past: f.past)
+    q.board.stride = f.stride; q.board.wide = (f.width+7)>>3; q.board.past_stride = f.past_stride; q.board.width = f.width; q.board.height = f.height; q.board.ctb = f.ctb
+    q.view = vvc_loop.View(planes: f.surface.planes,strides: f.surface.strides,width: f.width,height: f.height,depth: depth,chroma: f.chroma); q.saved = vvc_loop.Saved(rows: &f.saved.mutable_span()[0],edges: &f.edges.mutable_span()[0],width: f.width)
+    q.settings = &f.settings.span()[0]; q.scenes = &f.scenes.span()[0]; q.sources = &f.sources.span()[0]; q.chains = &f.chains.span()[0]; q.parts = &f.parts.span()[0]; q.owners = &f.owners.span()[0]
+    q.strips = &f.strips.mutable_span()[0]; q.moves = &f.moves.mutable_span()[0]; q.kept = &f.kept.mutable_span()[0]; q.reach = &f.reach.mutable_span()[0]; q.wants = &f.wants.span()[0]; q.pauses = &f.pauses.mutable_span()[0]; for i in 0..<f.chains.count() { (*raw.offset(q.pauses,by: i)).next = 0 }
+    q.shape = &f.shape.mutable_span()[0]; q.chroma_shape = &f.chroma_shape.mutable_span()[0]; q.modes = &f.modes.mutable_span()[0]; q.qps = &f.qps.mutable_span()[0]; q.ctus = &f.ctus.mutable_span()[0]; q.sets = &f.sets.span()[0]
+    q.cells = f.shape.count(); q.stride = f.stride; q.wide = f.wide; q.high = f.high; q.ctb = f.ctb; q.height = f.height; q.part_count = n; q.chain_count = f.chains.count(); q.deep = depth > 8; q.sao = f.sao; q.alf = f.alf
+    return .ok(q)
+}
+
+package func wanted(_ p: *Plan, _ row: Int, _ i: Int) -> Int { return *raw.offset_const((*p).wants,by: Int(*raw.offset_const((*p).owners,by: row))*(lines_per_part+1)+i) }
+
+package func parse(_ p: *Plan, _ index: Int, _ gates: *Rows, _ context: *Void, _ done: unsafe (*Void) -> Bool) -> Bool {
+    let chain = *raw.offset_const((*p).chains,by: index); let s = raw.offset_const((*p).sources,by: Int(*raw.offset_const((*p).owners,by: chain.first)))
+    let head = *raw.offset_const((*p).parts,by: chain.first); let bytes = (*s).bytes.span(); let n = (*s).ends.count()
+    let from = if head.piece == 0 { (*s).data } else { Int((*s).ends.at(head.piece-1).pointee) }; let to = if head.piece < n { Int((*s).ends.at(head.piece).pointee) } else { bytes.count }
+    var t = vvc_tree.Parser(r: (*s).rules,stride: (*p).stride,shape: raw.write_span((*p).shape,count: (*p).cells),chroma_shape: raw.write_span((*p).chroma_shape,count: (*p).cells),modes: raw.write_span((*p).modes,count: (*p).cells),qps: raw.write_span((*p).qps,count: (*p).cells),
+        ctus: raw.write_span((*p).ctus,count: (*p).wide*(*p).high),wide: (*p).wide,d: vvc_cabac.decoder(bytes[from..<to]),work: vvc_residual.work())
+    let pause = raw.offset((*p).pauses,by: index); let end = chain.first+chain.count
+    if (*pause).next > 0 { t.d.resume((*pause).spot); t.m = (*pause).models; t.qp = (*pause).qp }
+    for i in (chain.first+(*pause).next)..<end {
+        let part = *raw.offset_const((*p).parts,by: i); let strip = raw.offset((*p).strips,by: i); (*strip).clear(); let own: *Rows = if gates != nil { raw.offset_const(gates,by: i) } else { nil }; let above: *Rows = if chain.follows && gates != nil { raw.offset_const(gates,by: i-1) } else { nil }
+        if above != nil { if (*above).read_soon(1) < 0 { if own != nil { (*own).signal(-1) }; return false } }
+        let start: *vvc_cabac.Models = if chain.follows { raw.offset_const(raw.as_const((*p).kept),by: i-1) } else { &(*s).initial }
+        if case .err(_) = vvc_slice.row(&t,part,chain.last && i == end-1,(*s).wavefront,*start,raw.offset((*p).kept,by: i),&*strip,above,own) { if own != nil { (*own).signal(-1) }; return false }
+        if i+1 < end { (*pause).next = i+1-chain.first; (*pause).spot = t.d.spot(); (*pause).models = t.m; (*pause).qp = t.qp }
+        if !done(context) { return true }
+    }
+    return true
+}
+
+package func derive(_ p: *Plan, _ index: Int) -> Bool {
+    let owner = Int(*raw.offset_const((*p).owners,by: index)); let b: *vvc_motion.Board = &(*p).board; let part = *raw.offset_const((*p).parts,by: index); let scene = raw.offset_const((*p).scenes,by: owner); let l: *vvc_motion.Lists = &(*scene).lists
+    let reach = raw.offset((*p).reach,by: index*lines_per_part); for i in 0..<lines_per_part { *raw.offset(reach,by: i) = 0 }
+    if !(*raw.offset_const((*p).sources,by: owner)).moving { for rx in part.x0..<part.x1 { vvc_motion.still(b,rx,part.y) }; return true }
+    let strip = raw.offset((*p).strips,by: index); let units = (*strip).units.span(); let motions = (*strip).motions.span(); let n = motions.count; let wave = (*raw.offset_const((*p).settings,by: owner)).wavefront
+    let moves = raw.offset((*p).moves,by: index); if !core.try_resize_buffer(&*moves,count: n,fill: vvc_motion.Move()) { return false }
+    let from: *vvc_records.Motion = if n > 0 { &motions[0] } else { nil }; let to: *mut vvc_motion.Move = if n > 0 { &(*moves).mutable_span()[0] } else { nil }; var w = vvc_motion.walker(l,b)
+    for rx in part.x0..<part.x1 {
+        w.reach.begin((*b).width,(*b).height,(*p).ctb,rx,part.y,rx > part.x0,!part.top,part.x1,wave); let c = *raw.offset((*p).ctus,by: part.y*(*p).wide+rx)
+        for i in Int(c.first)..<Int(c.first+c.count) {
+            let u: *vvc_records.Unit = &units[i]; let k = Int((*u).motion); let m: *mut vvc_motion.Move = if k >= 0 { raw.offset(to,by: k) } else { nil }; w.unit(u,from,m)
+            if (*u).mode == .inter { vvc_predict.depend(scene,b,u,raw.offset_const(from,by: k),raw.as_const(m),reach) }
+        }
+        w.store(rx,part.y)
+    }
+    return true
+}
+
+package func rebuild(_ p: *Plan, _ index: Int, _ l: *mut vvc_reconstruct.Lane, _ gates: *Rows) { if (*p).deep { rebuild_as<u16>(p,index,l,gates) } else { rebuild_as<u8>(p,index,l,gates) } }
+func rebuild_as<T: core.UnsignedInteger>(_ p: *Plan, _ index: Int, _ l: *mut vvc_reconstruct.Lane, _ gates: *Rows) {
+    let q: *vvc_reconstruct.Picture = &(*p).picture; let b: *vvc_motion.Board = &(*p).board; let part = *raw.offset_const((*p).parts,by: index); let owner = Int(*raw.offset_const((*p).owners,by: index)); let end = part.x1-part.x0
+    let s = raw.offset_const((*p).settings,by: owner); let strip = raw.offset((*p).strips,by: index); let units = (*strip).units.span(); let motions = (*strip).motions.span(); let all = (*strip).pieces.span(); let numbers = (*strip).levels.span()
+    let pieces: *vvc_records.Piece = if all.count > 0 { &all[0] } else { nil }; let levels: *i32 = if numbers.count > 0 { &numbers[0] } else { nil }; let some = motions.count > 0
+    let from = vvc_reconstruct.Moves(scene: raw.offset_const((*p).scenes,by: owner),board: b,motions: if some { &motions[0] } else { nil },moves: if some { &(*raw.offset((*p).moves,by: index)).span()[0] } else { nil })
+    for rx in part.x0..<part.x1 {
+        let n = rx-part.x0+1; if gates != nil && !part.top { let _ = (*raw.offset_const(gates,by: index-1)).read_soon(core.min(n+1,end)) }
+        vvc_reconstruct.begin(l,q,(*p).ctb,rx,part.y,rx > part.x0,!part.top,part.x1,(*s).wavefront); let c = *raw.offset((*p).ctus,by: part.y*(*p).wide+rx)
+        for i in Int(c.first)..<Int(c.first+c.count) {
+            let u: *vvc_records.Unit = &units[i]; let v = if (*u).mode == .ibc { (*raw.offset((*b).fields,by: (Int((*u).y)>>2)*(*p).stride+(Int((*u).x)>>2))).mv[0] } else { vvc_motion.Vector() }
+            if i+1 < units.count { let next: *vvc_records.Unit = &units[i+1]; if (*next).mode == .inter && (*next).motion >= 0 { vvc_predict.ahead<T>(from.scene,next,raw.offset_const(from.moves,by: Int((*next).motion))) } }
+            vvc_reconstruct.unit<T>(l,s,q,u,pieces,levels,v,&from)
+        }
+        if gates != nil { (*raw.offset_const(gates,by: index)).signal(n) }
+    }
+}
+@inline(.always) func setting(_ p: *Plan, _ rx: Int, _ ry: Int) -> *vvc_reconstruct.Setting { return raw.offset_const((*p).settings,by: Int((*raw.offset((*p).ctus,by: ry*(*p).wide+rx)).slice)) }
+// Undo the luma mapping of a CTU row and filter its block edges. The row below
+// must be reconstructed. gates has the progress of every row.
+package func deblock(_ p: *Plan, _ ry: Int, _ gates: *Rows) { if (*p).deep { deblock_as<u16>(p,ry,gates) } else { deblock_as<u8>(p,ry,gates) } }
+func deblock_as<T: core.UnsignedInteger>(_ p: *Plan, _ ry: Int, _ gates: *Rows) {
+    let q: *vvc_reconstruct.Picture = &(*p).picture; let g: *vvc_grids.Grids = &(*q).grids; let size = 1<<(*p).ctb; let cols = ((*q).width+3)>>2; let rows = ((*q).height+3)>>2
+    for rx in 0..<(*p).wide {
+        if !(*setting(p,rx,ry)).mapped { continue }
+        vvc_mapping.apply<T>(&(*(*q).mapping).inverse[0],raw.offset(raw.cast<u8,T>((*q).planes[0]),by: ry*size*(*q).strides[0]+rx*size),(*q).strides[0],core.min(size,(*q).width-rx*size),core.min(size,(*q).height-ry*size))
+    }
+    for rx in 0..<(*p).wide { vvc_deblock.ctu<T>(g,&(*q).planes,&(*q).strides,&(*setting(p,rx,ry)).edges,rx,ry,cols,rows,false) }
+    if gates != nil { (*raw.offset_const(gates,by: ry)).signal(1); if ry > 0 { let _ = (*raw.offset_const(gates,by: ry-1)).read_soon(1) } }
+    for rx in 0..<(*p).wide { vvc_deblock.ctu<T>(g,&(*q).planes,&(*q).strides,&(*setting(p,rx,ry)).edges,rx,ry,cols,rows,true) }
+}
+// Apply sample offsets to a CTU row. Rows go in order, and the edges of the
+// row below must be filtered.
+package func offset(_ p: *Plan, _ ry: Int, _ l: *mut vvc_loop.Lane) { if (*p).deep { offset_as<u16>(p,ry,l) } else { offset_as<u8>(p,ry,l) } }
+func offset_as<T: core.UnsignedInteger>(_ p: *Plan, _ ry: Int, _ l: *mut vvc_loop.Lane) {
+    let v: *vvc_loop.View = &(*p).view; let g: *vvc_grids.Grids = &(*p).picture.grids; let y0 = ry<<(*p).ctb; let y1 = core.min((*p).height,(ry+1)<<(*p).ctb)
+    if (*p).sao { vvc_loop.keep<T>(v,&(*p).saved,ry,y1); for rx in 0..<(*p).wide { vvc_loop.offset<T>(l,g,v,&(*p).saved,rx,ry,y0,y1) } }
+    if (*p).alf { vvc_loop.border<T>(v,&(*p).saved,ry,y0,y1) }
+}
+
+package func adapt(_ p: *Plan, _ ry: Int, _ l: *mut vvc_loop.Lane) { if (*p).alf { if (*p).deep { adapt_as<u16>(p,ry,l) } else { adapt_as<u8>(p,ry,l) } } }
+func adapt_as<T: core.UnsignedInteger>(_ p: *Plan, _ ry: Int, _ l: *mut vvc_loop.Lane) {
+    let y0 = ry<<(*p).ctb; let y1 = core.min((*p).height,(ry+1)<<(*p).ctb)
+    for rx in 0..<(*p).wide { vvc_loop.adapt<T>(l,&(*p).picture.grids,&(*p).view,&(*p).saved,&(*setting(p,rx,ry)).filters,(*p).sets,rx,ry,y0,y1) }
+}

@@ -1,0 +1,240 @@
+unsafe module
+import audio_tracks
+import container_probe
+import core
+import language
+import matroska_reader
+import media_cancel
+import media_error
+import media_file
+import mp4_reader
+import packet_stream
+import raw
+import subtitle_data
+import timestamps
+
+const byte_limit = 16777216
+const event_limit = 100000
+
+enum Format: core.Equatable {
+    case srt
+    case ass
+    case timed_text
+    case unsupported
+}
+
+func format(_ stream: borrowing packet_stream.StreamInfo) -> Format {
+    if stream.kind != .subtitle { return .unsupported }
+    let id = stream.source_id.span()
+    if core.bytes_equal(id, core.string_bytes("S_TEXT/UTF8")) { return .srt }
+    if core.bytes_equal(id, core.string_bytes("S_TEXT/ASS")) ||
+        core.bytes_equal(id, core.string_bytes("S_TEXT/SSA")) { return .ass }
+    if core.bytes_equal(id, core.string_bytes("tx3g")) { return .timed_text }
+    return .unsupported
+}
+
+func select(_ streams: ReadSpan<packet_stream.StreamInfo>, _ wanted: Int,
+            _ languages: Optional<ReadSpan<u8>>) -> Result<Int, i32> {
+    if wanted >= 0 {
+        if wanted >= streams.count || streams[wanted].kind != .subtitle { return .err(media_error.invalid_input) }
+        if format(streams[wanted]) == .unsupported { return .err(media_error.unsupported) }
+        return .ok(wanted)
+    }
+    var best = -1
+    var selected = -1
+    for i in 0..<streams.count {
+        if format(streams[i]) == .unsupported { continue }
+        if wanted != subtitle_data.by_language {
+            if i > subtitle_data.after(wanted) { return .ok(i) }
+        } else if let tags = languages {
+            let rank = language.rank(tags, streams[i].language.span())
+            if rank < 0 { continue }
+            let score = 2 * rank + (if streams[i].forced { 1 } else { 0 })
+            if best < 0 || score < best { selected = i; best = score }
+        }
+    }
+    return if selected < 0 { .err(media_error.stream_not_found) } else { .ok(selected) }
+}
+
+func number(_ bytes: ReadSpan<u8>, _ pos: inout Int, _ digits: Int) -> Int {
+    var value = 0
+    for _ in 0..<digits {
+        if pos >= bytes.count || bytes[pos] < 48 || bytes[pos] > 57 { return -1 }
+        value = value * 10 + Int(bytes[pos]) - 48
+        pos += 1
+    }
+    return value
+}
+
+func time(_ bytes: ReadSpan<u8>, _ pos: inout Int) -> Int {
+    let hours = number(bytes, &pos, 2)
+    if hours < 0 || pos >= bytes.count || bytes[pos] != 58 { return -1 }
+    pos += 1
+    let minutes = number(bytes, &pos, 2)
+    if minutes < 0 || minutes > 59 || pos >= bytes.count || bytes[pos] != 58 { return -1 }
+    pos += 1
+    let seconds = number(bytes, &pos, 2)
+    if seconds < 0 || seconds > 59 || pos >= bytes.count || (bytes[pos] != 44 && bytes[pos] != 46) { return -1 }
+    pos += 1
+    let ms = number(bytes, &pos, 3)
+    return if ms < 0 { -1 } else { ((hours * 60 + minutes) * 60 + seconds) * 1000 + ms }
+}
+
+func line(_ bytes: ReadSpan<u8>, _ pos: inout Int) -> Int {
+    while pos < bytes.count && bytes[pos] != 10 && bytes[pos] != 13 { pos += 1 }
+    let end = pos
+    if pos < bytes.count && bytes[pos] == 13 { pos += 1 }
+    if pos < bytes.count && bytes[pos] == 10 { pos += 1 }
+    return end
+}
+
+func integer(_ out: inout core.Buffer<u8>, _ n: Int) {
+    if n >= 10 { integer(&out, n / 10) }
+    out.append(u8(n % 10 + 48))
+}
+
+func plain_text(_ text: ReadSpan<u8>, _ sequence: Int) -> core.Buffer<u8> {
+    var bytes = core.buffer<u8>(capacity: text.count + 32)
+    integer(&bytes, sequence)
+    for c in core.string_bytes(",0,Default,,0,0,0,,") { bytes.append(c) }
+    for c in text {
+        if c == 13 { continue }
+        if c == 10 { bytes.append(92); bytes.append(78) }
+        else if c == 123 { bytes.append(40) }
+        else if c == 125 { bytes.append(41) }
+        else if c == 92 { bytes.append(47) }
+        else if c >= 32 { bytes.append(c) }
+    }
+    return consume bytes
+}
+
+public struct Reader {
+    public let external: Bool
+    public let label: audio_tracks.Track
+    let kind: Format
+    let origin: Int
+    let script: core.Buffer<u8>
+    var input: Optional<Unique<any packet_stream.Reader & Send>> = .none
+    var next_line: Int = 0
+    var count: Int = 0
+    var total: Int = 0
+    var pending: Optional<subtitle_data.Event> = .none
+
+    public func stream() -> Int { return self.label.index }
+    public func fonts() -> Result<core.Buffer<subtitle_data.Font>, i32> {
+        return .ok(core.buffer<subtitle_data.Font>(capacity: 0))
+    }
+    public func header() -> Result<core.Buffer<u8>, i32> {
+        var bytes = core.buffer<u8>(capacity: 512)
+        if self.kind == .ass {
+            packet_stream.append(&bytes, self.script.span())?
+        } else {
+            packet_stream.append(&bytes, core.string_bytes("[Script Info]\nScriptType: v4.00+\nPlayResX: 384\nPlayResY: 288\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Default,Arial,16,&HFFFFFF,&HFFFFFF,&H0,&H0,0,0,0,0,100,100,0,0,1,1,0,2,10,10,10,1\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"))?
+        }
+        return .ok(consume bytes)
+    }
+
+    // The subtitle track retains every cue across seeks, so a single scan is enough.
+    public func request(_ seconds: f64) -> Result<(), i32> {
+        return if core.is_finite(seconds) && seconds >= 0.0 { .ok(()) } else { .err(media_error.invalid_input) }
+    }
+
+    mutating func cue() -> Result<subtitle_data.Step, i32> {
+        let bytes = self.script.span()
+        if self.next_line == bytes.count { return .ok(.finished) }
+        var pos = self.next_line
+        let end = line(bytes, &self.next_line)
+        let start = time(bytes, &pos)
+        if start < 0 || pos + 5 > end || !core.bytes_equal(bytes[pos..<(pos + 5)], core.string_bytes(" --> ")) {
+            return .ok(.skipped)
+        }
+        pos += 5
+        let finish = time(bytes, &pos)
+        if finish <= start || pos > end { return .err(media_error.invalid_input) }
+        let first = self.next_line
+        var last = first
+        while self.next_line < bytes.count {
+            let at = self.next_line
+            let stop = line(bytes, &self.next_line)
+            if stop == at { break }
+            last = stop
+        }
+        if last == first { return .ok(.skipped) }
+        self.pending = .some(subtitle_data.Event(text: plain_text(bytes[first..<last], self.count),
+            start: start, duration: finish - start))
+        return .ok(.packet)
+    }
+
+    public mutating func read() -> Result<subtitle_data.Step, i32> {
+        if self.external { return if self.kind == .ass { .ok(.finished) } else { self.cue() } }
+        guard case .some(let source) = inout self.input else { return .err(media_error.invalid_input) }
+        guard let packet = source.pointee.pointee.next()? else { return .ok(.finished) }
+        let bytes = source.pointee.pointee.bytes()
+        if bytes.count > byte_limit { return .err(media_error.limit_exceeded) }
+        let scale = source.pointee.pointee.streams()[packet.stream].den
+        let start = timestamps.rescale(packet.pts, 1000, scale)?
+        let duration = timestamps.rescale(packet.duration, 1000, scale)?
+        if duration <= 0 || bytes.count == 0 { return .ok(.skipped) }
+        var data = core.buffer<u8>(capacity: 0)
+        if self.kind == .ass {
+            packet_stream.append(&data, bytes)?
+        } else if self.kind == .timed_text {
+            if bytes.count < 2 { return .err(media_error.invalid_input) }
+            let size = Int(bytes[0]) * 256 + Int(bytes[1])
+            if size > bytes.count - 2 { return .err(media_error.invalid_input) }
+            if size == 0 { return .ok(.skipped) }
+            data = plain_text(bytes[2..<(size + 2)], self.count)
+        } else {
+            data = plain_text(bytes, self.count)
+        }
+        self.pending = .some(subtitle_data.Event(text: consume data, start: start - self.origin, duration: duration))
+        return .ok(.packet)
+    }
+
+    public mutating func decode(_ step: subtitle_data.Step, _ events: inout core.Buffer<subtitle_data.Event>) -> Result<(), i32> {
+        if step == .packet {
+            guard let event = core.replace(&self.pending, .none) else { return .err(media_error.invalid_input) }
+            self.count += 1
+            self.total += event.text.count()
+            if self.total > byte_limit || self.count > event_limit { return .err(media_error.limit_exceeded) }
+            events.append(consume event)
+        }
+        return .ok(())
+    }
+}
+
+public func open(
+    _ path: *i8, cancel: media_cancel.Token, stream_index: Int, origin: f64,
+    languages: Optional<ReadSpan<u8>> = .none
+) -> Result<Reader, i32> {
+    if cancel.stopped() { return .err(media_error.cancelled) }
+    if path == nil || !core.is_finite(origin) || core.abs(origin) > 9e9 || stream_index < subtitle_data.after(4096) {
+        return .err(media_error.invalid_input)
+    }
+    var length = 0
+    while path[length] != 0 { length += 1 }
+    let name = raw.read_span(raw.cast_const<i8, u8>(path), count: length)
+    var bytes = core.buffer<u8>(capacity: 0)
+    if stream_index == subtitle_data.external_file {
+        var file = media_file.open(name)?
+        if file.size > byte_limit { return .err(media_error.limit_exceeded) }
+        file.packet(0, file.size, &bytes)?
+        let data = bytes.span()
+        let first = if data.count >= 3 && data[0] == 239 && data[1] == 187 && data[2] == 191 { 3 } else { 0 }
+        let ass = first < data.count && data[first] == 91
+        let label = audio_tracks.named(0, nil, nil, raw.cast_const<u8, i8>(raw.c_string("External")))
+        return .ok(Reader(external: true, label: label, kind: if ass { .ass } else { .srt },
+            origin: 0, script: consume bytes, next_line: first))
+    }
+    let container = container_probe.detect(name)?
+    if container != .matroska && container != .mp4 { return .err(media_error.stream_not_found) }
+    var input = if container == .matroska { matroska_reader.open(name)? } else { mp4_reader.open(name)? }
+    let index = select(input.pointee.streams(), stream_index, languages)?
+    input.pointee.select(index)
+    let streams = input.pointee.streams()
+    let kind = format(streams[index])
+    if kind == .ass { packet_stream.append(&bytes, streams[index].config.span())? }
+    let label = audio_tracks.named(index, nil, nil, raw.cast_const<u8, i8>(raw.c_string("Subtitles")))
+    return .ok(Reader(external: false, label: label, kind: kind, origin: Int(core.floor(origin * 1000.0 + 0.5)),
+        script: consume bytes, input: .some(consume input)))
+}

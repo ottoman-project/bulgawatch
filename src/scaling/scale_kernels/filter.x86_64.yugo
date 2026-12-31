@@ -1,0 +1,469 @@
+import raw
+
+asm func across_store(v: ymm, v_x: xmm, t: ymm, t_x: xmm, half: ymm, by: xmm, dst: r) {
+    vpaddd v, v, half
+    vpsrad v, v, by
+    vextracti128 t_x, v, #1
+    vpackssdw v_x, v_x, t_x
+    vmovdqu [dst], v_x
+    add dst, #16
+}
+asm func across_setup(half: ymm, by: xmm, shift: r) {
+    vmovd by, shift.d
+    vpcmpeqd half, half, half
+    vpsrld half, half, #31
+    vpslld half, half, by
+    vpsrld half, half, #1
+}
+
+asm func across_half4(a: ymm, a_x: xmm, s_x: xmm, src: r, first: r, weights: r, p: r, const at: Int, const bytes: Bool) {
+    mov p.d, [first + #(4*at)]
+    const if bytes {
+        vmovd a_x, [src + p]
+        mov p.d, [first + #(4*at+4)]
+        vpinsrd a_x, a_x, [src + p], #1
+        mov p.d, [first + #(4*at+8)]
+        vpinsrd a_x, a_x, [src + p], #2
+        mov p.d, [first + #(4*at+12)]
+        vpinsrd a_x, a_x, [src + p], #3
+        vpmovzxbw a, a_x
+    } else {
+        vmovq a_x, [src + p*2]
+        mov p.d, [first + #(4*at+4)]
+        vpinsrq a_x, a_x, [src + p*2], #1
+        mov p.d, [first + #(4*at+8)]
+        vmovq s_x, [src + p*2]
+        mov p.d, [first + #(4*at+12)]
+        vpinsrq s_x, s_x, [src + p*2], #1
+        vinserti128 a, a, s_x, #1
+    }
+    vpmaddwd a, a, [weights + #(8*at)]
+}
+@target_features(.avx2) @inline(.never)
+unsafe func across4<const Bytes: Bool>(_ dst: *mut i16, _ src: *u8, _ first: *i32, _ weights: *i16, _ shift: Int, _ n: Int) {
+    asm {
+        var a: ymm("ymm15")
+        var a_x: xmm("xmm15")
+        var b: ymm("ymm14")
+        var b_x: xmm("xmm14")
+        var half: ymm
+        var by: xmm
+        var s: xmm
+        var to: r = dst
+        var from: r = src
+        var f: r = first
+        var w: r = weights
+        var left: r = n
+        var p: r = shift
+        across_setup(half,by,p)
+    again:
+        across_half4(a,a_x,s,from,f,w,p,0,Bytes)
+        across_half4(b,b_x,s,from,f,w,p,4,Bytes)
+        vphaddd a, a, b
+        vpermq a, a, #0xd8
+        across_store(a,a_x,b,b_x,half,by,to)
+        add f, #32
+        add w, #64
+        sub left, #8
+        jg again
+        vzeroupper
+    }
+}
+
+asm func across_two8(a: ymm, a_x: xmm, src: r, first: r, weights: r, p: r, const at: Int, const bytes: Bool) {
+    mov p.d, [first + #(4*at)]
+    const if bytes {
+        vmovq a_x, [src + p]
+        mov p.d, [first + #(4*at+4)]
+        vpinsrq a_x, a_x, [src + p], #1
+        vpmovzxbw a, a_x
+    } else {
+        vmovdqu a_x, [src + p*2]
+        mov p.d, [first + #(4*at+4)]
+        vinserti128 a, a, [src + p*2], #1
+    }
+    vpmaddwd a, a, [weights + #(16*at)]
+}
+@target_features(.avx2) @inline(.never)
+unsafe func across8<const Bytes: Bool>(_ dst: *mut i16, _ src: *u8, _ first: *i32, _ weights: *i16, _ shift: Int, _ n: Int) {
+    asm {
+        var a: ymm("ymm15")
+        var a_x: xmm("xmm15")
+        var b: ymm("ymm14")
+        var b_x: xmm("xmm14")
+        var c: ymm("ymm12")
+        var c_x: xmm("xmm12")
+        var half: ymm
+        var by: xmm
+        var to: r = dst
+        var from: r = src
+        var f: r = first
+        var w: r = weights
+        var left: r = n
+        var p: r = shift
+        across_setup(half,by,p)
+    again:
+        across_two8(a,a_x,from,f,w,p,0,Bytes)
+        across_two8(b,b_x,from,f,w,p,2,Bytes)
+        vphaddd a, a, b
+        across_two8(b,b_x,from,f,w,p,4,Bytes)
+        across_two8(c,c_x,from,f,w,p,6,Bytes)
+        vphaddd b, b, c
+        vphaddd a, a, b
+        vpermq a, a, #0xd8
+        vpshufd a, a, #0xd8
+        across_store(a,a_x,b,b_x,half,by,to)
+        add f, #32
+        add w, #128
+        sub left, #8
+        jg again
+        vzeroupper
+    }
+}
+asm func across_pair(s: ymm, s_x: xmm, w: ymm, w_x: xmm, p: r, q: r, u: r, v: r, const bytes: Bool) {
+    const if bytes {
+        vmovq s_x, [p]
+        vpinsrq s_x, s_x, [q], #1
+        vpmovzxbw s, s_x
+        add p, #8
+        add q, #8
+    } else {
+        vmovdqu s_x, [p]
+        vinserti128 s, s, [q], #1
+        add p, #16
+        add q, #16
+    }
+    vmovdqu w_x, [u]
+    vinserti128 w, w, [v], #1
+    add u, #16
+    add v, #16
+    vpmaddwd s, s, w
+}
+
+asm func across_run(sum: ymm, s: ymm, s_x: xmm, w: ymm, w_x: xmm, src: r, first: r, u: r, taps: r, v: r, p: r, q: r, left: r, const at: Int, const bytes: Bool) {
+    mov p.d, [first + #(4*at)]
+    mov q.d, [first + #(4*at+4)]
+    const if bytes {
+        add p, src
+        add q, src
+    } else {
+        lea p, [src + p*2]
+        lea q, [src + q*2]
+    }
+    lea v, [u + taps*2]
+    mov left, taps
+    vpxor sum, sum, sum
+again:
+    across_pair(s,s_x,w,w_x,p,q,u,v,bytes)
+    vpaddd sum, sum, s
+    sub left, #8
+    cmp left, #8
+    jge again
+    test left, left
+    je done
+    const if bytes {
+        vmovd s_x, [p]
+        vpinsrd s_x, s_x, [q], #2
+        vpmovzxbw s, s_x
+    } else {
+        vmovq s_x, [p]
+        vpinsrq s_x, s_x, [q], #1
+        vpermq s, s, #0xd8
+    }
+    vmovq w_x, [u]
+    vpinsrq w_x, w_x, [v], #1
+    vpermq w, w, #0xd8
+    vpmaddwd s, s, w
+    vpaddd sum, sum, s
+    add v, #8
+done:
+    mov u, v
+}
+@target_features(.avx2) @inline(.never)
+unsafe func across_long<const Bytes: Bool>(_ dst: *mut i16, _ src: *u8, _ first: *i32, _ weights: *i16, _ taps: Int, _ shift: Int, _ n: Int) {
+    asm {
+        var a: ymm("ymm15")
+        var a_x: xmm("xmm15")
+        var b: ymm("ymm14")
+        var b_x: xmm("xmm14")
+        var s: ymm("ymm12")
+        var s_x: xmm("xmm12")
+        var w: ymm("ymm11")
+        var w_x: xmm("xmm11")
+        var half: ymm
+        var by: xmm
+        var to: r = dst
+        var from: r = src
+        var f: r = first
+        var u: r = weights
+        var count: r = n
+        var width: r = taps
+        var v: r = shift
+        var p, q, left: r
+        across_setup(half,by,v)
+    again:
+        across_run(a,s,s_x,w,w_x,from,f,u,width,v,p,q,left,0,Bytes)
+        across_run(b,s,s_x,w,w_x,from,f,u,width,v,p,q,left,2,Bytes)
+        vphaddd a, a, b
+        vphaddd a, a, a
+        vpermq a, a, #0xd8
+        vpshufd a, a, #0xd8
+        vpaddd a, a, half
+        vpsrad a, a, by
+        vpackssdw a, a, a
+        vmovq [to], a_x
+        add to, #8
+        add f, #16
+        sub count, #4
+        jg again
+        vzeroupper
+    }
+}
+
+package unsafe func across<const Bytes: Bool>(_ dst: *mut i16, _ src: *u8, _ first: *i32, _ weights: *i16, _ taps: Int, _ shift: Int, _ n: Int) {
+    if taps == 4 { across4<Bytes>(dst,src,first,weights,shift,n) } else if taps == 8 { across8<Bytes>(dst,src,first,weights,shift,n) }
+    else { across_long<Bytes>(dst,src,first,weights,taps,shift,n) }
+}
+
+asm func doubled_load(s: ymm, s_x: xmm, p: r, q: r, const tap: Int, const bytes: Bool) {
+    const if bytes {
+        vmovq s_x, [p + #tap]
+        vpinsrq s_x, s_x, [q + #tap], #1
+        vpmovzxbw s, s_x
+    } else {
+        vmovdqu s_x, [p + #(2*tap)]
+        vinserti128 s, s, [q + #(2*tap)], #1
+    }
+}
+
+@target_features(.avx2) @inline(.never)
+package unsafe func doubled<const Bytes: Bool>(_ dst: *mut i16, _ even: *u8, _ odd: *u8, _ weights: *i16, _ shift: Int, _ count: Int) {
+    asm {
+        var a: ymm("ymm15")
+        var a_x: xmm("xmm15")
+        var b: ymm("ymm14")
+        var b_x: xmm("xmm14")
+        var t: ymm("ymm13")
+        var t_x: xmm("xmm13")
+        var half, lo, hi, k, l: ymm
+        var by: xmm
+        var to: r = dst
+        var p: r = even
+        var q: r = odd
+        var left: r = count
+        var v: r = shift
+        across_setup(half,by,v)
+        vmovdqu t_x, [weights]
+        vpermq t, t, #0x50
+        vpshufd k, t, #0x00
+        vpshufd l, t, #0x55
+    again:
+        doubled_load(a,a_x,p,q,0,Bytes)
+        doubled_load(b,b_x,p,q,1,Bytes)
+        vpunpcklwd lo, a, b
+        vpunpckhwd hi, a, b
+        vpmaddwd lo, lo, k
+        vpmaddwd hi, hi, k
+        doubled_load(a,a_x,p,q,2,Bytes)
+        doubled_load(b,b_x,p,q,3,Bytes)
+        vpunpcklwd t, a, b
+        vpunpckhwd a, a, b
+        vpmaddwd t, t, l
+        vpmaddwd a, a, l
+        vpaddd lo, lo, t
+        vpaddd hi, hi, a
+        vpaddd lo, lo, half
+        vpaddd hi, hi, half
+        vpsrad lo, lo, by
+        vpsrad hi, hi, by
+        vpackssdw a, lo, hi
+        vextracti128 b_x, a, #1
+        vpunpckhwd t, a, b
+        vpunpcklwd a, a, b
+        vinserti128 a, a, t_x, #1
+        vmovdqu [to], a
+        add to, #32
+        add p, #(if Bytes { 8 } else { 16 })
+        add q, #(if Bytes { 8 } else { 16 })
+        sub left, #16
+        jg again
+        vzeroupper
+    }
+}
+
+asm func finish_words(lo: ymm, hi: ymm, by: xmm, top: ymm, const mode: Int) {
+    vpsrad lo, lo, by
+    vpsrad hi, hi, by
+    const if mode == 1 || mode == 5 {
+        vpackusdw lo, lo, hi
+        vpminuw lo, lo, top
+    } else { vpackssdw lo, lo, hi }
+}
+asm func finish_store(dst: r, a: ymm, b: ymm, const mode: Int) {
+    const if mode == 0 || mode == 4 {
+        vpackuswb a, a, b
+        vpermq a, a, #0xd8
+        vmovdqu [dst], a
+        add dst, #32
+    } else {
+        vmovdqu [dst], a
+        vmovdqu [dst + 32], b
+        add dst, #64
+    }
+}
+
+asm func finish_shift(by: xmm, top: ymm, limits: r, t: r, u: r, const mode: Int) {
+    movsx t.d, [limits].w
+    const if mode == 3 || mode == 5 { mov u.d, #0 } else { mov u.d, #16 }
+    const if mode == 0 { mov u.d, #20 }
+    const if mode == 4 { mov u.d, #19 }
+    const if mode == 2 { mov u.d, #14 }
+    const if mode == 1 || mode == 3 || mode == 5 { sub u.d, t.d }
+    vmovd by, u.d
+    vpbroadcastw top, [limits + 2]
+}
+
+asm func down_pair(a0: ymm, a1: ymm, a2: ymm, a3: ymm, s: ymm, t: ymm, u: ymm, w: ymm, zero: ymm, p: r, q: r, const two: Bool) {
+    vmovdqu s, [p]
+    const if two { vmovdqu t, [q] } else { vmovdqa t, zero }
+    vpunpcklwd u, s, t
+    vpunpckhwd s, s, t
+    vpmaddwd u, u, w
+    vpmaddwd s, s, w
+    vpaddd a0, a0, u
+    vpaddd a1, a1, s
+    vmovdqu s, [p + 32]
+    const if two { vmovdqu t, [q + 32] }
+    vpunpcklwd u, s, t
+    vpunpckhwd s, s, t
+    vpmaddwd u, u, w
+    vpmaddwd s, s, w
+    vpaddd a2, a2, u
+    vpaddd a3, a3, s
+}
+
+@target_features(.avx2) @inline(.never)
+package unsafe func down<const Mode: Int>(_ dst: *mut u8, _ rows: *(*i16), _ weights: *i16, _ taps: Int, _ bias: *i32, _ limits: *i16, _ begin: Int, _ count: Int) {
+    asm {
+        var a0, a1, a2, a3, s, t, u, w, even, odd, top, zero: ymm
+        var by: xmm
+        var to: r = dst
+        var at: r = begin
+        var left: r = count
+        var table: r = rows
+        var factors: r = weights
+        var width: r = taps
+        var p, q, k: r
+        finish_shift(by,top,limits,p,q,Mode)
+        vbroadcasti128 even, [bias]
+        vbroadcasti128 odd, [bias + 16]
+        vpxor zero, zero, zero
+    block:
+        vmovdqa a0, even
+        vmovdqa a1, odd
+        vmovdqa a2, even
+        vmovdqa a3, odd
+        mov k.d, #2
+        cmp width, #2
+        jl single
+    tap:
+        mov p, [table + k*8 - 16]
+        mov q, [table + k*8 - 8]
+        vpbroadcastd w, [factors + k*2 - 4]
+        add p, at
+        add q, at
+        down_pair(a0,a1,a2,a3,s,t,u,w,zero,p,q,true)
+        add k, #2
+        cmp k, width
+        jle tap
+    single:
+        sub k, #1
+        cmp k, width
+        jne done
+        mov p, [table + k*8 - 8]
+        vpbroadcastw w, [factors + k*2 - 2]
+        add p, at
+        down_pair(a0,a1,a2,a3,s,t,u,w,zero,p,p,false)
+    done:
+        finish_words(a0,a1,by,top,Mode)
+        finish_words(a2,a3,by,top,Mode)
+        finish_store(to,a0,a2,Mode)
+        add at, #64
+        sub left, #32
+        jg block
+        vzeroupper
+    }
+}
+asm func mix_load(s: ymm, from: r, const at: Int, const bytes: Bool) {
+    const if bytes { vpmovzxbw s, [from + #at] } else { vmovdqu s, [from + #(2*at)] }
+}
+asm func mix_half(lo: ymm, hi: ymm, s: ymm, t: ymm, u: ymm, k: ymm, l: ymm, zero: ymm, even: ymm, odd: ymm, a: r, b: r, c: r, const at: Int, const bytes: Bool) {
+    mix_load(s,a,at,bytes)
+    mix_load(t,b,at,bytes)
+    vpunpcklwd lo, s, t
+    vpunpckhwd hi, s, t
+    vpmaddwd lo, lo, k
+    vpmaddwd hi, hi, k
+    mix_load(s,c,at,bytes)
+    vpunpcklwd t, s, zero
+    vpunpckhwd u, s, zero
+    vpmaddwd t, t, l
+    vpmaddwd u, u, l
+    vpaddd lo, lo, even
+    vpaddd hi, hi, odd
+    vpaddd lo, lo, t
+    vpaddd hi, hi, u
+}
+
+@target_features(.avx2) @inline(.never)
+package unsafe func mix<const Mode: Int, const Bytes: Bool>(_ dst: *mut u8, _ a: *u8, _ b: *u8, _ c: *u8, _ weights: *i16, _ bias: *i32, _ limits: *i16, _ count: Int) {
+    asm {
+        var a0, a1, a2, a3, s, t, u, k, l, even, odd, top, zero: ymm
+        var by: xmm
+        var to: r = dst
+        var p: r = a
+        var q: r = b
+        var v: r = c
+        var left: r = count
+        var x, y: r
+        finish_shift(by,top,limits,x,y,Mode)
+        vpbroadcastd k, [weights]
+        vpbroadcastd l, [weights + 4]
+        vbroadcasti128 even, [bias]
+        vbroadcasti128 odd, [bias + 16]
+        vpxor zero, zero, zero
+    block:
+        mix_half(a0,a1,s,t,u,k,l,zero,even,odd,p,q,v,0,Bytes)
+        mix_half(a2,a3,s,t,u,k,l,zero,even,odd,p,q,v,16,Bytes)
+        finish_words(a0,a1,by,top,Mode)
+        finish_words(a2,a3,by,top,Mode)
+        finish_store(to,a0,a2,Mode)
+        add p, #(if Bytes { 32 } else { 64 })
+        add q, #(if Bytes { 32 } else { 64 })
+        add v, #(if Bytes { 32 } else { 64 })
+        sub left, #32
+        jg block
+        vzeroupper
+    }
+}
+
+@target_features(.avx2) @inline(.never)
+package unsafe func widen<const Bytes: Bool>(_ dst: *mut i16, _ src: *u8, _ shift: Int, _ count: Int) {
+    asm {
+        var s: ymm
+        var by: xmm
+        var to: r = dst
+        var from: r = src
+        var left: r = count
+        vmovq by, shift
+    again:
+        const if Bytes { vpmovzxbw s, [from] } else { vmovdqu s, [from] }
+        vpsllw s, s, by
+        vmovdqu [to], s
+        add from, #(if Bytes { 16 } else { 32 })
+        add to, #32
+        sub left, #16
+        jg again
+        vzeroupper
+    }
+}

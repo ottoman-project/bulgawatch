@@ -1,0 +1,31 @@
+import core
+
+public struct Event {
+    public let text: core.Buffer<u8>
+    public let start: Int
+    public let duration: Int
+}
+
+public struct Data {
+    public let header: core.Buffer<u8>
+    public var events: core.Buffer<Event>
+    public let external: Bool
+    public let fonts: core.Buffer<Font>
+}
+
+public let external_file: Int = -1
+public let by_language: Int = -2
+public func after(_ index: Int) -> Int {
+    return -4 - index
+}
+
+public struct Font {
+    public let name: core.Buffer<u8>
+    public let data: core.Buffer<u8>
+}
+
+public enum Step: core.Equatable {
+    case skipped
+    case packet
+    case finished
+}

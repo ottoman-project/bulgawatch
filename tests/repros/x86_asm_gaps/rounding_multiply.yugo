@@ -1,0 +1,9 @@
+import simd
+@target_features(.ssse3)
+unsafe func round(_ a: simd.Vector<i16,8>, _ b: simd.Vector<i16,8>) -> simd.Vector<i16,8> {
+    return asm -> (out: simd.Vector<i16,8>) {
+        movdqu out, a
+        pmulhrsw out, b
+    }
+}
+func main() -> Int { return 0 }

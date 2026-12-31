@@ -1,0 +1,216 @@
+import core
+import codec_kernels
+import codec_picture
+import codec_workers
+import vp8_bits
+import vp8_header
+import vp8_modes
+import vp8_predict
+import vp8_residual
+import vp8_filter
+import media_error
+
+typealias Context = [u8;9]
+func sub_mv(_ m: borrowing vp8_modes.Mode, _ i: Int, _ chroma: Bool, _ version: Int) -> vp8_modes.MV {
+    var v = m.mv
+    if m.y == 9 {
+        if !chroma { return m.vectors[i] }
+        let k = (i&1)*2+(i>>1)*8
+        v = vp8_modes.MV()
+        for j in [0,1,4,5] { v.x += m.vectors[k+j].x; v.y += m.vectors[k+j].y }
+        v.x = (v.x+(if v.x < 0 { -4 } else { 4 }))/8
+        v.y = (v.y+(if v.y < 0 { -4 } else { 4 }))/8
+    } else if chroma {
+        v.x = (v.x+(if v.x < 0 { -1 } else { 1 }))/2
+        v.y = (v.y+(if v.y < 0 { -1 } else { 1 }))/2
+    }
+    if chroma && version == 3 { v.x &= ~7; v.y &= ~7 }
+    return v
+}
+
+func copy_run(_ dst: WriteSpan<u8>, _ src: ReadSpan<u8>, _ first: Int, _ end: Int,
+    _ y: Int, _ cols: Int, _ rows: Int) {
+    for plane in 0..<3 {
+        let n = if plane == 0 { 16 } else { 8 }; let stride = n*cols
+        let base = if plane == 0 { 0 } else { (256+(plane-1)*64)*cols*rows }
+        let at = base+y*n*stride+first*n; let width = (end-first)*n
+        if width == stride {
+            let after = at+n*stride
+            _ = core.copy_bytes(inout dst[at..<after],from: src[at..<after])
+        } else if width == n {
+            codec_kernels.copy_or_average(inout dst[at..<dst.count],stride,src[at..<src.count],stride,n,n,false)
+        } else {
+            for j in 0..<n {
+                let row = at+j*stride
+                _ = core.copy_bytes(inout dst[row..<(row+width)],from: src[row..<(row+width)])
+            }
+        }
+    }
+}
+func reconstruct(_ dst: WriteSpan<u8>, _ ref_pixels: ReadSpan<u8>, _ b: ReadSpan<u8>, _ token: inout vp8_bits.Reader,
+    _ e: borrowing vp8_header.Entropy, _ m: borrowing vp8_modes.Mode, _ quant: borrowing [Int;6],
+    _ left: inout Context, _ top: inout Context, _ mx: Int, _ my: Int, _ cols: Int, _ rows: Int, _ version: Int) -> Bool {
+    var y2 = [i16(0);16]; var any = false
+    let has_y2 = m.y != 4 && m.y != 9
+    if m.skip {
+        let left_y2: u8 = if has_y2 { 0 } else { left[8] }
+        let top_y2: u8 = if has_y2 { 0 } else { top[8] }
+        left = [0;9]; top = [0;9]
+        left[8] = left_y2; top[8] = top_y2
+    } else if has_y2 {
+        let last = vp8_residual.block(&token,b,e,1,Int(left[8])+Int(top[8]),quant[2],quant[3],&y2)
+        let flag: u8 = if last == 0 { 0 } else { 1 }; left[8] = flag; top[8] = flag
+        if last > 0 {
+            any = true
+            if last == 1 { y2 = [i16((i32(y2[0])+3)>>3);16] } else { vp8_residual.transform(&y2,true) }
+        }
+    }
+    for plane in 0..<3 {
+        let n = if plane == 0 { 16 } else { 8 }; let stride = cols*n; let x = mx*n; let y = my*n
+        let base = if plane == 0 { 0 } else { (256+(plane-1)*64)*cols*rows }
+        let small = m.y == 9 || (m.y == 4 && plane == 0)
+        if !small {
+            if m.reference == 0 { vp8_predict.intra(inout dst[0..<dst.count],base,stride,x,y,n,if plane == 0 { m.y } else { m.uv }) }
+            else { vp8_predict.motion(inout dst[0..<dst.count],ref_pixels,base,stride,rows*n,x,y,n,sub_mv(m,0,plane != 0,version),version) }
+        }
+        let grid = n/4; let ctx = if plane == 0 { 0 } else { 2+2*plane }
+        if m.skip && !small { continue }
+        for j in 0..<grid { for k in 0..<grid {
+            let index = j*grid+k; let bx = x+k*4; let by = y+j*4
+            if small {
+                if m.reference == 0 { vp8_predict.intra(inout dst[0..<dst.count],base,stride,bx,by,4,Int(m.sub[index])) }
+                else { vp8_predict.motion(inout dst[0..<dst.count],ref_pixels,base,stride,rows*n,bx,by,4,sub_mv(m,index,plane != 0,version),version) }
+            }
+            if m.skip { continue }
+            var c = [i16(0);16]
+            let kind = if plane != 0 { 2 } else { if has_y2 { 0 } else { 3 } }
+            let q = if plane == 0 { 0 } else { 4 }
+            let last = vp8_residual.block(&token,b,e,kind,Int(left[ctx+j])+Int(top[ctx+k]),quant[q],quant[q+1],&c)
+            let flag: u8 = if last == 0 { 0 } else { 1 }; left[ctx+j] = flag; top[ctx+k] = flag
+            if plane == 0 && has_y2 { c[0] = y2[index] }
+            if last > 0 { any = true }
+            if last != 0 || c[0] != 0 { vp8_residual.add(inout dst[0..<dst.count],base+by*stride+bx,stride,&c,last) }
+        } }
+    }
+    return any
+}
+public struct Decoder {
+    public var format: codec_picture.Format
+    private var workers_: codec_workers.Team; private let parallel_: Bool
+    private var refs_: [Int;4] = [-1;4]; private var output_: Int = -1
+    private var frames_: core.Buffer<codec_picture.PlaneBuffer>; private var work_: core.Buffer<u8>
+    private var segments_: core.Buffer<u8>; private var next_segments_: core.Buffer<u8>
+    private var edges_: core.Buffer<vp8_modes.Edge>; private var contexts_: core.Buffer<Context>
+    private var strengths_: core.Buffer<vp8_filter.Strength>
+    private var entropy_: vp8_header.Entropy; private var features_: vp8_header.Features = vp8_header.Features()
+    public func pixels() -> ReadSpan<u8> from self {
+        if self.output_ < 0 { let empty = self.work_.span(); return empty[0..<0] }
+        return self.frames_.at(self.output_).pointee.span()
+    }
+    public mutating func flush() {
+        self.refs_ = [-1;4]; self.output_ = -1; self.format = codec_picture.Format(width: 0,height: 0)
+    }
+    public mutating func decode(_ b: ReadSpan<u8>) -> Result<codec_picture.Decoded,i32> {
+        let t = vp8_header.tag(b)?
+        var format = self.format
+        if t.key {
+            let scale_num = [1,5,5,2]; let scale_den = [1,4,3,1]
+            format = codec_picture.Format(width: t.width,height: t.height,coded_width: (t.width+15) & ~15,coded_height: (t.height+15) & ~15,
+                sar_num: scale_num[t.hscale]*scale_den[t.vscale],sar_den: scale_den[t.hscale]*scale_num[t.vscale],matrix: 5,chroma: 2)
+        } else if self.output_ < 0 { return .err(media_error.invalid_input) }
+        let cols = format.coded_width/16; let rows = format.coded_height/16; let count = cols*rows
+        if count*384 > 50331648 { return .err(media_error.too_large) }
+        var r = vp8_bits.reader(b,t.start,t.end)
+        var f = if t.key { vp8_header.Features() } else { self.features_ }
+        var e = if t.key { vp8_header.defaults() } else { self.entropy_ }
+        let h = vp8_header.parse(b,&r,t.key,&f,&e)?
+        let levels = vp8_filter.levels(h,f,t.key)
+        var start = t.end+3*(h.partitions-1)
+        if start > b.count { return .err(media_error.invalid_input) }
+        var tokens = [r;8]
+        for i in 0..<h.partitions {
+            let at = t.end+i*3
+            let length = if i+1 == h.partitions { b.count-start } else { Int(b[at])|Int(b[at+1])<<8|Int(b[at+2])<<16 }
+            if length > b.count-start { return .err(media_error.invalid_input) }
+            tokens[i] = vp8_bits.reader(b,start,start+length); start += length
+        }
+        let new_map = t.key || h.update_map
+        if new_map && !core.try_resize_buffer(&self.next_segments_,count: count,fill: u8(0)) { return .err(media_error.out_of_memory) }
+        let planes = self.parallel_ && count >= 3600 && h.partitions > 1 && h.level > 0 && !h.simple && self.workers_.prepare(1) == 1
+        let strength_count = if planes { count } else { 2*cols }
+        if !core.try_resize_buffer(&self.work_,count: count*384,fill: u8(0)) ||
+            !core.try_resize_buffer(&self.edges_,count: cols,fill: vp8_modes.Edge()) ||
+            !core.try_resize_buffer(&self.contexts_,count: cols,fill: [u8(0);9]) ||
+            !core.try_resize_buffer(&self.strengths_,count: strength_count,fill: vp8_filter.Strength()) { return .err(media_error.out_of_memory) }
+        for x in 0..<cols {
+            self.edges_.at_mut(x).pointee = vp8_modes.Edge()
+            self.contexts_.at_mut(x).pointee = [0;9]
+        }
+        var mode = vp8_modes.Mode()
+        for y in 0..<rows {
+            var left = vp8_modes.Edge(); var corner = vp8_modes.NeighborMode()
+            var ctx = [u8(0);9]
+            let part = y & (h.partitions-1)
+            var copy_slot = -1; var first = 0
+            for x in 0..<cols {
+                let index = y*cols+x; var segment = 0
+                if h.update_map { let high = r.bit(b,h.segment_prob[0]); segment = 2*high+r.bit(b,h.segment_prob[1+high]) }
+                else if h.segmented && !t.key { segment = Int(self.segments_.at(index).pointee) }
+                if new_map { self.next_segments_.at_mut(index).pointee = u8(segment) }
+                let edge = self.edges_.at_mut(x)
+                vp8_modes.read(&r,b,h,e,t.key,edge.pointee,left,corner,x,y,cols,rows,&mode)
+                if !r.valid() { return .err(media_error.invalid_input) }
+                corner = edge.pointee.mode
+                vp8_modes.save_edges(mode,t.key,&edge.pointee,&left)
+                let slot = self.refs_[mode.reference]
+                let copy = mode.skip && slot >= 0 && mode.y != 9 && mode.mv.x == 0 && mode.mv.y == 0
+                // An intra predictor can read the last copied column. Finish the
+                // run before reconstructing the next block or filtering the row.
+                if copy_slot >= 0 && (!copy || slot != copy_slot) {
+                    copy_run(self.work_.mutable_span(),self.frames_.at(copy_slot).pointee.span(),first,x,y,cols,rows)
+                    copy_slot = -1
+                }
+                var any = false
+                if copy {
+                    if copy_slot < 0 { first = x; copy_slot = slot }
+                    ctx = [0;9]; self.contexts_.at_mut(x).pointee = [0;9]
+                } else {
+                    let reference = if slot < 0 { b[0..<0] } else { self.frames_.at(slot).pointee.span() }
+                    any = reconstruct(self.work_.mutable_span(),reference,b,&tokens[part],e,mode,h.quant[segment],&ctx,
+                        &self.contexts_.at_mut(x).pointee,x,y,cols,rows,t.version)
+                    if !tokens[part].valid() && !mode.skip { return .err(media_error.invalid_input) }
+                }
+                if h.level != 0 { self.strengths_.at_mut(if planes { index } else { (y&1)*cols+x }).pointee = levels.strength(segment,mode,any) }
+            }
+            if copy_slot >= 0 { copy_run(self.work_.mutable_span(),self.frames_.at(copy_slot).pointee.span(),first,cols,y,cols,rows) }
+            if y > 0 && h.level != 0 && !planes {
+                let at = ((y-1)&1)*cols
+                let strengths = self.strengths_.span()
+                vp8_filter.row(self.work_.mutable_span(),cols,rows,y-1,strengths[at..<(at+cols)],h.simple)
+            }
+        }
+        if planes { vp8_filter.planes(&self.workers_,self.work_.mutable_span(),cols,rows,self.strengths_.span(),h.simple) }
+        else if h.level != 0 {
+            let at = ((rows-1)&1)*cols
+            let strengths = self.strengths_.span()
+            vp8_filter.row(self.work_.mutable_span(),cols,rows,rows-1,strengths[at..<(at+cols)],h.simple)
+        }
+        var slot = 0
+        while slot == self.refs_[1] || slot == self.refs_[2] || slot == self.refs_[3] { slot += 1 }
+        self.frames_.at_mut(slot).pointee.exchange(&self.work_)
+        if h.copy_alt == 1 { self.refs_[3] = self.refs_[1] } else if h.copy_alt == 2 { self.refs_[3] = self.refs_[2] }
+        if h.copy_golden == 1 { self.refs_[2] = self.refs_[1] } else if h.copy_golden == 2 { self.refs_[2] = self.refs_[3] }
+        if h.golden { self.refs_[2] = slot }; if h.alt { self.refs_[3] = slot }; if h.last { self.refs_[1] = slot }
+        if h.entropy { self.entropy_ = e } else if t.key { self.entropy_ = vp8_header.defaults() }
+        if new_map { core.swap(&self.segments_,&self.next_segments_) }
+        self.features_ = f; self.format = format; self.output_ = slot
+        return .ok(codec_picture.Decoded(format: format,show: t.show))
+    }
+}
+public func create(parallel: Bool = true) -> Result<Decoder,i32> {
+    var frames = core.buffer<codec_picture.PlaneBuffer>(capacity: 0)
+    for _ in 0..<4 { switch frames.try_append(codec_picture.storage()) { case .ok(_): case .err(_): return .err(media_error.out_of_memory) } }
+    return .ok(Decoder(format: codec_picture.Format(width: 0,height: 0),workers_: codec_workers.team(),parallel_: parallel,frames_: consume frames,work_: core.buffer<u8>(capacity: 0),
+        segments_: core.buffer<u8>(capacity: 0),next_segments_: core.buffer<u8>(capacity: 0),edges_: core.buffer<vp8_modes.Edge>(capacity: 0),
+        contexts_: core.buffer<Context>(capacity: 0),strengths_: core.buffer<vp8_filter.Strength>(capacity: 0),entropy_: vp8_header.defaults()))
+}

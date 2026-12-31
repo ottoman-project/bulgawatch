@@ -1,0 +1,202 @@
+import audio_session
+import core
+import decoder
+import media
+import platform
+import raw
+import system
+import video
+
+import native_io
+
+func argument_is(_ value: ReadSpan<u8>, _ literal: StaticString) -> Bool {
+    if value.count != raw.string_count(literal) { return false }
+    unsafe {
+        let bytes = raw.string_bytes(literal)
+        for index in 0..<value.count { if value[index] != bytes[index] { return false } }
+    }
+    return true
+}
+
+func now() -> Result<f64, system.Error> uses system.Clock {
+    let value = system.Clock.monotonic()?
+    return .ok(f64(value.seconds) + f64(value.nanoseconds) / 1000000000.0)
+}
+
+unsafe func report_window_error() { native_io.puts(platform.bw_window_error()) }
+
+unsafe func inspect(_ input: inout decoder.VideoDecoder) -> Int {
+    var count = 0
+    while true {
+        switch input.next() {
+        case .err(let error): print(error); return 1
+        case .ok(let available): if !available { break }
+        }
+        count += 1
+    }
+    print(count)
+    return 0
+}
+
+unsafe func play(_ input: inout decoder.VideoDecoder, _ path: ReadSpan<u8>, audio_enabled: Bool) -> Result<Int, system.Error> uses system.Clock {
+    let window = platform.bw_window_open()
+    if window == nil { report_window_error(); return .ok(1) }
+    defer { platform.bw_window_close(window) }
+    let audio = audio_session.start(path, enabled: audio_enabled)
+    var audio_generation = 0
+    var audio_finished = false
+    var volume: f32 = 1.0
+    var muted = false
+    var paused = false
+    var displayed_paused = false
+    var ready = false
+    var ended = false
+    var anchored = false
+    var anchor: f64 = 0.0
+    var paused_at: f64 = 0.0
+    var seek_target: f64 = 0.0
+    var last_pts: f64 = 0.0
+    while true {
+        let event = platform.bw_window_poll(window, if paused || ended { 0.02 } else { 0.0 })
+        if event == i32(platform.BW_EVENT_QUIT) { return .ok(0) }
+        if event == i32(platform.BW_EVENT_FULLSCREEN) { platform.bw_window_fullscreen(window) }
+        if event == i32(platform.BW_EVENT_PAUSE) {
+            let time = now()?
+            if paused { anchor += time - paused_at }
+            else { paused_at = time }
+            paused = !paused
+            audio.pause(paused)
+            displayed_paused = paused
+        }
+        if event == i32(platform.BW_EVENT_VOLUME_UP) || event == i32(platform.BW_EVENT_VOLUME_DOWN) {
+            volume += if event == i32(platform.BW_EVENT_VOLUME_UP) { 0.05 } else { -0.05 }
+            if volume < 0.0 { volume = 0.0 }
+            if volume > 1.0 { volume = 1.0 }
+            audio.volume(if muted { 0.0 } else { volume })
+        }
+        if event == i32(platform.BW_EVENT_MUTE) { muted = !muted; audio.volume(if muted { 0.0 } else { volume }) }
+        if event == i32(platform.BW_EVENT_BACK) || event == i32(platform.BW_EVENT_FORWARD) {
+            var target = last_pts + if event == i32(platform.BW_EVENT_BACK) { -5.0 } else { 5.0 }
+            if target < 0.0 { target = 0.0 }
+            if input.duration > 0.0 && target > input.duration - 0.1 { target = input.duration - 0.1 }
+            if target < 0.0 { target = 0.0 }
+            switch input.seek(target) {
+            case .err(let error): print(error)
+            case .ok(_):
+                audio_generation = audio.seek(target)
+                audio_finished = false
+                seek_target = target; ready = false; ended = false; anchored = false; displayed_paused = false
+            }
+        }
+        let sound = audio.snapshot()
+        if sound.state == .failed { print("Audio playback failed"); print(sound.error); return .ok(1) }
+        if sound.state != .absent && (sound.generation != audio_generation || sound.state == .opening || sound.state == .buffering) {
+            system.Clock.sleep(seconds: 0, nanoseconds: 2000000)?
+            continue
+        }
+        if ended || (paused && displayed_paused) {
+            if platform.bw_window_redraw(window) < 0 { report_window_error(); return .ok(1) }
+            continue
+        }
+        if !ready {
+            switch input.next() {
+            case .err(let error): print(error); return .ok(1)
+            case .ok(let available):
+                if !available { ended = true; continue }
+            }
+            ready = true
+        }
+        var pts = input.timestamp()
+        if pts < 0.0 { pts = last_pts + 1.0 / 25.0 }
+        if pts < seek_target { ready = false; continue }
+        let time = now()?
+        if !anchored { anchor = time - pts; paused_at = time; anchored = true }
+        var position = time - anchor
+        if sound.state != .absent {
+            if sound.state == .ended {
+                if !audio_finished {
+                    anchor = time - sound.position
+                    paused_at = time
+                    audio_finished = true
+                }
+                position = time - anchor
+            } else {
+                position = sound.position
+                if sound.state == .playing {
+                    position += time - sound.measured_at
+                    if position > sound.buffered_until { position = sound.buffered_until }
+                }
+            }
+        }
+        let delay = pts - position
+        if !paused && delay > 0.001 {
+            let wait = if delay < 0.01 { delay } else { 0.01 }
+            system.Clock.sleep(seconds: 0, nanoseconds: Int(wait * 1000000000.0))?
+            continue
+        }
+        if !paused && sound.state == .playing && delay < -0.1 { ready = false; continue }
+        switch video.describe(input.frame()) {
+        case .err(let error):
+            print("Unsupported video format or color metadata (currently planar 8-bit SDR)")
+            print(error)
+            return .ok(1)
+        case .ok(let frame):
+            if platform.bw_window_present(window, &frame) < 0 { report_window_error(); return .ok(1) }
+        }
+        last_pts = pts
+        ready = false
+        displayed_paused = paused
+    }
+}
+
+func listen(_ path: ReadSpan<u8>) -> Result<Int, system.Error> uses system.Clock {
+    let audio = audio_session.start(path)
+    while true {
+        let state = audio.snapshot()
+        if state.state == .failed { print("Audio playback failed"); print(state.error); return .ok(1) }
+        if state.state == .absent { print("No audio stream"); return .ok(1) }
+        if state.state == .ended { print("Audio playback complete"); return .ok(0) }
+        system.Clock.sleep(seconds: 0, nanoseconds: 10000000)?
+    }
+}
+
+func run() -> Result<Int, system.Error> uses system.Environment, system.Clock {
+    let allocator = core.system_allocator()
+    let arguments = system.Environment.arguments(allocator: allocator)?
+    if arguments.count() == 1 || argument_is(arguments[1].span(), "--help") {
+        print("BulgaWatch: Yugolang media player prototype")
+        print("Usage: bulgawatch FILE | --video-only FILE | --audio-only FILE | --probe FILE")
+        print("Space pause/resume; Left/Right seek 5s; Up/Down volume; M mute; F fullscreen; Q/Esc quit")
+        print("Local files, stereo audio, planar 8-bit SDR video. Subtitles and advanced scaling are pending.")
+        return .ok(0)
+    }
+    let headless = argument_is(arguments[1].span(), "--probe")
+    let video_only = argument_is(arguments[1].span(), "--video-only")
+    let audio_only = argument_is(arguments[1].span(), "--audio-only")
+    let explicit_mode = headless || video_only || audio_only
+    if arguments.count() != (if explicit_mode { 3 } else { 2 }) { print("Expected one local file; see --help"); return .ok(2) }
+    let path = arguments[if explicit_mode { 2 } else { 1 }].span()
+    var terminated = core.buffer<u8>(capacity: path.count + 1)
+    for index in 0..<path.count {
+        if path[index] == 0 { return .ok(2) }
+        terminated.append(path[index])
+    }
+    terminated.append(0)
+    let bytes = terminated.span()
+    if audio_only { return listen(path) }
+    unsafe {
+        switch decoder.open(raw.cast_const<u8, i8>(&bytes[0])) {
+        case .err(let error): print("Could not open video"); print(error); return .ok(1)
+        case .ok(var input):
+            if headless { return .ok(inspect(&input)) }
+            return play(&input, path, audio_enabled: !video_only)
+        }
+    }
+}
+
+func main() -> Int {
+    switch run() {
+    case .ok(let code): return code
+    case .err(let error): print(error.native_code); return 1
+    }
+}

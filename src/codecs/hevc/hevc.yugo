@@ -1,0 +1,629 @@
+import core
+import sync
+import hevc_group
+import hevc_row_reference
+import codec_workers
+import codec_bits
+import codec_picture
+import hevc_params
+import hevc_tiles
+import hevc_picture
+import hevc_slice
+import hevc_reference
+import hevc_motion
+import media_error
+
+func nal_type(_ nal: ReadSpan<u8>) -> Result<Int,i32> {
+    if nal.count < 2 || nal[0]&128 != 0 || nal[1]&7 == 0 { return .err(media_error.invalid_input) }
+    if nal[0]&1 != 0 || nal[1]>>3 != 0 { return .err(media_error.unsupported) }
+    let kind = Int(nal[0]>>1)
+    if ((kind >= 16 && kind <= 21) || kind == 32 || kind == 33) && (nal[1]&7) != 1 { return .err(media_error.invalid_input) }
+    if kind >= 2 && kind <= 5 && (nal[1]&7) == 1 { return .err(media_error.invalid_input) }
+    return .ok(kind)
+}
+func irap(_ kind: Int) -> Bool { return 16 <= kind && kind <= 21 }
+
+package typealias RefSet = hevc_params.RefSet
+package struct Plan {
+    package let sps: hevc_params.Sequence; package let pps: hevc_params.Parameters; package let id: Int; package let kind: Int
+    package let before: hevc_reference.Marking; package let refs: hevc_reference.Candidates; package let slot: Int; package let poc: Int
+    package let known: Bool; package let set_bits: Int; package let prior: Int
+}
+
+struct Unit {
+    var at: Int = -1; var slices: Int = 0; var kind: Int = -1; var tid: Int = 0; var start: Bool = false; var eos: Bool = false; var updated: Bool = false
+    func leading() -> Bool { return self.kind >= 6 && self.kind <= 9 }
+    func reset() -> Bool { return irap(self.kind) && (self.kind != 21 || self.start) }
+}
+struct Common {
+    var data: core.Buffer<u8>; var bits: Int = 0; var pid: Int = 0; var no_prior: Bool = false
+    var poc: Int = 0; var show: Bool = false; var temporal: Bool = false
+    var refs: hevc_reference.Candidates; var known: Bool = false; var set_bits: Int = 0; var prior: Int = 0
+    // 7.4.7.1 requires the output flag, POC, reference set syntax and temporal MVP
+    // flag to agree. Parse and resolve the reference set once per picture.
+    mutating func read(_ b: inout hevc_params.Bits, _ p: borrowing hevc_params.Parameters, _ s: borrowing hevc_params.Sequence,
+        _ all_sets: ReadSpan<hevc_params.RefSet>, _ marking: borrowing hevc_reference.Marking, _ prev_tid0: Int,
+        _ nal_kind: Int, _ tid: Int, _ reset: Bool) -> Result<(),i32> {
+        self.show = !p.output || b.flag()?
+        self.known = false; self.set_bits = 0; self.prior = 0
+        var poc = 0; self.temporal = false; var set = hevc_params.RefSet(); var long = hevc_params.LongSet()
+        if nal_kind != 19 && nal_kind != 20 {
+            let modulus = 1<<s.poc_bits; let prev = prev_tid0&(modulus-1); let lsb = b.u(s.poc_bits)?
+            poc = lsb
+            if !reset {
+                poc += prev_tid0-prev
+                if lsb < prev && prev-lsb >= modulus/2 { poc += modulus }
+                else if lsb > prev && lsb-prev > modulus/2 { poc -= modulus }
+            }
+            if poc < -2147483648 || poc > 2147483647 { return .err(media_error.invalid_input) }
+            let base = if s.set_count > 0 { p.sps*64 } else { 0 }
+            let sets = all_sets[base..<(base+s.set_count)]
+            if b.flag()? {
+                if sets.count == 0 { return .err(media_error.invalid_input) }
+                let bits = 32-Int(core.leading_zeros(u32(sets.count-1)))
+                let index = b.u(bits)?; if index >= sets.count { return .err(media_error.invalid_input) }; set = sets[index]; self.known = true
+            } else {
+                let from = b.pos; set = hevc_params.ref_set(&b,sets,true)?; self.set_bits = b.pos-from
+                if sets.count > 0 {
+                    var again = hevc_params.Bits(bytes: b.bytes,pos: from)
+                    if again.flag()? { self.prior = sets[sets.count-1-again.ue()?].count }
+                }
+            }
+            if s.long_term { long = hevc_params.long_set(&b,s,poc,s.max_refs[tid]-set.count)? }
+            // These have no use for other pictures, but some encoders list them as used.
+            if irap(nal_kind) { set.used = 0; long.used = 0 }
+            self.temporal = s.temporal && b.flag()?
+        }
+        self.poc = poc; self.refs = marking.candidates(set,long,poc,s,tid,reset)?
+        return .ok(())
+    }
+    mutating func save(_ bytes: ReadSpan<u8>, _ start: Int, _ end: Int) -> Result<(),i32> {
+        self.bits = end-start
+        if !core.try_resize_buffer(&self.data,count: (self.bits+7)/8,fill: u8(0)) { return .err(media_error.out_of_memory) }
+        var b = hevc_params.Bits(bytes: bytes,pos: start)
+        for i in 0..<self.data.count() { self.data.at_mut(i).pointee = u8(b.u(core.min(8,end-b.pos))?) }
+        return .ok(())
+    }
+    func match_header(_ b: inout hevc_params.Bits) -> Result<(),i32> {
+        let end = b.pos+self.bits
+        for byte in self.data.span() { if u8(b.u(core.min(8,end-b.pos))?) != byte { return .err(media_error.invalid_input) } }
+        return .ok(())
+    }
+}
+
+package func trailing_nal(_ packet: ReadSpan<u8>, _ length: Int) -> ReadSpan<u8> from packet {
+    var pos = 0; var start = 0; var end = 0
+    while pos < packet.count {
+        guard case .ok(let nal) = codec_bits.next_nal(packet,&pos,length) else { return packet[0..<0] }
+        guard case .ok(let kind) = nal_type(nal) else { return packet[0..<0] }
+        if (kind == 0 || kind == 1) && end == 0 && nal.count >= 3 && (nal[2]&128) != 0 { start = pos-nal.count; end = pos }
+        else if kind != 35 && kind != 38 && kind != 39 && kind != 40 { return packet[0..<0] }
+    }
+    return packet[start..<end]
+}
+
+typealias TrailingPicture = hevc_group.Header
+package struct PairJob {
+    var work: hevc_picture.Work; var bytes: core.Buffer<u8>; var streams: core.Buffer<hevc_slice.Stream>
+    var pending: Optional<TrailingPicture> = .none
+    package func ready() -> Bool { if case .some(_) = self.pending { return true }; return false }
+}
+package func pair_job() -> PairJob {
+    return PairJob(work: hevc_picture.work(),bytes: core.buffer<u8>(capacity: 0),streams: core.buffer<hevc_slice.Stream>(capacity: 0))
+}
+
+public struct Decoder {
+    var length_: Int; var vps_: [Bool;16] = [false;16]; var seq_: core.Buffer<hevc_params.Sequence>
+    var pps_: core.Buffer<hevc_params.Parameters>
+    var rbsp_: core.Buffer<u8>; var streams_: core.Buffer<hevc_slice.Stream>; var more_: core.Buffer<u8>
+    var sizes_: core.Buffer<Int>; var work_: hevc_picture.Work
+    var group_: hevc_group.Workspace; var active_: Optional<hevc_group.Active> = .none
+    var dpb_: hevc_reference.Buffer; var common_: Common
+    var sets_: core.Buffer<hevc_params.RefSet>; var tid0_poc_: Int = 0
+    var irap_: Int = -1; var suppress_rasl_: Bool = false; var sequence_start_: Bool = true
+    var trailing_: Bool = false; var spares_: hevc_row_reference.Spares
+    public var updated_parameters: Bool = false
+    public func length_size() -> Int { return self.length_ }
+    public func plain_format() -> Optional<codec_picture.Format> {
+        var found: Optional<codec_picture.Format> = .none
+        for p in self.pps_.span() { if p.valid && p.output { return .none } }
+        for s in self.seq_.span() {
+            if !s.valid { continue }
+            if case .some(_) = found { return .none }
+            found = .some(s.format)
+        }
+        return found
+    }
+    public var format: codec_picture.Format = codec_picture.Format(width: 0,height: 0)
+    public func pixels() -> ReadSpan<u8> from self {
+        if case .some(let g) = borrow self.active_ { return g.pointee.pixels() }
+        return self.dpb_.pixels()
+    }
+    package mutating func hold_output(_ dest: inout codec_picture.PlaneBuffer, _ limit: Int) -> Bool {
+        dest.release(); self.spares_.put(core.replace(&dest.bytes,core.buffer<u8>(capacity: 0)))
+        if case .some(let g) = borrow self.active_ {
+            if g.pointee.pixels().count > limit { return false }
+            var spare = core.buffer<u8>(capacity: 0)
+            g.pointee.hold_output(&dest,&spare); return true
+        }
+        return self.dpb_.hold_output(&dest,limit)
+    }
+    public mutating func flush() { self.close_group(); self.dpb_.flush(); self.tid0_poc_ = 0; self.irap_ = -1; self.sequence_start_ = true; self.trailing_ = false }
+    package mutating func release_group_work() {
+        if self.group_.used() { self.group_ = hevc_group.workspace() }
+    }
+    package mutating func retire() { self.dpb_.keep_displayed() }
+    package mutating func set_lanes(_ lanes: Int) { self.work_.lanes = lanes }
+    package mutating func restart_idr(_ source: borrowing Decoder) -> Bool {
+        self.length_ = source.length_; self.vps_ = source.vps_
+        extent sequences of (source.seq_, inout self.seq_) {
+            for i in sequences.indices() { self.seq_[i] = source.seq_[i] }
+        }
+        extent parameters of (source.pps_, inout self.pps_) {
+            for i in parameters.indices() { self.pps_[i] = source.pps_[i] }
+        }
+        self.sets_.clear()
+        return core.try_append_span(&self.sets_,source.sets_.span())
+    }
+    package func max_picture_bytes() -> Int {
+        var bytes = 0
+        for s in self.seq_.span() { if s.valid {
+            bytes = core.max(bytes,s.format.coded_width*s.format.coded_height*3/2*s.format.sample_bytes())
+        } }
+        return bytes
+    }
+    package mutating func lookahead_prefix(_ packet: ReadSpan<u8>, _ install: Bool) -> Result<Int,i32> {
+        var pos = 0
+        while pos < packet.count {
+            let nal = codec_bits.next_nal(packet,&pos,self.length_)?; let kind = nal_type(nal)?
+            if kind >= 32 && kind <= 34 {
+                if !install { return .ok(-1) }
+                self.parameter(nal,kind)?
+            }
+            if kind < 32 { return .ok(kind) }
+        }; return .ok(-1)
+    }
+    public func starts_access_point(_ packet: ReadSpan<u8>) -> Result<Bool,i32> {
+        var pos = 0
+        while pos < packet.count {
+            let kind = nal_type(codec_bits.next_nal(packet,&pos,self.length_)?)?
+            if kind < 32 { return .ok(irap(kind)) }
+        }
+        return .ok(false)
+    }
+    mutating func parameter(_ nal: ReadSpan<u8>, _ kind: Int) -> Result<(),i32> {
+        codec_bits.parameter_rbsp(nal[2..<nal.count],into: &self.rbsp_)?
+        if kind == 32 { self.vps_[hevc_params.video(self.rbsp_.span())?] = true }
+        else if kind == 33 { hevc_params.sequence(self.rbsp_.span(),self.seq_.mutable_span(),&self.sets_)? }
+        else { hevc_params.parameters(self.rbsp_.span(),self.pps_.mutable_span())? }
+        return .ok(())
+    }
+    func depends(_ nal: ReadSpan<u8>) -> Bool {
+        if nal.count < 5 || nal[2]&128 != 0 { return false }
+        var b = hevc_params.Bits(bytes: nal[2..<nal.count],pos: if irap(Int(nal[0]>>1)) { 2 } else { 1 })
+        guard case .ok(let pid) = b.ue() else { return false }
+        if pid >= 64 || !self.pps_.at(pid).pointee.valid || !self.pps_.at(pid).pointee.dependent { return false }
+        guard case .ok(let flag) = b.flag() else { return false }
+        return flag
+    }
+    mutating func gather(_ packet: ReadSpan<u8>, _ at: inout Int) -> Result<(),i32> {
+        if !self.pps_.at(self.common_.pid).pointee.dependent { return .ok(()) }
+        while at < packet.count {
+            var next = at; let nal = codec_bits.next_nal(packet,&next,self.length_)?
+            if nal[0]>>1 < 32 {
+                if !self.depends(nal) { return .ok(()) }
+                self.extend(nal)?
+            }
+            at = next
+        }
+        return .ok(())
+    }
+    mutating func extend(_ nal: ReadSpan<u8>) -> Result<(),i32> {
+        let escaped = nal[2..<nal.count]; codec_bits.rbsp(escaped,into: &self.more_)?
+        let p = self.pps_.at(self.common_.pid).pointee; let s = self.seq_.at(p.sps).pointee
+        let n = 1<<s.ctb; let cols = (s.format.coded_width+n-1)/n; let rows = (s.format.coded_height+n-1)/n
+        var b = hevc_params.Bits(bytes: self.more_.span())
+        _ = b.flag()?; let no_prior = irap(Int(nal[0]>>1)) && b.flag()?
+        if b.ue()? != self.common_.pid || no_prior != self.common_.no_prior || !b.flag()? { return .err(media_error.invalid_input) }
+        let address = segment_address(&b,p,cols,rows)?
+        if address <= self.streams_.at(self.streams_.count()-2).pointee.first { return .err(media_error.invalid_input) }
+        let header = entry_points(&b,escaped,p,address,cols,rows,&self.sizes_,&self.streams_,true)?
+        let all = self.more_.span()
+        return if core.try_append_bytes(&self.rbsp_,all[header..<all.count]) { .ok(()) } else { .err(media_error.out_of_memory) }
+    }
+    mutating func slice(_ escaped: ReadSpan<u8>, _ nal_kind: Int, _ tid: Int, _ reset: Bool, _ first: Bool, _ count: Int) -> Result<hevc_picture.Slice,i32> {
+        let bytes = self.rbsp_.span()
+        var b = hevc_params.Bits(bytes: bytes)
+        var address = 0
+        if b.flag()? != first { return .err(media_error.invalid_input) }
+        let no_prior = irap(nal_kind) && b.flag()?
+        let pid = b.ue()?; if pid >= 64 || !self.pps_.at(pid).pointee.valid { return .err(media_error.invalid_input) }
+        let p = self.pps_.at(pid).pointee; let s = self.seq_.at(p.sps).pointee
+        if !self.fits(p,s,tid) { return .err(media_error.invalid_input) }
+        let n = 1<<s.ctb; let cols = (s.format.coded_width+n-1)/n; let rows = (s.format.coded_height+n-1)/n
+        if first { self.common_.pid = pid; self.common_.no_prior = no_prior }
+        else {
+            if pid != self.common_.pid || no_prior != self.common_.no_prior { return .err(media_error.invalid_input) }
+            if p.dependent && b.flag()? { return .err(media_error.invalid_input) }
+            address = segment_address(&b,p,cols,rows)?
+        }
+        _ = b.u(p.extra)?; let kind = b.ue()?
+        if kind > 2 || (irap(nal_kind) && kind != 2) { return .err(media_error.invalid_input) }
+        if first {
+            let start = b.pos
+            self.common_.read(&b,p,s,self.sets_.span(),self.dpb_.marking,self.tid0_poc_,nal_kind,tid,reset)?
+            if count > 1 { self.common_.save(bytes,start,b.pos)? }
+        } else { self.common_.match_header(&b)? }
+        let y = s.sao && b.flag()?; let c = s.sao && b.flag()?
+        var pred = hevc_motion.Prediction(temporal: self.common_.temporal); var init_type = 0
+        let refs = self.common_.refs
+        pred.lists[0].keep = refs.keep; pred.lists[0].long_slots = refs.long_slots
+        if kind != 2 {
+            let override = b.flag()?
+            let l0 = if override { 1+b.ue()? } else { p.l0 }
+            let l1 = if kind != 0 { 0 } else if override { 1+b.ue()? } else { p.l1 }
+            pred.lists[0] = refs.list(&b,l0,p.list_mod,0)?
+            if kind == 0 {
+                pred.lists[1] = refs.list(&b,l1,p.list_mod,1)?
+                pred.zero_l1 = b.flag()?
+            }
+            let alternate = p.cabac_init && b.flag()?
+            init_type = if (kind == 0) != alternate { 2 } else { 1 }
+            if pred.temporal {
+                pred.col_list = if kind == 0 && !b.flag()? { 1 } else { 0 }
+                let count = pred.lists[pred.col_list].count
+                let index = if count > 1 { b.ue()? } else { 0 }; if index >= count { return .err(media_error.invalid_input) }
+                pred.col_slot = pred.lists[pred.col_list].slot[index]
+                pred.col_stride = self.dpb_.frames.at(pred.col_slot).pointee.motion_lists
+                for dir in 0..<2 { for i in 0..<pred.lists[dir].count {
+                    if pred.lists[dir].distance[i] < 0 { pred.low_delay = false }
+                } }
+            }
+            if (kind == 1 && p.weighted) || (kind == 0 && p.weighted_bi) { hevc_motion.read_weights(&b,&pred,s.format.depth)? }
+            pred.merge_count = 5-b.ue()?; if pred.merge_count < 1 { return .err(media_error.invalid_input) }
+        }
+        let min_qp = -6*(s.format.depth-8)
+        let qp = p.qp+b.se()?; if p.qp < min_qp || qp < min_qp || qp > 51 { return .err(media_error.invalid_input) }
+        var chroma = [p.cb,p.cr]
+        if p.slice_chroma {
+            for i in 0..<2 {
+                let d = b.se()?; chroma[i] += d
+                if d < -12 || d > 12 || chroma[i] < -12 || chroma[i] > 12 { return .err(media_error.invalid_input) }
+            }
+        }
+        var disabled = p.disabled; var beta = p.beta; var tc = p.tc
+        if p.override_filter && b.flag()? {
+            disabled = b.flag()?
+            if !disabled { beta = b.se()?; tc = b.se()?; if beta < -6 || beta > 6 || tc < -6 || tc > 6 { return .err(media_error.invalid_input) } }
+        }
+        let across = p.across && (!(y || c || !disabled) || b.flag()?)
+        _ = entry_points(&b,escaped,p,address,cols,rows,&self.sizes_,&self.streams_,false)?
+        return .ok(hevc_picture.Slice(first: address,qp: qp,chroma: chroma,sao_y: y,sao_c: c,init_type: init_type,pred: pred,
+            across: across,disabled: disabled,beta: beta,tc: tc))
+    }
+    mutating func prepare_trailing(_ nal: ReadSpan<u8>, _ count: Int = 1) -> Result<TrailingPicture,i32> {
+        let tid = Int(nal[1]&7)-1; let data = nal[2..<nal.count]
+        codec_bits.rbsp(data,into: &self.rbsp_)?
+        let kind = Int(nal[0]>>1)
+        let slice = self.slice(data,kind,tid,false,true,count)?
+        if slice.pred.lists[0].count == 0 { return .err(media_error.unsupported) }
+        return .ok(TrailingPicture(reference: kind == 1,slice: slice,pid: self.common_.pid,tid: tid,poc: self.common_.poc,show: self.common_.show))
+    }
+    package mutating func swap_pair_work(_ job: inout PairJob) { core.swap(&self.work_,&job.work) }
+    mutating func leaf_output(_ leaf: borrowing TrailingPicture) -> codec_picture.Decoded {
+        if leaf.reference && leaf.tid == 0 { self.tid0_poc_ = leaf.poc }
+        self.trailing_ = true; self.updated_parameters = false
+        self.format = self.seq_.at(self.pps_.at(leaf.pid).pointee.sps).pointee.format
+        return codec_picture.Decoded(format: self.format,show: leaf.show)
+    }
+    package mutating func finish_pair(_ job: inout PairJob) -> Result<codec_picture.Decoded,i32> {
+        guard case .some(let leaf) = core.replace(&job.pending,.none) else { return .err(media_error.invalid_input) }
+        job.work.publish(&self.dpb_,leaf.poc,leaf.tid,leaf.reference)?; return .ok(self.leaf_output(leaf))
+    }
+    // Parse both headers in decoding order. At the same temporal ID a TRAIL_N
+    // picture cannot be used by its sibling. The projected RPS still accounts
+    // for evictions, long-term marking and references retained for later use.
+    package mutating func decode_pair(_ first: ReadSpan<u8>, _ second: ReadSpan<u8>, _ jobs: WriteSpan<PairJob>,
+        _ workers: inout codec_workers.Team, _ budget: Int) -> Result<Optional<codec_picture.Decoded>,i32> {
+        if self.sequence_start_ || first[0]>>1 != 0 || second[0]>>1 != 0 || first[1]&7 != second[1]&7 { return .ok(.none) }
+        guard case .ok(let a) = self.prepare_trailing(first) else { return .ok(.none) }
+        if a.slice.pred.lists[1].count == 0 { return .ok(.none) }
+        let p = self.pps_.at(a.pid).pointee; let s = self.seq_.at(p.sps).pointee
+        let saved = self.dpb_.marking
+        guard case .ok(_) = self.dpb_.marking.project(a.slice.pred.lists[0],a.poc,a.tid,s.format,false) else { return .ok(.none) }
+        self.work_.refill(&self.spares_); jobs[0].work.refill(&self.spares_)
+        core.swap(&self.rbsp_,&jobs[0].bytes); core.swap(&self.streams_,&jobs[0].streams)
+        let parsed = self.prepare_trailing(second)
+        core.swap(&self.rbsp_,&jobs[0].bytes); core.swap(&self.streams_,&jobs[0].streams)
+        self.dpb_.marking = saved
+        guard case .ok(let b) = parsed else { return .ok(.none) }
+        if b.slice.pred.lists[1].count == 0 || workers.prepare(1) == 0 { return .ok(.none) }
+        let bp = self.pps_.at(b.pid).pointee; let bs = self.seq_.at(bp.sps).pointee
+        let lanes = budget/2; jobs[0].work.lanes = lanes; self.work_.lanes = budget-lanes
+        let decode = { [dpb = borrow self.dpb_,b,bp,bs] (job: inout PairJob,index: Int) -> () in
+            switch job.work.single(dpb.pointee,bs,bp,&job.bytes,&job.streams,b.slice) {
+            case .ok(_): job.pending = .some(b)
+            case .err(_): job.pending = .none
+            }
+        }
+        let result = workers.run(consume jobs,decode,
+            { [work = inout self.work_,dpb = borrow self.dpb_,bytes = inout self.rbsp_,streams = inout self.streams_,a,p,s] consuming () -> Result<(),i32> in
+                return work.pointee.single(dpb.pointee,s,p,&bytes.pointee,&streams.pointee,a.slice)
+            })
+        self.work_.lanes = budget
+        result?
+        self.work_.publish(&self.dpb_,a.poc,a.tid,false)?
+        return .ok(.some(self.leaf_output(a)))
+    }
+    package mutating func close_group() {
+        guard case .some(var active) = core.replace(&self.active_,.none) else { return }
+        active.finish(&self.group_,&self.dpb_,&self.work_,&self.spares_)
+    }
+    package mutating func finish_group() -> Result<codec_picture.Decoded,i32> {
+        guard case .some(let active) = inout self.active_ else { return .err(media_error.invalid_input) }
+        switch active.pointee.publish(&self.spares_) {
+        case .err(let e): self.close_group(); return .err(e)
+        case .ok(let header): return .ok(self.leaf_output(header))
+        }
+    }
+    package mutating func take_packet(_ packet: inout core.Buffer<u8>) {
+        guard case .some(let active) = inout self.active_ else { core.panic("no HEVC chain") }
+        let head = active.pointee.head; core.swap(&active.pointee.place(head).pointee.packet,&packet)
+    }
+    package mutating func open_group(_ packet: inout core.Buffer<u8>, _ lanes: Int) -> Bool {
+        if self.sequence_start_ { return false }
+        let wanted = hevc_group.size(self.seq_.at(self.pps_.at(self.common_.pid).pointee.sps).pointee,lanes)
+        if wanted.lanes == 0 { return false }
+        self.work_.lend_planes(&self.spares_)
+        switch hevc_group.start(&self.group_,&self.dpb_,&self.work_,wanted,self.tid0_poc_,&self.spares_) {
+        case .ok(let active): self.active_ = .some(consume active)
+        case .err(_): return false
+        }
+        if self.extend_group(&packet) { return true }
+        self.close_group(); return false
+    }
+    package func group_room() -> Int {
+        guard case .some(let active) = borrow self.active_ else { return 0 }
+        return active.pointee.depth-(active.pointee.end-active.pointee.head)
+    }
+    package mutating func extend_group(_ packet: inout core.Buffer<u8>) -> Bool {
+        guard case .some(var active) = core.replace(&self.active_,.none) else { return false }
+        let marking = self.dpb_.marking; let tid0 = self.tid0_poc_; self.tid0_poc_ = active.planned_tid0
+        var gates = core.replace(&active.planned,[.none;16])
+        let end = active.end; let job = active.place(end)
+        let planned = self.plan(&job.pointee,packet.span(),gates)
+        if case .ok(let slot) = planned {
+            core.swap(&job.pointee.packet,&packet)
+            var gate = job.pointee.output; core.swap(&gates[slot],&gate); self.spares_.drop_gate(&gate)
+            for i in 0..<16 { if (self.dpb_.marking.live&(1<<i)) == 0 { self.spares_.drop_gate(&gates[i]) } }
+            active.planned_tid0 = self.tid0_poc_; active.submit()
+        } else { job.pointee.clear(&self.spares_); self.dpb_.marking = marking }
+        active.planned = consume gates; active.trim(&self.spares_); self.tid0_poc_ = tid0; self.active_ = .some(consume active)
+        if case .ok(_) = planned { return true }; return false
+    }
+    func trailing_slices(_ packet: ReadSpan<u8>) -> Int {
+        var pos = 0; var count = 0; var kind = 0; var layer = u8(0)
+        while pos < packet.count {
+            guard case .ok(let nal) = codec_bits.next_nal(packet,&pos,self.length_) else { return 0 }
+            guard case .ok(let k) = nal_type(nal) else { return 0 }
+            if k <= 1 {
+                if nal.count < 3 || ((nal[2]&128) != 0) != (count == 0) || (count > 0 && (k != kind || nal[1] != layer)) { return 0 }
+                kind = k; layer = nal[1]; if !self.depends(nal) { count += 1 }
+            } else if k != 35 && k != 38 && k != 39 && k != 40 { return 0 }
+        }
+        return count
+    }
+    mutating func plan(_ job: inout hevc_group.Job, _ packet: ReadSpan<u8>, _ planned: borrowing [Optional<sync.Shared<hevc_row_reference.Gate>>;16]) -> Result<Int,i32> {
+        let count = self.trailing_slices(packet)
+        if count == 0 || count > 64 { return .err(media_error.unsupported) }
+        var pos = 0; var lists = 1; job.slices = 0; var first: Optional<TrailingPicture> = .none
+        while job.slices < count {
+            let nal = codec_bits.next_nal(packet,&pos,self.length_)?
+            if nal[0]>>1 > 1 { continue }
+            var slice: hevc_picture.Slice
+            if job.slices == 0 { let leaf = self.prepare_trailing(nal,count)?; slice = leaf.slice; first = .some(leaf) }
+            else {
+                codec_bits.rbsp(nal[2..<nal.count],into: &self.rbsp_)?
+                slice = self.slice(nal[2..<nal.count],Int(nal[0]>>1),Int(nal[1]&7)-1,false,false,count)?
+                if slice.first <= job.parts.at(job.slices-1).pointee.slice.first { return .err(media_error.invalid_input) }
+            }
+            self.gather(packet,&pos)?
+            for dir in 0..<2 { for j in 0..<slice.pred.lists[dir].count {
+                let slot = slice.pred.lists[dir].slot[j]
+                if case .some(let gate) = borrow planned[slot] {
+                    if job.inputs.map[slot] != slot { job.inputs.map[slot] = slot; job.inputs.gates[slot] = .some(gate.pointee); job.inputs.active = true }
+                }
+            } }
+            if slice.pred.lists[1].count > 0 { lists = 2 }
+            if job.slices == job.parts.count() {
+                if case .err(_) = job.parts.try_append(hevc_picture.Part(bytes: core.buffer<u8>(capacity: 0),streams: core.buffer<hevc_slice.Stream>(capacity: 0),slice: slice)) { return .err(media_error.out_of_memory) }
+            }
+            let part = job.parts.at_mut(job.slices); part.pointee.slice = slice
+            core.swap(&self.rbsp_,&part.pointee.bytes); core.swap(&self.streams_,&part.pointee.streams); job.slices += 1
+        }
+        guard case .some(let leaf) = first else { return .err(media_error.unsupported) }
+        job.p = self.pps_.at(leaf.pid).pointee; job.s = self.seq_.at(job.p.sps).pointee
+        let f = job.s.format
+        guard case .some(let gate) = hevc_row_reference.create(&self.spares_,f.coded_width,f.coded_height,f.sample_bytes(),lists) else { return .err(media_error.out_of_memory) }
+        job.output = .some(gate)
+        let slot = self.dpb_.marking.project(leaf.slice.pred.lists[0],leaf.poc,leaf.tid,f,leaf.reference)?
+        self.dpb_.frames.at_mut(slot).pointee.motion_lists = lists
+        if leaf.reference && leaf.tid == 0 { self.tid0_poc_ = leaf.poc }
+        job.header = .some(leaf); job.slot = slot; job.after = self.dpb_.marking
+        return .ok(slot)
+    }
+    public mutating func restore_parameter(_ nal: ReadSpan<u8>) -> Result<(),i32> {
+        self.close_group()
+        let kind = nal_type(nal)?; if kind < 32 || kind > 34 { return .err(media_error.invalid_input) }
+        return self.parameter(nal,kind)
+    }
+    public mutating func decode(_ packet: ReadSpan<u8>) -> Result<codec_picture.Decoded,i32> {
+        self.close_group()
+        let unit = self.scan(packet)?
+        var output = codec_picture.Decoded(format: self.format,show: false)
+        if unit.at >= 0 {
+            let reset = unit.reset()
+            if !(unit.kind >= 8 && unit.kind <= 9 && self.suppress_rasl_) {
+                var at = unit.at
+                for i in 0..<unit.slices {
+                    var nal = codec_bits.next_nal(packet,&at,self.length_)?
+                    while nal[0]>>1 >= 32 { nal = codec_bits.next_nal(packet,&at,self.length_)? }
+                    let data = nal[2..<nal.count]; codec_bits.rbsp(data,into: &self.rbsp_)?
+                    let parsed = self.slice(data,unit.kind,unit.tid,reset,i == 0,unit.slices)?
+                    self.gather(packet,&at)?
+                    if i == 0 {
+                        self.work_.refill(&self.spares_)
+                        let p = self.pps_.at(self.common_.pid).pointee; self.work_.begin(self.seq_.at(p.sps).pointee,p,unit.slices)?
+                    }
+                    self.work_.submit(self.dpb_,&self.rbsp_,&self.streams_,parsed)?
+                }
+                self.work_.finish(self.dpb_)?
+                self.work_.publish(&self.dpb_,self.common_.poc,unit.tid,irap(unit.kind) || (unit.kind&1) != 0)?
+                self.follow(unit)
+                self.format = self.seq_.at(self.pps_.at(self.common_.pid).pointee.sps).pointee.format
+                output = codec_picture.Decoded(format: self.format,show: self.common_.show,discard_prior: reset && (unit.kind == 21 || self.common_.no_prior))
+            }
+        }
+        self.updated_parameters = unit.updated; self.sequence_start_ = unit.eos; return .ok(output)
+    }
+    package func reference_limit() -> Int {
+        var most = 0
+        for s in self.seq_.span() { if s.valid { most = core.max(most,s.max_refs[s.max_tid]) } }
+        return most
+    }
+    package mutating func read_headers(_ packet: ReadSpan<u8>) -> Result<Plan,i32> {
+        let unit = self.scan(packet)?
+        if unit.at < 0 { return .err(media_error.unsupported) }
+        var at = unit.at; let nal = codec_bits.next_nal(packet,&at,self.length_)?
+        codec_bits.rbsp(nal[2..<core.min(nal.count,1024)],into: &self.rbsp_)?
+        var b = hevc_params.Bits(bytes: self.rbsp_.span())
+        _ = b.flag()?; if irap(unit.kind) { _ = b.flag()? }
+        let pid = b.ue()?; if pid >= 64 || !self.pps_.at(pid).pointee.valid { return .err(media_error.invalid_input) }
+        let p = self.pps_.at(pid).pointee; let s = self.seq_.at(p.sps).pointee
+        if !self.fits(p,s,unit.tid) { return .err(media_error.invalid_input) }
+        _ = b.u(p.extra)?; _ = b.ue()?
+        self.common_.read(&b,p,s,self.sets_.span(),self.dpb_.marking,self.tid0_poc_,unit.kind,unit.tid,unit.reset())?
+        let before = self.dpb_.marking; let refs = self.common_.refs
+        let slot = self.dpb_.marking.project(hevc_reference.List(keep: refs.keep,long_slots: refs.long_slots),self.common_.poc,unit.tid,s.format,irap(unit.kind) || (unit.kind&1) != 0)?
+        self.follow(unit); self.sequence_start_ = unit.eos
+        return .ok(Plan(sps: s,pps: p,id: pid,kind: unit.kind,before: before,refs: refs,slot: slot,poc: self.common_.poc,
+            known: self.common_.known,set_bits: self.common_.set_bits,prior: self.common_.prior))
+    }
+    package func sets(_ sequence: Int) -> ReadSpan<hevc_params.RefSet> from self {
+        let n = self.seq_.at(sequence).pointee.set_count; let start = if n > 0 { sequence*64 } else { 0 }
+        let all = self.sets_.span()
+        return all[start..<(start+n)]
+    }
+    func fits(_ p: borrowing hevc_params.Parameters, _ s: borrowing hevc_params.Sequence, _ tid: Int) -> Bool {
+        return s.valid && self.vps_[s.vps] && p.qp_depth <= s.ctb-s.min_cb && tid <= s.max_tid && p.merge_level <= s.ctb
+    }
+    mutating func follow(_ unit: borrowing Unit) {
+        if irap(unit.kind) { self.irap_ = unit.kind; self.suppress_rasl_ = unit.reset(); self.trailing_ = false }
+        else if !unit.leading() { self.trailing_ = true }
+        // Leading pictures never supply prevTid0Pic (8.3.1).
+        if (irap(unit.kind) || (unit.kind&1) != 0) && unit.tid == 0 && !unit.leading() { self.tid0_poc_ = self.common_.poc }
+    }
+    mutating func scan(_ packet: ReadSpan<u8>) -> Result<Unit,i32> {
+        var pos = 0; var vcl_pos = -1; var slices = 0; var kind = -1; var tid = 0; var eos = false; var updated = false
+        var start = self.sequence_start_
+        while pos < packet.count {
+            let at = pos; let nal = codec_bits.next_nal(packet,&pos,self.length_)?; let n = nal_type(nal)?
+            if n >= 32 && n <= 34 {
+                if vcl_pos >= 0 { return .err(media_error.invalid_input) }; self.parameter(nal,n)?; updated = true
+            } else if n <= 9 || irap(n) {
+                if vcl_pos >= 0 && (eos || n != kind || Int(nal[1]&7)-1 != tid) { return .err(media_error.invalid_input) }
+                if nal.count < 3 || ((nal[2]&128) != 0) != (slices == 0) { return .err(media_error.invalid_input) }
+                if eos { start = true; eos = false }
+                if slices == 0 { vcl_pos = at; kind = n; tid = Int(nal[1]&7)-1 }
+                if !self.depends(nal) { slices += 1 }
+            } else if n == 36 || n == 37 {
+                if nal.count != 2 { return .err(media_error.invalid_input) }; eos = true
+            } else if n < 35 || n > 40 { return .err(media_error.unsupported) }
+        }
+        let unit = Unit(at: vcl_pos,slices: slices,kind: kind,tid: tid,start: start,eos: eos,updated: updated)
+        if vcl_pos < 0 { return if eos { .ok(unit) } else { .err(media_error.unsupported) } }
+        if start && !irap(kind) { return .err(media_error.invalid_input) }
+        if unit.leading() && (self.trailing_ || self.irap_ == 18 || self.irap_ == 20 ||
+            (kind >= 8 && self.irap_ != 16 && self.irap_ != 21)) { return .err(media_error.invalid_input) }
+        return .ok(unit)
+    }
+}
+
+func segment_address(_ b: inout hevc_params.Bits, _ p: borrowing hevc_params.Parameters, _ cols: Int, _ rows: Int) -> Result<Int,i32> {
+    let address = b.u(32-Int(core.leading_zeros(u32(cols*rows-1))))?
+    if address == 0 || address >= cols*rows { return .err(media_error.invalid_input) }
+    return if p.tiled() { .ok(hevc_tiles.grid(p,cols,rows)?.address(address)) } else { .ok(address) }
+}
+
+func entry_points(_ b: inout hevc_params.Bits, _ escaped: ReadSpan<u8>, _ p: borrowing hevc_params.Parameters, _ address: Int, _ cols: Int, _ rows: Int,
+    _ sizes: inout core.Buffer<Int>, _ streams: inout core.Buffer<hevc_slice.Stream>, _ continues: Bool) -> Result<Int,i32> {
+    let entries = if p.wpp || p.tiled() { b.ue()? } else { 0 }; var grid = hevc_tiles.Grid(); var tile = 0
+    if p.tiled() {
+        grid = hevc_tiles.grid(p,cols,rows)?; tile = grid.tile(address)
+        if tile+entries >= p.columns*p.rows { return .err(media_error.invalid_input) }
+    }
+    // With WPP a slice segment starting inside a CTB row must also end in that row (7.4.7.1).
+    else if entries >= rows-address/cols || (entries > 0 && address%cols != 0) { return .err(media_error.invalid_input) }
+    if !core.try_resize_buffer(&sizes,count: entries+2,fill: 0) { return .err(media_error.out_of_memory) }
+    if entries > 0 {
+        let width = 1+b.ue()?; if width > 32 { return .err(media_error.invalid_input) }
+        for i in 1..<(entries+1) { sizes.at_mut(i).pointee = 1+b.u(width)? }
+    }
+    if p.header_extension {
+        let count = b.ue()?; if count > (b.bytes.count*8-b.pos)/8 { return .err(media_error.invalid_input) }; b.pos += count*8
+    }
+    if b.u(1)? != 1 { return .err(media_error.invalid_input) }
+    while b.pos%8 != 0 { if b.u(1)? != 0 { return .err(media_error.invalid_input) } }
+    let header = b.pos/8; var base = 0
+    sizes.at_mut(0).pointee = header; sizes.at_mut(entries+1).pointee = b.bytes.count
+    if entries > 0 { row_starts(escaped,header,sizes.mutable_span())? }
+    if continues {
+        guard case .some(let end) = streams.pop() else { return .err(media_error.invalid_input) }
+        base = end.at-header
+    } else { streams.clear() }
+    for i in 0..<(entries+2) {
+        let first = if i == 0 || i > entries { address } else if p.tiled() { grid.first(tile+i) } else { (address/cols+i)*cols }
+        if case .err(_) = streams.try_append(hevc_slice.Stream(at: base+sizes.at(i).pointee,first: first,continues: continues && i == 0)) { return .err(media_error.out_of_memory) }
+    }
+    return .ok(header)
+}
+
+func row_starts(_ nal: ReadSpan<u8>, _ header: Int, _ starts: WriteSpan<Int>) -> Result<(),i32> {
+    var rbsp = 0; var raw = 0; var zeros = 0
+    for i in 0..<(starts.count-1) {
+        let end = if i == 0 { 0 } else { raw+starts[i] }
+        if end > nal.count { return .err(media_error.invalid_input) }
+        while (i == 0 && rbsp < header) || raw < end {
+            if raw >= nal.count { return .err(media_error.invalid_input) }
+            let v = nal[raw]; raw += 1
+            if zeros == 2 && v == 3 { zeros = 0; continue }
+            rbsp += 1; zeros = if v == 0 { zeros+1 } else { 0 }
+        }
+        if i > 0 && rbsp <= starts[i-1] { return .err(media_error.invalid_input) }
+        starts[i] = rbsp
+    }
+    return if rbsp < starts[starts.count-1] { .ok(()) } else { .err(media_error.invalid_input) }
+}
+package func empty_decoder(_ length: Int) -> Result<Decoder,i32> {
+    var seq = core.buffer<hevc_params.Sequence>(capacity: 0); var pps = core.buffer<hevc_params.Parameters>(capacity: 0)
+    if !core.try_resize_buffer(&seq,count: 16,fill: hevc_params.Sequence()) ||
+        !core.try_resize_buffer(&pps,count: 64,fill: hevc_params.Parameters()) { return .err(media_error.out_of_memory) }
+    return .ok(Decoder(length_: length,seq_: consume seq,pps_: consume pps,rbsp_: core.buffer<u8>(capacity: 0),streams_: core.buffer<hevc_slice.Stream>(capacity: 0),more_: core.buffer<u8>(capacity: 0),
+        sizes_: core.buffer<Int>(capacity: 0),work_: hevc_picture.work(),group_: hevc_group.workspace(),dpb_: hevc_reference.buffer(),common_: Common(data: core.buffer<u8>(capacity: 0),refs: hevc_reference.empty_candidates()),sets_: core.buffer<hevc_params.RefSet>(capacity: 0),spares_: hevc_row_reference.spares()))
+}
+public func create(_ config: ReadSpan<u8>) -> Result<Decoder,i32> {
+    if config.count < 23 || config[0] != 1 { return .err(media_error.invalid_input) }
+    let length = Int(config[21]&3)+1; if length == 3 { return .err(media_error.invalid_input) }
+    var d = empty_decoder(length)?
+    var pos = 23
+    for _ in 0..<Int(config[22]) {
+        let kind = codec_bits.length_prefix(config,&pos,1)? & 63; let count = codec_bits.length_prefix(config,&pos,2)?
+        for _ in 0..<count {
+            let nal = codec_bits.next_nal(config,&pos,2)?
+            if nal_type(nal)? != kind { return .err(media_error.invalid_input) }
+            if kind >= 32 && kind <= 34 { d.parameter(nal,kind)? }
+            else if kind != 39 && kind != 40 { return .err(media_error.unsupported) }
+        }
+    }
+    if pos != config.count { return .err(media_error.invalid_input) }; return .ok(consume d)
+}

@@ -1,0 +1,233 @@
+import adts
+import audio_frames
+import core
+import crc_msb
+import media_output
+import nal_stream
+import packet_stream
+import timestamps
+import media_error
+
+let map_pid: Int = 0x1000
+let first_pid: Int = 0x100
+let start_ticks: Int = 126000
+let lead_ticks: Int = 63000
+let clock_gap: Int = 3600
+let table_gap: Int = 9000
+let shared_bytes: Int = 2800
+let shared_ticks: Int = 6300
+
+struct Output {
+    let info: packet_stream.StreamInfo; let format: Int; let id: Int; var counter: Int = 0
+    var sets: Optional<nal_stream.ParameterSets> = .none; var aac: Optional<adts.Config> = .none
+    var meter: audio_frames.Meter; var held: core.Buffer<u8>; var start: Int = 0; var samples: Int = 0
+    func expected() -> Int { return if self.meter.rate > 0 { self.start+self.samples*90000/self.meter.rate } else { self.start } }
+}
+struct Writer: packet_stream.Writer {
+    var sink: Unique<any media_output.Sink & Send>; let crc: crc_msb.Table
+    var outputs: core.Buffer<Output>; var video: Int = 0; var audio: Int = 0
+    var timing: Int = 0; var begun: Bool = false; var finished: Bool = false
+    var association: core.Buffer<u8>; var program: core.Buffer<u8>; var pat_counter: Int = 0; var pmt_counter: Int = 0
+    var shift: Optional<Int> = .none; var clock: Int = -1; var tables: Int = -1
+    var out: core.Buffer<u8>; var unit: core.Buffer<u8>; var pes: core.Buffer<u8>
+
+    mutating func add_stream(_ s: borrowing packet_stream.StreamInfo) -> Result<Int,i32> {
+        if self.begun || s.num <= 0 || s.den <= 0 { return .err(media_error.invalid_input) }
+        var format = 0; var sets: Optional<nal_stream.ParameterSets> = .none; var aac: Optional<adts.Config> = .none
+        switch s.codec {
+        case .h264, .hevc, .vvc:
+            var p = nal_stream.parameter_sets(s.codec)?; _ = p.load(s.config.span())?
+            sets = .some(consume p); format = if s.codec == .hevc { 0x24 } else { if s.codec == .vvc { 0x33 } else { 0x1b } }
+        case .mpeg2: format = 2
+        case .aac:
+            let c = adts.read_config(s.config.span())?; var header = core.buffer<u8>(capacity: 0)
+            if c.samples != 1024 || c.channels == 0 { return .err(media_error.unsupported) }
+            adts.write_header(c,0,&header)?; aac = .some(c); format = 15
+        case .mp3, .mp2, .mp1: format = if s.audio.rate >= 32000 { 3 } else { 4 }
+        case .ac3: format = 0x81
+        case .eac3: format = 0x87
+        default: return .err(media_error.unsupported)
+        }
+        let picture = s.kind == .video
+        if if picture { self.video >= 16 } else { self.audio >= 32 } { return .err(media_error.unsupported) }
+        let dolby = s.codec == .ac3 || s.codec == .eac3
+        let id = if picture { 0xe0+self.video } else if dolby { 0xbd } else { 0xc0+self.audio }
+        if picture && self.video == 0 { self.timing = self.outputs.count() }
+        if picture { self.video += 1 } else { self.audio += 1 }
+        let o = Output(info: packet_stream.copy(s)?,format: format,id: id,sets: consume sets,aac: aac,meter: audio_frames.meter(s),held: core.buffer<u8>(capacity: 0))
+        if case .err(_) = self.outputs.try_append(consume o) { return .err(media_error.out_of_memory) }
+        return .ok(self.outputs.count()-1)
+    }
+    mutating func begin() -> Result<(),i32> {
+        if self.begun || self.outputs.count() == 0 { return .err(media_error.invalid_input) }
+        self.begun = true
+        var body = core.buffer<u8>(capacity: 0); packet_stream.put(&body,1,2)?; packet_stream.put(&body,0xe000|map_pid,2)?
+        table_section(0,body.span(),self.crc,&self.association)?
+        body.clear(); packet_stream.put(&body,0xe000|(first_pid+self.timing),2)?; packet_stream.put(&body,0xf000,2)?
+        for i in 0..<self.outputs.count() {
+            let o = self.outputs.at(i); let language = o.pointee.info.language.span(); let named = language.count == 3
+            packet_stream.put(&body,o.pointee.format,1)?; packet_stream.put(&body,0xe000|(first_pid+i),2)?
+            let codec = o.pointee.info.codec; let dolby = codec == .ac3 || codec == .eac3
+            packet_stream.put(&body,0xf000|((if named { 6 } else { 0 })+(if dolby { 6 } else { 0 })),2)?
+            if dolby { packet_stream.put(&body,0x0504,2)?; packet_stream.append(&body,core.string_bytes(if codec == .ac3 { "AC-3" } else { "EAC3" }))? }
+            if named { packet_stream.put(&body,0x0a04,2)?; packet_stream.append(&body,language)?; packet_stream.put(&body,0,1)? }
+        }
+        return table_section(2,body.span(),self.crc,&self.program)
+    }
+    mutating func describe(_ now: Int) -> Result<(),i32> {
+        self.tables = now
+        self.pat_counter = section_packets(0,self.association.span(),self.pat_counter,&self.out)?
+        self.pmt_counter = section_packets(map_pid,self.program.span(),self.pmt_counter,&self.out)?
+        return .ok(())
+    }
+    mutating func write(_ p: packet_stream.Packet, _ bytes: ReadSpan<u8>) -> Result<(),i32> {
+        if !self.begun || self.finished || p.stream < 0 || p.stream >= self.outputs.count() { return .err(media_error.invalid_input) }
+        let num = self.outputs.at(p.stream).pointee.info.num; let den = self.outputs.at(p.stream).pointee.info.den
+        let pts = timestamps.rescale(p.pts*num,90000,den)?; let dts = core.min(pts,timestamps.rescale((p.dts ?? p.pts)*num,90000,den)?)
+        let shift = self.shift ?? (start_ticks-dts); self.shift = .some(shift)
+        let now = dts+shift; self.out.clear()
+        for i in 0..<self.outputs.count() {
+            let o = self.outputs.at(i)
+            if o.pointee.held.count() > 0 && now-o.pointee.start >= shared_ticks { self.release(i)? }
+        }
+        if self.outputs.at(p.stream).pointee.info.kind == .audio { self.sound(p.stream,pts+shift,bytes)? }
+        else {
+            self.picture(p.stream,p.key,bytes)?
+            let unit = core.replace(&self.unit,core.buffer<u8>(capacity: 0))
+            self.send(p.stream,pts+shift,now,p.key,unit.span())?; self.unit = consume unit
+        }
+        return self.sink.pointee.append(self.out.span())
+    }
+    mutating func picture(_ index: Int, _ key: Bool, _ bytes: ReadSpan<u8>) -> Result<(),i32> {
+        self.unit.clear(); let o = self.outputs.at_mut(index)
+        guard let sets = inout o.pointee.sets else {
+            let headed = bytes.count >= 4 && bytes[0] == 0 && bytes[1] == 0 && bytes[2] == 1 && bytes[3] == 0xb3
+            if key && !headed { packet_stream.append(&self.unit,o.pointee.info.config.span())? }
+            return packet_stream.append(&self.unit,bytes)
+        }
+        let codec = o.pointee.info.codec; packet_stream.put(&self.unit,1,4)?
+        switch codec {
+        case .hevc: packet_stream.put(&self.unit,0x460150,3)?
+        case .vvc: packet_stream.put(&self.unit,if key { 0x00a1a8 } else { 0x00a128 },3)?
+        default: packet_stream.put(&self.unit,0x09f0,2)?
+        }
+        sets.pointee.scan(bytes)?
+        if key { sets.pointee.annex_b(&self.unit)? }
+        var at = 0
+        while at+4 <= bytes.count {
+            var size = 0
+            for i in 0..<4 { size = size<<8 | Int(bytes[at+i]) }
+            at += 4
+            if size > bytes.count-at { return .err(media_error.invalid_input) }
+            let nal = bytes[at..<(at+size)]; at += size
+            if size == 0 { continue }
+            let kind = nal_stream.nal_kind(codec,nal)
+            if nal_stream.is_delimiter(codec,kind) || (key && nal_stream.set_slot(codec,kind) >= 0) { continue }
+            packet_stream.put(&self.unit,1,4)?; packet_stream.append(&self.unit,nal)?
+        }
+        return .ok(())
+    }
+    mutating func sound(_ index: Int, _ time: Int, _ bytes: ReadSpan<u8>) -> Result<(),i32> {
+        if self.outputs.at(index).pointee.held.count() > 0 {
+            let gap = time-self.outputs.at(index).pointee.expected()
+            if gap > 180 || gap < -180 || self.outputs.at(index).pointee.held.count()+bytes.count > shared_bytes { self.release(index)? }
+        }
+        let o = self.outputs.at_mut(index)
+        if o.pointee.held.count() == 0 { o.pointee.start = time; o.pointee.samples = 0 }
+        if let c = o.pointee.aac { adts.write_header(c,bytes.count,&o.pointee.held)? }
+        let count = o.pointee.meter.count(bytes); o.pointee.samples += count
+        packet_stream.append(&o.pointee.held,bytes)?
+        return if count == 0 { self.release(index) } else { .ok(()) }
+    }
+    mutating func release(_ index: Int) -> Result<(),i32> {
+        let start = self.outputs.at(index).pointee.start
+        let held = core.replace(&self.outputs.at_mut(index).pointee.held,core.buffer<u8>(capacity: 0))
+        return self.send(index,start,start,true,held.span())
+    }
+    mutating func send(_ index: Int, _ pts: Int, _ dts: Int, _ key: Bool, _ data: ReadSpan<u8>) -> Result<(),i32> {
+        if self.tables < 0 || dts-self.tables >= table_gap || (key && index == self.timing && self.video > 0) { self.describe(dts)? }
+        let id = self.outputs.at(index).pointee.id; let picture = id >= 0xe0
+        let clock = core.max(self.clock,dts-lead_ticks); var stated = -1
+        if index == self.timing { stated = clock; self.clock = clock }
+        else if clock-self.clock >= clock_gap {
+            self.clock = clock; let o = self.outputs.at(self.timing)
+            packet_stream.put(&self.out,0x47,1)?; packet_stream.put(&self.out,first_pid+self.timing,2)?
+            packet_stream.put(&self.out,0x20|((o.pointee.counter-1)&15),1)?
+            adaptation(184,false,clock,&self.out)?
+        }
+        let both = dts != pts; let extra = if both { 10 } else { 5 }; let size = 3+extra+data.count
+        if size > 65535 && !picture { return .err(media_error.too_large) }
+        self.pes.clear(); packet_stream.put(&self.pes,0x100|id,4)?
+        packet_stream.put(&self.pes,if size > 65535 { 0 } else { size },2)?
+        packet_stream.put(&self.pes,0x84,1)?; packet_stream.put(&self.pes,if both { 0xc0 } else { 0x80 },1)?; packet_stream.put(&self.pes,extra,1)?
+        put_stamp(&self.pes,if both { 3 } else { 2 },pts)?
+        if both { put_stamp(&self.pes,1,dts)? }
+        packet_stream.append(&self.pes,data)?
+        let b = self.pes.span(); let pid = first_pid+index; let o = self.outputs.at_mut(index); var at = 0
+        while at < b.count {
+            let first = at == 0; let left = b.count-at
+            let wanted = if first && stated >= 0 { 8 } else if first && key { 2 } else { 0 }
+            let field = core.max(wanted,184-left); let count = 184-field
+            packet_stream.put(&self.out,0x47,1)?; packet_stream.put(&self.out,(if first { 0x4000 } else { 0 })|pid,2)?
+            packet_stream.put(&self.out,(if field > 0 { 0x30 } else { 0x10 })|o.pointee.counter,1)?; o.pointee.counter = (o.pointee.counter+1)&15
+            if field > 0 { adaptation(field,first && key,if first { stated } else { -1 },&self.out)? }
+            packet_stream.append(&self.out,b[at..<(at+count)])?; at += count
+        }
+        return .ok(())
+    }
+    mutating func finish() -> Result<(),i32> {
+        if !self.begun || self.finished { return .err(media_error.invalid_input) }
+        self.finished = true; self.out.clear()
+        while true {
+            var best = -1
+            for i in 0..<self.outputs.count() {
+                if self.outputs.at(i).pointee.held.count() == 0 { continue }
+                if best < 0 || self.outputs.at(i).pointee.start < self.outputs.at(best).pointee.start { best = i }
+            }
+            if best < 0 { break }
+            self.release(best)?
+        }
+        if self.tables < 0 { self.describe(0)? }
+        self.sink.pointee.append(self.out.span())?
+        return self.sink.pointee.finish()
+    }
+}
+
+func adaptation(_ size: Int, _ key: Bool, _ clock: Int, _ out: inout core.Buffer<u8>) -> Result<(),i32> {
+    packet_stream.put(&out,size-1,1)?
+    if size == 1 { return .ok(()) }
+    packet_stream.put(&out,(if key { 0x40 } else { 0 })|(if clock >= 0 { 0x10 } else { 0 }),1)?
+    var used = 2
+    if clock >= 0 { packet_stream.put(&out,(clock&clock_mask)<<15 | 0x7e00,6)?; used = 8 }
+    for _ in used..<size { packet_stream.put(&out,255,1)? }
+    return .ok(())
+}
+func put_stamp(_ out: inout core.Buffer<u8>, _ prefix: Int, _ time: Int) -> Result<(),i32> {
+    let t = time&clock_mask
+    return packet_stream.put(&out,(prefix<<4 | (t>>30)<<1 | 1)<<32 | (((t>>15)&0x7fff)<<1 | 1)<<16 | (t&0x7fff)<<1 | 1,5)
+}
+
+func table_section(_ id: Int, _ body: ReadSpan<u8>, _ crc: borrowing crc_msb.Table, _ out: inout core.Buffer<u8>) -> Result<(),i32> {
+    if body.count+9 > 1021 { return .err(media_error.too_large) }
+    out.clear(); packet_stream.put(&out,id,1)?; packet_stream.put(&out,0xb000|(body.count+9),2)?; packet_stream.put(&out,1,2)?
+    packet_stream.put(&out,0xc10000,3)?; packet_stream.append(&out,body)?
+    let sum = Int(crc.update(0xffffffff,out.span()))
+    return packet_stream.put(&out,sum,4)
+}
+
+func section_packets(_ pid: Int, _ b: ReadSpan<u8>, _ counter: Int, _ out: inout core.Buffer<u8>) -> Result<Int,i32> {
+    var at = 0; var next = counter
+    while at < b.count {
+        let first = at == 0; let room = if first { 183 } else { 184 }; let count = core.min(room,b.count-at)
+        packet_stream.put(&out,0x47,1)?; packet_stream.put(&out,(if first { 0x4000 } else { 0 })|pid,2)?; packet_stream.put(&out,0x10|next,1)?
+        if first { packet_stream.put(&out,0,1)? }
+        packet_stream.append(&out,b[at..<(at+count)])?
+        for _ in count..<room { packet_stream.put(&out,255,1)? }
+        at += count; next = (next+1)&15
+    }
+    return .ok(next)
+}
+public func create(_ sink: Unique<any media_output.Sink & Send>) -> Unique<any packet_stream.Writer & Send> {
+    return Unique<any packet_stream.Writer & Send>(core.unique(Writer(sink: consume sink,crc: crc_msb.table(),outputs: core.buffer<Output>(capacity: 2),
+        association: core.buffer<u8>(capacity: 0),program: core.buffer<u8>(capacity: 0),out: core.buffer<u8>(capacity: 0),unit: core.buffer<u8>(capacity: 0),pes: core.buffer<u8>(capacity: 0))))
+}

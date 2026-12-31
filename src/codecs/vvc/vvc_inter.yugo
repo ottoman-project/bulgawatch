@@ -1,0 +1,331 @@
+unsafe module
+import core
+import raw
+import vvc_filters
+import vvc_kernels
+import vvc_motion
+import vvc_partition
+
+typealias Vector = vvc_motion.Vector
+package let pitch: Int = 136
+package let origin: Int = 274
+package typealias Samples = [i16;18000]
+package struct Work { package var parts: [Samples;2]; var temp: [i16;38080]; var edge: [u16;83232]; package var tile: [i16;960] }
+
+package struct Reference {
+    package var planes: [*u8;3]; package var strides: [Int;3] = [0;3]
+    package var x0: Int = 0; package var y0: Int = 0; package var x1: Int = 0; package var y1: Int = 0; package var wrap: Int = 0; package var width: Int = 0
+    package var scaled: Bool = false; package var ratio: [Int;2] = [16384;2]; package var from: [Int;2] = [0;2]; package var own: [Int;2] = [0;2]
+    package var collocated: [Bool;2] = [true;2]
+}
+package enum Taps: core.Equatable { case plain; case smooth; case affine }
+
+struct Region<T> { let p: *T; let stride: Int }
+
+@inline(.always) func region<T: core.UnsignedInteger>(_ k: *mut Work, _ r: *Reference, _ c: Int, _ x: Int, _ y: Int, _ w: Int, _ h: Int, _ bx0: Int, _ by0: Int, _ bx1: Int, _ by1: Int) -> Region<T> {
+    let s = if c > 0 { 1 } else { 0 }; let x0 = (*r).x0>>s; let y0 = (*r).y0>>s; let x1 = (*r).x1>>s; let y1 = (*r).y1>>s; let base: *T = raw.cast_const<u8,T>((*r).planes[c]); let stride = (*r).strides[c]
+    let beyond = (x &- core.max(x0,bx0))|(y &- core.max(y0,by0))|(core.min(x1,bx1) &- x &- w)|(core.min(y1,by1) &- y &- h)
+    if beyond >= 0 { return Region<T>(p: raw.offset_const(base,by: y &* stride &+ x),stride: stride) }
+    return outside<T>(k,r,c,x,y,w,h,bx0,by0,bx1,by1)
+}
+
+@inline(.never) func outside<T: core.UnsignedInteger>(_ k: *mut Work, _ r: *Reference, _ c: Int, _ x: Int, _ y: Int, _ w: Int, _ h: Int, _ bx0: Int, _ by0: Int, _ bx1: Int, _ by1: Int) -> Region<T> {
+    let s = if c > 0 { 1 } else { 0 }; let x0 = (*r).x0>>s; let y0 = (*r).y0>>s; let x1 = (*r).x1>>s; let y1 = (*r).y1>>s; let base: *T = raw.cast_const<u8,T>((*r).planes[c]); let stride = (*r).strides[c]
+    let to: *mut T = raw.cast<u16,T>(&(*k).edge[0]); let width = w &+ 16; var wrap = (*r).wrap>>s; let wide = (*r).width>>s
+    if core.max(x,bx0) >= 0 && core.min(x &+ w,bx1) <= wide { wrap = 0 }
+    let left = core.max(x0,bx0); let right = core.min(x1,bx1); let a = core.clamp(left &- x,lower: 0,upper: w); let b = core.clamp(right &- x,lower: a,upper: w)
+    const if vvc_kernels.has_inter { if vvc_kernels.available() {
+        if wrap == 0 && b > a {
+            let low = core.clamp(by0,lower: y0,upper: y1 &- 1); let high = core.clamp(by1 &- 1,lower: y0,upper: y1 &- 1); let n = raw.size_of<T>(); var j = 0
+            while j < h {
+                let at = core.clamp(y &+ j,lower: low,upper: high); let inside = y &+ j >= low && y &+ j <= high; let count = if inside { core.min(h &- j,high &- at &+ 1) } else { if y &+ j < low { core.min(h &- j,low &- y &- j) } else { h &- j } }
+                let row = raw.cast_const<T,u8>(raw.offset_const(base,by: at &* stride &+ x &+ a)); let out = raw.cast<T,u8>(raw.offset(to,by: j &* width)); let step = if inside { stride &* n } else { 0 }
+                if a &* n <= 16 && (w &- b) &* n <= 16 && (b &- a) &* n <= 48 { if n == 1 { vvc_kernels.surround_short<true>(out,width,row,step,a,b &- a,count) } else { vvc_kernels.surround_short<false>(out,2 &* width,row,step,2 &* a,2 &* (b &- a),count) } }
+                else if n == 1 { vvc_kernels.surround<true>(out,width,row,step,a,b &- a,w &- b,count) } else { vvc_kernels.surround<false>(out,2 &* width,row,step,2 &* a,2 &* (b &- a),2 &* (w &- b),count) }
+                j += count
+            }
+            return Region<T>(p: raw.as_const(to),stride: width)
+        }
+    } }
+    for j in 0..<h {
+        let row = raw.offset_const(base,by: core.clamp(core.clamp(y &+ j,lower: by0,upper: by1 &- 1),lower: y0,upper: y1 &- 1) &* stride); let out = raw.offset(to,by: j &* width)
+        if wrap == 0 && left < right {
+            if b > a { raw.copy_elements(raw.offset(out,by: a),from: raw.offset_const(row,by: x &+ a),count: b &- a) }
+            if a > 0 { let v = raw.read_unaligned(raw.offset_const(row,by: left)); for i in 0..<a { raw.write_unaligned(raw.offset(out,by: i),value: v) } }
+            if b < w { let v = raw.read_unaligned(raw.offset_const(row,by: right &- 1)); for i in b..<w { raw.write_unaligned(raw.offset(out,by: i),value: v) } }
+            continue
+        }
+        for i in 0..<w {
+            var at = core.clamp(x &+ i,lower: bx0,upper: bx1 &- 1)
+            if wrap > 0 { if at < 0 { at += wrap } else if at >= wide { at -= wrap } }
+            raw.write_unaligned(raw.offset(out,by: i),value: raw.read_unaligned(raw.offset_const(row,by: core.clamp(at,lower: x0,upper: x1 &- 1))))
+        }
+    }
+    return Region<T>(p: raw.as_const(to),stride: width)
+}
+let far: Int = 1<<30
+
+func rows<T: core.UnsignedInteger, const N: Int>(_ to: *mut i16, _ from: *T, _ stride: Int, _ step: Int, _ w: Int, _ h: Int, _ f: *i8, _ shift: i32) {
+    const if vvc_kernels.has_inter { if vvc_kernels.available() {
+        let n = raw.size_of<T>(); let at = raw.cast_const<T,u8>(from)
+        if n == 1 && shift == 0 { vvc_kernels.taps<N,true,0>(to,at,stride,step,w,h,f); return }
+        if n == 2 && shift == 2 { vvc_kernels.taps<N,false,2>(to,at,2*stride,2*step,w,h,f); return }
+    } }
+    var k = [i32(0);8]; for i in 0..<N { k[i] = i32(*raw.offset_const(f,by: i)) }
+    for y in 0..<h {
+        let out = raw.offset(to,by: y &* pitch); let row = raw.offset_const(from,by: y &* stride)
+        for x in 0..<w { var sum = i32(0); for i in 0..<N { sum = sum &+ k[i] &* i32(truncating: raw.read_unaligned(raw.offset_const(row,by: x &+ i &* step))) }; raw.write_unaligned(raw.offset(out,by: x),value: i16(truncating: sum>>shift)) }
+    }
+}
+func columns<const N: Int>(_ to: *mut i16, _ from: *i16, _ w: Int, _ h: Int, _ f: *i8) {
+    const if vvc_kernels.has_inter { if vvc_kernels.available() { vvc_kernels.taps<N,false,6>(to,raw.cast_const<i16,u8>(from),2*pitch,2*pitch,w,h,f); return } }
+    var k = [i32(0);8]; for i in 0..<N { k[i] = i32(*raw.offset_const(f,by: i)) }
+    for y in 0..<h {
+        let out = raw.offset(to,by: y &* pitch); let row = raw.offset_const(from,by: y &* pitch)
+        for x in 0..<w { var sum = i32(0); for i in 0..<N { sum = sum &+ k[i] &* i32(raw.read_unaligned(raw.offset_const(row,by: x &+ i &* pitch))) }; raw.write_unaligned(raw.offset(out,by: x),value: i16(truncating: sum>>6)) }
+    }
+}
+func plain<T: core.UnsignedInteger>(_ to: *mut i16, _ from: *T, _ stride: Int, _ w: Int, _ h: Int, _ shift: i32) {
+    const if vvc_kernels.has_inter { if vvc_kernels.available() {
+        let n = raw.size_of<T>(); let at = raw.cast_const<T,u8>(from)
+        if n == 1 && shift == 6 { vvc_kernels.plain<true>(to,at,stride,w,h); return }
+        if n == 2 && shift == 4 { vvc_kernels.plain<false>(to,at,2*stride,w,h); return }
+    } }
+    for y in 0..<h { let out = raw.offset(to,by: y &* pitch); let row = raw.offset_const(from,by: y &* stride); for x in 0..<w { raw.write_unaligned(raw.offset(out,by: x),value: i16(truncating: i32(truncating: raw.read_unaligned(raw.offset_const(row,by: x)))<<shift)) } }
+}
+
+func filter<T: core.UnsignedInteger, const N: Int>(_ k: *mut Work, _ to: *mut i16, _ r: *Reference, _ c: Int, _ x: Int, _ y: Int, _ w: Int, _ h: Int, _ fx: *i8, _ fy: *i8, _ depth: Int, _ bx: Int, _ by: Int) {
+    let before = N/2 &- 1; let shift = i32(depth &- 8); let across = fx != nil; let down = fy != nil; let mx = if across { before } else { 0 }; let my = if down { before } else { 0 }
+    let bounded = bx != far; let g = region<T>(k,r,c,x &- mx,y &- my,if across { w &+ N &- 1 } else { w },if down { h &+ N &- 1 } else { h },if bounded { bx &- before } else { -far },if bounded { by &- before } else { -far },if bounded { bx &+ w &+ N/2 } else { far },if bounded { by &+ h &+ N/2 } else { far })
+    if !across && !down { plain<T>(to,g.p,g.stride,w,h,i32(14 &- depth)); return }
+    if !down { rows<T,N>(to,g.p,g.stride,1,w,h,fx,shift); return }
+    if !across { rows<T,N>(to,g.p,g.stride,g.stride,w,h,fy,shift); return }
+    let t: *mut i16 = &(*k).temp[0]; rows<T,N>(t,g.p,g.stride,1,w,h &+ N &- 1,fx,shift); columns<N>(to,raw.as_const(t),w,h,fy)
+}
+
+struct Axis { let first: Int; let step: Int; let offset: Int; let round: Int; let shift: Int }
+func axis(_ r: *Reference, _ d: Int, _ chroma: Bool, _ at: Int, _ v: Int) -> Axis {
+    let ratio = (*r).ratio[d]; let step = (ratio+8)>>4; let own = (*r).own[d]; let from = (*r).from[d]
+    if !chroma {
+        let s = (((at-own)<<4)+v)*ratio; let m = ((if s < 0 { -s } else { s })+128)>>8
+        return Axis(first: if s < 0 { -m } else { m },step: step,offset: from<<10,round: 32,shift: 6)
+    }
+    let s = (((at-own)/2<<5)+v)*ratio+(if (*r).collocated[d] { 0 } else { 8*(ratio-16384) }); let m = ((if s < 0 { -s } else { s })+256)>>9
+    return Axis(first: if s < 0 { -m } else { m },step: step,offset: (from<<10)/2,round: 16,shift: 5)
+}
+@inline(.always) func place(_ a: Axis, _ i: Int) -> Int { return (a.first+i*a.step+a.offset+a.round)>>a.shift }
+func set(_ ratio: Int) -> Int { return if ratio > 28672 { 2 } else { if ratio > 20480 { 1 } else { 0 } } }
+func luma_taps(_ taps: Taps, _ ratio: Int, _ phase: Int) -> *i8 {
+    if taps == .affine { return &vvc_filters.affine[set(ratio)][phase][0] }
+    if taps == .smooth && phase == 8 && ratio == 16384 { return &vvc_filters.half[0] }
+    return &vvc_filters.luma[set(ratio)][phase][0]
+}
+func resampled<T: core.UnsignedInteger, const N: Int>(_ k: *mut Work, _ to: *mut i16, _ r: *Reference, _ c: Int, _ x: Int, _ y: Int, _ w: Int, _ h: Int, _ v: Vector, _ taps: Taps, _ depth: Int) {
+    let chroma = c > 0; let ax = axis(r,0,chroma,x,Int(v.x)); let ay = axis(r,1,chroma,y,Int(v.y)); let bits = if chroma { 5 } else { 4 }; let mask = (1<<bits)-1; let shift = i32(depth-8); let before = N/2-1
+    let y0 = (place(ay,0)>>bits)-before; let high = (place(ay,h-1)>>bits)-before-y0+N; let t: *mut i16 = &(*k).temp[0]
+    var i0 = 0
+    while i0 < w {
+        let i1 = core.min(w,i0+8); let sx = (place(ax,i0)>>bits)-before; let g = region<T>(k,r,c,sx,y0,(place(ax,i1-1)>>bits)-before+N-sx,high,-far,-far,far,far)
+        for i in i0..<i1 {
+            let p = place(ax,i); let f = if chroma { &vvc_filters.chroma[set((*r).ratio[0])][p&mask][0] } else { luma_taps(taps,(*r).ratio[0],p&mask) }; let from = raw.offset_const(g.p,by: (p>>bits)-before-sx)
+            for j in 0..<high { var sum = i32(0); for n in 0..<N { sum += i32(*raw.offset_const(f,by: n))*i32(truncating: raw.read_unaligned(raw.offset_const(from,by: j*g.stride+n))) }; *raw.offset(t,by: j*pitch+i) = i16(truncating: sum>>shift) }
+        }
+        i0 = i1
+    }
+    for j in 0..<h { let p = place(ay,j); columns<N>(raw.offset(to,by: j*pitch),raw.offset_const(raw.as_const(t),by: ((p>>bits)-before-y0)*pitch),w,1,if chroma { &vvc_filters.chroma[set((*r).ratio[1])][p&mask][0] } else { luma_taps(taps,(*r).ratio[1],p&mask) }) }
+}
+
+package func luma<T: core.UnsignedInteger>(_ k: *mut Work, _ to: *mut i16, _ r: *Reference, _ x: Int, _ y: Int, _ w: Int, _ h: Int, _ v: Vector, _ start: Optional<Vector>, _ taps: Taps, _ depth: Int) {
+    if (*r).scaled { resampled<T,8>(k,to,r,0,x,y,w,h,v,taps,depth); return }
+    let fx = Int(v.x&15); let fy = Int(v.y&15); var bx = far; var by = far
+    if case .some(let s) = start { bx = x &+ Int(s.x>>4); by = y &+ Int(s.y>>4) }
+    filter<T,8>(k,to,r,0,x &+ Int(v.x>>4),y &+ Int(v.y>>4),w,h,if fx == 0 { nil } else { luma_taps(taps,16384,fx) },if fy == 0 { nil } else { luma_taps(taps,16384,fy) },depth,bx,by)
+}
+
+package func chroma<T: core.UnsignedInteger>(_ k: *mut Work, _ to: *mut i16, _ r: *Reference, _ c: Int, _ x: Int, _ y: Int, _ w: Int, _ h: Int, _ v: Vector, _ start: Optional<Vector>, _ depth: Int) {
+    if (*r).scaled { resampled<T,4>(k,to,r,c,x,y,w,h,v,.plain,depth); return }
+    let fx = Int(v.x&31); let fy = Int(v.y&31); var bx = far; var by = far
+    if case .some(let s) = start { bx = x/2 &+ Int(s.x>>5); by = y/2 &+ Int(s.y>>5) }
+    filter<T,4>(k,to,r,c,x/2 &+ Int(v.x>>5),y/2 &+ Int(v.y>>5),w,h,if fx == 0 { nil } else { &vvc_filters.chroma[0][fx][0] },if fy == 0 { nil } else { &vvc_filters.chroma[0][fy][0] },depth,bx,by)
+}
+
+package func copy<T: core.UnsignedInteger>(_ k: *mut Work, _ dst: *mut T, _ pitch: Int, _ r: *Reference, _ c: Int, _ x: Int, _ y: Int, _ w: Int, _ h: Int, _ v: Vector) -> Bool {
+    let n = if c > 0 { 1 } else { 0 }; let mask = i32((16<<n)-1); if (*r).scaled || (v.x|v.y)&mask != 0 { return false }
+    let g = region<T>(k,r,c,(x>>n)+Int(v.x>>(4+i32(n))),(y>>n)+Int(v.y>>(4+i32(n))),w,h,-far,-far,far,far)
+    const if vvc_kernels.has_blocks { let b = raw.size_of<T>(); vvc_kernels.copy(raw.cast<T,u8>(dst),pitch*b,raw.cast_const<T,u8>(g.p),g.stride*b,w*b,h); return true }
+    for j in 0..<h { raw.copy_elements(raw.offset(dst,by: j*pitch),from: raw.offset_const(g.p,by: j*g.stride),count: w) }
+    return true
+}
+
+package func rim<T: core.UnsignedInteger>(_ k: *mut Work, _ to: *mut i16, _ r: *Reference, _ x: Int, _ y: Int, _ w: Int, _ h: Int, _ v: Vector, _ depth: Int) {
+    let px = x+Int(v.x>>4)+Int((v.x&15)>>3)-1; let py = y+Int(v.y>>4)+Int((v.y&15)>>3)-1; let shift = i32(14-depth)
+    let g = region<T>(k,r,0,px,py,w+2,h+2,-far,-far,far,far)
+    const if vvc_kernels.has_inter { if vvc_kernels.available() {
+        let n = raw.size_of<T>(); let out = raw.offset(to,by: -pitch-1); let from = raw.cast_const<T,u8>(g.p)
+        if n == 1 { vvc_kernels.rim<true>(out,from,g.stride,w,h); return }
+        if depth == 10 { vvc_kernels.rim<false>(out,from,2*g.stride,w,h); return }
+    } }
+    for j in 0..<(h+2) {
+        let row = raw.offset_const(g.p,by: j*g.stride); let out = raw.offset(to,by: (j-1)*pitch-1); let step = if j == 0 || j == h+1 { 1 } else { w+1 }; var i = 0
+        while i < w+2 { *raw.offset(out,by: i) = i16(truncating: i32(truncating: raw.read_unaligned(raw.offset_const(row,by: i)))<<shift); i += step }
+    }
+}
+
+func mixed<T: core.UnsignedInteger>(_ to: *mut i16, _ from: *T, _ stride: Int, _ step: Int, _ w: Int, _ h: Int, _ a: i32, _ b: i32, _ depth: Int) -> Bool {
+    const if vvc_kernels.has_inter { if vvc_kernels.available() {
+        let n = raw.size_of<T>(); let at = raw.cast_const<T,u8>(from)
+        if n == 1 { vvc_kernels.mix<true>(to,at,stride,step,w,h,a,b); return true }
+        if depth == 10 { vvc_kernels.mix<false>(to,at,2*stride,2*step,w,h,a,b); return true }
+    } }
+    return false
+}
+
+func rough<T: core.UnsignedInteger>(_ k: *mut Work, _ to: *mut i16, _ r: *Reference, _ x: Int, _ y: Int, _ w: Int, _ h: Int, _ v: Vector, _ depth: Int) {
+    let fx = i32(v.x&15); let fy = i32(v.y&15); let wide = w &+ 4; let high = h &+ 4; let g = region<T>(k,r,0,x &+ Int(v.x>>4) &- 2,y &+ Int(v.y>>4) &- 2,wide &+ 1,high &+ 1,-far,-far,far,far); let out = raw.offset(to,by: -2 &* pitch &- 2)
+    if fx == 0 && fy == 0 { plain<T>(out,g.p,g.stride,wide,high,i32(10 &- depth)); return }
+    let shift = i32(depth &- 6); let round = i32(1)<<(shift &- 1)
+    if fx == 0 || fy == 0 {
+        let step = if fy == 0 { 1 } else { g.stride }; let b = fx &+ fy; let a = 16 &- b
+        const if vvc_kernels.has_inter { if vvc_kernels.available() { if mixed<T>(out,g.p,g.stride,step,wide,high,a,b,depth) { return } } }
+        for j in 0..<high { let row = raw.offset_const(g.p,by: j &* g.stride); let q = raw.offset(out,by: j &* pitch); for i in 0..<wide { raw.write_unaligned(raw.offset(q,by: i),value: i16(truncating: (a &* i32(truncating: raw.read_unaligned(raw.offset_const(row,by: i))) &+ b &* i32(truncating: raw.read_unaligned(raw.offset_const(row,by: i &+ step))) &+ round)>>shift)) } }
+        return
+    }
+    const if vvc_kernels.has_mix_both { if vvc_kernels.available() {
+        let n = raw.size_of<T>(); let at = raw.cast_const<T,u8>(g.p)
+        if n == 1 { vvc_kernels.mix_both<true>(out,at,g.stride,wide,high,fx,fy); return }
+        if depth == 10 { vvc_kernels.mix_both<false>(out,at,2 &* g.stride,wide,high,fx,fy); return }
+    } }
+    let t: *mut i16 = &(*k).temp[0]; let a = 16 &- fx; let c = 16 &- fy
+    const if vvc_kernels.has_inter { if vvc_kernels.available() { if mixed<T>(t,g.p,g.stride,1,wide,high &+ 1,a,fx,depth) { vvc_kernels.mix<false>(out,raw.cast_const<i16,u8>(raw.as_const(t)),2 &* pitch,2 &* pitch,wide,high,c,fy); return } } }
+    for j in 0..<(high &+ 1) { let row = raw.offset_const(g.p,by: j &* g.stride); let q = raw.offset(t,by: j &* pitch); for i in 0..<wide { raw.write_unaligned(raw.offset(q,by: i),value: i16(truncating: (a &* i32(truncating: raw.read_unaligned(raw.offset_const(row,by: i))) &+ fx &* i32(truncating: raw.read_unaligned(raw.offset_const(row,by: i &+ 1))) &+ round)>>shift)) } }
+    for j in 0..<high { let row = raw.offset_const(raw.as_const(t),by: j &* pitch); let q = raw.offset(out,by: j &* pitch); for i in 0..<wide { raw.write_unaligned(raw.offset(q,by: i),value: i16(truncating: (c &* i32(raw.read_unaligned(raw.offset_const(row,by: i))) &+ fy &* i32(raw.read_unaligned(raw.offset_const(row,by: i &+ pitch))) &+ 8)>>4)) } }
+}
+func difference(_ a: *i16, _ b: *i16, _ dx: Int, _ dy: Int, _ w: Int, _ h: Int) -> Int {
+    let p = raw.offset_const(a,by: dy &* pitch &+ dx); let q = raw.offset_const(b,by: -dy &* pitch &- dx); var sum = i32(0); var j = 0
+    const if vvc_kernels.has_inter { if vvc_kernels.available() { return Int(if w == 16 { vvc_kernels.distance<true>(p,q,h>>1) } else { vvc_kernels.distance<false>(p,q,h>>1) }) } }
+    while j < h { let m = raw.offset_const(p,by: j &* pitch); let n = raw.offset_const(q,by: j &* pitch); for i in 0..<w { let d = i32(raw.read_unaligned(raw.offset_const(m,by: i))) &- i32(raw.read_unaligned(raw.offset_const(n,by: i))); sum = sum &+ (if d < 0 { 0 &- d } else { d }) }; j += 2 }
+    return Int(sum)
+}
+func lean(_ minus: Int, _ center: Int, _ plus: Int) -> Int {
+    var denominator = (minus+plus-2*center)<<3; if denominator == 0 { return 0 }
+    if minus == center { return -8 }; if plus == center { return 8 }
+    var n = (minus-plus)<<4; let negative = n < 0; if negative { n = -n }; var q = 0
+    for _ in 0..<3 { q = q<<1; if n >= denominator { n -= denominator; q += 1 }; denominator = denominator>>1 }
+    return if negative { -q } else { q }
+}
+package struct Refined { package let by: Vector; package let cost: Int }
+
+package func refine<T: core.UnsignedInteger>(_ k: *mut Work, _ r0: *Reference, _ r1: *Reference, _ x: Int, _ y: Int, _ w: Int, _ h: Int, _ v0: Vector, _ v1: Vector, _ depth: Int) -> Refined {
+    let p: *mut i16 = &(*k).parts[0][origin]; let q: *mut i16 = &(*k).parts[1][origin]; rough<T>(k,p,r0,x,y,w,h,v0,depth); rough<T>(k,q,r1,x,y,w,h,v1,depth); let a = raw.as_const(p); let b = raw.as_const(q)
+    var least = difference(a,b,0,0,w,h); least -= least>>2
+    if least < w &* h { return Refined(by: Vector(),cost: least) }
+    var costs = [i32(0);25]
+    for dy in 0..<5 {
+        const if vvc_kernels.has_inter { if vvc_kernels.available() {
+            let c = raw.offset_const(a,by: (dy &- 2) &* pitch); let d = raw.offset_const(b,by: (2 &- dy) &* pitch)
+            if w == 16 { vvc_kernels.distances<true>(&costs[5 &* dy],c,d,h>>1) } else { vvc_kernels.distances<false>(&costs[5 &* dy],c,d,h>>1) }; continue
+        } }
+        for dx in 0..<5 { costs[5 &* dy &+ dx] = i32(difference(a,b,dx &- 2,dy &- 2,w,h)) }
+    }
+    costs[12] = i32(least); var best = least<<5
+    for i in 0..<25 { best = core.min(best,Int(costs[i])<<5|(i &+ 1)) }
+    let which = if best&31 == 0 { 12 } else { (best&31) &- 1 }; least = best>>5; let bx = which%5 &- 2; let by = which/5 &- 2
+    var vx = 16 &* bx; var vy = 16 &* by; let at = (by &+ 2) &* 5 &+ bx &+ 2
+    if bx != 2 && bx != -2 && by != 2 && by != -2 { vx += lean(Int(costs[at &- 1]),Int(costs[at]),Int(costs[at &+ 1])); vy += lean(Int(costs[at &- 5]),Int(costs[at]),Int(costs[at &+ 5])) }
+    return Refined(by: Vector(x: i32(vx),y: i32(vy)),cost: least)
+}
+
+@inline(.always) func item(_ p: *i16, _ i: Int) -> i32 { return i32(raw.read_unaligned(raw.offset_const(p,by: i))) }
+
+package func correct(_ to: *mut i16, _ p: *i16, _ d: *[i8;32]) {
+    const if vvc_kernels.has_inter { if vvc_kernels.available() { vvc_kernels.correct(to,p,&(*d)[0]); return } }
+    for y in 0..<4 { for x in 0..<4 {
+        let q = raw.offset_const(p,by: y*pitch+x); let gx = (item(q,1)>>6)-(item(q,-1)>>6); let gy = (item(q,pitch)>>6)-(item(q,-pitch)>>6)
+        *raw.offset(to,by: y*pitch+x) = i16(truncating: item(q,0)+core.clamp(gx*i32((*d)[8*y+2*x])+gy*i32((*d)[8*y+2*x+1]),lower: -8192,upper: 8191))
+    } }
+}
+func log2(_ v: i32) -> i32 { return 31-i32(core.leading_zeros(u32(v))) }
+func sign(_ v: i32) -> i32 { return if v > 0 { 1 } else { if v < 0 { -1 } else { 0 } } }
+
+package func flow<T: core.UnsignedInteger>(_ k: *mut Work, _ dst: *mut T, _ stride: Int, _ a: *i16, _ b: *i16, _ w: Int, _ h: Int, _ depth: Int) {
+    const if vvc_kernels.has_inter { if vvc_kernels.available() {
+        let n = raw.size_of<T>()
+        if n == 1 || depth == 10 {
+            let to = raw.cast<T,u8>(dst); let slopes: *mut i16 = &(*k).temp[0]; let sums = raw.offset(slopes,by: 512)
+            if n == 1 { if w == 16 { vvc_kernels.flow<true,true>(to,stride,a,b,h,slopes,sums) } else { vvc_kernels.flow<false,true>(to,stride,a,b,h,slopes,sums) } }
+            else { if w == 16 { vvc_kernels.flow<true,false>(to,2*stride,a,b,h,slopes,sums) } else { vvc_kernels.flow<false,false>(to,2*stride,a,b,h,slopes,sums) } }
+            return
+        }
+    } }
+    var ga = [i16(0);512]; let shift = i32(15-depth); let round = i32(1)<<(shift-1); let top = i32((1<<depth)-1)
+    var th = [i32(0);324]; var tv = [i32(0);324]; var df = [i32(0);324]
+    for y in 0..<h { for x in 0..<w {
+        let p = raw.offset_const(a,by: y*pitch+x); let q = raw.offset_const(b,by: y*pitch+x); let i = y*16+x
+        let ax = (item(p,1)>>6)-(item(p,-1)>>6); let ay = (item(p,pitch)>>6)-(item(p,-pitch)>>6); let bx = (item(q,1)>>6)-(item(q,-1)>>6); let by = (item(q,pitch)>>6)-(item(q,-pitch)>>6)
+        ga[2*i] = i16(truncating: ax-bx); ga[2*i+1] = i16(truncating: ay-by); let m = (y+1)*18+x+1; th[m] = (ax+bx)>>1; tv[m] = (ay+by)>>1; df[m] = (item(p,0)>>4)-(item(q,0)>>4)
+    } }
+    for y in 0..<(h+2) { for x in 0..<(w+2) {
+        let sx = core.clamp(x,lower: 1,upper: w); let sy = core.clamp(y,lower: 1,upper: h); if sx == x && sy == y { continue }
+        let m = y*18+x; let s = sy*18+sx; th[m] = th[s]; tv[m] = tv[s]; df[m] = df[s]
+    } }
+    var y0 = 0
+    while y0 < h {
+        var x0 = 0
+        while x0 < w {
+            var xx = i32(0); var yy = i32(0); var xy = i32(0); var xd = i32(0); var yd = i32(0)
+            for j in 0..<6 { for i in 0..<6 {
+                let m = (y0+j)*18+x0+i; let gx = th[m]; let gy = tv[m]; let d = df[m]
+                xx += if gx < 0 { -gx } else { gx }; yy += if gy < 0 { -gy } else { gy }; xy += sign(gy)*gx; xd -= sign(gx)*d; yd -= sign(gy)*d
+            } }
+            let vx = if xx > 0 { core.clamp((xd<<2)>>log2(xx),lower: -15,upper: 15) } else { 0 }
+            let vy = if yy > 0 { core.clamp(((yd<<2)-((vx*xy)>>1))>>log2(yy),lower: -15,upper: 15) } else { 0 }
+            for y in y0..<(y0+4) { for x in x0..<(x0+4) {
+                let i = y*16+x; let more = vx*i32(ga[2*i])+vy*i32(ga[2*i+1])
+                raw.write_unaligned(raw.offset(dst,by: y*stride+x),value: T(truncating: core.clamp((item(a,y*pitch+x)+item(b,y*pitch+x)+round+more)>>shift,lower: 0,upper: top)))
+            } }
+            x0 += 4
+        }
+        y0 += 4
+    }
+}
+
+package func single<T: core.UnsignedInteger>(_ dst: *mut T, _ stride: Int, _ a: *i16, _ w: Int, _ h: Int, _ depth: Int) {
+    const if vvc_kernels.has_inter { if vvc_kernels.available() {
+        let n = raw.size_of<T>(); let to = raw.cast<T,u8>(dst)
+        if n == 1 { vvc_kernels.final<false,true>(to,stride,a,a,w,h); return }
+        if depth == 10 { vvc_kernels.final<false,false>(to,2*stride,a,a,w,h); return }
+    } }
+    let shift = i32(14-depth); let round = i32(1)<<(shift-1); let top = i32((1<<depth)-1)
+    for y in 0..<h { let p = raw.offset_const(a,by: y &* pitch); let to = raw.offset(dst,by: y &* stride); for x in 0..<w { raw.write_unaligned(raw.offset(to,by: x),value: T(truncating: core.clamp((item(p,x) &+ round)>>shift,lower: 0,upper: top))) } }
+}
+package func average<T: core.UnsignedInteger>(_ dst: *mut T, _ stride: Int, _ a: *i16, _ b: *i16, _ w: Int, _ h: Int, _ depth: Int) {
+    const if vvc_kernels.has_inter { if vvc_kernels.available() {
+        let n = raw.size_of<T>(); let to = raw.cast<T,u8>(dst)
+        if n == 1 { vvc_kernels.final<true,true>(to,stride,a,b,w,h); return }
+        if depth == 10 { vvc_kernels.final<true,false>(to,2*stride,a,b,w,h); return }
+    } }
+    let shift = i32(15-depth); let round = i32(1)<<(shift-1); let top = i32((1<<depth)-1)
+    for y in 0..<h { let p = raw.offset_const(a,by: y &* pitch); let q = raw.offset_const(b,by: y &* pitch); let to = raw.offset(dst,by: y &* stride); for x in 0..<w { raw.write_unaligned(raw.offset(to,by: x),value: T(truncating: core.clamp((item(p,x) &+ item(q,x) &+ round)>>shift,lower: 0,upper: top))) } }
+}
+
+package func weighted<T: core.UnsignedInteger>(_ dst: *mut T, _ stride: Int, _ a: *i16, _ b: *i16, _ w: Int, _ h: Int, _ wa: Int, _ wb: Int, _ add: Int, _ shift: Int, _ depth: Int) {
+    let top = i32((1<<depth)-1); let ma = i32(wa); let mb = i32(wb); let plus = i32(add); let by = i32(shift)
+    for y in 0..<h { let p = raw.offset_const(a,by: y &* pitch); let q = raw.offset_const(b,by: y &* pitch); let to = raw.offset(dst,by: y &* stride); for x in 0..<w { raw.write_unaligned(raw.offset(to,by: x),value: T(truncating: core.clamp((item(p,x) &* ma &+ item(q,x) &* mb &+ plus)>>by,lower: 0,upper: top))) } }
+}
+package func scaled<T: core.UnsignedInteger>(_ dst: *mut T, _ stride: Int, _ a: *i16, _ w: Int, _ h: Int, _ wa: Int, _ offset: Int, _ shift: Int, _ depth: Int) {
+    let top = i32((1<<depth)-1); let ma = i32(wa); let by = i32(shift); let round = i32(1)<<(by-1); let plus = i32(offset)
+    for y in 0..<h { let p = raw.offset_const(a,by: y &* pitch); let to = raw.offset(dst,by: y &* stride); for x in 0..<w { raw.write_unaligned(raw.offset(to,by: x),value: T(truncating: core.clamp(((item(p,x) &* ma &+ round)>>by) &+ plus,lower: 0,upper: top))) } }
+}
+
+package func split<T: core.UnsignedInteger>(_ dst: *mut T, _ stride: Int, _ a: *i16, _ b: *i16, _ w: Int, _ h: Int, _ k: Int, _ c: vvc_partition.Cut, _ depth: Int) {
+    const if vvc_kernels.has_inter { if vvc_kernels.available() {
+        let n = raw.size_of<T>(); let to = raw.cast<T,u8>(dst); let one = if c.flipped { -1 } else { 1 }; let first = 36+one*vvc_partition.side(c,0,0); let across = one*(c.dx<<(k+1)); let down = one*(c.dy<<(k+1))
+        if n == 1 { vvc_kernels.split<true>(to,stride,a,b,w,h,first,across,down); return }
+        if depth == 10 { vvc_kernels.split<false>(to,2*stride,a,b,w,h,first,across,down); return }
+    } }
+    let shift = i32(17-depth); let round = i32(1)<<(shift-1); let top = i32((1<<depth)-1)
+    for y in 0..<h { for x in 0..<w {
+        let s = vvc_partition.side(c,x<<k,y<<k); let m = i32(core.clamp(((if c.flipped { 32-s } else { 32+s })+4)>>3,lower: 0,upper: 8)); let i = y*pitch+x
+        raw.write_unaligned(raw.offset(dst,by: y*stride+x),value: T(truncating: core.clamp((item(a,i)*m+item(b,i)*(8-m)+round)>>shift,lower: 0,upper: top)))
+    } }
+}

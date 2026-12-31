@@ -1,0 +1,58 @@
+import codec_bits
+import avc_tables
+import media_error
+
+public struct Matrix {
+    public var values: [u8;224] = [u8(16);224]
+}
+public struct Syntax {
+    public var present: Bool = false
+    public var defined: Int = 0
+    public var matrix: Matrix = Matrix()
+}
+func base(_ id: Int) -> Int { return if id < 6 { 16*id } else { 96+64*(id-6) } }
+func default_list(_ matrix: inout Matrix, _ id: Int) {
+    if id < 6 {
+        for i in 0..<16 {
+            let j = base(id)+Int(avc_tables.scan4[i])
+            matrix.values[j] = u8(if id < 3 { avc_tables.scale4_intra[i] } else { avc_tables.scale4_inter[i] })
+        }
+    } else {
+        for i in 0..<64 {
+            let j = base(id)+Int(avc_tables.scan8[i])
+            matrix.values[j] = u8(if id == 6 { avc_tables.scale8_intra[i] } else { avc_tables.scale8_inter[i] })
+        }
+    }
+}
+public func read(_ b: ReadSpan<u8>, _ p: inout Int, _ count: Int) -> Result<Syntax,i32> {
+    var out = Syntax(); out.present = true
+    for id in 0..<count {
+        if codec_bits.read(b,&p,1)? == 0 { continue }; out.defined |= 1<<id
+        var last = 8; var next = 8
+        for k in 0..<(if id < 6 { 16 } else { 64 }) {
+            if next != 0 {
+                let delta = codec_bits.se(b,&p)?
+                if delta < -128 || delta > 127 { return .err(media_error.invalid_input) }
+                next = (last+delta)&255
+                if k == 0 && next == 0 { default_list(&out.matrix,id); break }
+                if next != 0 { last = next }
+            }
+            let scan = if id < 6 { avc_tables.scan4[k] } else { avc_tables.scan8[k] }
+            out.matrix.values[base(id)+Int(scan)] = u8(last)
+        }
+    }
+    return .ok(out)
+}
+public func resolve(_ syntax: borrowing Syntax, _ sequence: borrowing Matrix, _ sequence_present: Bool) -> Matrix {
+    var out = sequence
+    if !syntax.present { return out }
+    for id in 0..<8 {
+        let start = base(id); let n = if id < 6 { 16 } else { 64 }
+        if (syntax.defined & (1<<id)) != 0 {
+            for k in start..<(start+n) { out.values[k] = syntax.matrix.values[k] }
+        } else if id == 1 || id == 2 || id == 4 || id == 5 {
+            for k in start..<(start+n) { out.values[k] = out.values[k-16] }
+        } else if !sequence_present { default_list(&out,id) }
+    }
+    return out
+}

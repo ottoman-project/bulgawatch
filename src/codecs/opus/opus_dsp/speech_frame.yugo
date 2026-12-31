@@ -1,0 +1,171 @@
+unsafe module
+import core
+import raw
+import opus_speech_plan
+
+struct PitchContext { var voiced: Bool = false; var lag: Int = 0 }
+struct SpeechChannel {
+    var pitch: PitchContext = PitchContext()
+    var frequencies: Frequencies = [i32(0);16]
+    var gain_index: Int = 0
+    var fresh: Bool = true
+    var history: [i16;320] = [i16(0);320]
+    var memory: [i32;16] = [i32(0);16]
+    var previous_gain: i32 = 65536
+}
+struct SpeechFrame {
+    var voiced: Bool = false
+    var offset: i32 = 0
+    var seed_value: i32 = 0
+    var blend_q2: i32 = 4
+    var frequencies: Frequencies = [i32(0);16]
+    var gain_indices: [Int;4] = [0;4]
+    var lag: [Int;4] = [0;4]
+    var taps: [[i8;5];4] = [[i8(0);5];4]
+    var scaling: i32 = 15565
+    var raw_pulses: [i16;320] = [i16(0);320]
+}
+
+func pitch_parameters(_ r: *mut RangeReader, _ context: inout PitchContext, _ frame: inout SpeechFrame,
+    _ rate: Int, _ subframes: Int, _ relative: Bool, _ send_scale: Bool) {
+    var delta: i32 = 0
+    if relative && context.voiced { delta = range_symbol(r,&lag_delta[0],8) }
+    if delta == 0 {
+        let high = Int(range_symbol(r,&lag_high[0],8))
+        let low = if rate == 8 { &lag_low0[0] } else { if rate == 12 { &lag_low1[0] } else { &lag_low2[0] } }
+        context.lag = rate*2+high*(rate/2)+Int(range_symbol(r,low,8))
+    } else { context.lag += Int(delta)-9 }
+    let shape_model = if rate == 8 { if subframes == 2 { &contour0[0] } else { &contour1[0] } }
+        else { if subframes == 2 { &contour2[0] } else { &contour3[0] } }
+    let shape = Int(range_symbol(r,shape_model,8))
+    let contour = if rate == 8 { if subframes == 2 { &lags33[shape][0] } else { &lags34[shape][0] } }
+        else { if subframes == 2 { &lags35[shape][0] } else { &lags36[shape][0] } }
+    let family = range_symbol(r,&periodicity[0],8)
+    let model = if family == 0 { &tap_index0[0] } else { if family == 1 { &tap_index1[0] } else { &tap_index2[0] } }
+    for s in 0..<subframes {
+        frame.lag[s] = core.clamp(context.lag+Int(contour[s]),lower: 2*rate,upper: 18*rate)
+        let row = Int(range_symbol(r,model,8))
+        let coeff = if family == 0 { &taps39[row][0] } else { if family == 1 { &taps40[row][0] } else { &taps41[row][0] } }
+        for i in 0..<5 { frame.taps[s][i] = coeff[i] }
+    }
+    if send_scale {
+        let scales: [i32;3] = [15565,12288,8192]
+        frame.scaling = scales[Int(range_symbol(r,&ltp_scale[0],8))]
+    }
+}
+
+func speech_parameters(_ r: *mut RangeReader, _ channel: inout SpeechChannel, _ rate: Int,
+    _ subframes: Int, _ active: Bool, _ relative: Bool, _ send_scale: Bool) -> SpeechFrame {
+    var frame = SpeechFrame()
+    let kind = if active { 2+range_symbol(r,&activity1[0],8) } else { range_symbol(r,&activity0[0],8) }
+    let signal = kind/2
+    frame.voiced = signal == 2
+    let high = kind&1
+    frame.offset = if frame.voiced { if high == 0 { 8 } else { 25 } } else { if high == 0 { 25 } else { 60 } }
+    for s in 0..<subframes {
+        if s == 0 && !relative {
+            let msb = Int(range_symbol(r,&gain_head[Int(signal)][0],8))
+            channel.gain_index = core.max(channel.gain_index-16,8*msb+Int(range_symbol(r,&gain_low[0],8)))
+        } else {
+            let delta = Int(range_symbol(r,&gain_delta[0],8))
+            channel.gain_index = core.clamp(core.max(2*delta-16,channel.gain_index+delta-4),lower: 0,upper: 63)
+        }
+        frame.gain_indices[s] = channel.gain_index
+    }
+    frame.frequencies = read_frequencies(r,rate == 16,frame.voiced)
+    if subframes == 4 { frame.blend_q2 = range_symbol(r,&blend[0],8) }
+    if frame.voiced { pitch_parameters(r,&channel.pitch,&frame,rate,subframes,relative,send_scale) }
+    channel.pitch.voiced = frame.voiced
+    frame.seed_value = range_symbol(r,&seed[0],8)
+    read_excitation(r,&frame.raw_pulses[0],signal,high,i32(subframes*rate*5))
+    return frame
+}
+
+@inline(.always) func limit_sample(_ value: f32) -> f32 {
+    return core.clamp(value,lower: f32(-1),upper: f32(32767.0/32768.0))
+}
+@inline(.always) func signed_sample(_ x: i64) -> i16 {
+    return i16(core.clamp(x,lower: i64(-32768),upper: i64(32767)))
+}
+@inline(.always) func times_q16(_ x: i32, _ ratio: i64) -> i32 {
+    return i32(core.clamp((i64(x)*ratio)>>16,lower: i64(-2147483648),upper: i64(2147483647)))
+}
+
+func reconstruct<const ORDER: Int>(_ channel: inout SpeechChannel, _ frame: borrowing SpeechFrame,
+    _ subframes: Int, _ length: Int, _ output: *mut f32) {
+    // Keep the audible (clipped) history separate from the unclipped LPC
+    // memory. Normalize only the predictor delays when the gain changes.
+    var audible = [i16(0);640]
+    var delayed = [i32(0);640]
+    var prediction = [i32(0);336]
+    for i in 0..<320 { audible[i] = channel.history[i] }
+    for i in 0..<16 { prediction[i] = channel.memory[i] }
+    let final_filter = prediction_filter(frame.frequencies,ORDER)
+    let interpolate = !channel.fresh && frame.blend_q2 < 4
+    var initial_filter = final_filter
+    if interpolate {
+        var between = channel.frequencies
+        for i in 0..<ORDER { between[i] += ((frame.frequencies[i]-between[i])*frame.blend_q2)>>2 }
+        initial_filter = prediction_filter(between,ORDER)
+    }
+    var seed_value = frame.seed_value
+    for s in 0..<subframes {
+        let start = s*length
+        let level = opus_speech_plan.gain_levels[frame.gain_indices[s]]
+        let gain = level.gain
+        let ratio: i64 = if channel.previous_gain == gain { 65536 } else { (i64(channel.previous_gain)*level.reciprocal)>>31 }
+        channel.previous_gain = gain
+        var weights = [i32(0);ORDER]
+        const for j in 0..<ORDER {
+            weights[j] = if s < 2 { initial_filter[ORDER-1-j] } else { final_filter[ORDER-1-j] }
+        }
+        if ratio != 65536 {
+            for i in start..<(start+16) { prediction[i] = times_q16(prediction[i],ratio) }
+        }
+        let lag = frame.lag[s]
+        if frame.voiced {
+            let pos = start+320
+            if s == 0 || (interpolate && s == 2) {
+                let multiplier = if s == 0 { ((level.reciprocal*i64(frame.scaling))>>16)<<2 } else { level.reciprocal }
+                for j in (pos-lag-2)..<pos {
+                    var estimate: i64 = 0
+                    const for tap in 0..<ORDER { estimate += i64(weights[tap])*i64(audible[j-ORDER+tap]) }
+                    let innovation = signed_sample(i64(audible[j])-((estimate+2047)>>12))
+                    delayed[j] = times_q16(i32(innovation),multiplier)
+                }
+            } else { if ratio != 65536 {
+                for j in (pos-lag-2)..<pos { delayed[j] = times_q16(delayed[j],ratio) }
+            } }
+        }
+        var pitch = [i32(0);5]
+        const for tap in 0..<5 { pitch[tap] = i32(frame.taps[s][tap])*128 }
+        let output_gain = i64(gain)>>6
+        for i in start..<(start+length) {
+            let pulse = i32(frame.raw_pulses[i])
+            let bias: i32 = if pulse < 0 { 1280 } else { if pulse > 0 { -1280 } else { 0 } }
+            var excitation = pulse*16384+bias+frame.offset*64
+            seed_value = seed_value &* 196314165 &+ 907633515
+            if seed_value < 0 { excitation = -excitation }
+            seed_value = seed_value &+ pulse
+            if frame.voiced {
+                var long_term: i64 = 2
+                const for tap in 0..<5 { long_term += (i64(delayed[322+i-lag-tap])*i64(pitch[tap]))>>16 }
+                excitation = excitation &+ i32(truncating: long_term<<1)
+                delayed[320+i] = excitation &* 2
+            }
+            var feedback = i64(ORDER/2)
+            const for tap in 0..<ORDER {
+                feedback += (i64(prediction[i+16-ORDER+tap])*i64(weights[tap]))>>16
+            }
+            let lpc = i32(core.clamp(i64(excitation)+(feedback<<4),lower: i64(-2147483648),upper: i64(2147483647)))
+            prediction[i+16] = lpc
+            audible[320+i] = signed_sample((((i64(lpc)*output_gain)>>16)+128)>>8)
+            output[i] = f32(i32(audible[320+i]))/32768
+        }
+    }
+    let n = subframes*length
+    for i in 0..<320 { channel.history[i] = audible[n+i] }
+    for i in 0..<16 { channel.memory[i] = prediction[n+i] }
+    channel.frequencies = frame.frequencies
+    channel.fresh = false
+}

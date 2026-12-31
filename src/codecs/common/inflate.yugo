@@ -1,0 +1,156 @@
+import core
+import low_bits
+import media_error
+
+const root: Int = 10
+struct Codes {
+    var fast: [u16;1024] = [0;1024]
+    var counts: [u16;16] = [0;16]
+    var symbols: [u16;288] = [0;288]
+}
+
+func build(_ c: inout Codes, _ lengths: ReadSpan<u8>, _ lone: Bool) -> Result<(),i32> {
+    c.counts = [0;16]; c.fast = [0;1024]
+    for n in lengths { c.counts[Int(n)] += 1 }
+    let used = lengths.count-Int(c.counts[0]); c.counts[0] = 0
+    var left = 1
+    for n in 1..<16 { left = 2*left-Int(c.counts[n]); if left < 0 { return .err(media_error.invalid_input) } }
+    if left > 0 && !(lone && (used == 0 || (used == 1 && c.counts[1] == 1))) { return .err(media_error.invalid_input) }
+    var starts = [0;16]; var next = [0;16]; var code = 0
+    for n in 1..<16 {
+        code = (code+Int(c.counts[n-1]))<<1; next[n] = code
+        starts[n] = starts[n-1]+Int(c.counts[n-1])
+    }
+    for s in 0..<lengths.count {
+        let n = Int(lengths[s])
+        if n == 0 { continue }
+        c.symbols[starts[n]] = u16(s); starts[n] += 1
+        if n <= root {
+            var at = 0
+            for i in 0..<n { at |= ((next[n]>>i)&1)<<(n-1-i) }
+            while at < 1024 { c.fast[at] = u16(s<<4|n); at += 1<<n }
+        }
+        next[n] += 1
+    }
+    return .ok(())
+}
+@inline(.always) func symbol(_ r: inout low_bits.Reader, _ c: borrowing Codes) -> Int {
+    let e = Int(c.fast[Int(r.word&1023)])
+    if e != 0 { r.word >>= u64(e&15); r.count -= e&15; return e>>4 }
+    return long(&r,c)
+}
+func long(_ r: inout low_bits.Reader, _ c: borrowing Codes) -> Int {
+    var code = 0; var first = 0; var index = 0
+    for n in 1..<16 {
+        code |= Int((r.word>>u64(n-1))&1)
+        let count = Int(c.counts[n])
+        if code-count < first { r.word >>= u64(n); r.count -= n; return Int(c.symbols[index+code-first]) }
+        index += count; first = (first+count)<<1; code <<= 1
+    }
+    return -1
+}
+let length_base: [u16;29] = [3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,35,43,51,59,67,83,99,115,131,163,195,227,258]
+let length_bits: [u8;29] = [0,0,0,0,0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,4,5,5,5,5,0]
+let far_base: [u16;30] = [1,2,3,4,5,7,9,13,17,25,33,49,65,97,129,193,257,385,513,769,1025,1537,2049,3073,4097,6145,8193,12289,16385,24577]
+let far_bits: [u8;30] = [0,0,0,0,1,1,2,2,3,3,4,4,5,5,6,6,7,7,8,8,9,9,10,10,11,11,12,12,13,13]
+let order: [u8;19] = [16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15]
+
+func dynamic(_ r: inout low_bits.Reader, _ b: ReadSpan<u8>, _ words: inout Codes, _ far: inout Codes) -> Result<(),i32> {
+    let head = r.bits(b,14)?
+    let n = 257+(head&31); let distances = 1+((head>>5)&31); let sizes = 4+(head>>10)
+    if n > 286 || distances > 30 { return .err(media_error.invalid_input) }
+    var lengths = [u8(0);320]
+    for i in 0..<sizes { lengths[Int(order[i])] = u8(r.bits(b,3)?) }
+    let all = core.read_span(lengths)
+    build(&words,all[0..<19],false)?
+    lengths = [0;320]
+    var i = 0
+    while i < n+distances {
+        r.fill(b)
+        let s = symbol(&r,words)
+        if s < 0 { return .err(media_error.invalid_input) }
+        if s < 16 { lengths[i] = u8(s); i += 1 } else {
+            if s == 16 && i == 0 { return .err(media_error.invalid_input) }
+            let value = if s == 16 { lengths[i-1] } else { u8(0) }
+            let run = if s == 16 { 3+r.take(2) } else if s == 17 { 3+r.take(3) } else { 11+r.take(7) }
+            if i+run > n+distances { return .err(media_error.invalid_input) }
+            for _ in 0..<run { lengths[i] = value; i += 1 }
+        }
+        if r.count < 0 { return .err(media_error.invalid_input) }
+    }
+    if lengths[256] == 0 { return .err(media_error.invalid_input) }
+    let read = core.read_span(lengths)
+    build(&words,read[0..<n],true)?
+    return build(&far,read[n..<(n+distances)],true)
+}
+func fixed(_ words: inout Codes, _ far: inout Codes) -> Result<(),i32> {
+    var lengths = [u8(8);288]
+    for i in 144..<256 { lengths[i] = 9 }
+    for i in 256..<280 { lengths[i] = 7 }
+    build(&words,core.read_span(lengths),false)?
+    let five = [u8(5);32]
+    return build(&far,core.read_span(five),false)
+}
+func block(_ r: inout low_bits.Reader, _ b: ReadSpan<u8>, _ words: borrowing Codes, _ far: borrowing Codes, _ out: WriteSpan<u8>, _ start: Int)
+    -> Result<Int,i32> {
+    var at = start
+    while true {
+        r.fill(b)
+        var s = symbol(&r,words)
+        if s >= 0 && s < 256 {
+            if at >= out.count || r.count < 0 { return .err(media_error.invalid_input) }
+            out[at] = u8(s); at += 1
+            continue
+        }
+        if s == 256 { return if r.count >= 0 { .ok(at) } else { .err(media_error.invalid_input) } }
+        s -= 257
+        if s < 0 || s > 28 { return .err(media_error.invalid_input) }
+        let length = Int(length_base[s])+r.take(Int(length_bits[s]))
+        let d = symbol(&r,far)
+        if d < 0 || d > 29 { return .err(media_error.invalid_input) }
+        let distance = Int(far_base[d])+r.take(Int(far_bits[d]))
+        if r.count < 0 || distance > at || length > out.count-at { return .err(media_error.invalid_input) }
+        // The source can overlap the bytes being written.
+        for i in at..<(at+length) { out[i] = out[i-distance] }
+        at += length
+    }
+}
+func adler(_ b: ReadSpan<u8>) -> Int {
+    var low = 1; var high = 0; var i = 0
+    while i < b.count {
+        let end = core.min(i+5552,b.count)
+        while i < end { low += Int(b[i]); high += low; i += 1 }
+        low %= 65521; high %= 65521
+    }
+    return high<<16 | low
+}
+
+public func zlib(_ b: ReadSpan<u8>, _ out: WriteSpan<u8>) -> Result<(),i32> {
+    if b.count < 6 { return .err(media_error.invalid_input) }
+    let head = Int(b[0])<<8 | Int(b[1])
+    if (head>>8)&15 != 8 || head>>12 > 7 || head%31 != 0 || head&32 != 0 { return .err(media_error.invalid_input) }
+    var r = low_bits.reader(2); var words = Codes(); var far = Codes()
+    var at = 0; var last = false
+    while !last {
+        let kind = r.bits(b,3)?
+        last = kind&1 != 0
+        if kind>>1 == 0 {
+            _ = r.take(r.count&7)
+            let n = r.bits(b,32)?
+            let size = n&65535
+            if n>>16 != 65535-size { return .err(media_error.invalid_input) }
+            let from = r.at-r.count/8
+            if size > b.count-from || size > out.count-at { return .err(media_error.invalid_input) }
+            _ = core.copy_bytes(inout out[at..<(at+size)],from: b[from..<(from+size)])
+            at += size; r = low_bits.reader(from+size)
+            continue
+        }
+        if kind>>1 == 1 { fixed(&words,&far)? } else if kind>>1 == 2 { dynamic(&r,b,&words,&far)? } else { return .err(media_error.invalid_input) }
+        at = block(&r,b,words,far,inout out[0..<out.count],at)?
+    }
+    _ = r.take(r.count&7)
+    let end = r.at-r.count/8
+    if at != out.count || end > b.count-4 { return .err(media_error.invalid_input) }
+    let sum = Int(b[end])<<24 | Int(b[end+1])<<16 | Int(b[end+2])<<8 | Int(b[end+3])
+    return if sum == adler(out[0..<out.count]) { .ok(()) } else { .err(media_error.invalid_input) }
+}

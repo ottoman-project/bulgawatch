@@ -1,0 +1,11 @@
+import codec_kernels
+
+package const has_linear_scan = codec_kernels.arm64_enabled
+
+package struct ScanResult {
+    package let range: u32
+    package let gap: u64
+    package let used: Int
+    package let cursor: Int
+    package let mask: u64
+}

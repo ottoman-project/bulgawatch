@@ -1,0 +1,125 @@
+diff --git a/src/cabac.yugo b/src/cabac.yugo
+--- a/src/cabac.yugo
++++ b/src/cabac.yugo
+@@ -88,8 +88,78 @@
+         self.reserve(b,&p,1)
+         return .ok(self.bypass_bit())
+     }
+-    @inline(.always) mutating func finished_at(_ significance_model: u64, _ last_model: u64,
++    // Decode significant_coeff_flag and its conditional last_significant_coeff_flag.
++    // The low bit of the MPS successor is the current most probable bin.
++    @inline(.always) mutating func joint_flags(_ sig_model: u64, _ last_model: u64,
+         _ sig: inout u8, _ last: inout u8) -> Bool {
++        unsafe {
++            let (range,gap,used,first,second,present,ended) = asm("""
++                // First split. x12 is the gap relative to the chosen interval.
++                lsr w9, {range0}, #3
++                and w9, w9, #24
++                lsr x10, {sig_model}, x9
++                and w10, w10, #255
++                sub w11, {range0}, w10
++                subs x12, {gap0}, x10, lsl #55
++                csel x12, x12, {gap0}, hs
++                csel w11, w11, w10, hs
++                lsr x9, {sig_model}, #32
++                lsr x10, {sig_model}, #40
++                csel {first}, w9, w10, hs
++                cset {present}, lo
++                eor {present}, {present}, w9
++                and {present}, {present}, #1
++                clz {used}, w11
++                sub {used}, {used}, #23
++                lsl {range}, w11, {used}
++                // Express the last-flag split in x12's original coordinates.
++                // An absent coefficient gives it width zero and consumes no bits.
++                lsr w9, {range}, #3
++                and w9, w9, #24
++                lsr x10, {last_model}, x9
++                and w10, w10, #255
++                cmp {present}, #0
++                csel w10, w10, wzr, ne
++                lsl x11, x10, #55
++                lsr x11, x11, {used:x}
++                subs x11, x12, x11
++                b.lo 1f
++                sub w10, {range}, w10
++                cmp w10, #256
++                cset w9, lo
++                mov x12, x11
++                lsr x11, {last_model}, #32
++                cmp {present}, #0
++                csel {second}, w11, {old}, ne
++                and {ended}, w11, {present}
++                b 2f
++                1:
++                clz w9, w10
++                sub w9, w9, #23
++                lsr x11, {last_model}, #40
++                mov {second}, w11
++                ubfx x11, {last_model}, #32, #1
++                eor {ended}, w11, #1
++                2:
++                // Both renormalizations can now shift the gap together.
++                lsl {range}, w10, w9
++                add {used}, {used}, w9
++                lsl {gap}, x12, {used:x}
++                """, sig_model: in sig_model, last_model: in last_model, range0: in self.range, gap0: in self.gap, old: in u32(last),
++                range: out u32, gap: out u64, used: out u32, first: out u32, second: out u32,
++                present: out u32, ended: out u32, clobbers: ["x9","x10","x11","x12"],
++                options: [.pure,.no_memory])
++            self.range = range; self.gap = gap; self.used &+= Int(used)
++            sig = u8(truncating: first); last = u8(truncating: second)
++            if present != 0 { self.mask |= self.bit }
++            if ended != 0 { self.bit = 0; return true }
++            self.bit >>= 1; return false
++        }
++    }
++
++    @inline(.always) mutating func finished_at<const Joint: Int>(_ significance_model: u64, _ last_model: u64,
++        _ sig: inout u8, _ last: inout u8) -> Bool {
++        if Joint != 0 { return self.joint_flags(significance_model,last_model,&sig,&last) }
+         if self.flag(significance_model,&sig) {
+             self.mask |= self.bit
+             if self.flag(last_model,&last) { self.bit = 0; return true }
+@@ -97,7 +167,7 @@
+         self.bit >>= 1
+         return false
+     }
+-    @inline(.always) mutating func read(_ b: ReadSpan<u8>, _ p: inout Int, _ sig: WriteSpan<u8>, _ last: WriteSpan<u8>) {
++    @inline(.always) mutating func read<const Joint: Int>(_ b: ReadSpan<u8>, _ p: inout Int, _ sig: WriteSpan<u8>, _ last: WriteSpan<u8>) {
+         let count = sig.count; var i = 0
+         while i <= count-2 {
+             // Two positions can consume four bins of up to seven bits each.
+@@ -105,13 +175,13 @@
+             // The four contexts are distinct. Their rows can load before the first decision.
+             let sig0 = scan_rows[Int(sig[i])]; let last0 = scan_rows[Int(last[i])]
+             let sig1 = scan_rows[Int(sig[i+1])]; let last1 = scan_rows[Int(last[i+1])]
+-            if self.finished_at(sig0,last0,&sig[i],&last[i]) { return }
+-            if self.finished_at(sig1,last1,&sig[i+1],&last[i+1]) { return }
++            if self.finished_at<Joint>(sig0,last0,&sig[i],&last[i]) { return }
++            if self.finished_at<Joint>(sig1,last1,&sig[i+1],&last[i+1]) { return }
+             i += 2
+         }
+         if i < count {
+             if self.used > 55-14 { self.refill(b,&p) }
+-            _ = self.finished_at(scan_rows[Int(sig[i])],scan_rows[Int(last[i])],&sig[i],&last[i])
++            _ = self.finished_at<Joint>(scan_rows[Int(sig[i])],scan_rows[Int(last[i])],&sig[i],&last[i])
+         }
+     }
+ }
+@@ -224,7 +294,14 @@
+         // eight-byte load fits before changing either the engine or contexts.
+         if b.count-(p>>3) < 8+(14*(count-1)+7)/8 { return .none }
+         var scan = self.open_window(b,&p)
+-        scan.read(b,&p,consume sig,consume last)
++        // Use the joint reader when at least half of the first eight contexts
++        // predict a nonzero coefficient. Each context stores that prediction in bit 0.
++        if count >= 8 && core.count_ones(raw.read_value<u64>(
++            core.read_only(inout sig[0..<count]),at: 0) & 0x0101010101010101) >= 4 {
++            scan.read<1>(b,&p,consume sig,consume last)
++        } else {
++            scan.read<0>(b,&p,consume sig,consume last)
++        }
+         self.finish_window(&scan,&p)
+         return .some(scan.mask | scan.bit)
+     }

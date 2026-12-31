@@ -1,0 +1,41 @@
+// A release/acquire watermark for one producer. A negative terminal value
+// wakes every waiting consumer when reconstruction fails.
+import core
+import sync
+import target
+
+// Waking an x86-64 worker can put it on a sibling thread of a busy core.
+// Spinning for about 0.9 ms helped H.266 alone. Apple silicon has no such pairs.
+package const patience: Int = if target.is_x86_64 { 20000 } else { 0 }
+package struct Rows {
+    let ready: sync.Atomic<Int>; let state: Mutex<Int>; let changed: sync.Condvar
+
+    package func signal(_ end: Int) {
+        let lock = core.lock_mutex(self.state)
+        assert(end == -1 || (lock.pointee >= 0 && end > lock.pointee))
+        lock.pointee = end; self.ready.store(end,ordering: .releasing)
+        drop(lock); self.changed.notify_all()
+    }
+    package func reset() {
+        let lock = core.lock_mutex(self.state)
+        lock.pointee = 0; self.ready.store(0,ordering: .releasing)
+    }
+    package func read_soon(_ end: Int) -> Int {
+        for _ in 0..<patience {
+            let n = self.ready.load(ordering: .acquiring); if n < 0 || n >= end { return n }
+            sync.spin_loop_hint()
+        }
+        return self.read(end)
+    }
+    package func read(_ end: Int) -> Int {
+        let n = self.ready.load(ordering: .acquiring)
+        if n < 0 || n >= end { return n }
+        var pending = { [end] mutating (value: borrowing Int) -> Bool in return value >= 0 && value < end }
+        let lock = self.changed.wait_while(core.lock_mutex(self.state),self.state,&pending)
+        return lock.pointee
+    }
+}
+package func create() -> Optional<Rows> {
+    guard case .ok(let state) = core.try_mutex(0,allocator: core.allocator()) else { return .none }
+    return .some(Rows(ready: sync.atomic<Int>(0),state: consume state,changed: sync.condvar()))
+}

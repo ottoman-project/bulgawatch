@@ -1,0 +1,159 @@
+import core
+import math
+import media_error
+
+public enum Filter {
+    case nearest; case bilinear
+    case cubic(f64, f64)
+    case area
+    case lanczos(Int)
+    case spline36; case gaussian
+}
+public const bicubic: Filter = .cubic(0.0,0.5)
+public const lanczos3: Filter = .lanczos(3)
+
+package struct Geometry { package let source: Int; package let target: Int; package let scale: f64; package let start: f64 }
+extension Geometry {
+    package func identity() -> Bool { return self.source == self.target && self.scale == 1.0 && self.start == 0.0 }
+}
+
+package const one: Int = 16384
+package struct Axis {
+    package var taps: Int; package var first: core.Buffer<i32>
+    package var whole: core.Buffer<i16>; package var real: core.Buffer<f32>
+    package var double: Int = 0; package var doubled: Int = 0
+}
+
+func radius(_ f: Filter) -> f64 {
+    return switch f { case .nearest: 0.5; case .bilinear: 1.0; case .cubic(_,_): 2.0; case .area: 0.5; case .lanczos(let n): f64(n); case .spline36: 3.0; case .gaussian: 2.0 }
+}
+func sinc(_ x: f64) -> f64 { let a = 3.14159265358979323846*x; return if a == 0.0 { 1.0 } else { math.sin(a)/a } }
+func response(_ f: Filter, _ distance: f64) -> f64 {
+    let x = if distance < 0.0 { -distance } else { distance }
+    switch f {
+    case .nearest: return if x <= 0.5 { 1.0 } else { 0.0 }
+    case .area: return if x <= 0.5 { 1.0 } else { 0.0 }
+    case .bilinear: return core.max(0.0,1.0-x)
+    case .cubic(let b, let c):
+        if x < 1.0 { return ((12.0-9.0*b-6.0*c)*x*x*x+(-18.0+12.0*b+6.0*c)*x*x+(6.0-2.0*b))/6.0 }
+        if x < 2.0 { return ((-b-6.0*c)*x*x*x+(6.0*b+30.0*c)*x*x+(-12.0*b-48.0*c)*x+(8.0*b+24.0*c))/6.0 }
+        return 0.0
+    case .lanczos(let n): return if x < f64(n) { sinc(x)*sinc(x/f64(n)) } else { 0.0 }
+    case .spline36:
+        if x < 1.0 { return ((13.0/11.0*x-453.0/209.0)*x-3.0/209.0)*x+1.0 }
+        if x < 2.0 { let t = x-1.0; return ((-6.0/11.0*t+270.0/209.0)*t-156.0/209.0)*t }
+        if x < 3.0 { let t = x-2.0; return ((1.0/11.0*t-45.0/209.0)*t+26.0/209.0)*t }
+        return 0.0
+    case .gaussian: return if x < 2.0 { math.exp(-2.0*x*x) } else { 0.0 }
+    }
+}
+
+func overlap(_ k: Int, _ low: f64, _ high: f64) -> f64 { return core.max(0.0,core.min(high,f64(k)+0.5)-core.max(low,f64(k)-0.5)) }
+
+package func valid(_ f: Filter) -> Bool {
+    switch f {
+    // The negative comparison also rejects values that are not numbers.
+    case .cubic(let b, let c): return b >= -1.0 && b <= 2.0 && c >= -1.0 && c <= 2.0
+    case .lanczos(let n): return n >= 2 && n <= 8
+    case .nearest: return true; case .bilinear: return true; case .area: return true; case .spline36: return true; case .gaussian: return true
+    }
+}
+func nearest(_ f: Filter) -> Bool { if case .nearest = f { return true }; return false }
+func area(_ f: Filter) -> Bool { if case .area = f { return true }; return false }
+
+
+// Differences of rounded cumulative weights sum to exactly `total` without
+// systematic rounding error. Repeat edge samples and pad the final group
+// so the kernels can process whole vectors.
+package func create(_ g: Geometry, _ filter: Filter, float: Bool, gain: f64, group: Int, extra: Int) -> Result<Axis,i32> {
+    if !valid(filter) || g.source < 1 || g.target < 1 { return .err(media_error.invalid_input) }
+    if g.identity() || nearest(filter) { return points(g,float,gain,extra) }
+    let widen = if area(filter) { g.scale } else { core.max(1.0,g.scale) }; let reach = radius(filter)*widen
+    let most = Int(core.ceil(2.0*reach))+2; let total = f64(quantized(gain))
+    var weights = core.buffer<f64>(capacity: 0); var steps = core.buffer<Int>(capacity: 0)
+    if !core.try_resize_buffer(&weights,count: most,fill: 0.0) || !core.try_resize_buffer(&steps,count: most,fill: 0) { return .err(media_error.out_of_memory) }
+    // The first pass finds the samples of each position, the second stores
+    // their weights. Outer weights can be zero, so the first sample of one
+    // position can lie beyond that of the next. Windows then start earlier.
+    var lows = core.buffer<Int>(capacity: 0); var highs = core.buffer<Int>(capacity: 0)
+    if !core.try_resize_buffer(&lows,count: g.target,fill: 0) || !core.try_resize_buffer(&highs,count: g.target,fill: 0) { return .err(media_error.out_of_memory) }
+    var axis = Axis(taps: 0,first: core.buffer<i32>(capacity: 0),whole: core.buffer<i16>(capacity: 0),real: core.buffer<f32>(capacity: 0))
+    for pass in 0..<2 {
+        if pass == 1 {
+            var taps = 1; var least = g.source
+            for j in 0..<g.target {
+                let i = g.target-1-j
+                least = core.min(least,lows[i]); lows[i] = least; taps = core.max(taps,highs[i]-least+1)
+            }
+            axis.taps = core.min(if taps == 1 { 1 } else { (taps+group-1)/group*group },g.source)
+            let count = (g.target+extra)*axis.taps
+            if !core.try_resize_buffer(&axis.first,count: g.target+extra,fill: 0) { return .err(media_error.out_of_memory) }
+            if float { if !core.try_resize_buffer(&axis.real,count: count,fill: 0.0) { return .err(media_error.out_of_memory) } }
+            else if !core.try_resize_buffer(&axis.whole,count: count,fill: 0) { return .err(media_error.out_of_memory) }
+        }
+        for i in 0..<g.target {
+            let center = g.scale*f64(i)+g.start; let begin = Int(core.floor(center-reach+0.5))
+            let base = core.clamp(begin,lower: 0,upper: g.source-1); let last = core.clamp(begin+most-1,lower: 0,upper: g.source-1)
+            for k in 0..<most { weights[k] = 0.0 }
+            var sum = 0.0; var size = 0.0
+            for k in 0..<most {
+                let at = begin+k
+                let w = if area(filter) { overlap(at,center-reach,center+reach) } else { response(filter,(f64(at)-center)/widen) }
+                let slot = core.clamp(at,lower: 0,upper: g.source-1)-base
+                weights[slot] = weights[slot]+w; sum += w; size += if w < 0.0 { -w } else { w }
+            }
+            // Larger sums could overflow the kernels. Lanczos with eight lobes
+            // needs 2.16.
+            if !(sum > 0.0) || size > 2.25*sum { return .err(media_error.invalid_input) }
+            let count = last-base+1; var running = 0.0; var before = 0; var low = count; var high = -1
+            for k in 0..<count {
+                running += weights[k]
+                let now = if k == count-1 { Int(total) } else { Int(core.floor(running/sum*total+0.5)) }
+                steps[k] = now-before; before = now
+                if (if float { weights[k] != 0.0 } else { steps[k] != 0 }) { low = core.min(low,k); high = k }
+            }
+            if pass == 0 { lows[i] = base+low; highs[i] = base+high; continue }
+            let first = core.clamp(lows[i],lower: 0,upper: g.source-axis.taps)
+            axis.first[i] = i32(first)
+            for k in low..<(high+1) {
+                let slot = i*axis.taps+base+k-first
+                if float { axis.real[slot] = f32(weights[k]/sum*gain) } else { axis.whole[slot] = i16(steps[k]) }
+            }
+        }
+    }
+    if !float && axis.taps == 4 && g.scale == 0.5 { find_doubled(&axis,g.target) }
+    repeat_last(&axis,g.target,extra)
+    return .ok(consume axis)
+}
+func find_doubled(_ axis: inout Axis, _ count: Int) {
+    var begin = 0; var i = 0
+    while i+2 < count {
+        var same = axis.first[i+2] == axis.first[i]+1
+        for k in 0..<4 { if axis.whole[4*(i+2)+k] != axis.whole[4*i+k] { same = false } }
+        if same { let n = (i+3-begin)/16*16; if n > axis.doubled { axis.double = begin; axis.doubled = n } } else { begin = i+1 }
+        i += 1
+    }
+}
+package func quantized(_ gain: f64) -> Int { return Int(core.floor(gain*f64(one)+0.5)) }
+func repeat_last(_ axis: inout Axis, _ count: Int, _ extra: Int) {
+    for i in count..<(count+extra) {
+        axis.first[i] = axis.first[count-1]
+        for k in 0..<axis.taps {
+            if axis.whole.count() > 0 { axis.whole[i*axis.taps+k] = axis.whole[(count-1)*axis.taps+k] }
+            if axis.real.count() > 0 { axis.real[i*axis.taps+k] = axis.real[(count-1)*axis.taps+k] }
+        }
+    }
+}
+
+func points(_ g: Geometry, _ float: Bool, _ gain: f64, _ extra: Int) -> Result<Axis,i32> {
+    var axis = Axis(taps: 1,first: core.buffer<i32>(capacity: 0),whole: core.buffer<i16>(capacity: 0),real: core.buffer<f32>(capacity: 0))
+    let count = g.target+extra
+    if !core.try_resize_buffer(&axis.first,count: count,fill: 0) { return .err(media_error.out_of_memory) }
+    if float { if !core.try_resize_buffer(&axis.real,count: count,fill: f32(gain)) { return .err(media_error.out_of_memory) } }
+    else if !core.try_resize_buffer(&axis.whole,count: count,fill: i16(quantized(gain))) { return .err(media_error.out_of_memory) }
+    for i in 0..<count {
+        let center = g.scale*f64(core.min(i,g.target-1))+g.start
+        axis.first[i] = i32(core.clamp(Int(core.floor(center+0.5)),lower: 0,upper: g.source-1))
+    }
+    return .ok(consume axis)
+}

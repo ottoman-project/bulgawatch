@@ -1,0 +1,53 @@
+unsafe module
+import core
+import probe_status
+import isobmff
+import matroska
+import matroska_audio
+import matroska_feed
+import mp4
+import mp4_cursor
+import packet_audio
+import media_stdout
+import sample_cursor
+import system
+import media_error
+
+func open(_ path: ReadSpan<u8>) -> Result<sample_cursor.Cursor, i32> {
+    if matroska.matches(path)? {
+        var cursor = matroska.open(path)?
+        let index = matroska_audio.select(&cursor,-1)?
+        return matroska_feed.select(consume cursor,index)
+    }
+    return mp4_cursor.select(mp4.open(path)?, isobmff.tag("soun"))
+}
+func decode(_ path: ReadSpan<u8>, _ sample: Int, _ warm: Bool) -> Result<(), i32> {
+    var stream = packet_audio.open(open(path)?)?
+    if warm { while true { if case .end = stream.step()? { break } } }
+    if warm || sample > 0 { stream.seek_sample(sample)? }
+    var expected = sample
+    while true {
+        switch stream.step()? {
+        case .again: continue
+        case .end: return .ok(())
+        case .frame:
+            if stream.pts != expected { return .err(media_error.invalid_input) }
+            let pcm = stream.pcm(); expected += pcm.count/stream.channels()
+            media_stdout.pcm(pcm)?
+        }
+    }
+}
+
+func run() -> Result<Int, i32> uses system.Environment {
+    let args = probe_status.arguments()?
+    if args.count() != 2 && args.count() != 4 { return .ok(probe_status.usage) }
+    var sample = 0; var warm = false
+    if args.count() == 4 {
+        warm = core.bytes_equal(args[2].span(),core.string_bytes("--warm"))
+        for c in args[3].span() { if c < 48 || c > 57 { return .ok(probe_status.usage) }; sample = sample*10+Int(c)-48 }
+    }
+    decode(args[1].span(),sample,warm)?
+    return .ok(probe_status.success)
+}
+
+func main() -> Int { return probe_status.exit_code(run()) }

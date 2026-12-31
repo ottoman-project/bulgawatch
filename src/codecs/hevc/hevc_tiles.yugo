@@ -1,0 +1,56 @@
+import core
+import hevc_params
+import hevc_slice
+import media_error
+
+public struct Grid {
+    public var columns: Int = 1; public var rows: Int = 1
+    public var x: [Int;21] = [0;21]; public var y: [Int;23] = [0;23]
+    public func tile(_ address: Int) -> Int {
+        var row = 0
+        while row+1 < self.rows && address >= self.y[row+1]*self.x[self.columns] { row += 1 }
+        var column = 0
+        while column+1 < self.columns && address >= self.first(row*self.columns+column+1) { column += 1 }
+        return row*self.columns+column
+    }
+    public func first(_ tile: Int) -> Int {
+        let row = tile/self.columns
+        if row == self.rows { return self.y[row]*self.x[self.columns] }
+        return self.y[row]*self.x[self.columns]+self.x[tile%self.columns]*(self.y[row+1]-self.y[row])
+    }
+    public func address(_ raster: Int) -> Int {
+        let cx = raster%self.x[self.columns]; let cy = raster/self.x[self.columns]; var row = 0; var column = 0
+        while cy >= self.y[row+1] { row += 1 }
+        while cx >= self.x[column+1] { column += 1 }
+        return self.first(row*self.columns+column)+(cy-self.y[row])*(self.x[column+1]-self.x[column])+cx-self.x[column]
+    }
+}
+public func grid(_ p: borrowing hevc_params.Parameters, _ cols: Int, _ rows: Int) -> Result<Grid,i32> {
+    var g = Grid(columns: p.columns,rows: p.rows)
+    if p.columns > cols || p.rows > rows { return .err(media_error.invalid_input) }
+    for i in 0..<p.columns { g.x[i+1] = if p.uniform { (i+1)*cols/p.columns } else if i+1 < p.columns { g.x[i]+Int(p.widths[i]) } else { cols } }
+    for i in 0..<p.rows { g.y[i+1] = if p.uniform { (i+1)*rows/p.rows } else if i+1 < p.rows { g.y[i]+Int(p.heights[i]) } else { rows } }
+    if (p.columns > 1 && g.x[p.columns-1] >= cols) || (p.rows > 1 && g.y[p.rows-1] >= rows) { return .err(media_error.invalid_input) }
+    return .ok(g)
+}
+
+public struct Run {
+    public let slice: Int; public let stream: Int; public let closes: Bool; public let fresh: Bool
+    public let from: Int; public let first: Int; public let end: Int; public let tile: Int
+}
+package struct Plan {
+    package var grid: Grid = Grid(); package var runs: core.Buffer<Run>
+    package mutating func add(_ slice: Int, _ streams: ReadSpan<hevc_slice.Stream>, _ end: Int) -> Result<(),i32> {
+        var from = 0
+        for i in 0..<(streams.count-1) {
+            let last = i == streams.count-2; let first = streams[i].first; let stop = if last { end } else { streams[i+1].first }
+            let tile = self.grid.tile(first); let fresh = i == 0 || first == self.grid.first(tile)
+            if stop <= first || stop > self.grid.first(tile+1) { return .err(media_error.invalid_input) }
+            if fresh { from = first }
+            let run = Run(slice: slice,stream: i,closes: last || streams[i+1].continues,fresh: fresh,from: from,first: first,end: stop,tile: tile)
+            if case .err(_) = self.runs.try_append(run) { return .err(media_error.out_of_memory) }
+        }
+        return .ok(())
+    }
+}
+package func plan() -> Plan { return Plan(runs: core.buffer<Run>(capacity: 0)) }

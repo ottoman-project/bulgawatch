@@ -1,0 +1,65 @@
+import audio_session
+import core
+import diagnostics
+
+func main() {
+    var stats = diagnostics.start(enabled: true, time: 10.0)
+    assert(!stats.due(10.999))
+    assert(stats.due(11.0))
+    assert(!stats.due(11.0))
+    assert(stats.due(15.0))
+    assert(!stats.due(15.1))
+    assert(stats.decode.average_ms() == 0.0)
+    stats.decode.add(0.002); stats.decode.add(0.004); stats.decode.add(-1.0)
+    assert(stats.decode.count == 2)
+    assert(core.abs(stats.decode.average_ms() - 3.0) < 0.00001)
+    assert(stats.decode.maximum == 0.004)
+    var sound = audio_session.empty_snapshot(state: .playing)
+    sound.queued_seconds = 0.25; sound.underrun_total = 480; sound.underrun_callbacks = 1
+    stats.observe_audio(sound)
+    stats.observe_av(-0.125, 0)
+    assert(stats.av_valid() && stats.av_samples == 1)
+    stats.paused = true
+    assert(!stats.av_valid())
+    stats.paused = false
+    stats.seeked(true)
+    assert(!stats.av_valid() && stats.seeks == 1 && stats.seek_discarded == 1)
+    sound.generation = 3; sound.queued_seconds = 0.1; sound.underrun_total = 960
+    stats.observe_audio(sound)
+    assert(stats.queue_peak == 0.25 && stats.audio.underrun_total == 960)
+    assert(!stats.av_valid())
+    stats.observe_av(0.001, 3)
+    assert(stats.av_valid() && stats.av_samples == 2 && stats.av_abs_max == 0.125)
+    stats.retimed()
+    assert(!stats.av_valid() && stats.rate_changes == 1 && stats.seeks == 1 && stats.seek_discarded == 1)
+    sound.state = .ended; stats.observe_audio(sound)
+    assert(!stats.av_valid())
+    var disabled = diagnostics.start(enabled: false, time: 0.0)
+    assert(!disabled.due(20.0))
+    disabled.observe_audio(sound); disabled.observe_av(0.3, 3); disabled.seeked(true); disabled.retimed()
+    assert(disabled.av_samples == 0 && disabled.seeks == 0 && disabled.rate_changes == 0 && disabled.queue_peak == 0.0)
+    disabled.report(final: true)
+    var pacing = diagnostics.start(enabled: true, time: 0.0)
+    pacing.completed(1.0, 0.0, 0, 1.0, false)
+    pacing.completed(1.04, 0.04, 0, 1.0, false)
+    pacing.completed(1.10, 0.08, 0, 1.0, false)
+    assert(pacing.interval.count == 2 && pacing.jitter_over_8ms == 1)
+    assert(core.abs(pacing.jitter.maximum - 0.02) < 0.000001)
+    pacing.seeked(false)
+    pacing.completed(2.0, 5.0, 1, 1.0, false)
+    pacing.completed(2.02, 5.04, 1, 2.0, false)
+    pacing.completed(2.04, 5.08, 1, 2.0, false)
+    assert(pacing.interval.count == 3)
+    pacing.completed(3.0, 5.08, 1, 2.0, true)
+    pacing.completed(4.0, 5.12, 1, 2.0, false)
+    assert(pacing.interval.count == 3)
+    sound.state = .playing; sound.position = 2.0; sound.measured_at = 10.0
+    sound.buffered_until = 2.1; sound.speed = 2.0
+    pacing.completed_av(10.1, 2.05, sound)
+    assert(pacing.completion_samples == 1 && core.abs(pacing.completion_delta_sum + 0.05) < 0.000001)
+    sound.state = .paused; pacing.completed_av(10.2, 2.1, sound)
+    assert(pacing.completion_samples == 1)
+    disabled.completed(1.0, 0.0, 0, 1.0, false)
+    assert(!disabled.pacing_valid)
+    print("diagnostics timing, reporting cadence, pause/seek validity and disabled mode passed")
+}

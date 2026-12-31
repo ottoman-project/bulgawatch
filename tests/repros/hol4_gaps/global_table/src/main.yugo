@@ -1,0 +1,3 @@
+import kernel
+
+func main() -> Int { return Int(kernel.entry(4)) - 1 }

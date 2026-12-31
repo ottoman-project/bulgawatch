@@ -1,0 +1,376 @@
+import core
+import target
+import codec_kernels
+
+func distance(_ a: Int, _ b: Int) -> Int { return if a > b { a-b } else { b-a } }
+
+package unsafe func deblock8_portable(_ pixels: WriteSpan<u8>, _ stride: Int, _ vertical: Bool, _ chroma: Bool,
+    _ alpha: Int, _ beta: Int, _ limits: u64, _ strong: Bool) {
+    let step = if vertical { 1 } else { stride }
+    let along = if vertical { stride } else { 1 }
+    for lane in 0..<8 {
+        let tc = Int((limits>>u64(8*lane))&255)
+        if !strong && tc >= 128 { continue }
+        let q = 4*step+lane*along
+        let p0 = Int(pixels[q-step]); let q0 = Int(pixels[q])
+        let p1 = Int(pixels[q-2*step]); let q1 = Int(pixels[q+step])
+        if distance(p0,q0) >= alpha || distance(p1,p0) >= beta || distance(q1,q0) >= beta { continue }
+        let p2 = Int(pixels[q-3*step]); let q2 = Int(pixels[q+2*step])
+        let ap = !chroma && distance(p2,p0) < beta
+        let aq = !chroma && distance(q2,q0) < beta
+        if strong {
+            let close = distance(p0,q0) < (alpha>>2)+2
+            if close && ap {
+                let p3 = Int(pixels[q-4*step])
+                pixels[q-3*step] = u8((2*p3+3*p2+p1+p0+q0+4)>>3)
+                pixels[q-2*step] = u8((p2+p1+p0+q0+2)>>2)
+                pixels[q-step] = u8((p2+2*p1+2*p0+2*q0+q1+4)>>3)
+            } else { pixels[q-step] = u8((2*p1+p0+q1+2)>>2) }
+            if close && aq {
+                let q3 = Int(pixels[q+3*step])
+                pixels[q+2*step] = u8((2*q3+3*q2+q1+q0+p0+4)>>3)
+                pixels[q+step] = u8((p0+q0+q1+q2+2)>>2)
+                pixels[q] = u8((p1+2*p0+2*q0+2*q1+q2+4)>>3)
+            } else { pixels[q] = u8((2*q1+q0+p1+2)>>2) }
+        } else {
+            let mid = (p0+q0+1)>>1
+            var limit = tc
+            if chroma { limit += 1 }
+            if ap {
+                pixels[q-2*step] = u8(p1+core.clamp(((p2+mid)>>1)-p1,lower: -tc,upper: tc))
+                limit += 1
+            }
+            if aq {
+                pixels[q+step] = u8(q1+core.clamp(((q2+mid)>>1)-q1,lower: -tc,upper: tc))
+                limit += 1
+            }
+            let delta = core.clamp((4*(q0-p0)+p1-q1+4)>>3,lower: -limit,upper: limit)
+            pixels[q-step] = u8(core.clamp(p0+delta,lower: 0,upper: 255))
+            pixels[q] = u8(core.clamp(q0-delta,lower: 0,upper: 255))
+        }
+    }
+}
+package unsafe func deblock16_portable(_ tile: WriteSpan<u8>, _ stride: Int, _ alpha: Int,
+    _ beta: Int, _ low: u64, _ high: u64) {
+    deblock8_portable(inout tile[0..<(7*stride+8)],stride,false,false,alpha,beta,low,false)
+    deblock8_portable(inout tile[8..<(7*stride+16)],stride,false,false,alpha,beta,high,false)
+}
+
+@verify @inline(.always) @reference(deblock8_portable, asm_on: target.is_arm64 || target.is_x86_64)
+package unsafe func deblock8(_ tile: WriteSpan<u8>, _ stride: Int, _ vertical: Bool, _ chroma: Bool,
+    _ alpha: Int, _ beta: Int, _ limits: u64, _ strong: Bool)
+    requires stride >= 8 && MathInt(tile.count) >= 7*MathInt(stride)+8
+    modifies tile
+{
+    const if target.is_x86_64 {
+        if codec_kernels.has_avx2() { deblock8_avx2(consume tile,stride,vertical,chroma,alpha,beta,limits,strong) }
+        else { deblock8_portable(consume tile,stride,vertical,chroma,alpha,beta,limits,strong) }
+    } else {
+        asm {
+            let close: x = (alpha>>2)+2
+            var p3, p2: v
+            var p1: v("v2")
+            var p0: v("v3")
+            var q0: v("v4")
+            var q1: v("v5")
+            var q2, q3: v
+            var t0, t1, t2, t3: v
+            var t4: v("v20")
+            var t5: v("v21")
+            var t6: v("v22")
+            var t7: v("v23")
+            var u0, u1, new_p0, new_q0: v
+            var cursor, any: x
+            mov cursor, tile
+            cbnz vertical, columns
+            add cursor, cursor, stride
+            ld1 {p2.8b}, [cursor], stride
+            ld1 {p1.8b}, [cursor], stride
+            ld1 {p0.8b}, [cursor], stride
+            ld1 {q0.8b}, [cursor], stride
+            ld1 {q1.8b}, [cursor], stride
+            ld1 {q2.8b}, [cursor], stride
+            b loaded
+        columns:
+            ld1 {t0.8b}, [cursor], stride
+            ld1 {t1.8b}, [cursor], stride
+            ld1 {t2.8b}, [cursor], stride
+            ld1 {t3.8b}, [cursor], stride
+            ld1 {t4.8b}, [cursor], stride
+            ld1 {t5.8b}, [cursor], stride
+            ld1 {t6.8b}, [cursor], stride
+            ld1 {t7.8b}, [cursor]
+            trn1 p3.8b, t0.8b, t1.8b
+            trn2 p2.8b, t0.8b, t1.8b
+            trn1 p1.8b, t2.8b, t3.8b
+            trn2 p0.8b, t2.8b, t3.8b
+            trn1 q0.8b, t4.8b, t5.8b
+            trn2 q1.8b, t4.8b, t5.8b
+            trn1 q2.8b, t6.8b, t7.8b
+            trn2 q3.8b, t6.8b, t7.8b
+            trn1 t0.4h, p3.4h, p1.4h
+            trn1 t1.4h, p2.4h, p0.4h
+            trn2 t2.4h, p3.4h, p1.4h
+            trn2 t3.4h, p2.4h, p0.4h
+            trn1 t4.4h, q0.4h, q2.4h
+            trn1 t5.4h, q1.4h, q3.4h
+            trn2 t6.4h, q0.4h, q2.4h
+            trn2 t7.4h, q1.4h, q3.4h
+            trn1 p2.2s, t1.2s, t5.2s
+            trn1 p1.2s, t2.2s, t6.2s
+            trn1 p0.2s, t3.2s, t7.2s
+            trn2 q0.2s, t0.2s, t4.2s
+            trn2 q1.2s, t1.2s, t5.2s
+            trn2 q2.2s, t2.2s, t6.2s
+            cbz strong, loaded
+            trn1 p3.2s, t0.2s, t4.2s
+            trn2 q3.2s, t3.2s, t7.2s
+        loaded:
+            fmov t0.d, limits
+            cmge t1.8b, t0.8b, #0
+            dup t4.8b, alpha.w
+            dup t5.8b, beta.w
+            uabd t3.8b, p0.8b, q0.8b
+            cmhi t4.8b, t4.8b, t3.8b
+            and t1.8b, t1.8b, t4.8b
+            uabd t6.8b, p1.8b, p0.8b
+            uabd t7.8b, q1.8b, q0.8b
+            umax t6.8b, t6.8b, t7.8b
+            cmhi t6.8b, t5.8b, t6.8b
+            and t1.8b, t1.8b, t6.8b
+            fmov any, t1.d
+            cbz any, done
+            cbz strong, normal_filter
+            // Strong filter (8-476 through 8-489). t1 is the active mask.
+            // (2*p1+p0+q1+2)>>2 is a floor half-add followed by a rounded half-add.
+            uhadd new_p0.8b, p0.8b, q1.8b
+            urhadd new_p0.8b, new_p0.8b, p1.8b
+            uhadd new_q0.8b, q0.8b, p1.8b
+            urhadd new_q0.8b, new_q0.8b, q1.8b
+            cbnz chroma, select
+            cbnz vertical, extended
+            ldr p3.d, [tile]
+            ldr q3.d, [cursor]
+        extended:
+            dup t2.8b, close.w
+            cmhi t2.8b, t2.8b, t3.8b
+            and t2.8b, t2.8b, t1.8b
+            uabd t6.8b, p2.8b, p0.8b
+            uabd t7.8b, q2.8b, q0.8b
+            cmhi t6.8b, t5.8b, t6.8b
+            cmhi t7.8b, t5.8b, t7.8b
+            and t6.8b, t6.8b, t2.8b
+            and t7.8b, t7.8b, t2.8b
+            uaddl t4.8h, p0.8b, q0.8b
+            uaddl t5.8h, p1.8b, q1.8b
+            add t5.8h, t5.8h, t4.8h
+            uaddw u0.8h, t4.8h, p1.8b
+            uaddw u0.8h, u0.8h, p2.8b
+            add u1.8h, u0.8h, t5.8h
+            rshrn u1.8b, u1.8h, #3
+            bit new_p0.8b, u1.8b, t6.8b
+            uaddl u1.8h, p3.8b, p2.8b
+            shl u1.8h, u1.8h, #1
+            add u1.8h, u1.8h, u0.8h
+            rshrn u1.8b, u1.8h, #3
+            bit p2.8b, u1.8b, t6.8b
+            rshrn u0.8b, u0.8h, #2
+            bit p1.8b, u0.8b, t6.8b
+            uaddw u0.8h, t4.8h, q1.8b
+            uaddw u0.8h, u0.8h, q2.8b
+            add u1.8h, u0.8h, t5.8h
+            rshrn u1.8b, u1.8h, #3
+            bit new_q0.8b, u1.8b, t7.8b
+            uaddl u1.8h, q3.8b, q2.8b
+            shl u1.8h, u1.8h, #1
+            add u1.8h, u1.8h, u0.8h
+            rshrn u1.8b, u1.8h, #3
+            bit q2.8b, u1.8b, t7.8b
+            rshrn u0.8b, u0.8h, #2
+            bit q1.8b, u0.8b, t7.8b
+        select:
+            bit p0.8b, new_p0.8b, t1.8b
+            bit q0.8b, new_q0.8b, t1.8b
+            cbnz chroma, store
+            cbnz vertical, strong_columns
+            add cursor, tile, stride
+            st1 {p2.8b}, [cursor], stride
+            st1 {p1.8b}, [cursor], stride
+            st1 {p0.8b}, [cursor], stride
+            st1 {q0.8b}, [cursor], stride
+            st1 {q1.8b}, [cursor], stride
+            st1 {q2.8b}, [cursor]
+            b done
+        strong_columns:
+            mov cursor, tile
+            zip1 t4.16b, p3.16b, p2.16b
+            zip1 t5.16b, p1.16b, p0.16b
+            zip1 t6.16b, q0.16b, q1.16b
+            zip1 t7.16b, q2.16b, q3.16b
+            const for row in 0..<7 {
+                st4 {t4.h, t5.h, t6.h, t7.h}[row], [cursor], stride
+            }
+            st4 {t4.h, t5.h, t6.h, t7.h}[7], [cursor]
+            b done
+        normal_filter:
+            and t0.8b, t0.8b, t1.8b
+            // Delta uses the original p1 and q1, before either is updated.
+            usubl t2.8h, q0.8b, p0.8b
+            shl t2.8h, t2.8h, #2
+            uaddw t2.8h, t2.8h, p1.8b
+            usubw t2.8h, t2.8h, q1.8b
+            srshr t2.8h, t2.8h, #3
+            sub t4.8b, t0.8b, t1.8b
+            cbnz chroma, clip
+            uabd t6.8b, p2.8b, p0.8b
+            uabd t7.8b, q2.8b, q0.8b
+            cmhi t6.8b, t5.8b, t6.8b
+            cmhi t7.8b, t5.8b, t7.8b
+            and t6.8b, t6.8b, t1.8b
+            and t7.8b, t7.8b, t1.8b
+            sub t4.8b, t0.8b, t6.8b
+            sub t4.8b, t4.8b, t7.8b
+            urhadd u0.8b, p0.8b, q0.8b
+            uxtl t0.8h, t0.8b
+            neg t1.8h, t0.8h
+            uaddl u1.8h, p2.8b, u0.8b
+            usubw u1.8h, u1.8h, p1.8b
+            usubw u1.8h, u1.8h, p1.8b
+            sshr u1.8h, u1.8h, #1
+            smax u1.8h, u1.8h, t1.8h
+            smin u1.8h, u1.8h, t0.8h
+            xtn u1.8b, u1.8h
+            and u1.8b, u1.8b, t6.8b
+            add p1.8b, p1.8b, u1.8b
+            uaddl u1.8h, q2.8b, u0.8b
+            usubw u1.8h, u1.8h, q1.8b
+            usubw u1.8h, u1.8h, q1.8b
+            sshr u1.8h, u1.8h, #1
+            smax u1.8h, u1.8h, t1.8h
+            smin u1.8h, u1.8h, t0.8h
+            xtn u1.8b, u1.8h
+            and u1.8b, u1.8b, t7.8b
+            add q1.8b, q1.8b, u1.8b
+        clip:
+            uxtl t4.8h, t4.8b
+            neg t5.8h, t4.8h
+            smax t2.8h, t2.8h, t5.8h
+            smin t2.8h, t2.8h, t4.8h
+            uaddw t3.8h, t2.8h, p0.8b
+            uxtl t4.8h, q0.8b
+            sub t4.8h, t4.8h, t2.8h
+            sqxtun p0.8b, t3.8h
+            sqxtun q0.8b, t4.8h
+        store:
+            cbnz vertical, store_columns
+            add cursor, tile, stride, lsl #1
+            st1 {p1.8b}, [cursor], stride
+            st1 {p0.8b}, [cursor], stride
+            st1 {q0.8b}, [cursor], stride
+            st1 {q1.8b}, [cursor]
+            b done
+        store_columns:
+            add cursor, tile, #2
+            const for row in 0..<7 {
+                st4 {p1.b, p0.b, q0.b, q1.b}[row], [cursor], stride
+            }
+            st4 {p1.b, p0.b, q0.b, q1.b}[7], [cursor]
+        done:
+        }
+    }
+}
+
+@verify @inline(.always) @reference(deblock16_portable, asm_on: target.is_arm64 || target.is_x86_64)
+package unsafe func deblock16(_ tile: WriteSpan<u8>, _ stride: Int, _ alpha: Int,
+    _ beta: Int, _ low: u64, _ high: u64)
+    requires stride >= 16 && MathInt(tile.count) >= 7*MathInt(stride)+16
+    modifies tile
+{
+    const if target.is_x86_64 {
+        if codec_kernels.has_avx2() { deblock16_avx2(consume tile,stride,alpha,beta,low,high) }
+        else { deblock16_portable(consume tile,stride,alpha,beta,low,high) }
+    } else {
+        asm {
+            var p2, p1, p0, q0, q1, q2: v
+            var tc, mask, alphas, betas, a, b, c, d, e: v
+            var cursor, any: x
+            add cursor, tile, stride
+            ld1 {p2.16b}, [cursor], stride
+            ld1 {p1.16b}, [cursor], stride
+            ld1 {p0.16b}, [cursor], stride
+            ld1 {q0.16b}, [cursor], stride
+            ld1 {q1.16b}, [cursor], stride
+            ld1 {q2.16b}, [cursor]
+            fmov tc.d, low
+            ins tc.d[1], high
+            dup alphas.16b, alpha.w
+            dup betas.16b, beta.w
+            uabd mask.16b, p0.16b, q0.16b
+            cmhi mask.16b, alphas.16b, mask.16b
+            cmge a.16b, tc.16b, #0
+            and mask.16b, mask.16b, a.16b
+            uabd b.16b, p1.16b, p0.16b
+            uabd c.16b, q1.16b, q0.16b
+            umax b.16b, b.16b, c.16b
+            cmhi b.16b, betas.16b, b.16b
+            and mask.16b, mask.16b, b.16b
+            umaxv a.b, mask.16b
+            fmov any.w, a.s
+            cbz any.w, done
+
+            usubl a.8h, q0.8b, p0.8b
+            usubl2 b.8h, q0.16b, p0.16b
+            shl a.8h, a.8h, #2
+            shl b.8h, b.8h, #2
+            uaddw a.8h, a.8h, p1.8b
+            uaddw2 b.8h, b.8h, p1.16b
+            usubw a.8h, a.8h, q1.8b
+            usubw2 b.8h, b.8h, q1.16b
+            sqrshrn c.8b, a.8h, #3
+            sqrshrn2 c.16b, b.8h, #3
+
+            uabd a.16b, p2.16b, p0.16b
+            uabd b.16b, q2.16b, q0.16b
+            cmhi a.16b, betas.16b, a.16b
+            cmhi b.16b, betas.16b, b.16b
+            and a.16b, a.16b, mask.16b
+            and b.16b, b.16b, mask.16b
+            and tc.16b, tc.16b, mask.16b
+            sub d.16b, tc.16b, a.16b
+            sub d.16b, d.16b, b.16b
+            neg e.16b, d.16b
+            smax c.16b, c.16b, e.16b
+            smin c.16b, c.16b, d.16b
+
+            urhadd d.16b, p0.16b, q0.16b
+            uhadd p2.16b, p2.16b, d.16b
+            uhadd q2.16b, q2.16b, d.16b
+            and a.16b, a.16b, tc.16b
+            and b.16b, b.16b, tc.16b
+            uqsub e.16b, p1.16b, a.16b
+            uqadd p1.16b, p1.16b, a.16b
+            umax p2.16b, p2.16b, e.16b
+            umin p1.16b, p1.16b, p2.16b
+            uqsub e.16b, q1.16b, b.16b
+            uqadd q1.16b, q1.16b, b.16b
+            umax q2.16b, q2.16b, e.16b
+            umin q1.16b, q1.16b, q2.16b
+
+            // Bias the two unsigned pixels so signed saturating addition
+            // clips p0+delta and q0-delta to the sample range.
+            movi d.16b, #128
+            eor p0.16b, p0.16b, d.16b
+            eor q0.16b, q0.16b, d.16b
+            sqadd p0.16b, p0.16b, c.16b
+            sqsub q0.16b, q0.16b, c.16b
+            eor p0.16b, p0.16b, d.16b
+            eor q0.16b, q0.16b, d.16b
+            add cursor, tile, stride, lsl #1
+            st1 {p1.16b}, [cursor], stride
+            st1 {p0.16b}, [cursor], stride
+            st1 {q0.16b}, [cursor], stride
+            st1 {q1.16b}, [cursor]
+        done:
+        }
+    }
+}

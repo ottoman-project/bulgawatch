@@ -1,0 +1,169 @@
+unsafe module
+import core
+import raw
+import media_error
+import av1_storage
+import av1_header
+import av1_state
+import av1_tables
+import av1_tile
+import av1_intra
+import av1_transform
+import av1_inter
+
+typealias Block = av1_state.Block
+package struct Picture { package var planes: [*mut u8;3]; package var strides: [Int;3] = [0;3] }
+package struct Bounds { package var row0: Int = 0; package var row1: Int = 0; package var col0: Int = 0; package var col1: Int = 0 }
+
+package struct Lane {
+    package var transform: av1_storage.Zeroed<av1_transform.Scratch>; package var inter: av1_inter.Scratch; var intra: av1_intra.Scratch
+    var ready: [[u64;34];3] = [[0;34];3]
+}
+package func lane() -> Result<Lane,i32> {
+    var transform = av1_storage.zeroed<av1_transform.Scratch>()
+    if !transform.reserve(1) { return .err(media_error.out_of_memory) }
+    return .ok(Lane(transform: consume transform,inter: av1_inter.scratch(),intra: av1_intra.scratch()))
+}
+
+@inline(.always) func plane<T: core.UnsignedInteger>(_ p: *Picture, _ i: Int, _ x: Int, _ y: Int) -> *mut T {
+    return raw.offset(raw.cast<u8,T>((*p).planes[i]),by: y &* (*p).strides[i] &+ x)
+}
+func mark(_ l: *mut Lane, _ p: Int, _ x: Int, _ y: Int, _ w: Int, _ h: Int) {
+    let bits = ((u64(1)<<u64(w))-1)<<u64(x+1)
+    for i in 0..<h { (*l).ready[p][y+1+i] |= bits }
+}
+func begin(_ l: *mut Lane, _ f: borrowing av1_state.Frame, _ row: Int, _ col: Int, _ n: Int, _ tile: Bounds) {
+    for p in 0..<f.planes {
+        let sx = if p > 0 { f.sub_x } else { 0 }; let sy = if p > 0 { f.sub_y } else { 0 }
+        let cols = core.min((tile.col1-col)>>sx,(n>>sx)+1); let rows = (tile.row1-row)>>sy
+        (*l).ready[p][0] = (u64(1)<<u64(cols+1))-1
+        for y in 0...(n>>sy) { (*l).ready[p][y+1] = if y < rows && y < n>>sy { 1 } else { 0 } }
+    }
+}
+struct Position { let row: Int; let col: Int; let w4: Int; let h4: Int; let mask: Int; let up: Bool; let side: Bool; let chroma_up: Bool; let chroma_side: Bool }
+
+func smooth(_ b: *Block, _ p: Int) -> Bool {
+    if p > 0 && (*b).ref[0] > 0 { return false }
+    let mode = if p > 0 { (*b).uv_mode } else { (*b).mode }
+    return mode >= 9 && mode <= 11
+}
+func smooth_edges(_ f: borrowing av1_state.Frame, _ at: borrowing Position, _ p: Int) -> Bool {
+    if if p == 0 { at.up } else { at.chroma_up } {
+        var r = at.row-1; var c = at.col
+        if p > 0 { if f.sub_x != 0 && (c&1) == 0 { c += 1 }; if f.sub_y != 0 && (at.row&1) != 0 { r -= 1 } }
+        if smooth(raw.as_const(f.at(r,c)),p) { return true }
+    }
+    if if p == 0 { at.side } else { at.chroma_side } {
+        var r = at.row; var c = at.col-1
+        if p > 0 { if f.sub_x != 0 && (at.col&1) != 0 { c -= 1 }; if f.sub_y != 0 && (r&1) == 0 { r += 1 } }
+        if smooth(raw.as_const(f.at(r,c)),p) { return true }
+    }
+    return false
+}
+
+func edges(_ l: *mut Lane, _ f: borrowing av1_state.Frame, _ at: borrowing Position, _ p: Int, _ x4: Int, _ y4: Int, _ w: Int, _ h: Int) -> av1_intra.Edges {
+    let sx = if p > 0 { f.sub_x } else { 0 }; let sy = if p > 0 { f.sub_y } else { 0 }
+    let x = x4&(at.mask>>sx); let y = y4&(at.mask>>sy)
+    var e = av1_intra.Edges()
+    e.left = (if p == 0 { at.side } else { at.chroma_side }) || x4 > at.col>>sx
+    e.above = (if p == 0 { at.up } else { at.chroma_up }) || y4 > at.row>>sy
+    e.above_right = ((*l).ready[p][y]>>u64(x+w+1))&1 != 0
+    e.below_left = ((*l).ready[p][y+h+1]>>u64(x))&1 != 0
+    e.width = 4*(((*f.h).mi_cols>>sx)-x4); e.height = 4*(((*f.h).mi_rows>>sy)-y4)
+    e.filter = (*f.s).intra_edge
+    return e
+}
+struct Palettes { var colors: [*u16;3]; var maps: [*u8;2] }
+func intra_block<T: core.UnsignedInteger, const Depth: Int>(_ l: *mut Lane, _ f: borrowing av1_state.Frame, _ picture: *Picture, _ b: *Block, _ at: borrowing Position, _ tokens: *u32) {
+    var next = tokens; var pal = Palettes(colors: [nil,nil,nil],maps: [nil,nil])
+    for i in 0..<2 {
+        if (*b).palette[i] == 0 { continue }
+        for p in i..<(if i == 0 { 1 } else { 3 }) { pal.colors[p] = raw.cast_const<u32,u16>(next); next = raw.offset_const(next,by: 4) }
+        pal.maps[i] = raw.cast_const<u32,u8>(next)
+        next = raw.offset_const(next,by: if i == 0 { 4*at.w4*at.h4 } else { 4*core.max(1,at.w4>>f.sub_x)*core.max(1,at.h4>>f.sub_y) })
+    }
+    let planes = if (*b).chroma { 3 } else { 1 }
+    var soft = [false;3]
+    if (*f.s).intra_edge { for p in 0..<planes { soft[p] = if p == 2 { soft[1] } else { smooth_edges(f,at,p) } } }
+    var luma_w = 0; var luma_h = 0; var cy = 0
+    while cy < at.h4 {
+        var cx = 0
+        while cx < at.w4 {
+            for p in 0..<planes {
+                let sx = if p > 0 { f.sub_x } else { 0 }; let sy = if p > 0 { f.sub_y } else { 0 }
+                let bw = core.max(1,at.w4>>sx); let bh = core.max(1,at.h4>>sy); let left = at.col>>sx; let top = at.row>>sy
+                let x0 = left+(cx>>sx); let y0 = top+(cy>>sy)
+                let x1 = core.min(x0+core.min(bw,16>>sx),(*f.h).mi_cols>>sx); let y1 = core.min(y0+core.min(bh,16>>sy),(*f.h).mi_rows>>sy)
+                let tx = Int(if p == 0 { (*b).tx } else { (*b).uv_tx }); let tw = av1_state.tx_width4(tx); let th = av1_state.tx_height4(tx)
+                let lw = Int(av1_tables.tx_width_log2[tx]); let lh = Int(av1_tables.tx_height_log2[tx]); let stride = (*picture).strides[p]
+                let coded = Int(if p == 0 { (*b).mode } else { (*b).uv_mode }); let from_luma = coded == av1_state.uv_cfl
+                var y = y0
+                while y < y1 {
+                    var x = x0
+                    while x < x1 {
+                        let dst = plane<T>(picture,p,4*x,4*y); let group = if p == 0 { 0 } else { 1 }
+                        if (*b).palette[group] > 0 {
+                            av1_intra.palette<T>(dst,stride,4*tw,4*th,pal.colors[p],raw.offset_const(pal.maps[group],by: 16*(y-top)*bw+4*(x-left)),4*bw)
+                        } else {
+                            var e = edges(l,f,at,p,x,y,tw,th); e.smooth = soft[p]
+                            av1_intra.predict<T,Depth>(dst,stride,lw,lh,if from_luma { 0 } else { coded },3*Int(if p == 0 { (*b).angle } else { (*b).uv_angle }),
+                                if p == 0 { Int((*b).filter_intra)-1 } else { -1 },e,&(*l).intra)
+                            if from_luma && (*b).cfl[p-1] != 0 {
+                                let ox = (x<<sx)*4; let oy = (y<<sy)*4
+                                av1_intra.from_luma<T,Depth>(dst,stride,lw,lh,raw.as_const(plane<T>(picture,0,ox,oy)),(*picture).strides[0],luma_w-ox,luma_h-oy,sx,sy,i32((*b).cfl[p-1]),&(*l).intra)
+                            }
+                        }
+                        if p == 0 { luma_w = 4*(x+tw); luma_h = 4*(y+th) }
+                        if !(*b).skip {
+                            let head = Int(*next); let count = head&2047; next = raw.offset_const(next,by: 1)
+                            if count > 0 { av1_transform.add<T,Depth>(dst,stride,tx,(head>>11)&15,next,count,(*b).lossless,(*l).transform.pointer()) }
+                            next = raw.offset_const(next,by: count)
+                        }
+                        mark(l,p,x&(at.mask>>sx),y&(at.mask>>sy),tw,th)
+                        x += tw
+                    }
+                    y += th
+                }
+            }
+            cx += 16
+        }
+        cy += 16
+    }
+}
+func residuals<T: core.UnsignedInteger, const Depth: Int>(_ l: *mut Lane, _ f: borrowing av1_state.Frame, _ picture: *Picture, _ b: *Block, _ tokens: *u32) {
+    var next = tokens
+    for _ in 0..<(*b).transforms {
+        let head = Int(*next); let count = head&2047; let p = head>>30; next = raw.offset_const(next,by: 1)
+        let x = (Int((*b).col)>>(if p > 0 { f.sub_x } else { 0 }))+((head>>20)&31); let y = (Int((*b).row)>>(if p > 0 { f.sub_y } else { 0 }))+((head>>25)&31)
+        av1_transform.add<T,Depth>(plane<T>(picture,p,4*x,4*y),(*picture).strides[p],(head>>15)&31,(head>>11)&15,next,count,(*b).lossless,(*l).transform.pointer())
+        next = raw.offset_const(next,by: count)
+    }
+}
+package func superblock<T: core.UnsignedInteger, const Depth: Int>(_ l: *mut Lane, _ f: borrowing av1_state.Frame, _ v: borrowing av1_inter.View, _ picture: *Picture, _ tokens: *av1_tile.Chunks, _ row: Int, _ col: Int, _ run: av1_state.Run, _ tile: Bounds) {
+    let n = if (*f.s).sb128 { 32 } else { 16 }
+    begin(l,f,row,col,n,tile)
+    let first = Int(run.first); let count = Int(run.count)
+    for i in 0..<count {
+        let b = raw.as_const(raw.offset(f.blocks,by: first+i)); let r = Int((*b).row); let c = Int((*b).col)
+        if i+2 < count { let next = raw.as_const(raw.offset(f.blocks,by: first+i+2)); if (*next).inter && !(*next).intrabc { av1_inter.hint<T>(v,next) } }
+        let w4 = av1_state.block_width4(Int((*b).size)); let h4 = av1_state.block_height4(Int((*b).size))
+        let up = r > tile.row0; let side = c > tile.col0
+        let at = Position(row: r,col: c,w4: w4,h4: h4,mask: n-1,up: up,side: side,
+            chroma_up: if f.sub_y != 0 && h4 == 1 { r-2 >= tile.row0 } else { up },chroma_side: if f.sub_x != 0 && w4 == 1 { c-2 >= tile.col0 } else { side })
+        let place = Int((*b).tokens); let data = raw.as_const(raw.offset((*tokens)[place>>av1_tile.chunk_bits],by: place&((1<<av1_tile.chunk_bits)-1)))
+        if !(*b).inter { intra_block<T,Depth>(l,f,picture,b,at,data) }
+        else {
+            for p in 0..<(if (*b).chroma { 3 } else { 1 }) {
+                let sx = if p > 0 { f.sub_x } else { 0 }; let sy = if p > 0 { f.sub_y } else { 0 }
+                let dst = plane<T>(picture,p,4*(c>>sx),4*(r>>sy)); let stride = (*picture).strides[p]
+                if (*b).interintra > 0 {
+                    let e = edges(l,f,at,p,c>>sx,r>>sy,w4>>sx,h4>>sy); let mode = Int((*b).interintra)-1
+                    av1_intra.predict<T,Depth>(dst,stride,2+Int(av1_tables.mi_width_log2[Int((*b).size)])-sx,2+Int(av1_tables.mi_height_log2[Int((*b).size)])-sy,if mode == 3 { 9 } else { mode },0,-1,e,&(*l).intra)
+                }
+                av1_inter.block<T,Depth>(v,&(*l).inter,b,p,dst,stride,data,up,side)
+                mark(l,p,(c>>sx)&((n-1)>>sx),(r>>sy)&((n-1)>>sy),core.max(1,w4>>sx),core.max(1,h4>>sy))
+            }
+            if !(*b).skip { residuals<T,Depth>(l,f,picture,b,if (*b).motion == 2 { raw.offset_const(data,by: 6) } else { data }) }
+        }
+    }
+}

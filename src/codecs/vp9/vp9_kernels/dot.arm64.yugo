@@ -1,0 +1,80 @@
+import core
+
+let permutations: [u8;48] = [
+    0,1,2,3, 1,2,3,4, 2,3,4,5, 3,4,5,6,
+    4,5,6,7, 5,6,7,9, 6,7,9,10, 7,9,10,11,
+    9,10,11,12, 10,11,12,13, 11,12,13,14, 12,13,14,15
+]
+asm func horizontal_four_pixels(sum: v, a: v, b: v, low: v, high: v, const mixed: Bool) {
+    const if mixed {
+        movi sum.4s, #0
+        usdot sum.4s, a.16b, low.16b
+        usdot sum.4s, b.16b, high.16b
+    } else {
+        movi sum.4s, #64, lsl #8
+        sdot sum.4s, a.16b, low.16b
+        sdot sum.4s, b.16b, high.16b
+    }
+}
+asm func dot_rows(src: x, pitch: x, dst: x, out_pitch: x, width: x, rows: x, weights: x, lookup: x, average: x, const mixed: Bool, const four: Bool) {
+    var coeff, low, high, i0, i1, i2, window, a, b, c, s0, s1, result, old, sign: v
+    var source, dest, x, y, p, q, high_bytes: x
+    ldr coeff.q, [weights]
+    xtn coeff.8b, coeff.8h
+    dup low.4s, coeff.s[0]
+    dup high.4s, coeff.s[1]
+    ldr i0.q, [lookup]
+    ldr i1.q, [lookup, #16]
+    const if !four { ldr i2.q, [lookup, #32] }
+    const if !mixed { movi sign.16b, #128 }
+    mov source, src
+    mov dest, dst
+    mov y, rows
+row:
+    const if !four { mov x, width }
+    mov p, source
+    mov q, dest
+group:
+    ldr window.d, [p]
+    const if four { ldur high_bytes.w, [p, #7] } else { ldur high_bytes, [p, #7] }
+    ins window.d[1], high_bytes
+    const if !mixed { eor window.16b, window.16b, sign.16b }
+    tbl a.16b, {window.16b}, i0.16b
+    tbl b.16b, {window.16b}, i1.16b
+    horizontal_four_pixels(s0,a,b,low,high,mixed)
+    sqrshrun result.4h, s0.4s, #7
+    const if !four {
+        tbl c.16b, {window.16b}, i2.16b
+        horizontal_four_pixels(s1,b,c,low,high,mixed)
+        sqrshrun2 result.8h, s1.4s, #7
+    }
+    uqxtn result.8b, result.8h
+    cbz average, store
+    const if four { ldr old.s, [q] } else { ldr old.d, [q] }
+    urhadd result.8b, result.8b, old.8b
+store:
+    const if four { str result.s, [q] } else {
+        str result.d, [q], #8
+        add p, p, #8
+        subs x, x, #8
+        b.ne group
+    }
+    add source, source, pitch
+    add dest, dest, out_pitch
+    subs y, y, #1
+    b.ne row
+}
+@target_features(.dotprod)
+package unsafe func horizontal_dot(_ src: ReadSpan<u8>, _ pitch: Int, _ dst: *mut u8, _ out_pitch: Int,
+    _ width: Int, _ rows: Int, _ weights: ReadSpan<i16>, _ average: Bool) {
+    let lookup = core.read_span(permutations)
+    if width == 4 { asm { dot_rows(src,pitch,dst,out_pitch,width,rows,weights,lookup,average,false,true) } }
+    else { asm { dot_rows(src,pitch,dst,out_pitch,width,rows,weights,lookup,average,false,false) } }
+}
+@target_features(.i8mm)
+package unsafe func horizontal_mixed_dot(_ src: ReadSpan<u8>, _ pitch: Int, _ dst: *mut u8, _ out_pitch: Int,
+    _ width: Int, _ rows: Int, _ weights: ReadSpan<i16>, _ average: Bool) {
+    let lookup = core.read_span(permutations)
+    if width == 4 { asm { dot_rows(src,pitch,dst,out_pitch,width,rows,weights,lookup,average,true,true) } }
+    else { asm { dot_rows(src,pitch,dst,out_pitch,width,rows,weights,lookup,average,true,false) } }
+}

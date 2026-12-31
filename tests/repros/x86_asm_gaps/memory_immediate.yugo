@@ -1,0 +1,13 @@
+unsafe module
+import raw
+
+unsafe func check(_ p: *Int) -> Int {
+    return asm -> (t: Int) {
+        mov t.d, #0
+        cmp [p], #5
+        jne done
+        mov t.d, #1
+    done:
+    }
+}
+func main() -> Int { let v = 5; return 1-check(&v) }

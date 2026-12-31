@@ -1,0 +1,255 @@
+import core
+import simd
+import target
+import codec_kernels
+
+public func blend(_ dst: WriteSpan<u8>, _ first: ReadSpan<u8>, _ second: ReadSpan<u8>,
+    _ stride: Int, _ width: Int, _ height: Int, _ w0: Int, _ w1: Int, _ shift: Int) {
+    assert(width >= 8 && width%8 == 0 && height > 0 && stride >= width)
+    let length = (height-1)*stride+width
+    assert(length <= dst.count && length <= first.count && length <= second.count)
+    assert(shift >= 1 && shift <= 8 && w0 >= 0 && w0 <= 255 && w1 >= 0 && w1 <= 255 && w0+w1 == (1<<shift))
+    if w0 == 0 || w1 == 0 {
+        let source = if w0 == 0 { second } else { first }
+        for y in 0..<height {
+            let at = y*stride
+            _ = core.copy_bytes(inout dst[at..<(at+width)],from: source[at..<(at+width)])
+        }
+        return
+    }
+    if width <= 16 {
+        unsafe { blend_rows(consume dst,first,second,stride,width,height,w0,w1,shift) }
+        return
+    }
+    for y in 0..<height {
+        let at = y*stride
+        unsafe { blend_run(inout dst[at..<(at+width)],first[at..<(at+width)],second[at..<(at+width)],width,w0,w1,shift) }
+    }
+}
+
+package unsafe func blend_rows_portable(_ dst: WriteSpan<u8>, _ first: ReadSpan<u8>, _ second: ReadSpan<u8>,
+    _ stride: Int, _ width: Int, _ height: Int, _ w0: Int, _ w1: Int, _ shift: Int) {
+    let round = 1<<(shift-1)
+    for y in 0..<height { for x in 0..<width {
+        let i = y*stride+x
+        dst[i] = u8((w0*Int(first[i])+w1*Int(second[i])+round)>>shift)
+    } }
+}
+
+asm func mix_lanes(a: v, b: v, weight_a: v, weight_b: v, const lanes: Int, const weighted: Bool) {
+    const if weighted {
+        var low, high: v
+        umull low.8h, a.8b, weight_a.8b
+        umlal low.8h, b.8b, weight_b.8b
+        const if lanes == 16 {
+            umull2 high.8h, a.16b, weight_a.16b
+            umlal2 high.8h, b.16b, weight_b.16b
+        }
+        rshrn a.8b, low.8h, #8
+        const if lanes == 16 {
+            rshrn2 a.16b, high.8h, #8
+        }
+    } else {
+        const if lanes == 16 {
+            urhadd a.16b, a.16b, b.16b
+        } else {
+            urhadd a.8b, a.8b, b.8b
+        }
+    }
+}
+
+asm func mix_row(dst: x, first: x, second: x, stride: x, weight_a: v, weight_b: v,
+    const lanes: Int, const weighted: Bool) {
+    var a, b: v
+    const if lanes == 16 {
+        ld1 {a.16b}, [first], stride
+        ld1 {b.16b}, [second], stride
+    } else {
+        ld1 {a.8b}, [first], stride
+        ld1 {b.8b}, [second], stride
+    }
+    mix_lanes(a, b, weight_a, weight_b, lanes, weighted)
+    const if lanes == 16 {
+        st1 {a.16b}, [dst], stride
+    } else {
+        st1 {a.8b}, [dst], stride
+    }
+}
+// Yugo accepts loop invariants only on labels in the block itself, so each
+// shape has its own loop here.
+unsafe func average_rows_portable(_ dst: WriteSpan<u8>, _ first: ReadSpan<u8>, _ second: ReadSpan<u8>,
+    _ stride: Int, _ width: Int, _ height: Int) {
+    blend_rows_portable(consume dst,first,second,stride,width,height,1,1,1)
+}
+@verify @inline(.always) @reference(average_rows_portable)
+unsafe func average_rows(_ dst: WriteSpan<u8>, _ first: ReadSpan<u8>, _ second: ReadSpan<u8>,
+    _ stride: Int, _ width: Int, _ height: Int)
+    requires (width == 8 || width == 16) && height > 0 && stride >= width
+    requires MathInt(dst.count) >= (MathInt(height)-1)*MathInt(stride)+MathInt(width)
+    requires MathInt(first.count) >= (MathInt(height)-1)*MathInt(stride)+MathInt(width)
+    requires MathInt(second.count) >= (MathInt(height)-1)*MathInt(stride)+MathInt(width)
+    modifies dst
+{
+    asm {
+        var to, a, b: x
+        var left: x = height
+        var weight_a, weight_b: v
+        mov to, dst
+        mov a, first
+        mov b, second
+        cmp width, #8
+        b.ne even_wide
+    even: invariant width == 8 && left > 0 && MathInt(left) <= MathInt(height)
+            invariant MathInt(a) == (MathInt(height)-MathInt(left))*MathInt(stride)
+            invariant MathInt(b) == (MathInt(height)-MathInt(left))*MathInt(stride)
+            invariant MathInt(to) == (MathInt(height)-MathInt(left))*MathInt(stride)
+            decreases MathInt(left)
+        mix_row(to, a, b, stride, weight_a, weight_b, 8, false)
+        subs left, left, #1
+        b.ne even
+        b done
+    even_wide: invariant width == 16 && left > 0 && MathInt(left) <= MathInt(height)
+            invariant MathInt(a) == (MathInt(height)-MathInt(left))*MathInt(stride)
+            invariant MathInt(b) == (MathInt(height)-MathInt(left))*MathInt(stride)
+            invariant MathInt(to) == (MathInt(height)-MathInt(left))*MathInt(stride)
+            decreases MathInt(left)
+        mix_row(to, a, b, stride, weight_a, weight_b, 16, false)
+        subs left, left, #1
+        b.ne even_wide
+    done:
+    }
+}
+
+unsafe func mix_rows_portable(_ dst: WriteSpan<u8>, _ first: ReadSpan<u8>, _ second: ReadSpan<u8>,
+    _ stride: Int, _ width: Int, _ height: Int,
+    _ weight_a: simd.Vector<u8,16>, _ weight_b: simd.Vector<u8,16>) {
+    blend_rows_portable(consume dst,first,second,stride,width,height,Int(weight_a.lanes[0]),Int(weight_b.lanes[0]),8)
+}
+@verify @inline(.always) @reference(mix_rows_portable)
+unsafe func mix_rows(_ dst: WriteSpan<u8>, _ first: ReadSpan<u8>, _ second: ReadSpan<u8>,
+    _ stride: Int, _ width: Int, _ height: Int,
+    _ weight_a: simd.Vector<u8,16>, _ weight_b: simd.Vector<u8,16>)
+    requires (width == 8 || width == 16) && height > 0 && stride >= width
+    requires MathInt(dst.count) >= (MathInt(height)-1)*MathInt(stride)+MathInt(width)
+    requires MathInt(first.count) >= (MathInt(height)-1)*MathInt(stride)+MathInt(width)
+    requires MathInt(second.count) >= (MathInt(height)-1)*MathInt(stride)+MathInt(width)
+    modifies dst
+{
+    asm {
+        var to, a, b: x
+        var left: x = height
+        mov to, dst
+        mov a, first
+        mov b, second
+        cmp width, #8
+        b.ne mixed_wide
+    mixed: invariant width == 8 && left > 0 && MathInt(left) <= MathInt(height)
+            invariant MathInt(a) == (MathInt(height)-MathInt(left))*MathInt(stride)
+            invariant MathInt(b) == (MathInt(height)-MathInt(left))*MathInt(stride)
+            invariant MathInt(to) == (MathInt(height)-MathInt(left))*MathInt(stride)
+            decreases MathInt(left)
+        mix_row(to, a, b, stride, weight_a, weight_b, 8, true)
+        subs left, left, #1
+        b.ne mixed
+        b done
+    mixed_wide: invariant width == 16 && left > 0 && MathInt(left) <= MathInt(height)
+            invariant MathInt(a) == (MathInt(height)-MathInt(left))*MathInt(stride)
+            invariant MathInt(b) == (MathInt(height)-MathInt(left))*MathInt(stride)
+            invariant MathInt(to) == (MathInt(height)-MathInt(left))*MathInt(stride)
+            decreases MathInt(left)
+        mix_row(to, a, b, stride, weight_a, weight_b, 16, true)
+        subs left, left, #1
+        b.ne mixed_wide
+    done:
+    }
+}
+@verify @inline(.always) @reference(blend_rows_portable, asm_on: target.is_arm64 || target.is_x86_64)
+package unsafe func blend_rows(_ dst: WriteSpan<u8>, _ first: ReadSpan<u8>, _ second: ReadSpan<u8>,
+    _ stride: Int, _ width: Int, _ height: Int, _ w0: Int, _ w1: Int, _ shift: Int)
+    requires (width == 8 || width == 16) && height > 0 && stride >= width
+    requires MathInt(dst.count) >= (MathInt(height)-1)*MathInt(stride)+MathInt(width)
+    requires MathInt(first.count) >= (MathInt(height)-1)*MathInt(stride)+MathInt(width)
+    requires MathInt(second.count) >= (MathInt(height)-1)*MathInt(stride)+MathInt(width)
+    requires shift >= 1 && shift <= 8 && w0 > 0 && w0 <= 255 && w1 > 0 && w1 <= 255 && w0+w1 == (1<<shift)
+    modifies dst
+{
+    const if target.is_x86_64 {
+        if codec_kernels.has_avx2() { blend_rows_avx2(consume dst,first,second,stride,width,height,w0,w1,shift) }
+        else { blend_rows_portable(consume dst,first,second,stride,width,height,w0,w1,shift) }
+    } else {
+        if w0 == w1 { average_rows(consume dst,first,second,stride,width,height) }
+        else {
+            mix_rows(consume dst,first,second,stride,width,height,
+                [u8(truncating: w0<<(8-shift));16],[u8(truncating: w1<<(8-shift));16])
+        }
+    }
+}
+
+package unsafe func blend_run_portable(_ dst: WriteSpan<u8>, _ first: ReadSpan<u8>, _ second: ReadSpan<u8>,
+    _ width: Int, _ w0: Int, _ w1: Int, _ shift: Int) {
+    blend_rows_portable(consume dst,first,second,width,width,1,w0,w1,shift)
+}
+@verify @inline(.always) @reference(blend_run_portable, asm_on: target.is_arm64 || target.is_x86_64)
+package unsafe func blend_run(_ dst: WriteSpan<u8>, _ first: ReadSpan<u8>, _ second: ReadSpan<u8>,
+    _ width: Int, _ w0: Int, _ w1: Int, _ shift: Int)
+    requires width >= 16 && width%8 == 0 && dst.count >= width && first.count >= width && second.count >= width
+    requires shift >= 1 && shift <= 8 && w0 >= 0 && w0 <= 255 && w1 >= 0 && w1 <= 255
+    modifies dst
+{
+    const if target.is_x86_64 {
+        if codec_kernels.has_avx2() { blend_rows_avx2(consume dst,first,second,width,width,1,w0,w1,shift) }
+        else { blend_rows_portable(consume dst,first,second,width,width,1,w0,w1,shift) }
+    } else {
+        asm {
+            var to, a, b: x
+            var left: x = width
+            let scaled_a: x = w0<<(8-shift)
+            let scaled_b: x = w1<<(8-shift)
+            var weight_a, weight_b, x, y: v
+            mov to, dst
+            mov a, first
+            mov b, second
+            cmp scaled_a, scaled_b
+            b.ne weighted
+        even: invariant left >= 16 && left % 8 == 0 && MathInt(left) <= MathInt(width)
+                invariant MathInt(a) == MathInt(width)-MathInt(left)
+                invariant MathInt(b) == MathInt(width)-MathInt(left)
+                invariant MathInt(to) == MathInt(width)-MathInt(left)
+                decreases MathInt(left)
+            ld1 {x.16b}, [a], #16
+            ld1 {y.16b}, [b], #16
+            mix_lanes(x, y, weight_a, weight_b, 16, false)
+            st1 {x.16b}, [to], #16
+            sub left, left, #16
+            cmp left, #16
+            b.hs even
+            cbz left, done
+            ldr x.d, [a]
+            ldr y.d, [b]
+            mix_lanes(x, y, weight_a, weight_b, 8, false)
+            str x.d, [to]
+            b done
+        weighted:
+            dup weight_a.16b, scaled_a.w
+            dup weight_b.16b, scaled_b.w
+        mixed: invariant left >= 16 && left % 8 == 0 && MathInt(left) <= MathInt(width)
+                invariant MathInt(a) == MathInt(width)-MathInt(left)
+                invariant MathInt(b) == MathInt(width)-MathInt(left)
+                invariant MathInt(to) == MathInt(width)-MathInt(left)
+                decreases MathInt(left)
+            ld1 {x.16b}, [a], #16
+            ld1 {y.16b}, [b], #16
+            mix_lanes(x, y, weight_a, weight_b, 16, true)
+            st1 {x.16b}, [to], #16
+            sub left, left, #16
+            cmp left, #16
+            b.hs mixed
+            cbz left, done
+            ldr x.d, [a]
+            ldr y.d, [b]
+            mix_lanes(x, y, weight_a, weight_b, 8, true)
+            str x.d, [to]
+        done:
+        }
+    }
+}

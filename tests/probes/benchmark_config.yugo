@@ -1,0 +1,107 @@
+import core
+import raw
+import render_config
+
+public let case_count: Int = 17
+public struct Options { public var lut: Int; public var selected: Int; public var features: Bool; public var profile: Bool; public var hdr_adaptive: Bool; public var frames: Int; public var warmup: Int; public var list: Bool; public var help: Bool }
+public struct Scenario {
+    public var name: StaticString
+    public var width: Int; public var height: Int
+    public var output_width: Int; public var output_height: Int
+    public var settings: render_config.Settings
+    public var transfer: u32
+}
+public func scenario(_ index: Int) -> Scenario {
+    assert(index >= 0 && index < case_count)
+    var result = Scenario(name: "compat-4k", width: 3840, height: 2160, output_width: 3840, output_height: 2160,
+        settings: render_config.settings(), transfer: 1)
+    if index == 0 || index == 3 { result.width = 1920; result.height = 1080; result.output_width = 1920; result.output_height = 1080 }
+    if index == 2 || index == 5 || index == 10 || index == 11 { result.output_width = 960; result.output_height = 540 }
+    if index >= 3 && index <= 6 {
+        result.settings.scaler = .lanczos3; result.settings.downscale = .staged; result.settings.antiring = 0.5
+        result.settings.deband = true; result.settings.dither = .blue_noise; result.settings.gamut = .compress
+    }
+    if index == 0 { result.name = "compat-1080" }
+    if index == 2 { result.name = "compat-down4k" }
+    if index == 3 { result.name = "quality-1080" }
+    if index == 4 { result.name = "quality-4k" }
+    if index == 5 { result.name = "quality-down4k" }
+    if index == 6 {
+        result.name = "quality-hdr"; result.output_width = 1920; result.output_height = 1080
+        result.settings.hdr = true; result.transfer = 16
+    }
+    if index == 7 { result.name = "deband-4k"; result.settings.deband = true }
+    if index == 8 { result.name = "blue-noise-4k"; result.settings.dither = .blue_noise }
+    if index == 9 { result.name = "gamut-4k"; result.settings.gamut = .compress }
+    if index == 10 || index == 11 {
+        result.settings.scaler = .lanczos3
+        result.name = if index == 10 { "lanczos-direct-down4k" } else { "lanczos-staged-down4k" }
+        if index == 11 { result.settings.downscale = .staged }
+    }
+    if index >= 12 && index <= 14 {
+        result.width = 1920; result.height = 1080
+        result.name = if index == 12 { "bilinear-up1080" } else if index == 13 { "lanczos-up1080" } else { "antiring-up1080" }
+        if index >= 13 { result.settings.scaler = .lanczos3 }
+        if index == 14 { result.settings.antiring = 0.5 }
+    }
+    if index >= 15 {
+        result.name = if index == 15 { "pq-4k" } else { "hlg-4k" }
+        result.settings.hdr = true; result.transfer = if index == 15 { 16 } else { 18 }
+    }
+    return result
+}
+public func equal(_ value: ReadSpan<u8>, _ literal: StaticString) -> Bool {
+    if value.count != raw.string_count(literal) { return false }
+    unsafe { let bytes = raw.string_bytes(literal); for i in 0..<value.count { if value[i] != bytes[i] { return false } } }
+    return true
+}
+public func count(_ value: ReadSpan<u8>, _ minimum: Int) -> Optional<Int> {
+    if value.count == 0 { return .none }
+    var n = 0
+    for byte in value {
+        if byte < 48 || byte > 57 { return .none }
+        n = n * 10 + Int(byte - 48)
+        if n > 10000 { return .none }
+    }
+    return if n >= minimum { .some(n) } else { .none }
+}
+public func parse(_ args: borrowing core.Array<core.Array<u8>>) -> Result<Options, StaticString> {
+    var result = Options(lut: -1,selected: -1, features: false, profile: false, hdr_adaptive: false, frames: 120, warmup: 20, list: false, help: false)
+    var frames = false; var warmup = false
+    var i = 1
+    while i < args.count() {
+        let key = args[i].span()
+        if equal(key, "--help") { result.help = true }
+        else if equal(key, "--list") { result.list = true }
+        else if equal(key, "--hdr-adaptive") {
+            if result.hdr_adaptive { return .err("Duplicate --hdr-adaptive") }
+            result.hdr_adaptive = true
+        } else if equal(key, "--profile") {
+            if result.profile { return .err("Duplicate --profile") }
+            result.profile = true
+        } else if equal(key, "--features") {
+            if result.features || result.selected >= 0 { return .err("Choose --features or one --case") }
+            result.features = true
+        } else if equal(key, "--lut") || equal(key, "--case") || equal(key, "--frames") || equal(key, "--warmup") {
+            if i + 1 >= args.count() { return .err("Missing benchmark option value") }
+            i += 1
+            let value = args[i].span()
+            if equal(key, "--lut") {
+                if result.lut >= 0 || value.count == 0 { return .err("Expected one --lut FILE.cube") }
+                result.lut = i
+            } else if equal(key, "--case") {
+                if result.selected >= 0 || result.features { return .err("Choose --features or one --case") }
+                for index in 0..<case_count { if equal(value, scenario(index).name) { result.selected = index } }
+                if result.selected < 0 { return .err("Unknown case; use --list") }
+            } else if equal(key, "--frames") {
+                if frames { return .err("Duplicate --frames") }; frames = true
+                if let n = count(value, 1) { result.frames = n } else { return .err("--frames requires an integer 1..10000") }
+            } else {
+                if warmup { return .err("Duplicate --warmup") }; warmup = true
+                if let n = count(value, 0) { result.warmup = n } else { return .err("--warmup requires an integer 0..10000") }
+            }
+        } else { return .err("Unknown benchmark option; use --help") }
+        i += 1
+    }
+    return .ok(result)
+}

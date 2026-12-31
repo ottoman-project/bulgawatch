@@ -1,0 +1,191 @@
+import core
+import raw
+import mp3_frame
+import mp3_spectrum
+import mp3_synthesis
+import media_error
+
+public const max_frame_bytes = 16384
+const reservoir_bytes = 511
+const data_bytes = max_frame_bytes + reservoir_bytes + 8
+func crc_byte(_ state: u16, _ byte: u8) -> u16 {
+    var crc = state ^ (u16(byte) << 8)
+    for _ in 0..<8 {
+        crc = (crc << 1) ^ (if (crc & 0x8000) != 0 { u16(0x8005) } else { u16(0) })
+    }
+    return crc
+}
+
+public struct Decoder {
+    private var history: [mp3_synthesis.History; 2] = [mp3_synthesis.history(); 2]
+    private var spectrum: [mp3_spectrum.Channel; 2] = [mp3_spectrum.channel(); 2]
+    private var available: Int = 0
+    private var data: [u8; data_bytes] = [0; data_bytes]
+    private var output: [f32; 2304] = [f32(0); 2304]
+    private var count: Int = 0
+    public var rate: Int = 0
+    public var channels: Int = 0
+    public func pcm() -> ReadSpan<f32> from self {
+        return self.output[0..<self.count]
+    }
+    public mutating func reset() {
+        self.available = 0
+        self.count = 0
+        self.rate = 0
+        self.channels = 0
+        self.history = [mp3_synthesis.history(); 2]
+    }
+    public mutating func forget_rate() {
+        self.rate = 0
+    }
+    public mutating func prime(_ slots: ReadSpan<u8>) {
+        let add = core.min(slots.count, reservoir_bytes)
+        let keep = core.min(self.available, reservoir_bytes - add)
+        unsafe {
+            if keep > 0 && keep < self.available {
+                raw.move_bytes(
+                    &self.data[0], from: raw.as_const(&self.data[self.available -
+                            keep]),
+                    count: keep
+                )
+            }
+            if add > 0 {
+                raw.copy_bytes(&self.data[keep], from: &slots[slots.count - add], count: add)
+            }
+        }
+        self.available = keep + add
+    }
+    private mutating func unpack(_ frame: ReadSpan<u8>) -> Result<Int, i32> {
+        let h = mp3_frame.parse(frame)?
+        let start = h.side_start()
+        let body = start + h.side_bytes()
+        if frame.count < body || frame.count > max_frame_bytes || (
+            h.bytes > 0 && frame.count != h.bytes
+        ) {
+            return .err(media_error.invalid_input)
+        }
+        if self.rate != 0 && self.rate != h.rate {
+            return .err(media_error.unsupported)
+        }
+        if h.crc {
+            var crc = crc_byte(crc_byte(65535, frame[2]), frame[3])
+            for j in start..<body {
+                crc = crc_byte(crc, frame[j])
+            }
+            if crc != (u16(frame[4]) << 8 | u16(frame[5])) {
+                return .err(media_error.invalid_input)
+            }
+        }
+        if self.channels != 0 && self.channels != h.channels {
+            self.history[0].reset_filter()
+            if h.channels == 1 {
+                self.history[1] = mp3_synthesis.history()
+            } else {
+                self.history[1].reset_filter()
+            }
+        }
+        let side = mp3_frame.side(frame[start..<body], h)?
+        if side.back > self.available {
+            return .err(media_error.invalid_input)
+        }
+        let slots = frame[body..<frame.count]
+        let size = self.available + slots.count
+        unsafe {
+            if slots.count > 0 {
+                raw.copy_bytes(&self.data[self.available], from: &slots[0], count: slots.count)
+            }
+        }
+        for i in size..<(size + 8) {
+            self.data[i] = 0
+        }
+        let main_start = self.available - side.back
+        let bits = self.data[main_start..<(size + 8)]
+        var p = 0
+        for gr in 0..<(h.samples() / 576) {
+            for ch in 0..<h.channels {
+                let g = side.units[gr * h.channels + ch]
+                let end = p + g.length
+                if end > (size - main_start) * 8 {
+                    return .err(media_error.invalid_input)
+                }
+                mp3_spectrum.decode(
+                    bits,
+                    &p,
+                    end,
+                    h,
+                    g,
+                    if gr == 1 { side.reuse[ch] } else { 0 },
+                    ch == 1 && (h.stereo & 1) != 0,
+                    &self.spectrum[ch]
+                )?
+            }
+            if h.stereo != 0 {
+                mp3_spectrum.stereo(
+                    h,
+                    side.units[gr * h.channels + 1],
+                    &self.spectrum[0],
+                    &self.spectrum[1]
+                )
+            }
+            for ch in 0..<h.channels {
+                let offset = gr * 576 * h.channels + ch
+                self.history[ch].synthesize(
+                    side.units[gr * h.channels +
+                            ch],
+                    &self.spectrum[ch],
+                    inout self.output[offset..<2304],
+                    h.channels
+                )
+            }
+        }
+        self.available = core.min(reservoir_bytes, size)
+        if size > reservoir_bytes {
+            unsafe {
+                raw.move_bytes(
+                    &self.data[0], from: raw.as_const(&self.data[size -
+                            reservoir_bytes]),
+                    count: reservoir_bytes
+                )
+            }
+        }
+        self.rate = h.rate
+        self.channels = h.channels
+        self.count = h.samples() * h.channels
+        return .ok(h.samples())
+    }
+    // Release one granule of filter history for a tagged file whose padding
+    // is shorter than the synthesis delay. The file reader clips this to EOF.
+    public mutating func drain() -> Int {
+        if self.channels == 0 {
+            return 0
+        }
+        var silence = mp3_spectrum.channel()
+        for ch in 0..<self.channels {
+            self.history[ch].synthesize(
+                mp3_frame.Granule(),
+                &silence,
+                inout self.output[ch..<2304],
+                self.channels
+            )
+        }
+        self.count = 576 * self.channels
+        return 576
+    }
+    public mutating func decode(_ frame: ReadSpan<u8>) -> Result<Int, i32> {
+        self.count = 0
+        switch self.unpack(frame) {
+            case .ok(let n):
+                return .ok(n)
+            case .err(let e):
+                // Later frames can still refer to what came before this one.
+                let kept = self.available
+                self.reset()
+                self.available = kept
+                return .err(e)
+        }
+    }
+}
+
+public func create() -> Decoder {
+    return Decoder()
+}

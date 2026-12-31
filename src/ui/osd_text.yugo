@@ -1,0 +1,410 @@
+unsafe module
+import ass_native
+import core
+import platform
+import raw
+import media_error
+
+public func file_name(_ out: inout core.Buffer<u8>, _ path: ReadSpan<u8>) {
+    var start = path.count
+    while start > 0 && path[start - 1] != 47 {
+        start -= 1
+    }
+    var end = path.count
+    if end - start > 80 {
+        end = start + 80
+        while end > start && path[end] >= 128 && path[end] < 192 {
+            end -= 1
+        }
+    }
+    for byte in path[start..<end] {
+        out.append(if byte < 32 || byte == 127 || byte == 92 || byte == 123 || byte == 125 { 32 } else { byte })
+    }
+    if end < path.count {
+        literal(&out, "...")
+    }
+}
+
+public func literal(_ bytes: inout core.Buffer<u8>, _ value: StaticString) {
+    let data = raw.string_bytes(value)
+    for i in 0..<raw.string_count(value) {
+        bytes.append(data[i])
+    }
+}
+
+public func integer(_ bytes: inout core.Buffer<u8>, _ value: Int, digits: Int = 1) {
+    var number = value
+    if number < 0 {
+        bytes.append(45)
+        number = -number
+    }
+    var buffer = [u8(0); 32]
+    var count = 0
+    while number > 0 || count < digits {
+        buffer[count] = u8(number % 10 + 48)
+        number /= 10
+        count += 1
+    }
+    while count > 0 {
+        count -= 1
+        bytes.append(buffer[count])
+    }
+}
+
+public func timestamp(_ bytes: inout core.Buffer<u8>, _ seconds: f64) {
+    if !core.is_finite(seconds) || seconds < 0.0 || seconds > 9000000000.0 {
+        literal(&bytes, "--:--")
+        return
+    }
+    let value = Int(core.floor(seconds))
+    if value >= 3600 {
+        integer(&bytes, value / 3600)
+        bytes.append(58)
+    }
+    integer(&bytes, value / 60 % 60, digits: 2)
+    bytes.append(58)
+    integer(&bytes, value % 60, digits: 2)
+}
+
+public func decimal(_ bytes: inout core.Buffer<u8>, _ value: f64) {
+    let hundredths = Int(core.floor(core.abs(value) * 100.0 + 0.5))
+    if value < 0.0 {
+        bytes.append(45)
+    }
+    integer(&bytes, hundredths / 100)
+    bytes.append(46)
+    integer(&bytes, hundredths % 100, digits: 2)
+}
+
+public func short_decimal(_ bytes: inout core.Buffer<u8>, _ value: f64) {
+    let hundredths = Int(core.floor(core.max(0.0, value) * 100.0 + 0.5))
+    integer(&bytes, hundredths / 100)
+    let rest = hundredths % 100
+    if rest != 0 {
+        bytes.append(46)
+        if rest % 10 == 0 {
+            integer(&bytes, rest / 10)
+        } else {
+            integer(&bytes, rest, digits: 2)
+        }
+    }
+}
+
+func hex(_ bytes: inout core.Buffer<u8>, _ value: u32) {
+    for shift in [u32(4), u32(0)] {
+        let digit = u8((value >> shift) & 15)
+        bytes.append(if digit < 10 { digit + 48 } else { digit + 55 })
+    }
+}
+
+// Colors are sRGB with the libass transparency byte; ASS tags store BGR.
+public func color(_ bytes: inout core.Buffer<u8>, _ rgba: u32) {
+    literal(&bytes, "\\1c&H")
+    hex(&bytes, (rgba >> 8) & 255)
+    hex(&bytes, (rgba >> 16) & 255)
+    hex(&bytes, (rgba >> 24) & 255)
+    literal(&bytes, "&\\1a&H")
+    hex(&bytes, rgba & 255)
+    literal(&bytes, "&")
+}
+
+public func icon(
+    _ bytes: inout core.Buffer<u8>,
+    _ id: Int,
+    _ x: f64,
+    _ y: f64,
+    _ path: StaticString,
+    _ ink: u32
+) {
+    integer(&bytes, id)
+    literal(&bytes, ",0,Default,,0,0,0,,{\\an7\\pos(")
+    integer(&bytes, Int(x))
+    bytes.append(44)
+    integer(&bytes, Int(y))
+    literal(&bytes, ")\\p3")
+    color(&bytes, ink)
+    literal(&bytes, "}")
+    literal(&bytes, path)
+    bytes.append(10)
+}
+
+public func label(
+    _ bytes: inout core.Buffer<u8>,
+    _ id: Int,
+    _ x: f64,
+    _ y: f64,
+    _ value: ReadSpan<u8>,
+    size: Int = 14,
+    clip_width: f64 = 0.0,
+    alignment: Int = 7,
+    ink: u32 = 0xffffff00
+) {
+    integer(&bytes, id)
+    literal(&bytes, ",0,Default,,0,0,0,,{\\an")
+    integer(&bytes, alignment)
+    literal(&bytes, "\\pos(")
+    integer(&bytes, Int(x))
+    bytes.append(44)
+    integer(&bytes, Int(y))
+    literal(&bytes, ")\\fs")
+    integer(&bytes, size)
+    if ink != 0xffffff00 {
+        color(&bytes, ink)
+    }
+    if clip_width > 0.0 {
+        literal(&bytes, "\\clip(")
+        integer(&bytes, Int(x))
+        bytes.append(44)
+        integer(&bytes, core.max(0, Int(y) - size))
+        bytes.append(44)
+        integer(&bytes, Int(x + clip_width))
+        bytes.append(44)
+        integer(&bytes, Int(y) + size * 2)
+        bytes.append(41)
+    }
+    literal(&bytes, "}")
+    for i in 0..<value.count {
+        bytes.append(value[i])
+    }
+    bytes.append(10)
+}
+
+public func fixed(
+    _ bytes: inout core.Buffer<u8>,
+    _ id: Int,
+    _ x: f64,
+    _ y: f64,
+    _ value: StaticString
+) {
+    label(
+        &bytes,
+        id,
+        x,
+        y,
+        raw.read_span(raw.string_bytes(value), count: raw.string_count(value))
+    )
+}
+
+public struct Renderer {
+    private var controls: Bool
+    private var library: *mut ass_native.ass_library
+    private var renderer: *mut ass_native.ass_renderer
+    private var track: *mut ass_native.ass_track
+    private var width: Int
+    private var height: Int
+    private var pixel_width: Int
+    private var pixel_height: Int
+    private var cached: core.Buffer<u8>
+    public var renders: Int
+    public var masks: Int
+    public var ink_right: f64
+    public func available() -> Bool {
+        return self.renderer != nil
+    }
+    public mutating func update(
+        _ packets: ReadSpan<u8>,
+        _ m: platform.BWWindowMetrics,
+        _ window: *mut platform.BWWindow
+    ) -> Result<Bool, i32> {
+        if !self.available() {
+            return .ok(false)
+        }
+        let width = Int(m.width)
+        let height = Int(m.height)
+        if width <= 0 || height <= 0 || m.pixel_width <= 0 || m.pixel_height <= 0 {
+            return .ok(false)
+        }
+        if packets.count > 32768 {
+            return .err(media_error.limit_exceeded)
+        }
+        var changed = self.width != width || self.height != height || self.pixel_width !=
+            Int(m.pixel_width) || self.pixel_height != Int(m.pixel_height)
+        if !changed && self.cached.count() == packets.count {
+            for i in 0..<packets.count {
+                if self.cached[i] != packets[i] {
+                    changed = true
+                    break
+                }
+            }
+        } else {
+            changed = true
+        }
+        if !changed {
+            return .ok(false)
+        }
+        if self.track == nil || self.width != width || self.height != height {
+            if self.track != nil {
+                ass_native.ass_free_track(self.track)
+            }
+            self.track = ass_native.ass_new_track(self.library)
+            if self.track == nil {
+                return .err(media_error.out_of_memory)
+            }
+            var header = core.buffer<u8>(capacity: 512)
+            literal(&header, "[Script Info]\nScriptType: v4.00+\nPlayResX: ")
+            integer(&header, width)
+            literal(&header, "\nPlayResY: ")
+            integer(&header, height)
+            literal(
+                &header,
+                "\nWrapStyle: 2\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Default,Helvetica Neue,14,&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,7,0,0,0,1\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+            )
+            let data = header.span()
+            ass_native.ass_process_codec_private(
+                self.track,
+                raw.cast_const<u8, i8>(&data[0]),
+                i32(data.count)
+            )
+        }
+        ass_native.ass_flush_events(self.track)
+        var start = 0
+        var count = 0
+        for i in 0..<packets.count {
+            if packets[i] == 10 {
+                if count >= 32 {
+                    return .err(media_error.limit_exceeded)
+                }
+                ass_native.ass_process_chunk(
+                    self.track,
+                    raw.cast_const<u8, i8>(&packets[start]),
+                    i32(i - start),
+                    0,
+                    1000
+                )
+                start = i + 1
+                count += 1
+            }
+        }
+        ass_native.ass_set_frame_size(self.renderer, m.pixel_width, m.pixel_height)
+        ass_native.ass_set_storage_size(self.renderer, m.pixel_width, m.pixel_height)
+        ass_native.ass_set_pixel_aspect(self.renderer, 0.0)
+        var detect: i32 = 0
+        var image = ass_native.ass_render_frame(self.renderer, self.track, 0, &detect)
+        var items = core.buffer<platform.BWOverlayImage>(capacity: 32)
+        var ink = 0
+        while image != nil {
+            let p = image.pointee
+            let x = core.max(Int(p.dst_x), 0)
+            let y = core.max(Int(p.dst_y), 0)
+            let right = core.min(Int(p.dst_x) + Int(p.w), Int(m.pixel_width))
+            let bottom = core.min(Int(p.dst_y) + Int(p.h), Int(m.pixel_height))
+            if right > x && bottom > y {
+                if items.count() >= 256 {
+                    return .err(media_error.limit_exceeded)
+                }
+                let offset = (y - Int(p.dst_y)) * Int(p.stride) + x - Int(p.dst_x)
+                if !self.controls {
+                    for row in 0..<(bottom - y) {
+                        var edge = right
+                        while edge > core.max(ink, x) {
+                            if p.bitmap[offset + row * Int(p.stride) + edge - x - 1] != 0 {
+                                ink = edge
+                                break
+                            }
+                            edge -= 1
+                        }
+                    }
+                }
+                items.append(
+                    platform.BWOverlayImage(
+                        mask: raw.offset_const(raw.as_const(p.bitmap), by: offset),
+                        width: i32(right - x),
+                        height: i32(bottom -
+                                y),
+                        stride: p.stride,
+                        x: i32(x),
+                        y: i32(y),
+                        color: p.color
+                    )
+                )
+            }
+            image = p.next
+        }
+        let view = items.span()
+        let images = if view.count > 0 { &view[0] } else { nil }
+        let result = if self.controls {
+            platform.bw_window_osd_labels(
+                window,
+                images,
+                i32(view.count),
+                m.pixel_width,
+                m.pixel_height
+            )
+        } else {
+            platform.bw_window_osd_text(
+                window,
+                images,
+                i32(view.count),
+                m.pixel_width,
+                m.pixel_height
+            )
+        }
+        if result < 0 {
+            return .err(result)
+        }
+        self.cached.clear()
+        for i in 0..<packets.count {
+            self.cached.append(packets[i])
+        }
+        self.width = width
+        self.height = height
+        self.pixel_width = Int(m.pixel_width)
+        self.pixel_height = Int(m.pixel_height)
+        self.renders += 1
+        self.masks = view.count
+        self.ink_right = core.ceil(f64(ink) * m.width / f64(m.pixel_width))
+        return .ok(true)
+    }
+    deinit {
+        unsafe {
+            if self.track != nil {
+                ass_native.ass_free_track(self.track)
+            }
+            if self.renderer != nil {
+                ass_native.ass_renderer_done(self.renderer)
+            }
+            if self.library != nil {
+                ass_native.ass_library_done(self.library)
+            }
+        }
+    }
+}
+
+public func create(enabled: Bool, controls: Bool = false) -> Renderer {
+    var result = Renderer(
+        controls: controls,
+        library: nil,
+        renderer: nil,
+        track: nil,
+        width: 0,
+        height: 0,
+        pixel_width: 0,
+        pixel_height: 0,
+        cached: core.buffer<u8>(capacity: 2048),
+        renders: 0,
+        masks: 0,
+        ink_right: 0.0
+    )
+    if !enabled {
+        return consume result
+    }
+    result.library = ass_native.ass_library_init()
+    if result.library != nil {
+        result.renderer = ass_native.ass_renderer_init(result.library)
+    }
+    if result.renderer != nil {
+        ass_native.ass_set_fonts(
+            result.renderer,
+            nil,
+            raw.cast_const<u8,
+                i8>(raw.c_string("Arial")),
+            i32(ass_native.ASS_FONTPROVIDER_AUTODETECT),
+            nil,
+            1
+        )
+        ass_native.ass_set_cache_limits(result.renderer, 256, 4)
+    } else {
+        print("OSD text unavailable; keyboard controls remain available")
+    }
+    return consume result
+}

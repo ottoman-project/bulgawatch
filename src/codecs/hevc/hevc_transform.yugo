@@ -1,0 +1,267 @@
+import codec_kernels
+import core
+import hevc_kernels
+import raw
+import simd
+import hevc_tables
+
+const func frequency_rows(_ matrix: borrowing [i16;1024]) -> [i16;1024] {
+    var rows = [i16(0);1024]
+    for k in 0..<32 { for x in 0..<32 { rows[32*k+x] = matrix[32*x+k] } }
+    return rows
+}
+let cosine: [i16;1024] = frequency_rows(hevc_tables.inverse_cosine)
+
+typealias Sums = simd.Vector<i32,4>
+// At mirrored output positions the even cosine frequencies have identical
+// weights and the odd frequencies have opposite signs (8-317). One set of
+// products gives four samples at each end of the line.
+@inline(.always) func cosine_pair(_ src: ReadSpan<i32>, _ start: Int, _ n: Int, _ count: Int,
+    _ step: Int, _ x: Int, _ bias: i32) -> [Sums;2] {
+    let dc = bias &+ (64 &* src[start])
+    var even: Sums = [dc;4]; var odd: Sums = [i32(0);4]
+    var k = 1
+    while k < count {
+        let w = simd.load<i16,4>(core.read_span(cosine),at: k*step+x)
+        let v = src[start+k*n]
+        for i in 0..<4 { odd.lanes[i] = odd.lanes[i] &+ (v &* i32(w.lanes[i])) }
+        k += 2
+    }
+    k = 2
+    while k < count {
+        let w = simd.load<i16,4>(core.read_span(cosine),at: k*step+x)
+        let v = src[start+k*n]
+        for i in 0..<4 { even.lanes[i] = even.lanes[i] &+ (v &* i32(w.lanes[i])) }
+        k += 2
+    }
+    var pair: [Sums;2] = [[i32(0);4];2]
+    for i in 0..<4 {
+        pair[0].lanes[i] = even.lanes[i] &+ odd.lanes[i]
+        pair[1].lanes[3-i] = even.lanes[i] &- odd.lanes[i]
+    }
+    return pair
+}
+@inline(.always) func add4<T: core.UnsignedInteger, const Depth: Int>(_ dst: WriteSpan<T>, _ at: Int, _ delta: Sums) {
+    var pixels = simd.load<T,4>(core.read_only(inout dst[0..<dst.count]),at: at)
+    for i in 0..<4 {
+        pixels.lanes[i] = T(truncating: core.clamp(i32(pixels.lanes[i]) &+ delta.lanes[i],lower: 0,upper: i32((1<<Depth)-1)))
+    }
+    simd.store<T,4>(pixels,into: inout dst[0..<dst.count],at: at)
+}
+typealias Tile = [Sums;4]
+@inline(.always) func transpose(_ src: borrowing Tile) -> Tile {
+    var out: Tile = [[i32(0);4];4]
+    for y in 0..<4 { for x in 0..<4 { out[y].lanes[x] = src[x].lanes[y] } }
+    return out
+}
+
+@inline(.always) func four(_ src: borrowing Tile, _ sine: Bool) -> Tile {
+    var out: Tile = [[i32(0);4];4]
+    for i in 0..<4 {
+        let a = src[0].lanes[i]; let b = src[1].lanes[i]; let c = src[2].lanes[i]; let d = src[3].lanes[i]
+        if sine {
+            let ac = a &+ c; let cd = c &+ d; let ad = a &- d; let b74 = b &* 74
+            out[0].lanes[i] = (29 &* ac) &+ (55 &* cd) &+ b74
+            out[1].lanes[i] = (55 &* ad) &- (29 &* cd) &+ b74
+            out[2].lanes[i] = 74 &* ((a &- c) &+ d)
+            out[3].lanes[i] = (55 &* ac) &+ (29 &* ad) &- b74
+        } else {
+            let e0 = 64 &* (a &+ c); let e1 = 64 &* (a &- c)
+            let o0 = (83 &* b) &+ (36 &* d); let o1 = (36 &* b) &- (83 &* d)
+            out[0].lanes[i] = e0 &+ o0; out[1].lanes[i] = e1 &+ o1
+            out[2].lanes[i] = e1 &- o1; out[3].lanes[i] = e0 &- o0
+        }
+    }
+    return out
+}
+public func add4x4<T: core.UnsignedInteger, const Depth: Int>(_ dst: WriteSpan<T>, _ at: Int, _ stride: Int, _ coeff: ReadSpan<i32>, _ sine: Bool) {
+    const if codec_kernels.x64_enabled {
+        if codec_kernels.has_avx2() {
+            assert(coeff.count >= 16 && at >= 0 && stride >= 4 && at+3*stride+4 <= dst.count)
+            const BYTES = Depth == 8
+            unsafe { hevc_kernels.add_four<BYTES>(raw.cast<T,u8>(&dst[at]),raw.size_of<T>()*stride,&coeff[0],sine,Depth) }
+            return
+        }
+    }
+    if sine { add_four<T,Depth,1>(inout dst[0..<dst.count],at,stride,coeff) }
+    else { add_four<T,Depth,0>(inout dst[0..<dst.count],at,stride,coeff) }
+}
+func add_four<T: core.UnsignedInteger, const Depth: Int, const Sine: Int>(_ dst: WriteSpan<T>, _ at: Int, _ stride: Int, _ coeff: ReadSpan<i32>) {
+    var block: Tile = [[i32(0);4];4]
+    for y in 0..<4 { block[y] = simd.load<i32,4>(coeff,at: 4*y) }
+    block = four(block,Sine != 0)
+    for y in 0..<4 { for i in 0..<4 {
+        block[y].lanes[i] = core.clamp((block[y].lanes[i] &+ 64)>>7,lower: -32768,upper: 32767)
+    } }
+    block = transpose(four(transpose(block),Sine != 0))
+    for y in 0..<4 {
+        for i in 0..<4 { block[y].lanes[i] = (block[y].lanes[i] &+ i32(1<<(19-Depth)))>>i32(20-Depth) }
+        add4<T,Depth>(inout dst[0..<dst.count],at+y*stride,block[y])
+    }
+}
+
+@inline(.always) func cosine_stage<const Size: Int, const Points: Int>(_ input: borrowing [Sums;Size], _ out: inout [Sums;Size]) {
+    for x in 0..<(Points/2) {
+        var odd: Sums = [i32(0);4]
+        for k in 0..<(Points/2) {
+            let frequency = 2*k+1
+            let weight = i32(cosine[32*(32/Points)*frequency+x])
+            for i in 0..<4 { odd.lanes[i] = odd.lanes[i] &+ (input[(Size/Points)*frequency].lanes[i] &* weight) }
+        }
+        for i in 0..<4 {
+            let even = out[x].lanes[i]
+            out[x].lanes[i] = even &+ odd.lanes[i]
+            out[Points-1-x].lanes[i] = even &- odd.lanes[i]
+        }
+    }
+}
+@inline(.always) func cosine_columns<const Size: Int>(_ input: borrowing [Sums;Size]) -> [Sums;Size] {
+    let even = four([input[0],input[Size/4],input[Size/2],input[3*(Size/4)]],false)
+    var out: [Sums;Size] = [[i32(0);4];Size]
+    for x in 0..<4 { out[x] = even[x] }
+    cosine_stage<Size,8>(input,&out)
+    if Size == 16 { cosine_stage<Size,16>(input,&out) }
+    return out
+}
+
+package func add_butterfly<T: core.UnsignedInteger, const Depth: Int, const Size: Int>(_ dst: WriteSpan<T>, _ at: Int, _ stride: Int, _ coeff: ReadSpan<i32>) {
+    assert(Size == 8 || Size == 16)
+    var middle: [[Sums;Size];Size/4] = [[[i32(0);4];Size];Size/4]
+    for x in 0..<(Size/4) {
+        var group: [Sums;Size] = [[i32(0);4];Size]
+        for k in 0..<Size { group[k] = simd.load<i32,4>(coeff,at: Size*k+4*x) }
+        group = cosine_columns<Size>(group)
+        for y in 0..<(Size/4) {
+            var tile: Tile = [[i32(0);4];4]
+            for j in 0..<4 { for i in 0..<4 {
+                tile[j].lanes[i] = core.clamp((group[4*y+j].lanes[i] &+ 64)>>7,lower: -32768,upper: 32767)
+            } }
+            tile = transpose(tile)
+            for j in 0..<4 { middle[y][4*x+j] = tile[j] }
+        }
+    }
+    for y in 0..<(Size/4) {
+        let group = cosine_columns<Size>(middle[y])
+        for x in 0..<(Size/4) {
+            var tile: Tile = [[i32(0);4];4]
+            for j in 0..<4 { for i in 0..<4 {
+                tile[j].lanes[i] = (group[4*x+j].lanes[i] &+ i32(1<<(19-Depth)))>>i32(20-Depth)
+            } }
+            tile = transpose(tile)
+            for j in 0..<4 { add4<T,Depth>(inout dst[0..<dst.count],at+(4*y+j)*stride+4*x,tile[j]) }
+        }
+    }
+}
+
+public func add_dc<T: core.UnsignedInteger, const Depth: Int>(_ dst: WriteSpan<T>, _ at: Int, _ stride: Int, _ n: Int, _ scaled: i32) {
+    let column = (64*scaled+64)>>7
+    let delta = (64*column+i32(1<<(19-Depth)))>>i32(20-Depth)
+    if delta == 0 { return }
+    const if codec_kernels.x64_enabled {
+        assert((n == 4 || n == 8 || n == 16 || n == 32) && at >= 0 && stride >= n && at+(n-1)*stride+n <= dst.count)
+        const BYTES = Depth == 8
+        unsafe { hevc_kernels.add_level<BYTES>(raw.cast<T,u8>(&dst[at]),raw.size_of<T>()*stride,n,Int(delta),(1<<Depth)-1) }
+        return
+    }
+    let v: Sums = [delta;4]
+    for y in 0..<n {
+        let row = inout dst[(at+y*stride)..<(at+y*stride+n)]
+        var x = 0
+        while x < n { add4<T,Depth>(inout row[0..<n],x,v); x += 4 }
+    }
+}
+public func add_cosine<T: core.UnsignedInteger, const Depth: Int>(_ dst: WriteSpan<T>, _ at: Int, _ stride: Int,
+    _ coeff: ReadSpan<i32>, _ log: Int, _ heights: borrowing [Int;32], _ width: Int) {
+    assert(log >= 3 && log <= 5)
+    let n = 1<<log; let step = 32<<(5-log)
+    // 32 signed halfword inputs times weights of magnitude <= 90 fit in i32.
+    // Transpose the clipped first pass so both axes can use the same dot product.
+    var tmp = [i32(0);1024]
+    for x in 0..<width {
+        var y = 0
+        while y < n/2 {
+            let pair = cosine_pair(coeff,x,n,heights[x],step,y,64)
+            for side in 0..<2 {
+                var v = pair[side]
+                for i in 0..<4 { v.lanes[i] = core.clamp(v.lanes[i]>>7,lower: -32768,upper: 32767) }
+                let pos = if side == 0 { y } else { n-4-y }
+                simd.store<i32,4>(v,into: core.write_span(&tmp),at: x*n+pos)
+            }
+            y += 4
+        }
+    }
+    for y in 0..<n {
+        let row = inout dst[(at+y*stride)..<(at+y*stride+n)]
+        var x = 0
+        while x < n/2 {
+            let pair = cosine_pair(core.read_span(tmp),y,n,width,step,x,i32(1<<(19-Depth)))
+            for side in 0..<2 {
+                var v = pair[side]
+                for i in 0..<4 { v.lanes[i] = v.lanes[i]>>i32(20-Depth) }
+                let pos = if side == 0 { x } else { n-4-x }
+                add4<T,Depth>(inout row[0..<n],pos,v)
+            }
+            x += 4
+        }
+    }
+}
+
+unsafe func add_wide<const Depth: Int, const Size: Int>(_ out: *mut u8, _ step: Int, _ words: *mut i32, _ height: Int, _ width: Int) {
+    const if codec_kernels.x64_enabled {
+        const BYTES = Depth == 8
+        if Size == 8 { hevc_kernels.add_eight<BYTES>(out,step,raw.as_const(words),Depth); return }
+        var scratch = [i32(0);24*Size]
+        let rows = if height <= 8 { 8 } else if height <= 16 { 16 } else { 32 }
+        let cols = if width <= 16 { 16 } else { 32 }
+        let sums = &scratch[0]; let a = raw.cast<i32,i16>(words); let b = raw.offset(a,by: Size*Size)
+        hevc_kernels.pack_words(words,rows*Size)
+        hevc_kernels.cosine_wide<Size>(b,raw.as_const(a),sums,cols,rows,7)
+        for y in 0..<(Size/8) { for x in 0..<(cols/16) {
+            hevc_kernels.flip_wide(raw.offset(a,by: 8*(2*x*Size+y)),raw.offset_const(raw.as_const(b),by: 8*(y*Size+2*x)),2*Size)
+        } }
+        hevc_kernels.cosine_wide<Size>(b,raw.as_const(a),sums,Size,if width <= 8 { 8 } else { cols },20-Depth)
+        let bytes = if Depth == 8 { 8 } else { 16 }
+        for y in 0..<(Size/16) { for x in 0..<(Size/8) {
+            hevc_kernels.add_wide<BYTES>(raw.offset(out,by: 16*y*step+bytes*x),step,raw.offset_const(raw.as_const(b),by: 8*(x*Size+2*y)),2*Size,(1<<Depth)-1)
+        } }
+    }
+}
+
+unsafe func bounded_pass<const Size: Int>(_ dst: *mut i16, _ src: *i16, _ scratch: *mut i32, _ count: Int, _ rows: Int, _ down: Int) {
+    const if codec_kernels.arm64_enabled {
+        if rows <= 8 { hevc_kernels.cosine_pass<Size,8>(dst,src,scratch,count,down) }
+        else if Size == 16 || rows <= 16 { hevc_kernels.cosine_pass<Size,16>(dst,src,scratch,count,down) }
+        else { hevc_kernels.cosine_pass<Size,32>(dst,src,scratch,count,down) }
+    }
+}
+
+package func add_in_place<T: core.UnsignedInteger, const Depth: Int, const Size: Int>(_ dst: WriteSpan<T>, _ at: Int, _ stride: Int,
+    _ coeff: WriteSpan<i32>, _ height: Int, _ width: Int) {
+    assert(Size == 8 || Size == 16 || Size == 32)
+    assert(coeff.count >= Size*Size && height > 0 && height <= Size && width > 0 && width <= Size)
+    assert(at >= 0 && stride >= Size && at+(Size-1)*stride+Size <= dst.count)
+    const if codec_kernels.x64_enabled {
+        unsafe { add_wide<Depth,Size>(raw.cast<T,u8>(&dst[at]),raw.size_of<T>()*stride,&coeff[0],height,width) }
+    }
+    const if codec_kernels.arm64_enabled {
+        var scratch = [i32(0);8*Size]
+        // Columns past the first pass must be zero in the second, so both use whole bounds.
+        let rows = if height <= 8 { 8 } else if height <= 16 { 16 } else { 32 }
+        let cols = if width <= 8 { 8 } else if width <= 16 { 16 } else { 32 }
+        unsafe {
+            let words = &coeff[0]; let sums = &scratch[0]
+            let a = raw.cast<i32,i16>(words); let b = raw.offset(a,by: Size*Size)
+            hevc_kernels.pack_words(words,rows*Size)
+            bounded_pass<Size>(b,raw.as_const(a),sums,cols,rows,-7)
+            for y in 0..<(Size/8) { for x in 0..<(cols/8) {
+                hevc_kernels.flip_tile(raw.offset(a,by: 8*(x*Size+y)),2*Size,raw.offset_const(raw.as_const(b),by: 8*(y*Size+x)),2*Size)
+            } }
+            bounded_pass<Size>(b,raw.as_const(a),sums,Size,cols,Depth-20)
+            let out = raw.cast<T,u8>(&dst[at]); let bytes = raw.size_of<T>()
+            for y in 0..<(Size/8) { for x in 0..<(Size/8) {
+                hevc_kernels.add_flipped<Depth>(raw.offset(out,by: 8*bytes*(y*stride+x)),bytes*stride,
+                    raw.offset_const(raw.as_const(b),by: 8*(x*Size+y)),2*Size)
+            } }
+        }
+    }
+}

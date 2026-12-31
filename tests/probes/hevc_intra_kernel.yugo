@@ -1,0 +1,109 @@
+import core
+import hevc_filter
+import hevc_intra
+import hevc_slice
+
+func order(_ x: Int, _ y: Int, _ ctb: Int) -> Int {
+    var z = 0; var bit = 1
+    while bit < ctb { z += ((x&bit)+2*(y&bit))*bit; bit *= 2 }
+    return ((y/ctb)*((88+ctb-1)/ctb)+x/ctb)*ctb*ctb+z
+}
+func value(_ x: Int, _ y: Int, _ depth: Int, _ scene: Int) -> Int {
+    if scene == 8 || scene == 9 { return (1<<(depth-1))+(7*x+11*y+x*y)%5-2 }
+    if scene == 10 { return (1<<depth)-3 }
+    return (71*x+113*y+17*x*y+(x^y)*19)&((1<<depth)-1)
+}
+func inter(_ x: Int, _ y: Int, _ scene: Int) -> Bool { return scene == 7 || (x+3*y)%5 < 2 }
+func neighbors(_ x: Int, _ y: Int, _ n: Int, _ ctb: Int, _ sub: Int, _ depth: Int, _ scene: Int, _ first: Int) -> [Int;129] {
+    var raw = [-1;129]; let c = 2*n
+    for i in 0..<(4*n+1) {
+        let nx = x-1+core.max(0,i-c); let ny = y-1+core.max(0,c-i)
+        if nx < 0 || nx >= 88 || ny < 0 || ny >= 72 { continue }
+        let pos = order(nx,ny,ctb)
+        if pos < first*ctb*ctb || pos >= order(x,y,ctb) { continue }
+        if (scene == 6 || scene == 7 || scene == 11) && inter(nx*sub/4,ny*sub/4,scene) { continue }
+        raw[i] = value(nx,ny,depth,scene)
+    }
+    var nearest = 1<<(depth-1)
+    for i in 0..<(4*n+1) { if raw[i] >= 0 { nearest = raw[i]; break } }
+    for i in 0..<(4*n+1) { if raw[i] >= 0 { nearest = raw[i] }; raw[i] = nearest }
+    return raw
+}
+func filtered(_ raw: borrowing [Int;129], _ n: Int, _ log: Int, _ depth: Int, _ mode: Int, _ luma: Bool, _ smoothing: Bool) -> [Int;129] {
+    var p = raw
+    let d = core.min(core.max(10-mode,mode-10),core.max(26-mode,mode-26))
+    if !luma || mode == 1 || n == 4 || d <= [7,1,0][log-3] { return p }
+    let c = 2*n; let limit = 1<<(depth-5)
+    let a = raw[0]+raw[c]-2*raw[n]; let b = raw[c]+raw[2*c]-2*raw[c+n]
+    let strong = n == 32 && smoothing && a > -limit && a < limit && b > -limit && b < limit
+    for i in 1..<(2*c) {
+        if strong {
+            if i < c { p[i] = ((c-i)*raw[0]+i*raw[c]+32)>>6 }
+            else { p[i] = ((2*c-i)*raw[c]+(i-c)*raw[2*c]+32)>>6 }
+        } else { p[i] = (raw[i-1]+2*raw[i]+raw[i+1]+2)>>2 }
+    }
+    return p
+}
+func projected(_ p: ReadSpan<Int>, _ c: Int, _ sign: Int, _ k: Int, _ inverse: Int) -> Int {
+    if k >= 0 { return p[c+sign*k] }
+    return p[c-sign*((-k*inverse+128)/256)]
+}
+func sample(_ p: ReadSpan<Int>, _ n: Int, _ mode: Int, _ x: Int, _ y: Int, _ dc: Int, _ edge: Bool, _ depth: Int) -> Int {
+    let c = 2*n; let left = p[c-1-y]; let top = p[c+1+x]
+    if mode == 0 { return ((n-1-x)*left+(x+1)*p[c+n+1]+(n-1-y)*top+(y+1)*p[c-n-1]+n)/(2*n) }
+    if mode == 1 {
+        if edge && x == 0 && y == 0 { return (left+2*dc+top+2)/4 }
+        if edge && x == 0 { return (left+3*dc+2)/4 }
+        if edge && y == 0 { return (top+3*dc+2)/4 }; return dc
+    }
+    let angles = [32,26,21,17,13,9,5,2,0,-2,-5,-9,-13,-17,-21,-26,-32,-26,-21,-17,-13,-9,-5,-2,0,2,5,9,13,17,21,26,32]
+    let angle = angles[mode-2]; let vertical = mode >= 18; let sign = if vertical { 1 } else { -1 }
+    let along = if vertical { x } else { y }; let across = if vertical { y } else { x }
+    if angle == 0 && edge && along == 0 {
+        return core.clamp(p[c+sign]+((p[c-sign*(across+1)]-p[c])>>1),lower: 0,upper: (1<<depth)-1)
+    }
+    let inverse = if angle < 0 { (8192-angle/2)/(-angle) } else { 0 }
+    let delta = angle*(across+1); let k = along+1+(delta>>5)
+    let a = projected(p,c,sign,k,inverse); let f = delta&31
+    if f == 0 { return a }
+    return ((32-f)*a+f*projected(p,c,sign,k+1,inverse)+16)/32
+}
+func check<T: core.UnsignedInteger, const Depth: Int>(_ log: Int, _ luma: Bool, _ scene: Int) {
+    let n = 1<<log; let sub = if luma { 1 } else { 2 }
+    let ctb = (if (scene&1) == 0 || scene == 5 { 32 } else { 64 })/sub
+    var x = n; var y = n
+    if scene == 0 || scene == 1 { x = 0 }
+    if scene == 0 || scene == 2 { y = 0 }
+    if scene == 4 { x = (88/n-1)*n; y = (72/n-1)*n }
+    if scene == 5 { x = ctb; y = n }
+    if scene == 11 { x = 3; y = 5 }
+    let first = if scene == 5 { 1 } else { 0 }
+    let start = hevc_slice.Start(x: first*ctb*sub,y: 0,next_row: if first == 0 { 0 } else { ctb*sub })
+    let constrained = scene == 6 || scene == 7 || scene == 11
+    var pixels = [T(0);6336]; var grid = [hevc_filter.Cell();1584]
+    for j in 0..<72 { for i in 0..<88 { pixels[j*88+i] = T(value(i,j,Depth,scene)) } }
+    if constrained {
+        for j in 0..<(72*sub/4) { for i in 0..<(88*sub/4) {
+            if inter(i,j,scene) { grid[j*(88*sub/4)+i].mv[0].ref_idx = 0 }
+        } }
+    }
+    let raw = neighbors(x,y,n,ctb,sub,Depth,scene,first)
+    for mode in 0..<35 {
+        let ref = filtered(raw,n,log,Depth,mode,luma,scene != 9); var sum = n
+        for i in 1..<(n+1) { sum += ref[2*n-i]+ref[2*n+i] }
+        hevc_intra.predict<T,Depth>(core.write_span(&pixels),88,72,x,y,log,mode,ctb,luma,scene != 9,constrained,core.read_span(grid),start)
+        for j in 0..<n { for i in 0..<n {
+            assert(Int(pixels[(y+j)*88+x+i]) == sample(core.read_span(ref),n,mode,i,j,sum/(2*n),luma && n < 32,Depth))
+        } }
+    }
+    for j in 0..<72 { for i in 0..<88 {
+        if i < x || i >= x+n || j < y || j >= y+n { assert(Int(pixels[j*88+i]) == value(i,j,Depth,scene)) }
+    } }
+}
+func depth<T: core.UnsignedInteger, const Depth: Int>() {
+    for scene in 0..<12 { for log in 2..<6 {
+        check<T,Depth>(log,true,scene)
+        if log < 5 { check<T,Depth>(log,false,scene) }
+    } }
+}
+func main() -> Int { depth<u8,8>(); depth<u16,9>(); depth<u16,10>(); return 0 }

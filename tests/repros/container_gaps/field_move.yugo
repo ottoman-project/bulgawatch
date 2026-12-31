@@ -1,0 +1,4 @@
+import core
+struct Item { var n: Int; var data: core.Buffer<u8> }
+func make() -> Item { return Item(n: 1,data: core.buffer<u8>(capacity: 1)) }
+func main() -> Int { let item = make(); let d = consume item.data; return d.count() }

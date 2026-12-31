@@ -1,0 +1,313 @@
+import channel_layout
+import core
+import math
+
+public func valid(_ speed: f64) -> Bool {
+    return core.is_finite(speed) && speed >= 0.1 && speed <= 10.0
+}
+
+public func clamp(_ speed: f64) -> f64 {
+    return core.max(0.1, core.min(10.0, speed))
+}
+
+func zeros(_ count: Int) -> core.Buffer<f32> {
+    var values = core.buffer<f32>(capacity: count)
+    for _ in 0..<count {
+        values.append(0.0)
+    }
+    return consume values
+}
+
+public struct Processor {
+    private var input_: core.Buffer<f32>
+    private var output_: core.Buffer<f32>
+    private var tail_: core.Buffer<f32>
+    private var weights_: core.Buffer<f32>
+    private var capacity_: Int
+    private var base_: Int
+    private var total_: Int
+    private var emitted_: Int
+    private var count_: Int
+    private var hop_: Int
+    private var search_: Int
+    private var coarse_: Int
+    private var radius_: Int
+    private var speed_: f64
+    private var pitch_: Bool
+    private var eof_: Bool
+    private var primed_: Bool
+    private let channels_: Int
+    private let lfe_: Int
+
+    public func count() -> Int {
+        return self.count_
+    }
+    public func samples() -> ReadSpan<f32> from self {
+        return self.output_.span()
+    }
+    public func buffered() -> Int {
+        return self.total_ - self.base_
+    }
+    public func capacity() -> Int {
+        return self.capacity_
+    }
+    public mutating func finish() {
+        self.eof_ = true
+    }
+    public func done() -> Bool {
+        return self.eof_ && self.emitted_ >= self.target()
+    }
+    private func target() -> Int {
+        return Int(core.floor(f64(self.total_) / self.speed_ + 0.5))
+    }
+
+    public mutating func write(_ samples: ReadSpan<f32>) -> Int {
+        assert(!self.eof_ && samples.count % self.channels_ == 0)
+        let count = core.min(samples.count / self.channels_, self.capacity_ - self.buffered())
+        for i in 0..<count {
+            let slot = ((self.total_ + i) % self.capacity_) * self.channels_
+            for c in 0..<self.channels_ {
+                self.input_[slot + c] = samples[i * self.channels_ + c]
+            }
+        }
+        self.total_ += count
+        return count
+    }
+    private func sample(_ frame: Int, _ channel: Int) -> f32 {
+        let index = core.max(0, core.min(self.total_ - 1, frame))
+        assert(self.total_ > 0 && index >= self.base_)
+        return self.input_[(index % self.capacity_) * self.channels_ + channel]
+    }
+    private func score(_ candidate: Int, _ stride: Int, _ reference_energy: f64) -> f64 {
+        var dot = 0.0
+        var energy = 0.0
+        var i = 0
+        while i < self.hop_ {
+            for c in 0..<self.channels_ {
+                if c == self.lfe_ {
+                    continue
+                }
+                let x = f64(self.sample(candidate + i, c))
+                dot += f64(self.tail_[i * self.channels_ + c]) * x
+                energy += x * x
+            }
+            i += stride
+        }
+        if energy < 0.000000000001 {
+            return -1.0
+        }
+        return dot / core.sqrt(reference_energy * energy)
+    }
+    private func match(_ nominal: Int, _ low: Int, _ high: Int) -> Int {
+        let stride = core.max(1, self.hop_ / 64)
+        var energy = 0.0
+        var i = 0
+        while i < self.hop_ {
+            for c in 0..<self.channels_ {
+                if c == self.lfe_ {
+                    continue
+                }
+                let x = f64(self.tail_[i * self.channels_ + c])
+                energy += x * x
+            }
+            i += stride
+        }
+        if energy < 0.000000000001 {
+            return nominal
+        }
+        var best = nominal
+        var score = self.score(nominal, stride, energy)
+        var candidate = low
+        while candidate <= high {
+            let value = self.score(candidate, stride, energy)
+            if value > score + 0.000000001 {
+                best = candidate
+                score = value
+            }
+            candidate += self.coarse_
+        }
+        let first = core.max(low, best - self.coarse_ + 1)
+        let last = core.min(high, best + self.coarse_ - 1)
+        for position in first..<(last + 1) {
+            let value = self.score(position, stride, energy)
+            if value > score + 0.000000001 {
+                best = position
+                score = value
+            }
+        }
+        return best
+    }
+    private mutating func stretch() -> Bool {
+        let wanted = self.target() - self.emitted_
+        if self.eof_ && wanted <= 0 {
+            return false
+        }
+        let nominal = Int(core.floor(f64(self.emitted_) * self.speed_ + 0.5))
+        let window = self.hop_ * 2
+        if !self.eof_ {
+            let lookahead = nominal + (if self.primed_ { self.search_ } else { 0 }) + window
+            if self.total_ < lookahead || wanted < self.hop_ {
+                return false
+            }
+        }
+        let count = if self.eof_ { core.min(self.hop_, wanted) } else { self.hop_ }
+        let last = core.max(0, self.total_ - window)
+        let center = core.max(self.base_, core.min(last, nominal))
+        let low = core.max(self.base_, center - self.search_)
+        let high = core.min(last, center + self.search_)
+        let selected = if self.primed_ { self.match(center, low, high) } else { 0 }
+        for i in 0..<count {
+            let mix = f32(i) / f32(self.hop_)
+            for c in 0..<self.channels_ {
+                let x = self.sample(selected + i, c)
+                let value = if self.primed_ {
+                    self.tail_[i * self.channels_ + c] * (1.0 - mix) + x * mix
+                } else { x }
+                self.output_[i * self.channels_ + c] = value
+            }
+        }
+        for i in 0..<self.hop_ {
+            for c in 0..<self.channels_ {
+                let x = self.sample(selected + self.hop_ + i, c)
+                self.tail_[i * self.channels_ + c] = x
+            }
+        }
+        self.primed_ = true
+        self.count_ = count
+        self.emitted_ += count
+        let next = Int(core.floor(f64(self.emitted_) * self.speed_ + 0.5))
+        // Keep the final window AND its search history. EOF may shift the next
+        // center back from nominal; releasing that history makes its match
+        // depend on how the final input was split into packets.
+        self.base_ = core.max(self.base_, core.max(0, core.min(next, last) - self.search_))
+        return count > 0
+    }
+    private mutating func resample() -> Bool {
+        let taps = self.radius_ * 2
+        var count = 0
+        while count < 1024 {
+            if self.eof_ && self.emitted_ >= self.target() {
+                break
+            }
+            let position = f64(self.emitted_) * self.speed_
+            let whole = Int(core.floor(position))
+            if !self.eof_ && whole + self.radius_ >= self.total_ {
+                break
+            }
+            let phase = (position - f64(whole)) * 256.0
+            let row = Int(core.floor(phase))
+            let blend = f32(phase - f64(row))
+            var sums = [f32(0.0); 8]
+            for tap in 0..<taps {
+                let a = self.weights_[row * taps + tap]
+                let weight = a + (self.weights_[(row + 1) * taps + tap] - a) * blend
+                let frame = whole + tap - self.radius_ + 1
+                for c in 0..<self.channels_ {
+                    sums[c] += self.sample(frame, c) * weight
+                }
+            }
+            for c in 0..<self.channels_ {
+                self.output_[count * self.channels_ + c] = sums[c]
+            }
+            count += 1
+            self.emitted_ += 1
+        }
+        self.count_ = count
+        let next = Int(core.floor(f64(self.emitted_) * self.speed_)) - self.radius_
+        self.base_ = core.max(self.base_, core.min(self.total_ - 1, core.max(0, next)))
+        return count > 0
+    }
+    public mutating func next() -> Bool {
+        self.count_ = 0
+        if self.total_ == 0 || self.done() {
+            return false
+        }
+        if self.speed_ == 1.0 {
+            let count = core.min(1024, self.total_ - self.emitted_)
+            for i in 0..<count {
+                for c in 0..<self.channels_ {
+                    let x = self.sample(self.emitted_ + i, c)
+                    self.output_[i * self.channels_ + c] = x
+                }
+            }
+            self.emitted_ += count
+            self.base_ = self.emitted_
+            self.count_ = count
+            return count > 0
+        }
+        return if self.pitch_ { self.stretch() } else { self.resample() }
+    }
+}
+
+public func create(
+    sample_rate: Int,
+    speed: f64,
+    preserve_pitch: Bool,
+    layout: channel_layout.Layout = channel_layout.Layout(mask: 3)
+) -> Processor {
+    assert(sample_rate >= 8000 && sample_rate <= 384000 && valid(speed))
+    return processor(sample_rate, speed, preserve_pitch, layout)
+}
+
+public func resampler(_ input: Int, _ output: Int, _ layout: channel_layout.Layout) -> Processor {
+    assert(input >= 1000 && input <= 384000 && output >= 8000 && output <= 384000)
+    return processor(input, f64(input) / f64(output), false, layout)
+}
+
+func processor(_ sample_rate: Int, _ speed: f64, _ preserve_pitch: Bool, _ layout: channel_layout.Layout) -> Processor {
+    let channels = layout.channels()
+    assert(channels >= 1 && channels <= channel_layout.max_channels)
+    let hop = core.max(1, sample_rate / 100)
+    let radius = Int(core.ceil(16.0 * core.max(1.0, speed)))
+    let taps = radius * 2
+    var weights = core.buffer<f32>(
+        capacity: if !preserve_pitch && speed != 1.0 { 257 * taps } else { 0 }
+    )
+    if !preserve_pitch && speed != 1.0 {
+        let cutoff = 0.95 / core.max(1.0, speed)
+        for phase in 0..<257 {
+            let fraction = f64(phase) / 256.0
+            var sum = 0.0
+            for tap in 0..<taps {
+                let x = f64(tap - radius + 1) - fraction
+                let angle = 3.141592653589793 * x * cutoff
+                let sinc = if core.abs(angle) < 0.000000001 {
+                    1.0
+                } else { math.sin(angle) / angle }
+                let window = 0.42 + 0.5 * math.cos(3.141592653589793 * x / f64(radius)) + 0.08 *
+                    math.cos(6.283185307179586 * x / f64(radius))
+                let weight = if core.abs(x) <= f64(radius) { cutoff * sinc * window } else { 0.0 }
+                weights.append(f32(weight))
+                sum += weight
+            }
+            for tap in 0..<taps {
+                weights[phase * taps + tap] /= f32(sum)
+            }
+        }
+    }
+    return Processor(
+        input_: zeros(sample_rate / 2 * channels),
+        output_: zeros(core.max(hop, 1024) * channels),
+        tail_: zeros(hop * channels),
+        weights_: consume weights,
+        capacity_: sample_rate /
+            2,
+        base_: 0,
+        total_: 0,
+        emitted_: 0,
+        count_: 0,
+        hop_: hop,
+        search_: core.max(1, sample_rate / 200),
+        coarse_: core.max(1, sample_rate /
+                12000),
+        radius_: radius,
+        speed_: speed,
+        pitch_: preserve_pitch,
+        eof_: false,
+        primed_: false,
+        channels_: channels,
+        lfe_: if layout.has(channel_layout.low_frequency) && channels > 1 {
+            layout.position(channel_layout.low_frequency)
+        } else { -1 }
+    )
+}

@@ -1,0 +1,70 @@
+unsafe module
+import core
+import probe_status
+import io
+import mp3
+import mp3_file
+import mp3_frame
+import media_stdout
+import system
+import vpx_file
+import media_error
+
+func nanos() -> Int uses system.Clock {
+    switch system.Clock.monotonic() { case .ok(let t): return t.seconds*1000000000+t.nanoseconds; case .err(_): return 0 }
+}
+func file_pcm(_ path: ReadSpan<u8>, _ raw_frames: Bool, _ seek: Int, _ warm: Bool) -> Result<(),i32> {
+    var s = mp3_file.open(path,raw_frames: raw_frames)?
+    if warm { while true { if case .end = s.step()? { break } } }
+    if seek >= 0 { s.seek(seek) }
+    while true {
+        switch s.step()? {
+        case .again: continue
+        case .end: return .ok(())
+        case .frame: media_stdout.pcm(s.pcm())?
+        }
+    }
+}
+func measure(_ path: ReadSpan<u8>, _ timing: Bool, _ twice: Bool) -> Result<(),i32> uses system.Clock {
+    var f = vpx_file.open(path)?; var input = core.buffer<u8>(capacity: 0)
+    f.packet(0,f.size,&input)?
+    let b = input.span(); var d = mp3.create()
+    for _ in 0..<(if twice { 2 } else { 1 }) {
+        d.reset(); var p = 0
+        while p < b.count {
+            let h = mp3_frame.parse(b[p..<b.count])?
+            if h.bytes <= 0 || h.bytes > b.count-p { return .err(media_error.invalid_input) }
+            let span = b[p..<(p+h.bytes)]
+            let start = if timing { nanos() } else { 0 }
+            let n = d.decode(span)?
+            if timing { let elapsed = nanos()-start; print("\(n) \(elapsed)") }
+            p += h.bytes
+        }
+    }
+    return .ok(())
+}
+func run() -> Result<Int, i32> uses system.Environment, system.Clock {
+    let args = probe_status.arguments()?
+    if args.count() < 3 || args.count() > 4 { return .ok(probe_status.usage) }
+    let flag = args[1].span(); let path = args[args.count()-1].span()
+    let timing = core.bytes_equal(flag,core.string_bytes("--benchmark"))
+    let twice = core.bytes_equal(flag,core.string_bytes("--verify-twice"))
+    if timing || twice || core.bytes_equal(flag,core.string_bytes("--verify")) {
+        measure(path,timing,twice)?
+        return .ok(probe_status.success)
+    }
+    var target = -1; let warm = core.bytes_equal(flag,core.string_bytes("--warm-seek"))
+    let raw_frames = core.bytes_equal(flag,core.string_bytes("--raw"))
+    if warm || core.bytes_equal(flag,core.string_bytes("--seek")) {
+        if args.count() != 4 || args[2].span().count > 15 { return .ok(probe_status.usage) }
+        target = 0
+        for c in args[2].span() {
+            if c < 48 || c > 57 { return .ok(probe_status.usage) }
+            target = target*10+Int(c)-48
+        }
+    } else if !raw_frames && !core.bytes_equal(flag,core.string_bytes("--pcm")) { return .ok(probe_status.usage) }
+    file_pcm(path,raw_frames,target,warm)?
+    return .ok(probe_status.success)
+}
+
+func main() -> Int { return probe_status.exit_code(run()) }

@@ -1,0 +1,453 @@
+import bits
+import core
+import raw
+import simd
+import mp3_frame
+import mp3_tables
+import media_error
+
+// Main data is followed by eight readable padding bytes. A granule owns
+// exactly part2_3_length bits, even if the next one begins in this byte.
+@inline(.always) func window(_ b: ReadSpan<u8>, _ p: Int) -> u32 {
+    return bits.from_big(raw.read_value<u32>(b, at: p >> 3)) << u32(p & 7)
+}
+
+@inline(.always) func take(_ b: ReadSpan<u8>, _ p: inout Int, _ width: Int) -> Int {
+    if width == 0 {
+        return 0
+    }
+    let v = window(b, p) >> u32(32 - width)
+    p += width
+    return Int(v)
+}
+
+// A 64-bit lookahead holds an entire pair including both 13-bit escapes
+// and signs at any bit alignment. Load the stream once per pair.
+@inline(.always) func signed_value(_ w: inout u64, _ used: inout Int, _ base: Int, _ esc: Int)
+    -> i16 {
+    if base == 0 {
+        return 0
+    }
+    var value = base
+    if base == 15 && esc > 0 {
+        value += Int(w >> u64(64 - esc))
+        w <<= u64(esc)
+        used += esc
+    }
+    let negative = (w >> 63) != 0
+    w <<= 1
+    used += 1
+    return if negative { -i16(value) } else { i16(value) }
+}
+
+const slen1: [Int; 16] = [0, 0, 0, 0, 3, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4]
+const slen2: [Int; 16] = [0, 1, 2, 3, 0, 1, 2, 3, 1, 2, 3, 1, 2, 3, 2, 3]
+const groups: [[Int; 4]; 18] = [
+    [6, 5, 5, 5],
+    [9, 9, 9, 9],
+    [6, 9, 9, 9],
+    [6, 5, 7, 3],
+    [9, 9, 12, 6],
+    [6, 9, 12, 6],
+    [11, 10, 0, 0],
+    [18, 18, 0, 0],
+    [15, 18, 0, 0],
+    [7, 7, 7, 0],
+    [12, 12, 12, 0],
+    [6, 15, 12, 0],
+    [6, 6, 6, 3],
+    [12, 9, 9, 6],
+    [6, 12, 9, 6],
+    [8, 8, 5, 0],
+    [15, 12, 9, 0],
+    [6, 18, 9, 0]
+]
+const pretab: [Int; 22] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 3, 3, 2, 0]
+public struct Channel {
+    public var active: Int = 0
+    public var lines: [f32; 576] = [f32(0); 576]
+    var scalefactor: [Int; 40] = [0; 40]
+    var forbidden: [Int; 40] = [-1; 40]
+    var highest: [Int; 4] = [-1; 4]
+}
+
+func scales(
+    _ b: ReadSpan<u8>,
+    _ p: inout Int,
+    _ end: Int,
+    _ h: mp3_frame.Header,
+    _ g: mp3_frame.Granule,
+    _ reuse: Int,
+    _ intensity: Bool,
+    _ c: inout Channel
+) -> Result<Int, i32> {
+    var sizes = [0; 4]
+    var counts = [0; 4]
+    var pre = g.pre
+    let layout = if g.block != 2 { 0 } else { if g.mixed { 2 } else { 1 } }
+    var skip = 0
+    var code = g.compress
+    if h.version == 1 {
+        sizes = [slen1[code], slen1[code], slen2[code], slen2[code]]
+        if layout == 0 {
+            counts = [6, 5, 5, 5]
+            skip = reuse
+        } else {
+            counts = [if g.mixed { 17 } else { 18 }, 0, 18, 0]
+        }
+    } else {
+        var group = 0
+        if intensity {
+            code >>= 1
+            if code < 180 {
+                group = 3
+                sizes = [code / 36, code / 6 % 6, code % 6, 0]
+            } else if code < 244 {
+                group = 4
+                code -= 180
+                sizes = [code >> 4, code >> 2 & 3, code & 3, 0]
+            } else {
+                group = 5
+                code -= 244
+                sizes = [code / 3, code % 3, 0, 0]
+            }
+        } else if code < 400 {
+            sizes = [(code >> 4) / 5, (code >> 4) % 5, code >> 2 & 3, code & 3]
+        } else if code < 500 {
+            group = 1
+            code -= 400
+            sizes = [(code >> 2) / 5, (code >> 2) % 5, code & 3, 0]
+        } else {
+            group = 2
+            pre = 1
+            code -= 500
+            sizes = [code / 3, code % 3, 0, 0]
+        }
+        counts = groups[3 * group + layout]
+    }
+    var at = 0
+    for i in 0..<4 {
+        let n = counts[i]
+        let w = sizes[i]
+        if (skip & (8 >> i)) == 0 {
+            if p + n * w > end {
+                return .err(media_error.invalid_input)
+            }
+            for j in at..<(at + n) {
+                c.scalefactor[j] = take(b, &p, w)
+                c.forbidden[j] = if h.version == 1 {
+                    7
+                } else { if w == 0 { -1 } else { (1 << w) - 1 } }
+            }
+        }
+        at += n
+    }
+    for j in at..<40 {
+        c.scalefactor[j] = 0
+        c.forbidden[j] = -1
+    }
+    return .ok(pre)
+}
+
+struct Band {
+    let base: Int
+    let width: Int
+    let stride: Int
+    let window: Int
+    let number: Int
+}
+
+func long_count(_ h: mp3_frame.Header, _ g: mp3_frame.Granule) -> Int {
+    if g.block != 2 {
+        return 22
+    }
+    return if !g.mixed { 0 } else { if h.version == 1 { 8 } else { 6 } }
+}
+
+const func layouts() -> [[[Band; 39]; 3]; 9] {
+    let empty = Band(base: 0, width: 0, stride: 1, window: 3, number: 0)
+    var result = [[[empty; 39]; 3]; 9]
+    for r in 0..<9 {
+        for layout in 0..<3 {
+            let longs = if layout == 0 {
+                22
+            } else { if layout == 1 { 0 } else { if r < 3 { 8 } else { 6 } } }
+            for j in 0..<longs {
+                let base = mp3_frame.long_band[r][j]
+                result[r][layout][j] = Band(
+                    base: base,
+                    width: mp3_frame.long_band[r][j + 1] - base,
+                    stride: 1,
+                    window: 3,
+                    number: j
+                )
+            }
+            if layout != 0 {
+                let first = if layout == 2 { 3 } else { 0 }
+                for j in first..<13 {
+                    for w in 0..<3 {
+                        let start = mp3_frame.short_band[r][j]
+                        result[r][layout][longs + 3 * (j - first) + w] = Band(
+                            base: 3 * start + w,
+                            width: mp3_frame.short_band[r][j + 1] -
+                                start,
+                            stride: 3,
+                            window: w,
+                            number: j
+                        )
+                    }
+                }
+            }
+        }
+    }
+    return result
+}
+
+let layout_bands: [[[Band; 39]; 3]; 9] = layouts()
+func band_count(_ g: mp3_frame.Granule, _ longs: Int) -> Int {
+    return if g.block != 2 { longs } else { longs + (if g.mixed { 30 } else { 39 }) }
+}
+
+const func powers() -> [f32; 16413] {
+    var values = [f32(0); 16413]
+    var root = 1.0
+    for i in 1..<8207 {
+        let x = f64(i)
+        for _ in 0..<4 {
+            root = (2 * root + x / (root * root)) / 3
+        }
+        let value = f32(x * root)
+        values[8206 + i] = value
+        values[8206 - i] = -value
+    }
+    return values
+}
+
+let power: [f32; 16413] = powers()
+let quarter: [f32; 4] = [1, 1.189207115, 1.414213562, 1.681792831]
+@inline func gain(_ exp: Int) -> f32 {
+    return core.f32_from_bits(u32(127 + (exp >> 2)) << 23) * quarter[exp & 3]
+}
+
+const func quad_values() -> [[i16; 4]; 256] {
+    var q = [[i16(0); 4]; 256]
+    for pattern in 0..<256 {
+        for k in 0..<4 {
+            let v = (pattern >> (2 * k)) & 3
+            q[pattern][k] = i16((v & 1) - (v & 2))
+        }
+    }
+    return q
+}
+
+let quad_lines: [[i16; 4]; 256] = quad_values()
+@inline(.never) public func decode(
+    _ b: ReadSpan<u8>,
+    _ p: inout Int,
+    _ end: Int,
+    _ h: mp3_frame.Header,
+    _ g: mp3_frame.Granule,
+    _ reuse: Int,
+    _ intensity: Bool,
+    _ c: inout Channel
+) -> Result<(), i32> {
+    let pre = scales(b, &p, end, h, g, reuse, intensity, &c)?
+    var values = [i16(0); 576]
+    var i = 0
+    for region in 0..<3 {
+        let limit = core.min(2 * g.pairs, if region < 2 { g.split[region] } else { 576 })
+        let book = g.books[region]
+        if book == 0 {
+            i = limit
+            continue
+        }
+        let esc = Int(mp3_tables.linbits[book])
+        let root = Int(mp3_tables.book_index[book]) * 512
+        while i < limit {
+            if p >= end {
+                return .err(media_error.invalid_input)
+            }
+            var w = bits.from_big(raw.read_value<u64>(b, at: p >> 3)) << u64(p & 7)
+            var entry = Int(mp3_tables.prefix[root + Int(w >> 55)])
+            if entry >= 0 && entry < 0x1000000 {
+                values[i] = i16(i8(truncating: entry >> 8))
+                values[i + 1] = i16(i8(truncating: entry >> 16))
+                p += entry & 31
+                i += 2
+                continue
+            }
+            if entry < 0 {
+                let branch = -1 - entry
+                let depth = branch & 15
+                entry = Int(
+                    mp3_tables.tails[(branch >> 4) + Int((w << 9) >> u64(64 - depth))]
+                )
+            } else {
+                entry &= 8191
+            }
+            var used = entry & 31
+            w <<= u64(used)
+            values[i] = signed_value(&w, &used, entry >> 9, esc)
+            values[i + 1] = signed_value(&w, &used, (entry >> 5) & 15, esc)
+            p += used
+            i += 2
+        }
+        if p > end {
+            return .err(media_error.invalid_input)
+        }
+    }
+    let root = (g.quad - 32) * 1024
+    while i <= 572 && p < end {
+        let word = window(b, p)
+        // Consecutive all-zero quadruples consist entirely of one bits in
+        // either table. Skip the run without touching the zeroed destination.
+        if word >> 24 == 255 {
+            let ones = core.min(core.leading_zeros(~word), end - p)
+            let shift = if root == 0 { 0 } else { 2 }
+            let run = core.min(ones >> shift, (576 - i) / 4)
+            if run > 0 {
+                p += run << shift
+                i += 4 * run
+                continue
+            }
+        }
+        let entry = Int(mp3_tables.quads[root + Int(word >> 22)])
+        p += entry & 15
+        if p > end {
+            break
+        }
+        const for j in 0..<4 {
+            values[i + j] = quad_lines[entry >> 4][j]
+        }
+        i += 4
+    }
+    p = end
+    let longs = long_count(h, g)
+    var src = 0
+    while i > 0 && values[i - 1] == 0 {
+        i -= 1
+    }
+    c.lines = [f32(0); 576]
+    c.highest = [-1; 4]
+    c.active = 0
+    let layout = if g.block != 2 { 0 } else { if g.mixed { 2 } else { 1 } }
+    for j in 0..<band_count(g, longs) {
+        if src >= i {
+            break
+        }
+        let s = layout_bands[h.bands][layout][j]
+        let eq = if s.window == 3 { pre * pretab[s.number] } else { 0 }
+        let sub = if s.window == 3 { 0 } else { 8 * g.subgain[s.window] }
+        let mul = gain(g.gain - 210 - sub - ((c.scalefactor[j] + eq) << (1 + g.scale)))
+        let width = core.min(s.width, i - src)
+        unsafe {
+            let pow43 = &power[8206]
+            let q = raw.as_const(&values[src])
+            let dst = &c.lines[s.base]
+            if s.stride == 1 {
+                // Count1 coefficients are -1, 0 or 1, so x^(4/3) keeps
+                // their magnitude. The contiguous tail vectorizes directly.
+                let pairs = core.min(width, core.max(0, 2 * g.pairs - src))
+                for k in 0..<pairs {
+                    dst[k] = pow43[Int(q[k])] * mul
+                }
+                for k in pairs..<width {
+                    dst[k] = f32(q[k]) * mul
+                }
+            } else {
+                for k in 0..<width {
+                    dst[3 * k] = pow43[Int(q[k])] * mul
+                }
+            }
+            if intensity {
+                for k in 0..<width {
+                    if q[k] != 0 {
+                        c.highest[s.window] = s.number
+                        break
+                    }
+                }
+            }
+            c.active = core.max(c.active, s.base + (width - 1) * s.stride + 1)
+        }
+        src += s.width
+    }
+    return .ok(())
+}
+
+let pan: [f32; 7] = [0, 0.2113248654, 0.3660254038, 0.5, 0.6339745962, 0.7886751346, 1]
+public func stereo(
+    _ h: mp3_frame.Header,
+    _ g: mp3_frame.Granule,
+    _ l: inout Channel,
+    _ r: inout Channel
+) {
+    let ms = (h.stereo & 2) != 0
+    let intensity = (h.stereo & 1) != 0
+    let active = core.max(l.active, r.active)
+    l.active = active
+    r.active = active
+    if !intensity {
+        if ms {
+            let scale = simd.Vector<f32, 4>(lanes: [f32(0.7071067812); 4])
+            for i in 0..<((active + 3) / 4) {
+                let a = simd.load<f32, 4>(l.lines[0..<576], at: 4 * i)
+                let b = simd.load<f32, 4>(r.lines[0..<576], at: 4 * i)
+                simd.store((a + b) * scale, into: inout l.lines[0..<576], at: 4 * i)
+                simd.store((a - b) * scale, into: inout r.lines[0..<576], at: 4 * i)
+            }
+        }
+        return
+    }
+    let longs = long_count(h, g)
+    let layout = if g.block != 2 { 0 } else { if g.mixed { 2 } else { 1 } }
+    for j in 0..<band_count(g, longs) {
+        let s = layout_bands[h.bands][layout][j]
+        var pos_slot = j
+        if s.window == 3 && s.number == 21 {
+            pos_slot -= 1
+        }
+        if s.window != 3 && s.number == 12 {
+            pos_slot -= 3
+        }
+        let pos = r.scalefactor[pos_slot]
+        let short_active = r.highest[0] >= 0 || r.highest[1] >= 0 || r.highest[2] >= 0
+        if intensity && s.number > r.highest[s.window] && !(
+            g.mixed && s.window == 3 && short_active
+        ) && pos != r.forbidden[pos_slot] {
+            var a = f32(1)
+            var b = f32(1)
+            if h.version == 1 {
+                if pos > 6 {
+                    continue
+                }
+                a = pan[pos]
+                b = 1 - a
+            } else if pos > 0 {
+                let attenuation = gain(-((pos + 1) / 2) * (1 + (g.compress & 1)))
+                if (pos & 1) == 1 {
+                    a = attenuation
+                } else {
+                    b = attenuation
+                }
+            }
+            for k in 0..<s.width {
+                let n = s.base + k * s.stride
+                let x = l.lines[n]
+                l.lines[n] = x * a
+                r.lines[n] = x * b
+            }
+        } else if ms {
+            for k in 0..<s.width {
+                let n = s.base + k * s.stride
+                let a = l.lines[n]
+                let b = r.lines[n]
+                l.lines[n] = (a + b) * 0.7071067812
+                r.lines[n] = (a - b) * 0.7071067812
+            }
+        }
+    }
+}
+
+public const func channel() -> Channel {
+    return Channel()
+}

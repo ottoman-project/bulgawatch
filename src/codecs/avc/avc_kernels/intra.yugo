@@ -1,0 +1,42 @@
+func edge_byte(_ upper: u64, _ side: u64, _ index: u8) -> Int {
+    let samples = if index < 8 { upper } else { side }
+    return Int((samples>>u64((index&7)*8))&255)
+}
+package unsafe func angular4_portable(_ dst: WriteSpan<u8>, _ stride: Int, _ upper: u64, _ side: u64,
+    _ taps: ReadSpan<u8>) {
+    for y in 0..<4 { for x in 0..<4 {
+        let i = 4*y+x
+        let a = edge_byte(upper,side,taps[i])
+        let b = edge_byte(upper,side,taps[16+i])
+        let c = edge_byte(upper,side,taps[32+i])
+        dst[y*stride+x] = u8((a+2*b+c+2)>>2)
+    } }
+}
+@verify @inline(.always) @reference(angular4_portable)
+package unsafe func angular4(_ dst: WriteSpan<u8>, _ stride: Int, _ upper: u64, _ side: u64,
+    _ taps: ReadSpan<u8>)
+    requires stride >= 4 && stride <= 65536 && dst.count >= 3*stride+4 && taps.count == 48
+    modifies dst
+{
+    asm {
+        var edge: v
+        var first: v("v1")
+        var middle: v("v2")
+        var last: v("v3")
+        var row: x
+        fmov edge.d, upper
+        ins edge.d[1], side
+        ld1 {first.16b, middle.16b, last.16b}, [taps]
+        tbl first.16b, {edge.16b}, first.16b
+        tbl middle.16b, {edge.16b}, middle.16b
+        tbl last.16b, {edge.16b}, last.16b
+        // floor((a+c)/2) followed by a rounded average with b equals (a+2b+c+2)>>2.
+        uhadd first.16b, first.16b, last.16b
+        urhadd first.16b, first.16b, middle.16b
+        mov row, dst
+        const for line in 0..<3 {
+            st1 {first.s}[line], [row], stride
+        }
+        st1 {first.s}[3], [row]
+    }
+}

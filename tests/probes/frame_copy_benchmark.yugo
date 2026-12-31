@@ -1,0 +1,65 @@
+import core
+import probe_status
+import decoder
+import io
+import platform
+import raw
+import system
+import video
+import video_frame
+import media_error
+
+func now(_ clock: borrowing system.OsClock) -> f64 {
+    switch clock.monotonic() {
+    case .ok(let value): return f64(value.seconds) + f64(value.nanoseconds) / 1000000000.0
+    case .err(_): core.panic("clock failed")
+    }
+}
+unsafe func once(_ view: platform.BWVideoFrame, _ storage: video_frame.Pool, _ bulk: Bool) -> Result<Int, i32> {
+    let frame = video_frame.copy_pooled(view, pts: 0.0, generation: 0, limit: 67108864,
+        storage: storage, timing: true, bulk: bulk)?
+    let pixels = frame.pixels()
+    return .ok(Int(pixels[0]) + Int(pixels[pixels.count / 2]) + Int(pixels[pixels.count - 1]))
+}
+unsafe func measure(_ view: platform.BWVideoFrame, _ mode: Int) -> Result<(), i32> {
+    let storage = video_frame.pool(limit: 201326592, cache: mode != 0)
+    let bulk = mode == 2
+    let label = if mode == 0 { "allocate-rows" } else if mode == 1 { "reuse-rows" } else { "reuse-bulk" }
+    for _ in 0..<16 { let _ = once(view, storage, bulk)? }
+    let before = storage.snapshot()
+    let clock = system.os_clock()
+    let started = now(clock)
+    var checksum = 0
+    let samples = 120
+    for _ in 0..<samples { checksum += once(view, storage, bulk)? }
+    let elapsed = now(clock) - started
+    let after = storage.snapshot()
+    let allocations = after.allocations - before.allocations
+    let reuses = after.reuses - before.reuses
+    let allocation = (after.allocation_seconds - before.allocation_seconds) * 1000.0 / f64(samples)
+    let copying = (after.copy_seconds - before.copy_seconds) * 1000.0 / f64(samples)
+    io.print_line("frame-copy mode=\(label) samples=\(samples) bytes=\(after.copied_bytes - before.copied_bytes) allocations=\(allocations) reuses=\(reuses) allocation_per_frame_ms=\(allocation) copy_avg_ms=\(copying) wall_avg_ms=\(elapsed * 1000.0 / f64(samples)) peak_bytes=\(after.peak_bytes) bulk_planes=\(after.bulk_planes - before.bulk_planes) rows=\(after.rows - before.rows) checksum=\(checksum)")
+    storage.close(); assert(storage.snapshot().bytes == 0)
+    return .ok(())
+}
+unsafe func run(_ path: ReadSpan<u8>, _ rotation: Int) -> Result<(), i32> {
+    var terminated = core.buffer<u8>(capacity: path.count + 1)
+    let _ = core.try_append_bytes(&terminated, path); terminated.append(0)
+    let bytes = terminated.span()
+    var input = decoder.open(raw.cast_const<u8, i8>(&bytes[0]))?
+    if !input.next()? { return .err(media_error.invalid_input) }
+    let view = video.describe(input.frame())?
+    for i in 0..<3 { measure(view, (i + rotation) % 3)? }
+    return .ok(())
+}
+func main() -> Int {
+    switch system.Environment.arguments(allocator: core.system_allocator()) {
+    case .err(_): return probe_status.usage
+    case .ok(let args):
+        if args.count() < 2 || args.count() > 3 { print("Usage: frame_copy_benchmark FILE [0|1|2]"); return probe_status.usage }
+        if args.count() == 3 && args[2].count() != 1 { return probe_status.usage }
+        let rotation = if args.count() == 3 { Int(args[2][0]) - 48 } else { 0 }
+        if rotation < 0 || rotation > 2 { return probe_status.usage }
+        unsafe { switch run(args[1].span(), rotation) { case .ok(_): return 0 case .err(let code): print(code); return probe_status.failure } }
+    }
+}

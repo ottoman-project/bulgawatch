@@ -1,0 +1,196 @@
+@repr("C") @align(32) struct Weights { var w: [i32;8] = [370728,484379,200636,514214, 435930,291279,102284,0]; var half: [Int;4] = [549755813888;4] }
+let transform_weights: Weights = Weights()
+
+asm func idct_product(out: ymm, base: r, w: ymm, const at: Int, const wide: Bool) {
+    const if wide { vpmuldq out, w, [base + #at] } else { vpmulld out, w, [base + #at] }
+}
+asm func idct_plus(sum: ymm, t: ymm, base: r, w: ymm, const at: Int, const wide: Bool) {
+    idct_product(t,base,w,at,wide)
+    const if wide { vpaddq sum, sum, t } else { vpaddd sum, sum, t }
+}
+asm func idct_less(sum: ymm, t: ymm, base: r, w: ymm, const at: Int, const wide: Bool) {
+    idct_product(t,base,w,at,wide)
+    const if wide { vpsubq sum, sum, t } else { vpsubd sum, sum, t }
+}
+
+asm func idct_turn(a: ymm, b: ymm, t: ymm, const wide: Bool) {
+    const if wide {
+        vpaddq t, a, b
+        vpsubq b, a, b
+    } else {
+        vpaddd t, a, b
+        vpsubd b, a, b
+    }
+    vmovdqa a, t
+}
+
+asm func idct_lines(e0: ymm, e1: ymm, e2: ymm, e3: ymm, o0: ymm, o1: ymm, o2: ymm, o3: ymm, t: ymm,
+    a: ymm, b: ymm, c: ymm, d: ymm, x: ymm, y: ymm, z: ymm, base: r, weights: r, const at: Int, const wide: Bool) {
+    idct_product(e0,base,z,at,wide)
+    const if wide { vpaddq e0, e0, [weights + 32] }
+    idct_product(e1,base,z,at+128,wide)
+    idct_turn(e0,e1,t,wide)
+    idct_product(e3,base,x,at+64,wide)
+    idct_plus(e3,t,base,y,at+192,wide)
+    idct_product(e2,base,y,at+64,wide)
+    idct_less(e2,t,base,x,at+192,wide)
+    idct_turn(e0,e3,t,wide)
+    idct_turn(e1,e2,t,wide)
+    idct_product(o0,base,a,at+32,wide)
+    idct_plus(o0,t,base,b,at+96,wide)
+    idct_plus(o0,t,base,c,at+160,wide)
+    idct_plus(o0,t,base,d,at+224,wide)
+    idct_turn(e0,o0,t,wide)
+    idct_product(o1,base,b,at+32,wide)
+    idct_less(o1,t,base,d,at+96,wide)
+    idct_less(o1,t,base,a,at+160,wide)
+    idct_less(o1,t,base,c,at+224,wide)
+    idct_turn(e1,o1,t,wide)
+    idct_product(o2,base,c,at+32,wide)
+    idct_less(o2,t,base,a,at+96,wide)
+    idct_plus(o2,t,base,d,at+160,wide)
+    idct_plus(o2,t,base,b,at+224,wide)
+    idct_turn(e2,o2,t,wide)
+    idct_product(o3,base,d,at+32,wide)
+    idct_less(o3,t,base,c,at+96,wide)
+    idct_plus(o3,t,base,b,at+160,wide)
+    idct_less(o3,t,base,a,at+224,wide)
+    idct_turn(e3,o3,t,wide)
+}
+asm func idct_weights(a: ymm, b: ymm, c: ymm, d: ymm, x: ymm, y: ymm, z: ymm, weights: r) {
+    vpbroadcastd z, [weights]
+    vpbroadcastd x, [weights + 4]
+    vpbroadcastd y, [weights + 8]
+    vpbroadcastd a, [weights + 12]
+    vpbroadcastd b, [weights + 16]
+    vpbroadcastd c, [weights + 20]
+    vpbroadcastd d, [weights + 24]
+}
+
+asm func idct_across(a: ymm, b: ymm, c: ymm, d: ymm, t: ymm, u: ymm, v: ymm, w: ymm) {
+    vpunpckldq t, a, b
+    vpunpckhdq u, a, b
+    vpunpckldq v, c, d
+    vpunpckhdq w, c, d
+    vpunpcklqdq a, t, v
+    vpunpckhqdq b, t, v
+    vpunpcklqdq c, u, w
+    vpunpckhqdq d, u, w
+}
+asm func idct_join(a: ymm, b: ymm, t: ymm, base: r, const line: Int) {
+    vperm2i128 t, a, b, #0x20
+    vmovdqu [base + #(32*line)], t
+    vperm2i128 t, a, b, #0x31
+    vmovdqu [base + #(32*line+128)], t
+}
+
+asm func idct_pack(base: r, a: ymm, b: ymm, const line: Int) {
+    vpshufd a, [base + #(64*line)], #0x88
+    vpshufd b, [base + #(64*line+32)], #0x88
+    vpunpcklqdq a, a, b
+    vpermq a, a, #0xd8
+    vmovdqu [base + #(32*line)], a
+}
+
+asm func idct_round(a: ymm, base: r, const line: Int) {
+    vpsrlq a, a, #32
+    vpblendd a, a, [base + #(256+32*line)], #0xaa
+    vpsrad a, a, #8
+}
+
+asm func idct_put(a: ymm, b: ymm, p: ymm, p_x: xmm, q_x: xmm, zero: ymm, row: r, low: r, step: r, intra: r) {
+    test intra, intra
+    jne clip
+    vmovq p_x, [row]
+    vmovq q_x, [low]
+    vinserti128 p, p, q_x, #1
+    vpunpcklbw p, p, zero
+    vpaddw a, a, p
+    vmovq p_x, [row + step]
+    vmovq q_x, [low + step]
+    vinserti128 p, p, q_x, #1
+    vpunpcklbw p, p, zero
+    vpaddw b, b, p
+clip:
+    vpackuswb a, a, b
+    vextracti128 p_x, a, #0
+    vmovq [row], p_x
+    vpextrq [row + step], p_x, #1
+    vextracti128 p_x, a, #1
+    vmovq [low], p_x
+    vpextrq [low + step], p_x, #1
+}
+@target_features(.avx2) @inline(.never)
+unsafe func idct_kernel(_ buf: *mut Int, _ constants: *Weights, _ dst: *mut u8, _ stride: Int, _ intra: Int) {
+    asm {
+        var e0, e1, e2, e3, o0, o1, o2, o3, a, b, c, d, y: ymm
+        var x: ymm("ymm14")
+        var x_x: xmm("xmm14")
+        var t: ymm("ymm15")
+        var t_x: xmm("xmm15")
+        var z: ymm
+        var base: r = buf
+        var weights: r = constants
+        var row: r = dst
+        var step: r = stride
+        var low: r
+        idct_pack(base,e0,e1,0)
+        idct_pack(base,e0,e1,1)
+        idct_pack(base,e0,e1,2)
+        idct_pack(base,e0,e1,3)
+        idct_pack(base,e0,e1,4)
+        idct_pack(base,e0,e1,5)
+        idct_pack(base,e0,e1,6)
+        idct_pack(base,e0,e1,7)
+        idct_weights(a,b,c,d,x,y,z,weights)
+        idct_lines(e0,e1,e2,e3,o0,o1,o2,o3,t,a,b,c,d,x,y,z,base,weights,0,false)
+        idct_across(e0,e1,e2,e3,t,a,b,c)
+        idct_across(o3,o2,o1,o0,t,a,b,c)
+        idct_join(e0,o3,t,base,0)
+        idct_join(e1,o2,t,base,1)
+        idct_join(e2,o1,t,base,2)
+        idct_join(e3,o0,t,base,3)
+        idct_weights(a,b,c,d,x,y,z,weights)
+        idct_lines(e0,e1,e2,e3,o0,o1,o2,o3,t,a,b,c,d,x,y,z,base,weights,4,true)
+        vmovdqu [base + 256], e0
+        vmovdqu [base + 288], e1
+        vmovdqu [base + 320], e2
+        vmovdqu [base + 352], e3
+        vmovdqu [base + 384], o3
+        vmovdqu [base + 416], o2
+        vmovdqu [base + 448], o1
+        vmovdqu [base + 480], o0
+        idct_lines(e0,e1,e2,e3,o0,o1,o2,o3,t,a,b,c,d,x,y,z,base,weights,0,true)
+        idct_round(e0,base,0)
+        idct_round(e1,base,1)
+        idct_round(e2,base,2)
+        idct_round(e3,base,3)
+        idct_round(o3,base,4)
+        idct_round(o2,base,5)
+        idct_round(o1,base,6)
+        idct_round(o0,base,7)
+        vpackssdw e0, e0, e2
+        vpackssdw e1, e1, e3
+        vpackssdw o3, o3, o1
+        vpackssdw o2, o2, o0
+        vpunpcklwd a, e0, e1
+        vpunpckhwd b, e0, e1
+        vpunpcklwd c, o3, o2
+        vpunpckhwd d, o3, o2
+        vpunpckldq e0, a, b
+        vpunpckhdq e2, a, b
+        vpunpckldq e1, c, d
+        vpunpckhdq e3, c, d
+        vpunpcklqdq a, e0, e1
+        vpunpckhqdq b, e0, e1
+        vpunpcklqdq c, e2, e3
+        vpunpckhqdq d, e2, e3
+        vpxor z, z, z
+        lea low, [row + step*4]
+        idct_put(a,b,t,t_x,x_x,z,row,low,step,intra)
+        lea row, [row + step*2]
+        lea low, [low + step*2]
+        idct_put(c,d,t,t_x,x_x,z,row,low,step,intra)
+        vzeroupper
+    }
+}

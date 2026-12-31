@@ -1,0 +1,93 @@
+import codec_image
+import codec_picture
+import core
+import exif
+import media_error
+import vp8
+import webp_lossless
+
+func little(_ b: ReadSpan<u8>, _ at: Int) -> Int { return Int(b[at]) | Int(b[at+1])<<8 | Int(b[at+2])<<16 | Int(b[at+3])<<24 }
+public func matches(_ b: ReadSpan<u8>) -> Bool {
+    return b.count >= 12 && core.bytes_equal(b[0..<4],core.string_bytes("RIFF")) && core.bytes_equal(b[8..<12],core.string_bytes("WEBP"))
+}
+struct Chunk { var at: Int = 0; var size: Int = -1 }
+struct Chunks { var lossy: Chunk = Chunk(); var lossless: Chunk = Chunk(); var alpha: Chunk = Chunk(); var exif: Chunk = Chunk() }
+func find(_ b: ReadSpan<u8>, _ start: Int, _ end: Int, _ nested: Bool, _ out: inout Chunks) {
+    var at = start
+    while at <= end-8 {
+        let kind = little(b,at)
+        let size = core.min(little(b,at+4),end-at-8); let c = Chunk(at: at+8,size: size)
+        let first = out.lossy.size < 0 && out.lossless.size < 0
+        if kind == 0x20385056 && first { out.lossy = c }
+        else if kind == 0x4c385056 && first { out.lossless = c }
+        else if kind == 0x48504c41 && first { out.alpha = c }
+        else if kind == 0x46495845 { out.exif = c }
+        else if kind == 0x464d4e41 && first && !nested && size > 16 { find(b,at+24,at+8+size,true,&out) }
+        at += 8+size+(size&1)
+    }
+}
+func chunks(_ b: ReadSpan<u8>) -> Chunks {
+    var c = Chunks()
+    find(b,12,core.min(b.count,little(b,4)+8),false,&c)
+    return c
+}
+public func orientation(_ b: ReadSpan<u8>) -> Int {
+    let c = chunks(b).exif
+    if c.size < 8 { return 1 }
+    // Some writers keep the prefix that JPEG needs.
+    let start = c.at+(if core.bytes_equal(b[c.at..<(c.at+4)],core.string_bytes("Exif")) { 6 } else { 0 })
+    return exif.orientation(b[start..<(c.at+c.size)])
+}
+func plane(_ d: ReadSpan<u8>, _ width: Int, _ height: Int) -> Result<core.Buffer<u8>,i32> {
+    if d.count < 1 { return .err(media_error.invalid_input) }
+    var out = codec_image.zeroed(width*height)?
+    let kind = Int(d[0]&3); let filter = Int((d[0]>>2)&3); let v = out.mutable_span()
+    if kind == 0 {
+        if d.count-1 < v.count { return .err(media_error.invalid_input) }
+        _ = core.copy_bytes(inout v[0..<v.count],from: d[1..<(1+v.count)])
+    } else if kind == 1 { webp_lossless.alpha(d[1..<d.count],width,height,inout v[0..<v.count])? } else { return .err(media_error.unsupported) }
+    if filter == 0 { return .ok(consume out) }
+    for y in 0..<height { for x in 0..<width {
+        let at = y*width+x
+        if at == 0 { continue }
+        let guess = if y == 0 { Int(v[at-1]) } else if x == 0 { Int(v[at-width]) }
+            else if filter == 1 { Int(v[at-1]) } else if filter == 2 { Int(v[at-width]) }
+            else { core.clamp(Int(v[at-1])+Int(v[at-width])-Int(v[at-width-1]),lower: 0,upper: 255) }
+        v[at] = u8((Int(v[at])+guess)&255)
+    } }
+    return .ok(consume out)
+}
+@inline(.always) func fade(_ value: u8, _ zero: Int, _ alpha: Int) -> u8 {
+    let v = (Int(value)-zero)*alpha
+    return u8(core.clamp(zero+(if v < 0 { v-127 } else { v+127 })/255,lower: 0,upper: 255))
+}
+// Black is luma 16 and neutral chroma, so each sample moves toward those.
+func blend(_ v: WriteSpan<u8>, _ f: codec_picture.Format, _ alpha: ReadSpan<u8>) {
+    let y0 = f.plane(0)
+    for y in 0..<y0.rows { for x in 0..<f.width { let at = y0.offset+y*y0.stride+x; v[at] = fade(v[at],16,Int(alpha[y*f.width+x])) } }
+    for i in 1..<3 {
+        let p = f.plane(i)
+        for y in 0..<p.rows { for x in 0..<p.row_bytes {
+            let right = core.min(2*x+1,f.width-1); let below = core.min(2*y+1,f.height-1)
+            let sum = Int(alpha[2*y*f.width+2*x])+Int(alpha[2*y*f.width+right])+Int(alpha[below*f.width+2*x])+Int(alpha[below*f.width+right])
+            let at = p.offset+y*p.stride+x; v[at] = fade(v[at],128,(sum+2)>>2)
+        } }
+    }
+}
+public func decode(_ b: ReadSpan<u8>) -> Result<codec_image.Image,i32> {
+    if !matches(b) { return .err(media_error.invalid_input) }
+    let c = chunks(b)
+    if c.lossless.size >= 0 { return webp_lossless.decode(b[c.lossless.at..<(c.lossless.at+c.lossless.size)]) }
+    if c.lossy.size < 0 { return .err(media_error.invalid_input) }
+    var d = vp8.create()?
+    var f = d.decode(b[c.lossy.at..<(c.lossy.at+c.lossy.size)])?.format
+    codec_image.check(f.width,f.height,2)?
+    f.primaries = 1; f.transfer = 13; f.sar_num = 1; f.sar_den = 1
+    var out = core.buffer<u8>(capacity: 0)
+    if !core.try_append_bytes(&out,d.pixels()) { return .err(media_error.out_of_memory) }
+    if c.alpha.size >= 0 {
+        let alpha = plane(b[c.alpha.at..<(c.alpha.at+c.alpha.size)],f.width,f.height)?
+        blend(out.mutable_span(),f,alpha.span())
+    }
+    return .ok(codec_image.Image(format: f,pixels: consume out))
+}

@@ -1,0 +1,312 @@
+unsafe module
+import core
+import io
+import raw
+import vvc_kernels
+
+struct Random { var state: u64 = 0x9e3779b97f4a7c15 }
+extension Random {
+    mutating func next(_ n: Int) -> Int { self.state ^= self.state<<13; self.state ^= self.state>>7; self.state ^= self.state<<17; return Int((self.state>>20)%u64(n)) }
+    mutating func sample(_ top: Int) -> Int { return switch self.next(4) { case 0: 0; case 1: top; default: self.next(top+1) } }
+}
+let row: Int = 136
+func fail(_ name: StaticString, _ a: Int, _ b: Int, _ got: Int, _ want: Int) -> Bool { print("\(name) \(a) \(b): \(got) is not \(want)"); return false }
+func get<const Bytes: Bool>(_ p: *u8, _ i: Int) -> Int { return if Bytes { Int(*raw.offset_const(p,by: i)) } else { Int(raw.read_unaligned(raw.cast_const<u8,u16>(raw.offset_const(p,by: 2*i)))) } }
+func set<const Bytes: Bool>(_ p: *mut u8, _ i: Int, _ v: Int) { if Bytes { *raw.offset(p,by: i) = u8(v) } else { raw.write_unaligned(raw.cast<u8,u16>(raw.offset(p,by: 2*i)),value: u16(v)) } }
+
+let filters: [[i8;8];4] = [[-1,4,-11,40,40,-11,4,-1],[0,1,-3,63,4,-2,1,0],[-1,4,-10,58,17,-5,1,0],[0,3,9,20,20,9,3,0]]
+let short: [[i8;8];4] = [[-6,46,28,-4,0,0,0,0],[0,64,0,0,0,0,0,0],[-4,36,36,-4,0,0,0,0],[-2,10,58,-2,0,0,0,0]]
+func taps<const N: Int, const Bytes: Bool, const Shift: Int>(_ r: inout Random) -> Bool {
+    let n = if Bytes { 1 } else { 2 }; let top = if Bytes { 255 } else { 1023 }; let w = [2,4,6,8,12,16,20,32][r.next(8)]; let h = 1+r.next(9); let down = r.next(2) == 1; let pitch = 48
+    let wide = w+(if w&2 != 0 { 2 } else { 0 })+(if down { 0 } else { N-1 }); let high = h+(if down { N-1 } else { 0 }); var src = core.buffer<u8>(capacity: 0); if !core.try_resize_buffer(&src,count: ((high-1)*pitch+wide)*n,fill: 0) { return false }
+    let s: *mut u8 = &src.mutable_span()[0]; for i in 0..<((high-1)*pitch+wide) { set<Bytes>(s,i,r.sample(top)) }
+    var out = core.buffer<i16>(capacity: 0); if !core.try_resize_buffer(&out,count: (h-1)*row+w,fill: 7777) { return false }
+    let f: *i8 = if N == 8 { &filters[r.next(4)][0] } else { &short[r.next(4)][0] }; let to: *mut i16 = &out.mutable_span()[0]
+    vvc_kernels.taps<N,Bytes,Shift>(to,raw.as_const(s),pitch*n,(if down { pitch } else { 1 })*n,w,h,f)
+    for y in 0..<h { for x in 0..<(if y == h-1 { w } else { row }) {
+        var want = 7777; if x < w { want = 0; for i in 0..<N { want += Int(*raw.offset_const(f,by: i))*get<Bytes>(raw.as_const(s),y*pitch+x+i*(if down { pitch } else { 1 })) }; want = want>>Shift }
+        let got = Int(*raw.offset(to,by: y*row+x)); if got != want { return fail("taps",x,y,got,want) }
+    } }
+    return true
+}
+func bilinear<const Bytes: Bool>(_ r: inout Random) -> Bool {
+    let n = if Bytes { 1 } else { 2 }; let top = if Bytes { 255 } else { 1023 }; let w = [8,12,20][r.next(3)]; let h = 1+r.next(6); let pitch = 24; var src = [u16(0);336]; let s = raw.cast<u16,u8>(&src[0]); for i in 0..<((h+1)*pitch) { set<Bytes>(s,i,r.sample(top)) }
+    var out = [i16(7777);1088]; let step = if r.next(2) == 1 { pitch } else { 1 }; let b = r.next(16); let shift = if Bytes { 2 } else { 4 }
+    vvc_kernels.mix<Bytes>(&out[0],raw.as_const(s),pitch*n,step*n,w,h,i32(16-b),i32(b))
+    for y in 0..<h { for x in 0..<row {
+        let i = y*pitch+x; let want = if x < w { ((16-b)*get<Bytes>(raw.as_const(s),i)+b*get<Bytes>(raw.as_const(s),i+step)+(1<<(shift-1)))>>shift } else { 7777 }
+        if Int(out[y*row+x]) != want { return fail("mix",x,y,Int(out[y*row+x]),want) }
+    } }
+    return true
+}
+func both_ways<const Bytes: Bool>(_ r: inout Random) -> Bool {
+    const if vvc_kernels.has_mix_both {
+        let n = if Bytes { 1 } else { 2 }; let top = if Bytes { 255 } else { 1023 }; let w = [8,12,20][r.next(3)]; let h = 1+r.next(6); let pitch = 24; let fx = r.next(16); let fy = r.next(16); let shift = if Bytes { 2 } else { 4 }
+        var src = core.buffer<u8>(capacity: 0); if !core.try_resize_buffer(&src,count: (h*pitch+w+1)*n,fill: 0) { return false }
+        let s: *mut u8 = &src.mutable_span()[0]; for i in 0..<(h*pitch+w+1) { set<Bytes>(s,i,r.sample(top)) }
+        var out = [i16(7777);1088]; let p = raw.as_const(s); vvc_kernels.mix_both<Bytes>(&out[0],p,pitch*n,w,h,i32(fx),i32(fy))
+        for y in 0..<h { for x in 0..<row {
+            var want = 7777
+            if x < w {
+                let i = y*pitch+x; let a = ((16-fx)*get<Bytes>(p,i)+fx*get<Bytes>(p,i+1)+(1<<(shift-1)))>>shift; let b = ((16-fx)*get<Bytes>(p,i+pitch)+fx*get<Bytes>(p,i+pitch+1)+(1<<(shift-1)))>>shift
+                want = ((16-fy)*a+fy*b+8)>>4
+            }
+            if Int(out[y*row+x]) != want { return fail("both ways",x,y,Int(out[y*row+x]),want) }
+        } }
+    }
+    return true
+}
+func distance(_ r: inout Random) -> Bool {
+    var a = [i16(0);2056]; var b = [i16(0);2056]; for i in 0..<2056 { a[i] = i16(r.sample(1023)); b[i] = i16(r.sample(1023)) }
+    for w in [8,16] { for rows in [4,8] {
+        let at = 2056-(2*(rows-1)*row+w); let p = raw.as_const(&a[at]); let q = raw.as_const(&b[at]); var want = 0
+        for y in 0..<rows { for x in 0..<w { let d = Int(*raw.offset_const(p,by: 2*y*row+x))-Int(*raw.offset_const(q,by: 2*y*row+x)); want += if d < 0 { -d } else { d } } }
+        let got = Int(if w == 16 { vvc_kernels.distance<true>(p,q,rows) } else { vvc_kernels.distance<false>(p,q,rows) }); if got != want { return fail("distance",w,rows,got,want) }
+        let near = at-2; var five = [i32(0);6]; five[5] = 77; let c = raw.as_const(&a[near]); let d = raw.as_const(&b[near]); if w == 16 { vvc_kernels.distances<true>(&five[0],c,d,rows) } else { vvc_kernels.distances<false>(&five[0],c,d,rows) }
+        for k in 0..<5 {
+            want = 0; for y in 0..<rows { for x in 0..<w { let e = Int(a[near+2*y*row+x+k-2])-Int(b[near+2*y*row+x+2-k]); want += if e < 0 { -e } else { e } } }
+            if Int(five[k]) != want { return fail("distances",w,k,Int(five[k]),want) }
+        }
+        if five[5] != 77 { return fail("distances end",w,rows,Int(five[5]),77) }
+    } }
+    return true
+}
+func results<const Bytes: Bool>(_ r: inout Random) -> Bool {
+    let n = if Bytes { 1 } else { 2 }; let top = if Bytes { 255 } else { 1023 }; let w = [2,4,6,8,12,16,24,32][r.next(8)]; let h = 1+r.next(6); let pitch = 40
+    var src = [u16(0);256]; let s = raw.cast<u16,u8>(&src[0]); for i in 0..<(h*pitch) { set<Bytes>(s,i,r.sample(top)) }
+    var out = [i16(7777);824]; vvc_kernels.plain<Bytes>(&out[0],raw.as_const(s),pitch*n,w,h)
+    for y in 0..<h { for x in 0..<row { let want = if x < w { get<Bytes>(raw.as_const(s),y*pitch+x)<<(if Bytes { 6 } else { 4 }) } else { 7777 }; if Int(out[y*row+x]) != want { return fail("plain",x,y,Int(out[y*row+x]),want) } } }
+    var a = [i16(0);824]; var b = [i16(0);824]; for i in 0..<824 { a[i] = i16(r.next(26000)-6000); b[i] = i16(r.next(26000)-6000); if r.next(8) == 0 { a[i] = 24000; b[i] = 24000 } }
+    for pair in 0..<2 {
+        var dst = [u16(257);256]; let to = raw.cast<u16,u8>(&dst[0]); let shift = (if Bytes { 6 } else { 4 })+pair
+        if pair == 1 { vvc_kernels.final<true,Bytes>(to,pitch*n,raw.as_const(&a[0]),raw.as_const(&b[0]),w,h) } else { vvc_kernels.final<false,Bytes>(to,pitch*n,raw.as_const(&a[0]),raw.as_const(&b[0]),w,h) }
+        for y in 0..<h { for x in 0..<pitch {
+            let sum = Int(a[y*row+x])+(if pair == 1 { Int(b[y*row+x]) } else { 0 }); let want = if x < w { core.clamp((sum+(1<<(shift-1)))>>shift,lower: 0,upper: top) } else { if Bytes { 1 } else { 257 } }
+            let got = get<Bytes>(raw.as_const(to),y*pitch+x); if got != want { return fail("final",x,y,got,want) }
+        } }
+    }
+    return true
+}
+func surround<const Bytes: Bool>(_ r: inout Random) -> Bool {
+    let n = if Bytes { 1 } else { 2 }; let before = r.next(24); let inside = 1+r.next(40); let after = r.next(24); let h = 1+r.next(4); let pitch = 48; let w = before+inside+after; let advance = w+16
+    var src = [u16(0);256]; let s = raw.cast<u16,u8>(&src[0]); for i in 0..<(h*pitch) { set<Bytes>(s,i,r.next(256)) }
+    var out = [u16(0);512]; let to = raw.cast<u16,u8>(&out[0]); vvc_kernels.surround<Bytes>(to,advance*n,raw.as_const(s),pitch*n,before*n,inside*n,after*n,h)
+    for y in 0..<h { for x in 0..<w { let want = get<Bytes>(raw.as_const(s),y*pitch+core.clamp(x-before,lower: 0,upper: inside-1)); let got = get<Bytes>(raw.as_const(to),y*advance+x); if got != want { return fail("surround",x,y,got,want) } } }
+    let limit = 16/n; let few = r.next(limit+1); let some = 1+r.next(core.min(40,48/n)); let rest = r.next(limit+1); let wide = few+some+rest
+    vvc_kernels.surround_short<Bytes>(to,(wide+16)*n,raw.as_const(s),pitch*n,few*n,some*n,h)
+    for y in 0..<h { for x in 0..<wide { let want = get<Bytes>(raw.as_const(s),y*pitch+core.clamp(x-few,lower: 0,upper: some-1)); let got = get<Bytes>(raw.as_const(to),y*(wide+16)+x); if got != want { return fail("short surround",x,y,got,want) } } }
+    return true
+}
+
+let bands: [u8;16] = [0,1,2,2,2,2,2,3,3,3,3,3,3,3,3,4]
+func size(_ v: Int) -> Int { return if v < 0 { -v } else { v } }
+
+func classes<const Rows: Int>(_ r: inout Random, _ depth: Int) -> Bool {
+    let pitch = 144; let count = 1+r.next(16); let blocks = 2*count; var b = [i16(0);2304]; let smooth = r.next(2) == 1
+    for i in 0..<2304 { b[i] = i16(if smooth { core.clamp(500+(i%144)*r.next(3)+(i/144)*9,lower: 0,upper: (1<<depth)-1) } else { r.sample((1<<depth)-1) }) }
+    let first = raw.as_const(&b[3*pitch+8]); var sums = [u16(0);1280]; let cells = 2*blocks+2
+    for j in 0..<Rows { let p = raw.offset_const(first,by: (2*j-1)*pitch); let q = raw.offset_const(p,by: pitch); vvc_kernels.gradients(&sums[320*j],raw.offset_const(p,by: -pitch),p,q,p,q,raw.offset_const(q,by: pitch),cells) }
+    for j in 0..<Rows { for i in 0..<cells {
+        var want = [0;4]
+        for k in 0..<2 {
+            let p = raw.offset_const(first,by: (2*j-1+k)*pitch+2*i+k); let c = 2*Int(*p); let at = [pitch,1,pitch+1,pitch-1]
+            for d in 0..<4 { want[d] += size(c-Int(*raw.offset_const(p,by: at[d]))-Int(*raw.offset_const(p,by: -at[d]))) }
+        }
+        for d in 0..<4 { let got = Int(sums[320*j+80*d+i]); if got != want[d] { return fail("gradients",i,d,got,want[d]) } }
+    } }
+    var kinds = [u8(0);32]; vvc_kernels.classes<Rows>(&kinds[0],raw.as_const(&sums[0]),blocks,&bands[0],1-depth)
+    for x in 0..<blocks {
+        var t = [0;4]; for d in 0..<4 { for j in 0..<Rows { for i in 0..<4 { t[d] += Int(sums[320*j+80*d+2*x+i]) } } }
+        let v = t[0]; let h = t[1]; let d0 = t[2]; let d1 = t[3]; let straight = core.max(v,h); let less = core.min(v,h); let slant = core.max(d0,d1); let lean = core.min(d0,d1); let diagonal = slant*less > straight*lean
+        let most = if diagonal { slant } else { straight }; let least = if diagonal { lean } else { less }; let strength = if 2*most > 9*least { 2 } else { if most > 2*least { 1 } else { 0 } }
+        var class_ = Int(bands[core.min(15,((v+h)*(if Rows == 4 { 2 } else { 3 }))>>(depth-1))]); if strength > 0 { class_ += 5*(strength+(if diagonal { 0 } else { 2 })) }
+        let want = 4*class_+(if v > h { 0 } else { 1 })+(if d0 > d1 { 0 } else { 2 }); if Int(kinds[x]) != want { return fail("classes",x,Rows,Int(kinds[x]),want) }
+    }
+    return true
+}
+
+let large: [[Int;2];12] = [[3,0],[2,1],[2,0],[2,-1],[1,2],[1,1],[1,0],[1,-1],[1,-2],[0,3],[0,2],[0,1]]
+let little: [[Int;2];6] = [[2,0],[1,1],[1,0],[1,-1],[0,2],[0,1]]
+func adaptive<const Bytes: Bool>(_ r: inout Random) -> Bool {
+    let depth = if Bytes { 8 } else { 10 }; let n = if Bytes { 1 } else { 2 }; let top = (1<<depth)-1; let pitch = 144; var b = [i16(0);1584]; for i in 0..<1584 { b[i] = i16(r.sample(top)) }
+    let from = raw.as_const(&b[3*pitch+8]); let w = 8*(1+r.next(4)); var f = [[i16(0);16];100]; var k = [[i16(0);16];100]; let limits = [1<<depth,1<<(depth-3),1<<(depth-5),1<<(depth-7)]
+    for c in 0..<100 { for i in 0..<12 { f[c][i] = i16(r.next(256)-128); k[c][i] = i16(limits[r.next(4)]) } }
+    var kinds = [u8(0);8]; for i in 0..<8 { kinds[i] = u8(r.next(100)) }
+    var reach = [vvc_kernels.RowReach();4]; for i in 0..<4 { let room = r.next(5); reach[i] = vvc_kernels.RowReach(y1: 288*core.min(1,room),y2: 288*core.min(2,room),y3: 288*core.min(3,room),shift: if room == 0 { -10 } else { -7 }) }
+    for clip in 0..<2 {
+        var out = [u16(0);160]; let to = raw.cast<u16,u8>(&out[0]); var scratch = [i16(0);416]
+        if clip == 1 { vvc_kernels.adapt_luma<true,Bytes>(to,40*n,from,raw.as_const(&kinds[0]),raw.as_const(&f[0]),raw.as_const(&k[0]),&scratch[0],raw.as_const(&reach[0]),w,top) } else { vvc_kernels.adapt_luma<false,Bytes>(to,40*n,from,raw.as_const(&kinds[0]),raw.as_const(&f[0]),raw.as_const(&k[0]),&scratch[0],raw.as_const(&reach[0]),w,top) }
+        for y in 0..<4 { for x in 0..<w {
+            let q = raw.offset_const(from,by: y*pitch+x); let c = Int(*q); let kind = Int(kinds[x>>2]); let ys = [0,reach[y].y1/2,reach[y].y2/2,reach[y].y3/2]; var sum = 0
+            for i in 0..<12 { let at = ys[large[i][0]]+large[i][1]; var p = Int(*raw.offset_const(q,by: at))-c; var o = Int(*raw.offset_const(q,by: -at))-c; if clip == 1 { let m = Int(k[kind][i]); p = core.clamp(p,lower: -m,upper: m); o = core.clamp(o,lower: -m,upper: m) }; sum += Int(f[kind][i])*(p+o) }
+            let shift = -reach[y].shift; let want = core.clamp(c+((sum+(1<<(shift-1)))>>shift),lower: 0,upper: top); let got = get<Bytes>(raw.as_const(to),40*y+x); if got != want { return fail("adapt",x,y,got,want) }
+        } }
+    }
+    let cw = 4*(1+r.next(8)); let room = r.next(3); let y1 = core.min(1,room)*pitch; let y2 = core.min(2,room)*pitch; let shift = if room == 0 { 10 } else { 7 }; var fs = [i16(0);8]; var ks = [i16(0);48]; for i in 0..<6 { fs[i] = i16(r.next(256)-128); let m = i16(limits[r.next(4)]); for j in 0..<8 { ks[8*i+j] = m } }
+    var out = [u16(0);40]; let to = raw.cast<u16,u8>(&out[0]); vvc_kernels.adapt_chroma<Bytes>(to,from,2*y1,2*y2,raw.as_const(&fs[0]),raw.as_const(&ks[0]),0-shift,cw,top)
+    for x in 0..<cw {
+        let q = raw.offset_const(from,by: x); let c = Int(*q); var sum = 0
+        for i in 0..<6 { let at = [0,y1,y2][little[i][0]]+little[i][1]; let m = Int(ks[8*i]); sum += Int(fs[i])*(core.clamp(Int(*raw.offset_const(q,by: at))-c,lower: -m,upper: m)+core.clamp(Int(*raw.offset_const(q,by: -at))-c,lower: -m,upper: m)) }
+        let want = core.clamp(c+((sum+(1<<(shift-1)))>>shift),lower: 0,upper: top); let got = get<Bytes>(raw.as_const(to),x); if got != want { return fail("chroma",x,cw,got,want) }
+    }
+    fs[7] = 0; for i in 0..<7 { fs[i] = i16([-64,-32,-16,-8,-4,-2,-1,0,1,2,4,8,16,32,64][r.next(15)]); fs[7] -= fs[i] }
+    var old = [0;40]; for x in 0..<40 { old[x] = r.sample(top); set<Bytes>(to,x,old[x]) }
+    vvc_kernels.correct_chroma<Bytes>(to,from,2*y1,2*y2,raw.as_const(&fs[0]),cw,top,1<<(depth-1))
+    for x in 0..<40 {
+        let q = raw.offset_const(from,by: 2*x); var sum = 0; let at = [-y1,-1,1,y1-1,y1,y1+1,y2]; var want = old[x]
+        if x < cw { for i in 0..<7 { sum += Int(fs[i])*(Int(*raw.offset_const(q,by: at[i]))-Int(*q)) }; want = core.clamp(old[x]+core.clamp((sum+64)>>7,lower: -(1<<(depth-1)),upper: (1<<(depth-1))-1),lower: 0,upper: top) }
+        let got = get<Bytes>(raw.as_const(to),x); if got != want { return fail("correct",x,cw,got,want) }
+    }
+    return true
+}
+
+let weights: [[Int;7];3] = [[53,32,11,0,0,0,0],[58,45,32,19,6,0,0],[59,50,41,32,23,14,5]]
+let ranges: [[Int;7];3] = [[6,4,2,0,0,0,0],[6,5,4,3,2,0,0],[6,5,4,3,2,1,1]]
+func mean(_ p: borrowing [Int;8], _ q: borrowing [Int;8], _ lp: Int, _ lq: Int) -> Int {
+    if lp == 5 && lq == 5 { return (2*(p[0]+q[0]+p[1]+q[1]+p[2]+q[2])+p[3]+q[3]+p[4]+q[4]+8)>>4 }
+    if lp == lq { return (p[6]+p[5]+p[4]+p[3]+p[2]+p[1]+2*(p[0]+q[0])+q[1]+q[2]+q[3]+q[4]+q[5]+q[6]+8)>>4 }
+    if lp+lq == 12 { return (2*(p[0]+q[0]+p[1]+q[1])+p[2]+q[2]+p[3]+q[3]+p[4]+q[4]+p[5]+q[5]+8)>>4 }
+    if lp+lq == 8 { return (p[3]+p[2]+p[1]+p[0]+q[0]+q[1]+q[2]+q[3]+4)>>3 }
+    if lq == 7 { return (2*(p[2]+p[1]+p[0]+q[0])+p[0]+p[1]+q[1]+q[2]+q[3]+q[4]+q[5]+q[6]+8)>>4 }
+    return (p[6]+p[5]+p[4]+p[3]+p[2]+p[1]+2*(q[2]+q[1]+q[0]+p[0])+q[0]+q[1]+8)>>4
+}
+func long<const Rows: Bool, const Bytes: Bool>(_ r: inout Random) -> Bool {
+    let n = if Bytes { 1 } else { 2 }; let top = if Bytes { 255 } else { 1023 }; let lp = 3+2*r.next(3); let lq = if lp == 3 { 5+2*r.next(2) } else { 3+2*r.next(3) }; let tc = r.next(if Bytes { 99 } else { 396 })
+    let step = if Rows { 20 } else { 1 }; let along = if Rows { 1 } else { 20 }; var data = [u16(0);320]; let s = raw.cast<u16,u8>(&data[0]); var old = [0;320]; let base = r.sample(top); for i in 0..<320 { old[i] = if r.next(3) == 0 { r.sample(top) } else { core.clamp(base+r.next(60)-30,lower: 0,upper: top) }; set<Bytes>(s,i,old[i]) }
+    let edge = 8*step; var want = old
+    for k in 0..<4 {
+        var p = [0;8]; var q = [0;8]; for i in 0..<8 { p[i] = old[edge+k*along-(i+1)*step]; q[i] = old[edge+k*along+i*step] }
+        let m = mean(p,q,lp,lq); let ep = (p[lp]+p[lp-1]+1)>>1; let eq = (q[lq]+q[lq-1]+1)>>1
+        for i in 0..<lp { let g = weights[(lp-3)/2][i]; let d = (tc*ranges[(lp-3)/2][i])>>1; want[edge+k*along-(i+1)*step] = core.clamp((m*g+ep*(64-g)+32)>>6,lower: p[i]-d,upper: p[i]+d) }
+        for i in 0..<lq { let g = weights[(lq-3)/2][i]; let d = (tc*ranges[(lq-3)/2][i])>>1; want[edge+k*along+i*step] = core.clamp((m*g+eq*(64-g)+32)>>6,lower: q[i]-d,upper: q[i]+d) }
+    }
+    vvc_kernels.long<Rows,Bytes>(raw.offset(s,by: edge*n),20*n,lp,lq,tc)
+    for i in 0..<320 { let got = get<Bytes>(raw.as_const(s),i); if got != want[i] { return fail("long",10*lp+lq,i,got,want[i]) } }
+    return true
+}
+
+func brief<const Rows: Bool, const Bytes: Bool>(_ r: inout Random, _ seen: inout [Int;3]) -> Bool {
+    let n = if Bytes { 1 } else { 2 }; let top = if Bytes { 255 } else { 1023 }; let tc = r.next(if Bytes { 99 } else { 396 }); let beta = r.next(89)*(if Bytes { 1 } else { 4 }); let sides = [0,2,3,3][r.next(4)]
+    let step = if Rows { 20 } else { 1 }; let along = if Rows { 1 } else { 20 }; var data = [u16(0);320]; let s = raw.cast<u16,u8>(&data[0]); var old = [0;320]; let base = r.sample(top); let noise = [1,3,8,30,top][r.next(5)]; let jump = r.next(2*noise+30)-noise-15
+    for i in 0..<320 { let side = if Rows { i/20 >= 8 } else { i%20 >= 8 }; old[i] = if r.next(40) == 0 { r.sample(top) } else { core.clamp(base+r.next(noise)+(if side { jump } else { 0 }),lower: 0,upper: top) }; set<Bytes>(s,i,old[i]) }
+    let edge = 8*step; var want = old; brief_want(raw.as_const(&old),edge,step,along,tc,beta,sides,top,&want,&seen)
+    vvc_kernels.short<Rows,Bytes>(raw.offset(s,by: edge*n),20*n,tc,beta,sides)
+    for i in 0..<320 { let got = get<Bytes>(raw.as_const(s),i); if got != want[i] { return fail("short",tc,i,got,want[i]) } }
+    return true
+}
+func brief_want(_ v: *[Int;320], _ edge: Int, _ step: Int, _ along: Int, _ tc: Int, _ beta: Int, _ sides: Int, _ top: Int, _ want: *mut [Int;320], _ seen: inout [Int;3]) {
+    let e3 = edge+3*along
+    let p_first = gap((*v)[edge-3*step]+(*v)[edge-step],2*(*v)[edge-2*step]); let p_last = gap((*v)[e3-3*step]+(*v)[e3-step],2*(*v)[e3-2*step]); let q_first = gap((*v)[edge+2*step]+(*v)[edge],2*(*v)[edge+step]); let q_last = gap((*v)[e3+2*step]+(*v)[e3],2*(*v)[e3+step])
+    if p_first+p_last+q_first+q_last >= beta { seen[0] += 1; return }
+    var strong = sides&1 != 0
+    for k in 0..<2 {
+        let at = if k == 0 { edge } else { e3 }; let d = if k == 0 { p_first+q_first } else { p_last+q_last }
+        if 2*d >= beta>>2 || gap((*v)[at-4*step],(*v)[at-step])+gap((*v)[at],(*v)[at+3*step]) >= beta>>3 || gap((*v)[at-step],(*v)[at]) >= (5*tc+1)>>1 { strong = false }
+    }
+    let side = (beta+(beta>>1))>>3; let more_p = sides&2 != 0 && p_first+p_last < side; let more_q = sides&2 != 0 && q_first+q_last < side; seen[if strong { 1 } else { 2 }] += 1
+    for k in 0..<4 {
+        let at = edge+k*along; let p0 = (*v)[at-step]; let p1 = (*v)[at-2*step]; let p2 = (*v)[at-3*step]; let p3 = (*v)[at-4*step]; let q0 = (*v)[at]; let q1 = (*v)[at+step]; let q2 = (*v)[at+2*step]; let q3 = (*v)[at+3*step]
+        if strong {
+            (*want)[at-step] = core.clamp((p2+2*p1+2*p0+2*q0+q1+4)>>3,lower: p0-3*tc,upper: p0+3*tc); (*want)[at-2*step] = core.clamp((p2+p1+p0+q0+2)>>2,lower: p1-2*tc,upper: p1+2*tc); (*want)[at-3*step] = core.clamp((2*p3+3*p2+p1+p0+q0+4)>>3,lower: p2-tc,upper: p2+tc)
+            (*want)[at] = core.clamp((p1+2*p0+2*q0+2*q1+q2+4)>>3,lower: q0-3*tc,upper: q0+3*tc); (*want)[at+step] = core.clamp((p0+q0+q1+q2+2)>>2,lower: q1-2*tc,upper: q1+2*tc); (*want)[at+2*step] = core.clamp((p0+q0+q1+3*q2+2*q3+4)>>3,lower: q2-tc,upper: q2+tc); continue
+        }
+        var d = (9*(q0-p0)-3*(q1-p1)+8)>>4; if d >= 10*tc || d <= -10*tc { continue }
+        d = core.clamp(d,lower: -tc,upper: tc); let half = tc>>1; (*want)[at-step] = core.clamp(p0+d,lower: 0,upper: top); (*want)[at] = core.clamp(q0-d,lower: 0,upper: top)
+        if more_p { (*want)[at-2*step] = core.clamp(p1+core.clamp((((p2+p0+1)>>1)-p1+d)>>1,lower: -half,upper: half),lower: 0,upper: top) }
+        if more_q { (*want)[at+step] = core.clamp(q1+core.clamp((((q2+q0+1)>>1)-q1-d)>>1,lower: -half,upper: half),lower: 0,upper: top) }
+    }
+}
+func gap(_ a: Int, _ b: Int) -> Int { return if a > b { a-b } else { b-a } }
+func sign(_ v: Int) -> Int { return if v > 0 { 1 } else { if v < 0 { -1 } else { 0 } } }
+func log2(_ v: Int) -> Int { return 63-Int(core.leading_zeros(u64(v))) }
+func at(_ p: *i16, _ x: Int, _ y: Int) -> Int { return Int(*raw.offset_const(p,by: y*row+x)) }
+func flow<const Wide: Bool, const Bytes: Bool>(_ r: inout Random) -> Bool {
+    let w = if Wide { 16 } else { 8 }; let h = 8*(1+r.next(2)); let n = if Bytes { 1 } else { 2 }; let top = if Bytes { 255 } else { 1023 }; let shift = if Bytes { 7 } else { 5 }
+    var data = [[i16(0);2464];2]; let calm = r.next(4); let base = r.next(16368)
+    for x in 0..<2 { for i in 0..<2464 { data[x][i] = i16(if calm == 0 { r.next(24000)-6000 } else { if calm == 1 { base } else { base+r.next(64*calm)-r.next(400) } }) } }
+    let a = raw.as_const(&data[0][row+1]); let b = raw.as_const(&data[1][row+1]); var out = [u16(77);400]; let to = raw.cast<u16,u8>(&out[0]); for i in 0..<400 { set<Bytes>(to,i,77) }; var keep = [i16(0);512]; var sums = [i16(0);1440]
+    vvc_kernels.flow<Wide,Bytes>(to,24*n,a,b,h,&keep[0],&sums[0])
+    for y0 in 0..<(h/4) { for x0 in 0..<(w/4) {
+        var xx = 0; var yy = 0; var xy = 0; var xd = 0; var yd = 0
+        for j in 0..<6 { for i in 0..<6 {
+            let x = core.clamp(4*x0+i-1,lower: 0,upper: w-1); let y = core.clamp(4*y0+j-1,lower: 0,upper: h-1); let d = (at(a,x,y)>>4)-(at(b,x,y)>>4)
+            let gx = ((at(a,x+1,y)>>6)-(at(a,x-1,y)>>6)+(at(b,x+1,y)>>6)-(at(b,x-1,y)>>6))>>1; let gy = ((at(a,x,y+1)>>6)-(at(a,x,y-1)>>6)+(at(b,x,y+1)>>6)-(at(b,x,y-1)>>6))>>1
+            xx += gx*sign(gx); yy += gy*sign(gy); xy += sign(gy)*gx; xd -= sign(gx)*d; yd -= sign(gy)*d
+        } }
+        let vx = if xx > 0 { core.clamp((xd<<2)>>log2(xx),lower: -15,upper: 15) } else { 0 }; let vy = if yy > 0 { core.clamp(((yd<<2)-((vx*xy)>>1))>>log2(yy),lower: -15,upper: 15) } else { 0 }
+        for y in (4*y0)..<(4*y0+4) { for x in (4*x0)..<(4*x0+4) {
+            let more = vx*((at(a,x+1,y)>>6)-(at(a,x-1,y)>>6)-(at(b,x+1,y)>>6)+(at(b,x-1,y)>>6))+vy*((at(a,x,y+1)>>6)-(at(a,x,y-1)>>6)-(at(b,x,y+1)>>6)+(at(b,x,y-1)>>6))
+            let want = core.clamp((at(a,x,y)+at(b,x,y)+(1<<(shift-1))+more)>>shift,lower: 0,upper: top); let got = get<Bytes>(raw.as_const(to),24*y+x); if got != want { return fail("flow",x,y,got,want) }
+        } }
+    } }
+    for y in 0..<16 { for x in 0..<24 { if (x >= w || y >= h) && get<Bytes>(raw.as_const(to),24*y+x) != 77 { return fail("flow border",x,y,0,77) } } }
+    return true
+}
+func small<const Bytes: Bool>(_ r: inout Random) -> Bool {
+    let n = if Bytes { 1 } else { 2 }; let top = if Bytes { 255 } else { 1023 }; let up = if Bytes { 6 } else { 4 }; let w = [4,8,16][r.next(3)]; let h = [4,8,16][r.next(3)]
+    let pitch = 40; let count = (h+1)*pitch+8*((w+9)/8); var data = core.buffer<u8>(capacity: 0); if !core.try_resize_buffer(&data,count: count*n,fill: 0) { return false }; let s: *mut u8 = &data.mutable_span()[0]; for i in 0..<count { set<Bytes>(s,i,r.sample(top)) }
+    var out = [i16(7777);2448]; vvc_kernels.rim<Bytes>(&out[0],raw.as_const(s),pitch*n,w,h)
+    for y in 0..<(h+2) { for x in 0..<(w+2) { let edge = y == 0 || y == h+1 || x == 0 || x == w+1; let want = if edge { get<Bytes>(raw.as_const(s),y*pitch+x)<<up } else { 7777 }; let got = Int(out[y*row+x]); if got != want { return fail("rim",x,y,got,want) } } }
+    var a = [i16(0);2184]; var b = [i16(0);2184]; for i in 0..<2184 { a[i] = i16(r.next(24000)-6000); b[i] = i16(r.next(24000)-6000) }
+    var to = [u16(0);640]; let q = raw.cast<u16,u8>(&to[0]); for i in 0..<640 { set<Bytes>(q,i,77) }
+    let first = r.next(4000)-2000; let across = 2*(r.next(33)-16); let down = 2*(r.next(33)-16); let shift = if Bytes { 9 } else { 7 }
+    vvc_kernels.split<Bytes>(q,24*n,raw.as_const(&a[0]),raw.as_const(&b[0]),w,h,first,across,down)
+    for y in 0..<16 { for x in 0..<24 {
+        let m = core.clamp((first+x*across+y*down)>>3,lower: 0,upper: 8); let i = y*row+x; let want = if x < w && y < h { core.clamp((Int(a[i])*m+Int(b[i])*(8-m)+(1<<(shift-1)))>>shift,lower: 0,upper: top) } else { 77 }
+        let got = get<Bytes>(raw.as_const(q),24*y+x); if got != want { return fail("split",x,y,got,want) }
+    } }
+    return true
+}
+func others(_ r: inout Random) -> Bool {
+    var table = [u16(0);1024]; for i in 0..<1024 { table[i] = u16(r.next(1024)) }
+    let w = 4*(1+r.next(8)); let h = 1+r.next(8); var s = [u16(0);320]; for i in 0..<320 { s[i] = u16(r.sample(1023)) }; let old = s
+    const if vvc_kernels.has_map { vvc_kernels.map(raw.cast<u16,u8>(&s[0]),80,raw.as_const(&table[0]),w,h) }
+    for y in 0..<8 { for x in 0..<40 { let v = old[40*y+x]; let want = if vvc_kernels.has_map && x < w && y < h { table[Int(v)] } else { v }; if s[40*y+x] != want { return fail("map",x,y,Int(s[40*y+x]),Int(want)) } } }
+    let long = 1+r.next(70); let rows = 1+r.next(4); let even = long&1 == 0; var grid = [u8(7);320]; vvc_kernels.stamp(&grid[0],80,if even { 0x1234123412341234 } else { 0x5656565656565656 },long,rows)
+    for y in 0..<4 { for x in 0..<80 { let want = if x >= long || y >= rows { 7 } else { if !even { 0x56 } else { if x&1 == 0 { 0x34 } else { 0x12 } } }; if Int(grid[80*y+x]) != want { return fail("stamp",x,y,Int(grid[80*y+x]),want) } } }
+    var p = [i16(0);822]; for i in 0..<822 { p[i] = i16(r.next(24000)-6000) }; var d = [i8(0);32]; for i in 0..<32 { d[i] = i8(r.next(63)-31) }; var out = [i16(77);544]
+    vvc_kernels.correct(&out[0],raw.as_const(&p[row+1]),raw.as_const(&d[0]))
+    for y in 0..<4 { for x in 0..<8 {
+        let i = (y+1)*row+x+1; var want = 77
+        if x < 4 { let gx = (Int(p[i+1])>>6)-(Int(p[i-1])>>6); let gy = (Int(p[i+row])>>6)-(Int(p[i-row])>>6); want = Int(p[i])+core.clamp(gx*Int(d[8*y+2*x])+gy*Int(d[8*y+2*x+1]),lower: -8192,upper: 8191) }
+        if Int(out[y*row+x]) != want { return fail("correct",x,y,Int(out[y*row+x]),want) }
+    } }
+    return true
+}
+func grids(_ r: inout Random) -> Bool {
+    let columns = [1,2,4,8][r.next(4)]; let rows = 1+r.next(4); var item = [u8(0);24]; for i in 0..<24 { item[i] = u8(r.next(256)) }; var grid = [u8(7);800]; vvc_kernels.cells(&grid[0],200,raw.as_const(&item[0]),columns,rows)
+    for y in 0..<4 { for x in 0..<200 { let want = if x < 24*columns && y < rows { item[x%24] } else { u8(7) }; if grid[200*y+x] != want { return fail("cells",x,y,Int(grid[200*y+x]),Int(want)) } } }
+    let bytes = 2*(1+r.next(70)); var from = core.buffer<u8>(capacity: 0); if !core.try_resize_buffer(&from,count: (rows-1)*150+bytes,fill: 0) { return false }; let p: *mut u8 = &from.mutable_span()[0]; for i in 0..<((rows-1)*150+bytes) { *raw.offset(p,by: i) = u8(r.next(256)) }
+    for i in 0..<800 { grid[i] = 7 }; vvc_kernels.copy(&grid[0],200,raw.as_const(p),150,bytes,rows); const if vvc_kernels.has_fetch { vvc_kernels.fetch(raw.as_const(p),0,150,bytes,rows) }
+    for y in 0..<4 { for x in 0..<200 { let want = if x < bytes && y < rows { *raw.offset(p,by: 150*y+x) } else { u8(7) }; if grid[200*y+x] != want { return fail("copy",x,y,Int(grid[200*y+x]),Int(want)) } } }
+    return true
+}
+
+const tap_mismatch = 1
+const interpolation_mismatch = 2
+const classification_mismatch = 3
+const long_filter_mismatch = 4
+const distance_mismatch = 5
+const short_filter_mismatch = 6
+const insufficient_coverage = 7
+const flow_mismatch = 8
+const prediction_mismatch = 9
+
+func main() -> Int {
+    if !vvc_kernels.available() { print("The processor has no AVX2."); return 0 }
+    const if vvc_kernels.has_inter {
+        var r = Random()
+        for _ in 0..<60 {
+            if !taps<8,true,0>(&r) || !taps<4,true,0>(&r) || !taps<8,false,2>(&r) || !taps<4,false,2>(&r) || !taps<8,false,6>(&r) || !taps<4,false,6>(&r) { return tap_mismatch }
+            if !bilinear<true>(&r) || !bilinear<false>(&r) || !both_ways<true>(&r) || !both_ways<false>(&r) || !results<true>(&r) || !results<false>(&r) || !surround<true>(&r) || !surround<false>(&r) { return interpolation_mismatch }
+            if !classes<4>(&r,10) || !classes<3>(&r,10) || !classes<4>(&r,8) || !classes<3>(&r,8) || !adaptive<true>(&r) || !adaptive<false>(&r) { return classification_mismatch }
+            if !long<true,true>(&r) || !long<true,false>(&r) || !long<false,true>(&r) || !long<false,false>(&r) { return long_filter_mismatch }
+        }
+        for _ in 0..<200 { if !flow<true,true>(&r) || !flow<true,false>(&r) || !flow<false,true>(&r) || !flow<false,false>(&r) { return flow_mismatch } }
+        for _ in 0..<200 { if !small<true>(&r) || !small<false>(&r) || !others(&r) || !grids(&r) { return prediction_mismatch } }
+        var seen = [0;3]; for _ in 0..<600 { if !brief<true,true>(&r,&seen) || !brief<true,false>(&r,&seen) || !brief<false,true>(&r,&seen) || !brief<false,false>(&r,&seen) { return short_filter_mismatch } }
+        for i in 0..<3 { if seen[i] < 100 { print("short \(seen[0]) \(seen[1]) \(seen[2])"); return insufficient_coverage } }
+        for _ in 0..<8 { if !distance(&r) { return distance_mismatch } }
+    }
+    return 0
+}

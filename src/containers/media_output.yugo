@@ -1,0 +1,77 @@
+import core
+import packet_stream
+import system
+import media_error
+
+public protocol Sink {
+    mutating func append(_ bytes: ReadSpan<u8>) -> Result<(),i32>
+    func position() -> Int
+    func seekable() -> Bool { return false }
+    mutating func patch(_ offset: Int, _ bytes: ReadSpan<u8>) -> Result<(),i32> { return .err(media_error.unsupported) }
+    mutating func finish() -> Result<(),i32>
+}
+
+let gather: Int = 1048576
+struct FileSink: Sink {
+    var file: system.File; var held: core.Buffer<u8>; var written: Int = 0
+    func position() -> Int { return self.written+self.held.count() }
+    func seekable() -> Bool { return true }
+    mutating func write(_ bytes: ReadSpan<u8>, _ offset: Int) -> Result<(),i32> {
+        var done = 0
+        while done < bytes.count {
+            switch self.file.write_at(bytes[done..<bytes.count],offset: offset+done) {
+            case .err(let e): return .err(-i32(e.native_code))
+            case .ok(let n): if n <= 0 { return .err(media_error.io_error) }; done += n
+            }
+        }
+        return .ok(())
+    }
+    mutating func flush() -> Result<(),i32> {
+        let whole = core.replace(&self.held,core.buffer<u8>(capacity: 0))
+        self.write(whole.span(),self.written)?
+        self.written += whole.count(); self.held = consume whole; self.held.clear()
+        return .ok(())
+    }
+    mutating func append(_ bytes: ReadSpan<u8>) -> Result<(),i32> {
+        if self.held.count()+bytes.count > gather { self.flush()? }
+        if bytes.count >= gather { self.write(bytes,self.written)?; self.written += bytes.count; return .ok(()) }
+        return packet_stream.append(&self.held,bytes)
+    }
+    mutating func patch(_ offset: Int, _ bytes: ReadSpan<u8>) -> Result<(),i32> {
+        if offset < 0 || offset > self.position()-bytes.count { return .err(media_error.invalid_input) }
+        if offset+bytes.count > self.written { self.flush()? }
+        return self.write(bytes,offset)
+    }
+    mutating func finish() -> Result<(),i32> {
+        self.flush()?
+        if case .err(let e) = self.file.close() { return .err(-i32(e.native_code)) }
+        return .ok(())
+    }
+}
+struct StreamSink: Sink {
+    var file: system.File; var written: Int = 0
+    func position() -> Int { return self.written }
+    mutating func append(_ bytes: ReadSpan<u8>) -> Result<(),i32> {
+        var done = 0
+        while done < bytes.count {
+            switch self.file.write(bytes[done..<bytes.count]) {
+            case .err(let e): return .err(-i32(e.native_code))
+            case .ok(let n): if n <= 0 { return .err(media_error.io_error) }; done += n
+            }
+        }
+        self.written += bytes.count
+        return .ok(())
+    }
+    mutating func finish() -> Result<(),i32> { return .ok(()) }
+}
+
+public unsafe func create(_ path: ReadSpan<u8>, replace: Bool = false) -> Result<Unique<any Sink & Send>,i32> {
+    switch system.open_with(path,options: system.OpenOptions(access: .write,creation: if replace { .create } else { .create_new },truncate: replace),allocator: core.allocator()) {
+    case .err(let e): return .err(-i32(e.native_code))
+    case .ok(let fd): return .ok(Unique<any Sink & Send>(core.unique(FileSink(file: system.adopt_descriptor(fd),held: core.buffer<u8>(capacity: 0)))))
+    }
+}
+
+public unsafe func stream(_ descriptor: Int) -> Unique<any Sink & Send> {
+    return Unique<any Sink & Send>(core.unique(StreamSink(file: system.adopt_descriptor(descriptor))))
+}

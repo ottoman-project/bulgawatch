@@ -1,0 +1,16 @@
+// A pointer that assembly loads from memory loses its allocation in the
+// interpreter (R0001). The compiled program returns 0.
+unsafe module
+import core
+
+@repr("C") struct Frame { var bytes: *u8 }
+func main() -> Int {
+    let data: [u8;4] = [7,2,3,4]
+    var frame = Frame(bytes: &data[0]); let at = &frame
+    let value = asm -> (value: u64) {
+        var from: r
+        mov from, [at]
+        movzx value.d, [from].b
+    }
+    return Int(value)-7
+}

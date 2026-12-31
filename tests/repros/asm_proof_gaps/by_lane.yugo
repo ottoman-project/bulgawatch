@@ -1,0 +1,26 @@
+// yugoc --verify: multiplying by one lane has no verification model.
+import core
+@verify unsafe func multiply(_ dst: WriteSpan<i16>)
+    requires dst.count >= 8
+    modifies dst
+{
+    asm {
+        var a: v
+        ldr a.q, [dst]
+        mul a.8h, a.8h, a.h[1]
+        str a.q, [dst]
+    }
+}
+@verify unsafe func subtract(_ dst: WriteSpan<u16>)
+    requires dst.count >= 8
+    modifies dst
+{
+    asm {
+        var a, b: v
+        ldr a.q, [dst]
+        movi b.4s, #0
+        umlsl b.4s, a.4h, a.h[1]
+        str b.q, [dst]
+    }
+}
+func main() { }

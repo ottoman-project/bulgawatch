@@ -1,0 +1,61 @@
+import core
+import probe_status
+import resume
+import system
+
+func test_format() {
+    let entry = resume.Entry(position: 2530.125, duration: 7200.0, engine: 1, audio: 2, subtitle: 4,
+        subtitle_delay: -350, subtitle_visible: false)
+    let bytes = resume.encode(entry)
+    if let copy = resume.decode(bytes.span()) {
+        assert(copy.position == 2530.125 && copy.duration == 7200.0 && copy.engine == 1 && copy.audio == 2)
+        assert(copy.subtitle == 4 && copy.subtitle_delay == -350 && !copy.subtitle_visible)
+    } else { assert(false) }
+    let whole = bytes.span()
+    for count in 0..<whole.count {
+        if case .some(_) = resume.decode(whole[0..<count]) { assert(false) }
+    }
+    for text in ["bulgawatch-resume 2\nend\n", "bulgawatch-resume 1\nposition-ms\nend\n",
+        "bulgawatch-resume 1\nposition-ms 1x\nend\n", "bulgawatch-resume 1\nposition-ms -5\nend\n",
+        "bulgawatch-resume 1\nposition-ms 9999999999999999\nend\n", "bulgawatch-resume 1\naudio -2\nend\n"] {
+        if case .some(_) = resume.decode(core.string_bytes(text)) { assert(false) }
+    }
+    if case .none = resume.decode(core.string_bytes("bulgawatch-resume 1\nfuture 7\nend\n")) { assert(false) }
+}
+func test_limits() {
+    assert(!resume.worth_keeping(59.9, 600.0) && resume.worth_keeping(60.0, 600.0))
+    assert(resume.worth_keeping(570.0, 600.0) && !resume.worth_keeping(571.0, 600.0))
+    assert(!resume.worth_keeping(100.0, 299.0) && !resume.worth_keeping(100.0, 0.0))
+}
+func test_files(_ arguments: borrowing core.Array<core.Array<u8>>) uses system.Files, system.Environment, system.Clock {
+    let first = arguments[1].span(); let moved = arguments[2].span(); let other = arguments[3].span()
+    var store = resume.open(first, 600.0, enabled: true, time: 0.0)
+    assert(store.active() && !store.found)
+    assert(!store.due(false, 29.0) && store.due(false, 30.0))
+    store.entry.position = 100.0; store.save(30.0)
+    assert(!store.due(false, 59.0) && store.due(true, 59.0) && !store.due(true, 200.0))
+    store.entry.position = 200.0; store.entry.audio = 3; store.save(60.0)
+    let again = resume.open(moved, 600.0, enabled: true, time: 0.0)
+    assert(again.found && again.entry.position == 200.0 && again.entry.audio == 3)
+    assert(!resume.open(other, 600.0, enabled: true, time: 0.0).found)
+    assert(!resume.open(first, 600.0, enabled: false, time: 0.0).active())
+    assert(!resume.open(first, 200.0, enabled: true, time: 0.0).active())
+    assert(!resume.open(core.string_bytes("/dev/null"), 600.0, enabled: true, time: 0.0).active())
+    let wall = switch system.Clock.wall() { case .ok(let t): t.seconds; case .err(_): 0 }
+    store.prune(wall + 31000000)
+    assert(resume.open(first, 600.0, enabled: true, time: 0.0).found)
+    store.prune(wall + 32000000)
+    assert(!resume.open(first, 600.0, enabled: true, time: 0.0).found)
+    store.save(90.0); store.entry.position = 590.0; store.save(91.0)
+    store.save(92.0)
+    assert(!resume.open(first, 600.0, enabled: true, time: 0.0).found)
+}
+func main() -> Int {
+    test_format(); test_limits()
+    switch system.Environment.arguments(allocator: core.system_allocator()) {
+        case .err(_): return probe_status.failure
+        case .ok(let arguments): test_files(arguments)
+    }
+    print("resume positions passed")
+    return 0
+}

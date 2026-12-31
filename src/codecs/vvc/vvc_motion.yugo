@@ -1,0 +1,450 @@
+unsafe module
+import core
+import raw
+import vvc_header
+import vvc_intra
+import vvc_kernels
+import vvc_partition
+import vvc_reach
+import vvc_records
+
+public struct Vector: core.Equatable { public var x: i32 = 0; public var y: i32 = 0 }
+
+public struct Field {
+    public var mv: [Vector;2] = [Vector();2]; public var reference: [i8;2] = [i8(-1);2]; public var picture: [i8;2] = [i8(-1);2]; public var copy: Bool = false
+    public var half: Bool = false; public var bcw: u8 = 0; public var model: u8 = 0
+    func inter() -> Bool { return self.reference[0] >= 0 || self.reference[1] >= 0 }
+}
+
+package struct Model { package var points: [[Vector;3];2]; package var steps: [[i32;4];2]; package var lw: u8; package var lh: u8; package var prof: [Bool;2] }
+
+package struct Past { package var mv: [Vector;2]; package var distance: [i32;2]; package var used: u32 }
+
+package struct Lists {
+    package var past: *Past; package var past_stride: Int = 0
+    package var bipredicted: Bool = false; package var active: [Int;2] = [0;2]; package var poc: [[i32;16];2] = [[i32(0);16];2]; package var slot: [[i8;16];2] = [[i8(-1);16];2]
+    package var long: [Int;2] = [0;2]; package var scaled: [Int;2] = [0;2]; package var weighted: [Int;2] = [0;2]
+    package var now: i32 = 0; package var symmetric: [i8;2] = [i8(-1);2]; package var forward: Bool = false
+    package var temporal: Bool = false; package var from_l0: Bool = true; package var past_poc: i32 = 0
+    package var merges: Int = 6; package var subblock_merges: Int = 0; package var level: Int = 2; package var copies: Int = 0; package var full: Bool = false
+    package var subblock_temporal: Bool = false; package var affine: Bool = false; package var affine6: Bool = false
+    package var refine: Bool = false; package var flow: Bool = false; package var prof: Bool = false
+    package var x1: Int = 0; package var y1: Int = 0
+}
+
+package struct Move {
+    package var field: Field = Field(); package var subblocks: Bool = false; package var refine: Bool = false; package var flow: Bool = false
+    package var parts: [Vector;2] = [Vector();2]; package var references: [i8;2] = [i8(0);2]; package var lists: [u8;2] = [u8(0);2]
+}
+
+package struct Board {
+    package var fields: *mut Field; package var origins: *mut u32; package var models: *mut Model; package var past: *mut Past
+    package var stride: Int = 0; package var wide: Int = 0; package var past_stride: Int = 0; package var width: Int = 0; package var height: Int = 0; package var ctb: Int = 7
+}
+package func model(_ b: *Board, _ x: Int, _ y: Int) -> *mut Model { return raw.offset((*b).models,by: (y>>3)*(*b).wide+(x>>3)) }
+
+public struct Copies {
+    package var list: [Vector;5] = [Vector();5]; package var count: Int = 0
+    mutating func add(_ v: Vector) {
+        var at = 0; while at < self.count && self.list[at] != v { at += 1 }
+        if at == self.count && self.count < 5 { self.count += 1 }
+        else { if at == self.count { at = 0 }; for i in (at+1)..<self.count { self.list[i-1] = self.list[i] } }
+        self.list[self.count-1] = v
+    }
+    package mutating func vector(_ u: vvc_records.Unit, _ m: vvc_records.Motion, _ most: Int, _ left: Optional<Vector>, _ up: Optional<Vector>) -> Vector {
+        var c = [Vector();8]; var n = 0; let large = Int(u.lw+u.lh) > 4; let index = Int(if m.merge { m.index } else { m.predictor[0] })
+        if large {
+            if case .some(let v) = left { c[0] = v; n = 1 }
+            if case .some(let v) = up { if n == 0 || c[0] != v { c[n] = v; n += 1 } }
+        }
+        let near = n
+        for i in 0..<self.count {
+            if n >= most { break }
+            let v = self.list[self.count-1-i]
+            if i == 0 && ((near > 0 && c[0] == v) || (near > 1 && c[1] == v)) { continue }
+            c[n] = v; n += 1
+        }
+        var v = c[index]
+        if !m.merge { v = moved(v,m.difference[0],m.difference[1],m.shift) }
+        if large { self.add(v) }
+        return v
+    }
+}
+func steps(_ v: i32, _ k: Int) -> Int { let size = Int(if v < 0 { -v } else { v }); let near = ((size+(1<<k>>1)-(if k > 0 { 1 } else { 0 }))>>k)<<k; return if v < 0 { -near } else { near } }
+
+func rounded(_ v: Vector, _ shift: u8) -> Vector { return Vector(x: i32(steps(v.x,Int(shift))),y: i32(steps(v.y,Int(shift)))) }
+func wrapped(_ v: Int) -> i32 { let s = v&262143; return i32(if s >= 131072 { s-262144 } else { s }) }
+func moved(_ v: Vector, _ dx: i32, _ dy: i32, _ shift: u8) -> Vector {
+    let k = Int(shift); return Vector(x: wrapped(steps(v.x,k)+(Int(dx)<<k)),y: wrapped(steps(v.y,k)+(Int(dy)<<k)))
+}
+func clip(_ v: Int) -> i32 { return i32(core.clamp(v,lower: -131072,upper: 131071)) }
+package func halved(_ v: Int, _ k: Int) -> Int { let size = ((if v < 0 { -v } else { v })+(1<<k>>1)-1)>>k; return if v < 0 { -size } else { size } }
+func same(_ a: Field, _ b: Field) -> Bool { return a.reference[0] == b.reference[0] && a.reference[1] == b.reference[1] && a.mv[0] == b.mv[0] && a.mv[1] == b.mv[1] }
+
+struct Ratio { let factor: Int }
+func ratio(_ b: i32, _ d: i32) -> Ratio {
+    let td = core.clamp(Int(d),lower: -128,upper: 127); let tb = core.clamp(Int(b),lower: -128,upper: 127); if td == 0 { return Ratio(factor: 256) }
+    let tx = (16384+((if td < 0 { -td } else { td })>>1))/td; return Ratio(factor: core.clamp((tb*tx+32)>>6,lower: -4096,upper: 4095))
+}
+func scale(_ v: i32, _ r: Ratio) -> i32 { let p = r.factor*Int(v); return clip((p+128-(if p >= 0 { 1 } else { 0 }))>>8) }
+
+func short(_ v: i32) -> i32 {
+    let s = v>>17; let f = 31-i32(core.leading_zeros(u32((v^s)|31)))-4; let mask = (i32(-1)<<f)>>1; return (v+((i32(1)<<f)>>2))&mask
+}
+
+struct Place { let x: Int; let y: Int; let w: Int; let h: Int; let e: vvc_intra.Edges }
+struct Near { var a0: *Field; var a1: *Field; var a2: *Field; var b0: *Field; var b1: *Field; var b2: *Field; var b3: *Field }
+
+struct Control { var points: [[Vector;3];2] = [[Vector();3];2]; var reference: [i8;2] = [i8(-1);2]; var bcw: u8 = 0; var model: u8 = 1 }
+
+package struct Walker {
+    package let l: *Lists; package let b: *Board
+    package var reach: vvc_reach.Reach = vvc_reach.Reach(); var copies: Copies = Copies()
+    var history: [Field;5] = [Field();5]; var count: Int = 0
+
+    func cell(_ x: Int, _ y: Int) -> *mut Field { return raw.offset((*self.b).fields,by: (y>>2)*(*self.b).stride+(x>>2)) }
+    func at(_ p: Place, _ x: Int, _ y: Int, _ present: Bool, _ merging: Bool) -> *Field {
+        if !present { return nil }
+        if merging { let k = (*self.l).level; if x>>k == p.x>>k && y>>k == p.y>>k { return nil } }
+        let f = raw.as_const(self.cell(x,y)); return if (*f).inter() { f } else { nil }
+    }
+    func near(_ p: Place, _ merging: Bool) -> Near {
+        let e = p.e; let left = e.left > 0; let up = e.above > 0; let bottom = p.y+p.h; let right = p.x+p.w
+        return Near(a0: self.at(p,p.x-1,bottom,e.left > p.h,merging),a1: self.at(p,p.x-1,bottom-1,left,merging),a2: self.at(p,p.x-1,p.y,left,merging),
+            b0: self.at(p,right,p.y-1,e.above > p.w,merging),b1: self.at(p,right-1,p.y-1,up,merging),b2: self.at(p,p.x-1,p.y-1,e.corner,merging),b3: self.at(p,p.x,p.y-1,up,merging))
+    }
+
+    func collocated(_ x: Int, _ y: Int, _ list: Int, _ reference: Int, _ subblock: Bool) -> Optional<Vector> {
+        let l = self.l; let q = *raw.offset_const((*l).past,by: (y>>3)*(*l).past_stride+(x>>3)); let used = Int(q.used)
+        if used&3 == 0 { return .none }
+        var k = list
+        if !subblock { if used&1 == 0 { k = 1 } else if used&2 == 0 { k = 0 } else if !(*l).forward { k = if (*l).from_l0 { 1 } else { 0 } } }
+        else if used>>list&1 == 0 { if !(*l).forward { return .none }; k = 1-list }
+        let long = (*l).long[list]>>reference&1; if long != used>>(k+2)&1 { return .none }
+        let v = q.mv[k]; let now = (*l).now-(*l).poc[list][reference]
+        if long != 0 || q.distance[k] == now { return .some(v) }
+        let r = ratio(now,q.distance[k]); return .some(Vector(x: scale(v.x,r),y: scale(v.y,r)))
+    }
+    func corner(_ p: Place, _ list: Int, _ reference: Int) -> Optional<Vector> {
+        let x = p.x+p.w; let y = p.y+p.h; let k = (*self.b).ctb
+        if p.y>>k != y>>k || y >= (*self.l).y1 || x >= (*self.l).x1 { return .none }
+        return self.collocated(x,y,list,reference,false)
+    }
+    func temporal(_ p: Place, _ list: Int, _ reference: Int) -> Optional<Vector> {
+        if !(*self.l).temporal || p.w*p.h <= 32 { return .none }
+        if case .some(let v) = self.corner(p,list,reference) { return .some(v) }
+        return self.collocated(p.x+(p.w>>1),p.y+(p.h>>1),list,reference,false)
+    }
+
+    func merges(_ p: Place, _ last: Int) -> [Field;6] {
+        var c = [Field();6]; var n = 0; let l = self.l; let q = self.near(p,true); let most = (*l).merges
+        let a1 = if q.a1 != nil { *q.a1 } else { Field() }; let b1 = if q.b1 != nil { *q.b1 } else { Field() }; let has_a = q.a1 != nil; let has_b = q.b1 != nil
+        if has_b { c[n] = b1; n += 1 }
+        if has_a && !(has_b && same(a1,b1)) { c[n] = a1; n += 1 }
+        if q.b0 != nil { let f = *q.b0; if !(has_b && same(f,b1)) { c[n] = f; n += 1 } }
+        if q.a0 != nil { let f = *q.a0; if !(has_a && same(f,a1)) { c[n] = f; n += 1 } }
+        if n < 4 && q.b2 != nil { let f = *q.b2; if !(has_a && same(f,a1)) && !(has_b && same(f,b1)) { c[n] = f; n += 1 } }
+        for i in 0..<n { c[i].model = 0 }
+        if n > last { return c }
+        if (*l).temporal && p.w*p.h > 32 {
+            var f = Field()
+            for x in 0..<(if (*l).bipredicted { 2 } else { 1 }) { if case .some(let v) = self.temporal(p,x,0) { f.mv[x] = v; f.reference[x] = 0 } }
+            if f.inter() { c[n] = f; n += 1 }
+        }
+        if n > last { return c }
+        for i in 0..<self.count {
+            if n >= most-1 { break }
+            let f = self.history[self.count-1-i]
+            if i < 2 && ((has_a && same(f,a1)) || (has_b && same(f,b1))) { continue }
+            c[n] = f; n += 1
+        }
+        if n > last { return c }
+        if n > 1 && n < most {
+            var f = Field(); f.half = c[0].half && c[1].half
+            for x in 0..<2 {
+                let i = c[0].reference[x]; let j = c[1].reference[x]; if i < 0 && j < 0 { continue }
+                f.reference[x] = if i >= 0 { i } else { j }
+                f.mv[x] = if i >= 0 && j >= 0 { Vector(x: i32(halved(Int(c[0].mv[x].x)+Int(c[1].mv[x].x),1)),y: i32(halved(Int(c[0].mv[x].y)+Int(c[1].mv[x].y),1))) } else { if i >= 0 { c[0].mv[x] } else { c[1].mv[x] } }
+            }
+            c[n] = f; n += 1
+        }
+        var zero = 0; let count = if (*l).bipredicted { core.min((*l).active[0],(*l).active[1]) } else { (*l).active[0] }
+        while n <= last { var f = Field(); let i = i8(if zero < count { zero } else { 0 }); f.reference[0] = i; if (*l).bipredicted { f.reference[1] = i }; c[n] = f; n += 1; zero += 1 }
+        return c
+    }
+    func extend(_ f: inout Field, _ m: vvc_records.Motion) {
+        let l = self.l; let size = i32(1)<<(i32(m.distance)+(if (*l).full { 4 } else { 2 })); let v = if m.direction&1 != 0 { -size } else { size }; let across = m.direction < 2
+        var d = [v;2]
+        if f.reference[0] >= 0 && f.reference[1] >= 0 {
+            let r0 = Int(f.reference[0]); let r1 = Int(f.reference[1]); let p0 = (*l).now-(*l).poc[0][r0]; let p1 = (*l).now-(*l).poc[1][r1]
+            if p0 != p1 {
+                let far = (if p0 < 0 { -p0 } else { p0 }) >= (if p1 < 0 { -p1 } else { p1 }); let long = (*l).long[0]>>r0&1 != 0 || (*l).long[1]>>r1&1 != 0
+                let other = if long { if (p0 > 0) == (p1 > 0) && (p0 < 0) == (p1 < 0) { v } else { -v } } else { scale(v,if far { ratio(p1,p0) } else { ratio(p0,p1) }) }
+                d[if far { 1 } else { 0 }] = other
+            }
+        }
+        for x in 0..<2 { if f.reference[x] >= 0 { if across { f.mv[x].x = clip(Int(f.mv[x].x)+Int(d[x])) } else { f.mv[x].y = clip(Int(f.mv[x].y)+Int(d[x])) } } }
+    }
+    func matching(_ f: *Field, _ list: Int, _ poc: i32) -> Optional<Vector> {
+        if f == nil { return .none }
+        for i in 0..<2 { let x = if i == 0 { list } else { 1-list }; let r = Int((*f).reference[x]); if r >= 0 && (*self.l).poc[x][r] == poc { return .some((*f).mv[x]) } }
+        return .none
+    }
+    func predictor(_ p: Place, _ q: borrowing Near, _ list: Int, _ reference: Int, _ index: Int, _ shift: u8) -> Vector {
+        let poc = (*self.l).poc[list][reference]; var c = [Vector();4]; var n = 0
+        var a = self.matching(q.a0,list,poc); if case .none = a { a = self.matching(q.a1,list,poc) }
+        if case .some(let v) = a { c[0] = rounded(v,shift); n = 1 }
+        var b = self.matching(q.b0,list,poc); if case .none = b { b = self.matching(q.b1,list,poc) }; if case .none = b { b = self.matching(q.b2,list,poc) }
+        if case .some(let v) = b { let r = rounded(v,shift); if n == 0 || r != c[0] { c[n] = r; n += 1 } }
+        if n > index { return c[index] }
+        if n < 2 { if case .some(let v) = self.temporal(p,list,reference) { c[n] = rounded(v,shift); n += 1 } }
+        for i in 0..<core.min(4,self.count) { for k in 0..<2 {
+            if n >= 2 { break }
+            let x = if k == 0 { list } else { 1-list }; let r = Int(self.history[i].reference[x])
+            if r >= 0 && (*self.l).poc[x][r] == poc { c[n] = rounded(self.history[i].mv[x],shift); n += 1 }
+        } }
+        return c[index]
+    }
+    mutating func remember(_ f: Field) {
+        var at = 0; while at < self.count && !same(self.history[at],f) { at += 1 }
+        if at == self.count && self.count < 5 { self.count += 1 }
+        else { if at == self.count { at = 0 }; for i in (at+1)..<self.count { self.history[i-1] = self.history[i] } }
+        self.history[self.count-1] = f
+    }
+
+    func inherited(_ f: *Field, _ nx: Int, _ ny: Int, _ list: Int, _ p: Place, _ count: Int) -> [Vector;3] {
+        let b = self.b; let origin = Int(*raw.offset((*b).origins,by: (ny>>2)*(*b).stride+(nx>>2))); let x = (origin%(*b).stride)<<2; var y = (origin/(*b).stride)<<2
+        let m = raw.as_const(model(b,x,y)); let lw = Int((*m).lw); let lh = Int((*m).lh); let bottom = y+(1<<lh); let border = bottom == p.y && bottom&((1<<(*b).ctb)-1) == 0
+        var v0 = (*m).points[list][0]; var v1 = (*m).points[list][1]
+        if border { v0 = (*self.cell(x,bottom-1)).mv[list]; v1 = (*self.cell(x+(1<<lw)-1,bottom-1)).mv[list] }
+        let hx = Int(v1.x-v0.x)<<(7-lw); let vx = Int(v1.y-v0.y)<<(7-lw); var hy = -vx; var vy = hx
+        if !border && (*f).model == 2 { let v2 = (*m).points[list][2]; hy = Int(v2.x-v0.x)<<(7-lh); vy = Int(v2.y-v0.y)<<(7-lh) }
+        if border { y = p.y }
+        var out = [Vector();3]
+        for i in 0..<count {
+            let dx = p.x-x+(if i == 1 { p.w } else { 0 }); let dy = p.y-y+(if i == 2 { p.h } else { 0 })
+            out[i] = Vector(x: clip(halved((Int(v0.x)<<7)+hx*dx+hy*dy,7)),y: clip(halved((Int(v0.y)<<7)+vx*dx+vy*dy,7)))
+        }
+        return out
+    }
+    func neighbour(_ f: *Field, _ nx: Int, _ ny: Int, _ p: Place) -> Control {
+        var c = Control(); c.reference = (*f).reference; c.bcw = (*f).bcw; c.model = (*f).model
+        for x in 0..<2 { if c.reference[x] >= 0 { c.points[x] = self.inherited(f,nx,ny,x,p,Int(c.model)+1) } }
+        return c
+    }
+    func affine_merge(_ p: Place, _ index: Int, _ q: borrowing Near) -> Control {
+        var n = 0; let right = p.x+p.w; let bottom = p.y+p.h
+        for i in 0..<2 { let f = if i == 0 { q.a0 } else { q.a1 }; if f != nil && (*f).model > 0 { if n == index { return self.neighbour(f,p.x-1,bottom-i,p) }; n += 1; break } }
+        for i in 0..<3 { let f = if i == 0 { q.b0 } else { if i == 1 { q.b1 } else { q.b2 } }; if f != nil && (*f).model > 0 { if n == index { return self.neighbour(f,if i == 0 { right } else { if i == 1 { right-1 } else { p.x-1 } },p.y-1,p) }; n += 1; break } }
+        var c = [Field();4]
+        c[0] = if q.b2 != nil { *q.b2 } else { if q.b3 != nil { *q.b3 } else { if q.a2 != nil { *q.a2 } else { Field() } } }
+        c[1] = if q.b1 != nil { *q.b1 } else { if q.b0 != nil { *q.b0 } else { Field() } }; c[2] = if q.a1 != nil { *q.a1 } else { if q.a0 != nil { *q.a0 } else { Field() } }
+        if (*self.l).temporal { for x in 0..<(if (*self.l).bipredicted { 2 } else { 1 }) { if case .some(let v) = self.corner(p,x,0) { c[3].mv[x] = v; c[3].reference[x] = 0 } } }
+        let sets: [[u8;3];6] = [[0,1,2],[0,1,3],[0,2,3],[1,2,3],[0,1,1],[0,2,2]]
+        for k in (if (*self.l).affine6 { 0 } else { 4 })..<6 {
+            let i = Int(sets[k][0]); let j = Int(sets[k][1]); let m = Int(sets[k][2]); var r = Control(); r.model = if k < 4 { 2 } else { 1 }
+            for x in 0..<2 {
+                let reference = c[i].reference[x]; if reference < 0 || c[j].reference[x] != reference || c[m].reference[x] != reference { continue }
+                r.reference[x] = reference; let v0 = c[0].mv[x]; let v1 = c[1].mv[x]; let v2 = c[2].mv[x]; let v3 = c[3].mv[x]
+                r.points[x] = [v0,v1,v2]
+                if k == 1 { r.points[x][2] = Vector(x: clip(Int(v3.x+v0.x-v1.x)),y: clip(Int(v3.y+v0.y-v1.y))) }
+                if k == 2 { r.points[x][1] = Vector(x: clip(Int(v3.x+v0.x-v2.x)),y: clip(Int(v3.y+v0.y-v2.y))) }
+                if k == 3 { r.points[x][0] = Vector(x: clip(Int(v1.x+v2.x-v3.x)),y: clip(Int(v1.y+v2.y-v3.y))) }
+                if k == 5 {
+                    let dx = ((Int(v2.y-v0.y)<<7)*p.w)/p.h; let dy = ((Int(v2.x-v0.x)<<7)*p.w)/p.h
+                    r.points[x][1] = Vector(x: clip(halved((Int(v0.x)<<7)+dx,7)),y: clip(halved((Int(v0.y)<<7)-dy,7)))
+                }
+            }
+            if r.reference[0] < 0 && r.reference[1] < 0 { continue }
+            if r.reference[0] >= 0 && r.reference[1] >= 0 { r.bcw = c[i].bcw }
+            if n == index { return r }; n += 1
+        }
+        var zero = Control(); zero.reference[0] = 0; if (*self.l).bipredicted { zero.reference[1] = 0 }
+        return zero
+    }
+    func affine_predictor(_ p: Place, _ q: borrowing Near, _ list: Int, _ reference: Int, _ index: Int, _ model: Int, _ shift: u8) -> [Vector;3] {
+        let poc = (*self.l).poc[list][reference]; let right = p.x+p.w; let bottom = p.y+p.h; var n = 0
+        for side in 0..<2 { for i in 0..<(if side == 0 { 2 } else { 3 }) {
+            let f = if side == 0 { if i == 0 { q.a0 } else { q.a1 } } else { if i == 0 { q.b0 } else { if i == 1 { q.b1 } else { q.b2 } } }
+            if f == nil || (*f).model == 0 { continue }
+            var x = -1; for k in 0..<2 { let y = if k == 0 { list } else { 1-list }; let r = Int((*f).reference[y]); if x < 0 && r >= 0 && (*self.l).poc[y][r] == poc { x = y } }
+            if x < 0 { continue }
+            if n == index {
+                var v = if side == 0 { self.inherited(f,p.x-1,bottom-i,x,p,model+1) } else { self.inherited(f,if i == 0 { right } else { if i == 1 { right-1 } else { p.x-1 } },p.y-1,x,p,model+1) }
+                for k in 0..<3 { v[k] = rounded(v[k],shift) }; return v
+            }
+            n += 1; break
+        } }
+        var c = [Vector();3]; var has = [false;3]
+        for k in 0..<3 {
+            for i in 0..<(if k == 0 { 3 } else { 2 }) {
+                let f = if k == 0 { if i == 0 { q.b2 } else { if i == 1 { q.b3 } else { q.a2 } } } else { if k == 1 { if i == 0 { q.b1 } else { q.b0 } } else { if i == 0 { q.a1 } else { q.a0 } } }
+                if case .some(let v) = self.matching(f,list,poc) { c[k] = rounded(v,shift); has[k] = true; break }
+            }
+        }
+        if has[0] && has[1] && (has[2] || model == 1) { if n == index { return c }; n += 1 }
+        for i in 0..<3 { let k = 2-i; if n < 2 && has[k] { if n == index { return [c[k];3] }; n += 1 } }
+        if n < 2 { if case .some(let v) = self.temporal(p,list,reference) { if n == index { return [rounded(v,shift);3] } } }
+        return [Vector();3]
+    }
+    func spread(_ c: borrowing Control, _ p: Place, _ u: *vvc_records.Unit, _ out: inout Field) {
+        let b = self.b; let l = self.l; let to = model(b,p.x,p.y); (*to).lw = (*u).lw; (*to).lh = (*u).lh; (*to).points = c.points; let lw = Int((*u).lw); let lh = Int((*u).lh)
+        out = Field(); out.reference = c.reference; out.bcw = c.bcw; out.model = c.model; for x in 0..<2 { if c.reference[x] >= 0 { out.picture[x] = (*l).slot[x][Int(c.reference[x])] } }
+        let both = c.reference[0] >= 0 && c.reference[1] >= 0; let first = (p.y>>2)*(*b).stride+(p.x>>2); let cols = p.w>>2; let rows = p.h>>2
+        for j in 0..<rows { for i in 0..<cols { *raw.offset((*b).fields,by: first+j*(*b).stride+i) = out; *raw.offset((*b).origins,by: first+j*(*b).stride+i) = u32(first) } }
+        for x in 0..<2 {
+            (*to).prof[x] = false; if c.reference[x] < 0 { continue }
+            let v0 = c.points[x][0]; let v1 = c.points[x][1]; let v2 = c.points[x][2]; let hx = Int(v1.x-v0.x)<<(7-lw); let vx = Int(v1.y-v0.y)<<(7-lw)
+            let hy = if c.model == 2 { Int(v2.x-v0.x)<<(7-lh) } else { -vx }; let vy = if c.model == 2 { Int(v2.y-v0.y)<<(7-lh) } else { hx }
+            let ax = 4*(2048+hx); let ay = 4*vx; let bx = 4*hy; let by = 4*(2048+vy)
+            var whole = false
+            if both { whole = (extent(ax,bx,ax+bx)+9)*(extent(ay,by,ay+by)+9) > 225 }
+            else { whole = (extent(ax,0,0)+9)*(extent(ay,0,0)+9) > 165 || (extent(bx,0,0)+9)*(extent(by,0,0)+9) > 165 }
+            for j in 0..<rows { for i in 0..<cols {
+                let px = if whole { p.w>>1 } else { 4*i+2 }; let py = if whole { p.h>>1 } else { 4*j+2 }; let f = raw.offset((*b).fields,by: first+j*(*b).stride+i)
+                (*f).mv[x] = Vector(x: clip(halved((Int(v0.x)<<7)+hx*px+hy*py,7)),y: clip(halved((Int(v0.y)<<7)+vx*px+vy*py,7)))
+            } }
+            let still = v1 == v0 && (c.model == 1 || v2 == v0)
+            (*to).prof[x] = (*l).prof && !whole && !still && (*l).scaled[x]>>Int(c.reference[x])&1 == 0; (*to).steps[x] = [i32(hx),i32(vx),i32(hy),i32(vy)]
+        }
+    }
+    func subblocks(_ p: Place, _ a1: *Field) -> Bool {
+        let l = self.l; let b = self.b; if !(*l).temporal || !(*l).subblock_temporal || p.w < 8 || p.h < 8 { return false }
+        var v = Vector()
+        if a1 != nil {
+            let f = *a1
+            if f.reference[0] >= 0 && (*l).poc[0][Int(f.reference[0])] == (*l).past_poc { v = f.mv[0] }
+            else if (*l).bipredicted && f.reference[1] >= 0 && (*l).poc[1][Int(f.reference[1])] == (*l).past_poc { v = f.mv[1] }
+        }
+        let dx = halved(Int(v.x),4); let dy = halved(Int(v.y),4); let k = (*b).ctb; let cx = p.x>>k<<k; let cy = p.y>>k<<k
+        let mx = core.min((*l).x1-1,cx+(1<<k)+3); let my = core.min((*b).height-1,cy+(1<<k)-1); let lists = if (*l).bipredicted { 2 } else { 1 }
+        var middle = Field(); let x0 = core.clamp(p.x+p.w/2+dx,lower: cx,upper: mx); let y0 = core.clamp(p.y+p.h/2+dy,lower: cy,upper: my)
+        for x in 0..<lists { if case .some(let t) = self.collocated(x0,y0,x,0,true) { middle.mv[x] = t; middle.reference[x] = 0; middle.picture[x] = (*l).slot[x][0] } }
+        if !middle.inter() { return false }
+        for j in 0..<(p.h>>3) { for i in 0..<(p.w>>3) {
+            var f = Field(); let sx = core.clamp(p.x+8*i+4+dx,lower: cx,upper: mx); let sy = core.clamp(p.y+8*j+4+dy,lower: cy,upper: my)
+            for x in 0..<lists { if case .some(let t) = self.collocated(sx,sy,x,0,true) { f.mv[x] = t; f.reference[x] = 0; f.picture[x] = (*l).slot[x][0] } }
+            if !f.inter() { f = middle }
+            let to = self.cell(p.x+8*i,p.y+8*j); for m in 0..<2 { for n in 0..<2 { *raw.offset(to,by: m*(*b).stride+n) = f } }
+        } }
+        return true
+    }
+    func paint(_ p: Place, _ f: Field) {
+        const if vvc_kernels.has_blocks { let from: *Field = &f; vvc_kernels.cells(raw.cast<Field,u8>(self.cell(p.x,p.y)),(*self.b).stride &* raw.size_of<Field>(),raw.cast_const<Field,u8>(from),p.w>>2,p.h>>2); return }
+        let to = self.cell(p.x,p.y); let stride = (*self.b).stride
+        for j in 0..<(p.h>>2) { for i in 0..<(p.w>>2) { *raw.offset(to,by: j &* stride &+ i) = f } }
+    }
+    func pictures(_ f: inout Field) { for x in 0..<2 { let r = Int(f.reference[x]); f.picture[x] = if r >= 0 { (*self.l).slot[x][r] } else { -1 } } }
+
+    package mutating func start_row() { self.count = 0; self.copies = Copies() }
+    package mutating func unit(_ u: *vvc_records.Unit, _ motions: *vvc_records.Motion, _ out: *mut Move) {
+        if (*u).tree == .chroma { return }
+        let x = Int((*u).x); let y = Int((*u).y); let w = 1<<Int((*u).lw); let h = 1<<Int((*u).lh); let p = Place(x: x,y: y,w: w,h: h,e: self.reach.edges(0,x,y)); self.reach.mark(0,x,y,w,h)
+        if (*u).mode == .intra { self.paint(p,Field()); return }
+        let m = *raw.offset_const(motions,by: Int((*u).motion)); let l = self.l
+        if (*u).mode == .ibc {
+            var a: Optional<Vector> = .none; var c: Optional<Vector> = .none
+            if p.e.left > 0 { let f = self.cell(x-1,y+h-1); if (*f).copy { a = .some((*f).mv[0]) } }
+            if p.e.above > 0 { let f = self.cell(x+w-1,y-1); if (*f).copy { c = .some((*f).mv[0]) } }
+            var f = Field(); f.mv[0] = self.copies.vector(*u,m,(*l).copies,a,c); f.copy = true; self.paint(p,f); return
+        }
+        var move = Move(); var f = Field()
+        if m.subblock {
+            let q = self.near(p,true); var index = Int(m.index)
+            if self.subblocks(p,q.a1) { if index == 0 { move.subblocks = true; move.field = *self.cell(x,y); *out = move; return }; index -= 1 }
+            let c = if (*l).affine { self.affine_merge(p,index,q) } else { Control(reference: [0,if (*l).bipredicted { 0 } else { -1 }]) }
+            self.spread(c,p,u,&f); move.field = f; *out = move; return
+        }
+        if m.affine > 0 {
+            var c = Control(); c.model = m.affine; c.bcw = m.bcw; let q = self.near(p,false)
+            for i in 0..<2 {
+                if Int(m.lists) == 1-i { continue }
+                let r = m.reference[i]; c.reference[i] = r; let v = self.affine_predictor(p,q,i,Int(r),Int(m.predictor[i]),Int(m.affine),m.shift)
+                for k in 0..<(Int(m.affine)+1) {
+                    let dx = m.difference[6*i+2*k]+(if k > 0 { m.difference[6*i] } else { 0 }); let dy = m.difference[6*i+2*k+1]+(if k > 0 { m.difference[6*i+1] } else { 0 })
+                    c.points[i][k] = moved(v[k],dx,dy,m.shift)
+                }
+            }
+            self.spread(c,p,u,&f); move.field = f; *out = move; return
+        }
+        if m.gpm { self.partition(p,m,&move); *out = move; return }
+        if m.merge {
+            f = self.merges(p,Int(m.index))[Int(m.index)]
+            if m.mmvd { self.extend(&f,m) }
+        } else {
+            let q = self.near(p,false); f.half = m.shift == 3; f.bcw = m.bcw
+            for i in 0..<2 {
+                if Int(m.lists) == 1-i { continue }
+                let r = if m.symmetric { (*l).symmetric[i] } else { m.reference[i] }; f.reference[i] = r
+                f.mv[i] = moved(self.predictor(p,q,i,Int(r),Int(m.predictor[i]),m.shift),m.difference[6*i],m.difference[6*i+1],m.shift)
+            }
+        }
+        if w+h == 12 && f.reference[0] >= 0 && f.reference[1] >= 0 { f.reference[1] = -1; f.mv[1] = Vector(); f.bcw = 0 }
+        self.pictures(&f); self.paint(p,f); move.field = f
+        let k = (*l).level; if (x+w)>>k > x>>k && (y+h)>>k > y>>k { self.remember(f) }
+        if f.reference[0] >= 0 && f.reference[1] >= 0 && f.bcw == 0 && !m.ciip && w >= 8 && h >= 8 && w*h >= 128 {
+            let r0 = Int(f.reference[0]); let r1 = Int(f.reference[1])
+            let even = (*l).now-(*l).poc[0][r0] == (*l).poc[1][r1]-(*l).now && ((*l).long[0]>>r0|(*l).long[1]>>r1|(*l).scaled[0]>>r0|(*l).scaled[1]>>r1|(*l).weighted[0]>>r0|(*l).weighted[1]>>r1)&1 == 0
+            move.refine = even && (*l).refine && m.merge && !m.mmvd; move.flow = even && (*l).flow && !m.symmetric
+        }
+        *out = move
+    }
+    func partition(_ p: Place, _ m: vvc_records.Motion, _ move: inout Move) {
+        let i = Int(m.index); let j = Int(m.second)+(if m.second >= m.index { 1 } else { 0 }); let c = self.merges(p,core.max(i,j)); var ends = [Field();2]
+        for k in 0..<2 {
+            let n = if k == 0 { i } else { j }; let f = c[n]; var x = n&1; if f.reference[x] < 0 { x = 1-x }
+            move.parts[k] = f.mv[x]; move.references[k] = f.reference[x]; move.lists[k] = u8(x)
+            ends[k].mv[x] = f.mv[x]; ends[k].reference[x] = f.reference[x]; self.pictures(&ends[k])
+        }
+        var both = ends[1]; if move.lists[0] != move.lists[1] { let x = Int(move.lists[0]); both.mv[x] = ends[0].mv[x]; both.reference[x] = ends[0].reference[x]; both.picture[x] = ends[0].picture[x] }
+        let line = vvc_partition.cut(Int(m.partition),p.w,p.h); let to = self.cell(p.x,p.y)
+        for y in 0..<(p.h>>2) { for x in 0..<(p.w>>2) {
+            let d = vvc_partition.side(line,4*x+2,4*y+2); let near = d < 32 && d > -32; let second = (d <= 0) != line.flipped
+            *raw.offset(to,by: y*(*self.b).stride+x) = if near { both } else { if second { ends[1] } else { ends[0] } }
+        } }
+    }
+    package func store(_ rx: Int, _ ry: Int) {
+        let b = self.b; let size = 1<<(*b).ctb; var y = ry*size
+        while y < core.min((*b).height,(ry+1)*size) {
+            var x = rx*size
+            while x < core.min((*b).width,(rx+1)*size) {
+                let f = raw.as_const(self.cell(x,y)); let to = raw.offset((*b).past,by: (y>>3)*(*b).past_stride+(x>>3)); let last = raw.offset_const(f,by: -2)
+                if x > rx*size && alike(f,last) { *to = *raw.offset(to,by: -1) } else { keep(b,self.l,x,y,*f) }
+                x += 8
+            }
+            y += 8
+        }
+    }
+}
+package func walker(_ l: *Lists, _ b: *Board) -> Walker { return Walker(l: l,b: b) }
+
+package func still(_ b: *Board, _ rx: Int, _ ry: Int) {
+    let k = (*b).ctb-3; let x1 = core.min((*b).past_stride,(rx+1)<<k); let y1 = core.min(((*b).height+7)>>3,(ry+1)<<k)
+    for y in (ry<<k)..<y1 { for x in (rx<<k)..<x1 { (*raw.offset((*b).past,by: y*(*b).past_stride+x)).used = 0 } }
+}
+func alike(_ a: *Field, _ b: *Field) -> Bool { return (*a).mv[0] == (*b).mv[0] && (*a).mv[1] == (*b).mv[1] && (*a).reference[0] == (*b).reference[0] && (*a).reference[1] == (*b).reference[1] }
+package func keep(_ b: *Board, _ l: *Lists, _ x: Int, _ y: Int, _ f: Field) {
+    let to = raw.offset((*b).past,by: (y>>3)*(*b).past_stride+(x>>3)); var used = 0
+    for i in 0..<2 {
+        let r = Int(f.reference[i]); if r < 0 { continue }
+        used |= 1<<i|((*l).long[i]>>r&1)<<(i+2); (*to).mv[i] = Vector(x: short(f.mv[i].x),y: short(f.mv[i].y)); (*to).distance[i] = (*l).now-(*l).poc[i][r]
+    }
+    (*to).used = u32(used)
+}
+func extent(_ a: Int, _ b: Int, _ c: Int) -> Int { return (core.max(0,core.max(a,core.max(b,c)))-core.min(0,core.min(a,core.min(b,c))))>>11 }
+
+package func order(_ l: inout Lists) {
+    l.forward = true; for x in 0..<2 { for i in 0..<l.active[x] { if l.poc[x][i] > l.now { l.forward = false } } }
+    for turn in 0..<2 {
+        for x in 0..<2 {
+            var best = -1; let back = x == turn
+            for i in 0..<l.active[x] {
+                let d = l.now-l.poc[x][i]; if l.long[x]>>i&1 != 0 || d == 0 || (d > 0) != back { continue }
+                if best < 0 || (if back { l.poc[x][i] > l.poc[x][best] } else { l.poc[x][i] < l.poc[x][best] }) { best = i }
+            }
+            l.symmetric[x] = i8(best)
+        }
+        if l.symmetric[0] >= 0 && l.symmetric[1] >= 0 { return }
+    }
+    l.symmetric = [-1,-1]
+}

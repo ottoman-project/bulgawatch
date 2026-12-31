@@ -1,0 +1,87 @@
+import core
+import probe_status
+import decoder
+import io
+import media
+import pixel_format
+import raw
+import system
+struct Picture { let time: f64; let hash: u64 }
+unsafe func picture(_ d: borrowing decoder.StreamDecoder) -> Result<Picture,i32> {
+    let f = d.frame().pointee; var hash = u64(14695981039346656037)
+    if f.width > 0 {
+        let layout = pixel_format.describe(f.format)?
+        for i in 0..<3 {
+            let row = (if i == 0 { Int(f.width) } else { (Int(f.width)+layout.sub_x-1)/layout.sub_x })*Int(layout.sample_bytes)
+            let rows = if i == 0 { Int(f.height) } else { (Int(f.height)+layout.sub_y-1)/layout.sub_y }
+            for y in 0..<rows {
+                let line = raw.read_span(raw.offset_const(raw.as_const(f.data[i]),by: y*Int(f.linesize[i])),count: row)
+                for x in 0..<row { hash = (hash ^ u64(line[x])) &* 1099511628211 }
+            }
+        }
+    }
+    return .ok(Picture(time: d.timestamp(),hash: hash))
+}
+unsafe func check(_ d: inout decoder.StreamDecoder, _ times: ReadSpan<f64>, video: Bool) -> Result<Int,i32> {
+    var all = core.buffer<Picture>(capacity: 256)
+    while d.next()? { all.append(picture(d)?) }
+    let count = all.count(); var wrong = 0
+    if count == 0 { io.eprint_line("nothing decoded"); return .ok(1) }
+    for i in 0..<times.count {
+        let to = times[i]; d.seek(to)?
+        if !video {
+            let some = d.next()?; let at = if some { d.timestamp() } else { 1.0e9 }
+            if at > to+0.03 && at > all[0].time+0.001 && to < all[count-1].time { wrong += 1; io.eprint_line("sound for \(to) starts at \(at)") }
+            continue
+        }
+        var n = 0; while n < count && all[n].time < to { n += 1 }
+        let first = n
+        while n < count && n < first+40 {
+            if !d.next()? { wrong += 1; io.eprint_line("pictures for \(to) end after \(n-first)"); break }
+            let p = picture(d)?
+            // FFmpeg gives the last picture of some files no time.
+            if p.time >= 0.0 && p.time < to { continue }
+            if core.abs(p.time-all[n].time) > 0.0005 || p.hash != all[n].hash {
+                wrong += 1; io.eprint_line("picture \(n-first) for \(to) at \(p.time) instead of \(all[n].time)"); break
+            }
+            n += 1
+        }
+    }
+    io.print_line("\(count) \(if video { "pictures" } else { "blocks of sound" }) from \(all[0].time) to \(all[count-1].time)")
+    return .ok(wrong)
+}
+unsafe func list(_ d: inout decoder.StreamDecoder, video: Bool) {
+    let name = if video { "video" } else { "sound" }
+    while true {
+        switch d.next() {
+            case .err(let e): io.print_line("\(name) error \(e)"); return
+            case .ok(let some): if !some { io.print_line("\(name) end"); return }
+        }
+        let f = d.frame().pointee
+        if !video { io.print_line("sound \(d.timestamp()) \(f.nb_samples) \(f.sample_rate)"); continue }
+        switch picture(d) {
+            case .err(let e): io.print_line("video error \(e)"); return
+            case .ok(let p): io.print_line("video \(p.time) \(p.hash)")
+        }
+    }
+}
+unsafe func run(_ path: ReadSpan<u8>, _ times: ReadSpan<f64>) -> Result<Int,i32> {
+    var bytes = core.buffer<u8>(capacity: path.count+1); _ = core.try_append_bytes(&bytes,path); bytes.append(0); let name = bytes.span()
+    var wrong = 0
+    switch decoder.open(raw.cast_const<u8,i8>(&name[0])) {
+        case .ok(var d): if times.count == 0 { list(&d,video: true) } else { wrong += check(&d,times,video: true)? }
+        case .err(let e): if e != media.AVERROR_STREAM_NOT_FOUND { return .err(e) }
+    }
+    switch decoder.open_audio(raw.cast_const<u8,i8>(&name[0])) {
+        case .ok(var d): if times.count == 0 { list(&d,video: false) } else { wrong += check(&d,times,video: false)? }
+        case .err(let e): if e != media.AVERROR_STREAM_NOT_FOUND { return .err(e) }
+    }
+    return .ok(wrong)
+}
+func main() -> Int {
+    guard case .ok(let args) = system.Environment.arguments(allocator: core.system_allocator()) else { return probe_status.usage }
+    if args.count() < 2 { return probe_status.usage }
+    var times = core.buffer<f64>(capacity: args.count())
+    for i in 2..<args.count() { if let s = core.parse_float64(args[i].span()) { times.append(s) } else { return probe_status.usage } }
+    unsafe { switch run(args[1].span(),times.span()) { case .ok(let wrong): return if wrong == 0 { probe_status.success } else { probe_status.failure }; case .err(let e): io.eprint_line("error \(e)"); return probe_status.failure } }
+}

@@ -1,0 +1,331 @@
+import core
+import codec_bits
+import mpeg2
+import nal_headers
+import nal_stream
+import vvc_params
+import packet_stream
+import media_error
+
+public struct Slice {
+    public var kind: Int = -1; public var first: Bool = false; public var ref: Bool = false; public var idr: Bool = false
+    public var intra: Bool = false; public var sequence: Int = -1; public var picture: Int = -1
+    public var frame: Int = 0; public var field: Bool = false; public var bottom: Bool = false
+    public var idr_id: Int = 0; public var lsb: Int = 0; public var delta: Int = 0; public var offset: Int = 0
+    public var layer: Int = 0; public var hidden: Bool = false
+    public var msb: Int = -1
+}
+public struct Unit {
+    public let start: Int; public let end: Int; public let anchor: Int
+    public let key: Bool; public let closed: Bool
+    public let slice: Slice
+    public var tail: Bool = false
+}
+public struct Splitter {
+    public let codec: packet_stream.Codec
+    public var sets: nal_stream.ParameterSets
+    var data: core.Buffer<u8>; var rbsp: core.Buffer<u8>
+    public var base: Int = 0
+    var begin: Int = 0; var scan: Int = 0; var unit: Int = -1
+    var have: Bool = false; var paired: Bool = false; var anchor: Int = -1; var candidate: Int = -1
+    var first: Slice = Slice(); var intra: Bool = true; var recovery: Bool = false; var header: Bool = false
+    var next_recovery: Bool = false; var next_header: Bool = false; var next_closed: Bool = false; var closed: Bool = false; var next_anchor: Int = -1; var structure: Int = 3
+    public func bytes(_ u: Unit) -> ReadSpan<u8> from self { let d = self.data.span(); return d[(u.start-self.base)..<(u.end-self.base)] }
+    public mutating func configure(_ u: Unit, _ info: inout packet_stream.StreamInfo, _ seen: inout Int) -> Result<Bool,i32> {
+        if !u.key || self.sets.version == seen { return .ok(false) }
+        seen = self.sets.version; self.sets.active = core.max(0,u.slice.sequence)
+        var record = core.buffer<u8>(capacity: 0); self.sets.record(&record)?
+        if core.bytes_equal(record.span(),info.config.span()) { return .ok(false) }
+        info.config = consume record; self.sets.describe(&info)
+        return .ok(true)
+    }
+    public func position() -> Int { return self.base+self.data.count() }
+    public mutating func reset() {
+        self.base += self.data.count(); self.data.clear()
+        self.begin = 0; self.scan = 0; self.unit = -1; self.have = false; self.paired = false; self.anchor = -1; self.candidate = -1
+        self.pending = .none; self.intra = true; self.recovery = false; self.header = false; self.next_recovery = false; self.next_header = false; self.next_closed = false; self.next_anchor = -1
+    }
+    public mutating func push(_ b: ReadSpan<u8>) -> Result<(),i32> {
+        if self.begin > 262144 && self.begin*2 > self.data.count() {
+            let n = self.data.count()-self.begin; let shift = self.begin
+            { let d = self.data.mutable_span(); for i in 0..<n { d[i] = d[i+shift] } }
+            self.data.truncate(count: n); self.base += shift; self.begin = 0; self.scan -= shift
+            if self.unit >= 0 { self.unit -= shift }
+            if self.anchor >= 0 { self.anchor -= shift }
+            if self.candidate >= 0 { self.candidate -= shift }
+            if self.next_anchor >= 0 { self.next_anchor -= shift }
+        }
+        if self.data.count()-self.begin > 67108864 { return .err(media_error.too_large) }
+        return packet_stream.append(&self.data,b)
+    }
+    func picture_header(_ b: inout vvc_params.Bits) -> Result<Slice,i32> {
+        var s = Slice(); s.first = true; let recovery = b.flag()?; s.ref = !b.flag()?; let gradual = recovery && b.flag()?
+        s.intra = !b.flag()?
+        if !s.intra { _ = b.u(1)? }
+        s.picture = b.up_to(63)?; let pic = self.sets.pictures.at(s.picture).pointee
+        if !pic.valid { return .ok(s) }
+        s.sequence = pic.sequence; let seq = self.sets.sequences.at(s.sequence).pointee
+        if !seq.valid { s.sequence = -1; return .ok(s) }
+        s.lsb = b.u(seq.poc_bits)?
+        if gradual { _ = b.ue()? }
+        b.skip(seq.extra)?
+        if seq.msb_bits > 0 && b.flag()? { s.msb = b.u(seq.msb_bits)? }
+        return .ok(s)
+    }
+    mutating func vvc_slice(_ start: Int, _ end: Int) -> Result<Slice,i32> {
+        let d = self.data.span(); let nal = d[start..<core.min(end,start+96)]; let kind = nal_stream.nal_kind(.vvc,nal)
+        if nal.count <= 2 { return .err(media_error.invalid_input) }
+        codec_bits.rbsp(nal[2..<nal.count],into: &self.rbsp)?
+        let bytes = self.rbsp.span(); var b = vvc_params.Bits(bytes: bytes); var s = Slice(); let layer = Int(nal[0])&63
+        if layer == 0 {
+            if b.flag()? { s = self.picture_header(&b)? }
+            else if let p = core.replace(&self.pending,.none) { s = p }
+        }
+        s.kind = kind; s.layer = layer; s.idr = kind == 7 || kind == 8
+        s.ref = s.ref && (Int(nal[1])&7) == 1 && kind != 2 && kind != 3
+        return .ok(s)
+    }
+    mutating func slice(_ start: Int, _ end: Int) -> Result<Slice,i32> {
+        if self.codec == .vvc { return self.vvc_slice(start,end) }
+        let d = self.data.span(); let nal = d[start..<core.min(end,start+96)]; var s = Slice()
+        let hevc = self.codec == .hevc; let head = nal_stream.header_size(self.codec)
+        if nal.count <= head { return .err(media_error.invalid_input) }
+        s.kind = nal_stream.nal_kind(self.codec,nal)
+        codec_bits.rbsp(nal[head..<nal.count],into: &self.rbsp)?
+        let b = self.rbsp.span(); var p = 0
+        if hevc {
+            s.layer = (Int(nal[0])&1)<<5 | Int(nal[1])>>3
+            s.first = codec_bits.read(b,&p,1)? != 0
+            let irap = s.kind >= 16 && s.kind <= 23
+            if irap { s.hidden = codec_bits.read(b,&p,1)? != 0 }
+            s.idr = s.kind == 19 || s.kind == 20; s.intra = irap
+            s.ref = (Int(nal[1])&7) == 1 && (s.kind >= 16 || (s.kind < 6 && (s.kind&1) == 1))
+            if !s.first { return .ok(s) }
+            s.picture = codec_bits.ue(b,&p)?
+            if s.picture >= 64 { return .err(media_error.invalid_input) }
+            let pic = self.sets.pictures.at(s.picture).pointee
+            if !pic.valid { return .ok(s) }
+            s.sequence = pic.sequence; let seq = self.sets.sequences.at(s.sequence).pointee
+            _ = codec_bits.read(b,&p,pic.extra)?; _ = codec_bits.ue(b,&p)?
+            if pic.output { _ = codec_bits.read(b,&p,1)? }
+            if seq.separate { _ = codec_bits.read(b,&p,2)? }
+            if !s.idr { s.lsb = codec_bits.read(b,&p,seq.poc_bits)? }
+            return .ok(s)
+        }
+        s.idr = s.kind == 5; s.ref = (nal[0]&96) != 0
+        s.first = codec_bits.ue(b,&p)? == 0
+        let form = codec_bits.ue(b,&p)?%5; s.intra = form == 2 || form == 4
+        s.picture = codec_bits.ue(b,&p)?
+        if s.picture >= 256 { return .err(media_error.invalid_input) }
+        let pic = self.sets.pictures.at(s.picture).pointee
+        if !pic.valid { return .ok(s) }
+        s.sequence = pic.sequence; let seq = self.sets.sequences.at(s.sequence).pointee
+        if !seq.valid { return .ok(s) }
+        if seq.separate { _ = codec_bits.read(b,&p,2)? }
+        s.frame = codec_bits.read(b,&p,seq.frame_bits)?
+        if !seq.frames_only { s.field = codec_bits.read(b,&p,1)? != 0; if s.field { s.bottom = codec_bits.read(b,&p,1)? != 0 } }
+        if s.idr { s.idr_id = codec_bits.ue(b,&p)? }
+        if seq.poc_type == 0 { s.lsb = codec_bits.read(b,&p,seq.poc_bits)?; if pic.bottom_delta && !s.field { s.delta = codec_bits.se(b,&p)? } }
+        else if seq.poc_type == 1 && !seq.delta_zero { s.offset = codec_bits.se(b,&p)?; if pic.bottom_delta && !s.field { s.delta = codec_bits.se(b,&p)? } }
+        return .ok(s)
+    }
+    func differs(_ a: Slice, _ b: Slice) -> Bool {
+        if self.codec != .h264 { return b.first && b.layer == 0 }
+        if b.sequence < 0 || a.sequence < 0 { return b.first }
+        return a.frame != b.frame || a.sequence != b.sequence || a.field != b.field || a.bottom != b.bottom || a.ref != b.ref || a.idr != b.idr ||
+            a.idr_id != b.idr_id || a.lsb != b.lsb || a.delta != b.delta || a.offset != b.offset
+    }
+    mutating func recovers(_ start: Int, _ end: Int) -> Bool {
+        let d = self.data.span()
+        if core.is_err(codec_bits.rbsp(d[(start+1)..<core.min(end,start+4096)],into: &self.rbsp)) { return false }
+        let b = self.rbsp.span(); var at = 0
+        while at < b.count-2 {
+            var message = 0; var size = 0
+            while at < b.count && b[at] == 255 { message += 255; at += 1 }
+            if at >= b.count { return false }
+            message += Int(b[at]); at += 1
+            while at < b.count && b[at] == 255 { size += 255; at += 1 }
+            if at >= b.count { return false }
+            size += Int(b[at]); at += 1
+            if message == 6 { return at < b.count && b[at] >= 128 }
+            at += size
+        }
+        return false
+    }
+    mutating func open(_ at: Int, _ s: Slice) {
+        self.have = true; self.paired = false; self.anchor = if self.next_anchor >= 0 { self.next_anchor } else { at }
+        self.first = s; self.intra = s.intra; self.recovery = self.next_recovery; self.header = self.next_header; self.closed = self.next_closed
+        self.next_recovery = false; self.next_header = false; self.next_closed = false; self.next_anchor = -1; self.candidate = -1; self.structure = 3
+    }
+    func finished(_ end: Int) -> Unit {
+        let s = self.first; var key = s.idr; var closed = s.idr
+        switch self.codec {
+        case .h264: key = s.idr || (self.recovery && self.intra)
+        case .hevc: key = s.kind >= 16 && s.kind <= 23; closed = s.idr
+        case .vvc: key = s.kind >= 7 && s.kind <= 10; closed = s.idr
+        default: key = self.intra && self.header; closed = self.closed
+        }
+        return Unit(start: self.base+self.begin,end: self.base+end,anchor: self.base+self.anchor,key: key,closed: closed,slice: s)
+    }
+    // Where a unit begins, including the extra zero byte of a long start code.
+    // An MPEG-2 slice can end in a zero byte itself.
+    func edge(_ at: Int) -> Int { return if self.codec != .mpeg2 && at > self.begin && self.data.at(at-1).pointee == 0 { at-1 } else { at } }
+    public mutating func next(_ last: Bool) -> Result<Optional<Unit>,i32> {
+        while true {
+            let count = self.data.count()
+            if self.unit < 0 {
+                let at = mpeg2.start_code(self.data.span(),self.scan)
+                if at >= count { self.scan = core.max(self.scan,count-3); break }
+                self.unit = at; self.scan = at+3
+            }
+            let start = self.unit; let after = mpeg2.start_code(self.data.span(),self.scan)
+            if after >= count && !last { self.scan = core.max(self.scan,count-3); break }
+            let end = core.min(after,count); let split = self.handle(start,end)?
+            self.scan = core.min(count,end+(if after < count { 3 } else { 0 })); self.unit = if after < count { after } else { -1 }
+            if split >= 0 {
+                let done = self.held
+                self.begin = split
+                return .ok(.some(done))
+            }
+        }
+        if last && self.have {
+            var done = self.finished(self.data.count()); done.tail = true
+            self.have = false; self.begin = self.data.count(); self.scan = self.begin; self.unit = -1
+            return .ok(.some(done))
+        }
+        return .ok(.none)
+    }
+    var pending: Optional<Slice> = .none
+    var held: Unit = Unit(start: 0,end: 0,anchor: 0,key: false,closed: false,slice: Slice())
+    mutating func handle(_ start: Int, _ end: Int) -> Result<Int,i32> {
+        if start+3 >= end { return .ok(-1) }
+        if self.codec == .mpeg2 { return .ok(self.section(start,end)) }
+        let d = self.data.span(); let nal = d[(start+3)..<end]; let h264 = self.codec == .h264; let vvc = self.codec == .vvc
+        let kind = nal_stream.nal_kind(self.codec,nal)
+        let coded = if vvc { kind >= 0 && kind <= 11 } else { if h264 { kind == 1 || kind == 2 || kind == 5 } else { kind >= 0 && kind < 32 } }
+        if !coded {
+            let leading = if vvc { (kind >= 12 && kind <= 17) || kind == 19 || kind == 20 || kind == 23 || kind == 26 || kind == 28 || kind == 29 }
+                else if !h264 { (kind >= 32 && kind <= 35) || kind == 39 || (kind >= 41 && kind <= 44) || (kind >= 48 && kind <= 55) }
+                else { (kind >= 6 && kind <= 9) || (kind >= 14 && kind <= 18) }
+            if leading {
+                if self.next_anchor < 0 { self.next_anchor = start }
+                if self.have && self.candidate < 0 { self.candidate = self.edge(start) }
+            }
+            if vvc && kind == 19 && nal[0] == 0 {
+                self.pending = .none
+                if core.is_ok(codec_bits.rbsp(nal[2..<core.min(nal.count,96)],into: &self.rbsp)) {
+                    var b = vvc_params.Bits(bytes: self.rbsp.span())
+                    if case .ok(let s) = self.picture_header(&b) { self.pending = .some(s) }
+                }
+            }
+            // A damaged set is ignored. An intact copy usually follows.
+            _ = self.sets.add(nal)
+            if h264 && kind == 6 && self.recovers(start+3,end) { self.next_recovery = true }
+            return .ok(-1)
+        }
+        guard case .ok(let s) = self.slice(start+3,end) else { return .ok(-1) }
+        if !self.have { self.open(start,s); return .ok(-1) }
+        if !h264 && s.layer > 0 { self.candidate = -1; self.next_anchor = -1; return .ok(-1) }
+        if !self.differs(self.first,s) || (h264 && self.first.field && self.paired && s.bottom != self.first.bottom && s.frame == self.first.frame) {
+            self.intra = self.intra && s.intra; self.candidate = -1; self.next_anchor = -1
+            return .ok(-1)
+        }
+        if h264 && s.field && self.first.field && !self.paired && s.bottom != self.first.bottom && s.frame == self.first.frame && !s.idr {
+            self.paired = true; self.candidate = -1; self.next_anchor = -1
+            return .ok(-1)
+        }
+        let split = if self.candidate >= 0 { self.candidate } else { self.edge(start) }
+        self.held = self.finished(split); self.open(start,s)
+        return .ok(split)
+    }
+    mutating func section(_ start: Int, _ end: Int) -> Int {
+        let code = self.data.at(start+3).pointee
+        if code == 0xb3 || code == 0xb8 {
+            if code == 0xb3 { self.next_header = true }
+            else if end-start >= 8 { self.next_closed = (self.data.at(start+7).pointee&0x60) == 0x40 }
+            if self.have && self.candidate < 0 { self.candidate = self.edge(start) }
+            return -1
+        }
+        let d = self.data.span()
+        if code == 0xb5 && self.have && end-start >= 7 && (d[start+4]>>4) == 8 {
+            self.structure = Int(d[start+6])&3; return -1
+        }
+        if code != 0 || end-start < 6 { return -1 }
+        var s = Slice(); s.frame = Int(d[start+4])<<2 | Int(d[start+5])>>6; s.kind = (Int(d[start+5])>>3)&7; s.intra = s.kind == 1
+        if !self.have { self.next_anchor = start; self.open(start,s); return -1 }
+        if self.structure != 3 && !self.paired && s.frame == self.first.frame && self.candidate < 0 { self.paired = true; return -1 }
+        let split = if self.candidate >= 0 { self.candidate } else { self.edge(start) }
+        self.held = self.finished(split); self.next_anchor = start; self.open(start,s)
+        return split
+    }
+}
+public func splitter(_ codec: packet_stream.Codec) -> Result<Splitter,i32> {
+    return .ok(Splitter(codec: codec,sets: nal_stream.parameter_sets(codec)?,data: core.buffer<u8>(capacity: 0),rbsp: core.buffer<u8>(capacity: 0)))
+}
+
+public struct Rate { public let num: Int; public let den: Int; public let progressive: Bool }
+public func rate_mpeg2(_ b: ReadSpan<u8>) -> Result<Rate,i32> {
+    if b.count < 12 || b[3] != 0xb3 { return .err(media_error.invalid_input) }
+    let nums = [0,24000,24,25,30000,30,50,60000,60]; let rate = Int(b[7])&15
+    if rate < 1 || rate > 8 { return .err(media_error.invalid_input) }
+    var num = nums[rate]; var den = if rate == 1 || rate == 4 || rate == 7 { 1001 } else { 1 }; var progressive = false
+    let at = mpeg2.start_code(b,4)
+    if at <= b.count-10 && b[at+3] == 0xb5 && b[at+4]>>4 == 1 {
+        progressive = (b[at+5]&8) != 0; num *= 1+(Int(b[at+9]>>5)&3); den *= 1+(Int(b[at+9])&31)
+    }
+    return .ok(Rate(num: num,den: den,progressive: progressive))
+}
+
+public func fields_mpeg2(_ b: ReadSpan<u8>, _ progressive: Bool) -> Int {
+    var at = mpeg2.start_code(b,0); var picture = false
+    while at <= b.count-9 {
+        let code = b[at+3]
+        if code == 0 { picture = true } else if code >= 1 && code <= 0xaf { break }
+        else if picture && code == 0xb5 && b[at+4]>>4 == 8 {
+            if (b[at+6]&3) != 3 || (b[at+7]&2) == 0 { return 2 }
+            return if progressive { if (b[at+7]&128) != 0 { 6 } else { 4 } } else { 3 }
+        }
+        at = mpeg2.start_code(b,at+4)
+    }
+    return 2
+}
+
+public func describe_mpeg2(_ b: ReadSpan<u8>, _ info: inout packet_stream.StreamInfo) -> Result<Bool,i32> {
+    let at = mpeg2.start_code(b,0)
+    if at > b.count-12 || b[at+3] != 0xb3 { return .ok(false) }
+    var p = (at+4)*8; var width = codec_bits.read(b,&p,12)?; var height = codec_bits.read(b,&p,12)?
+    let aspect = codec_bits.read(b,&p,4)?; let rate = codec_bits.read(b,&p,4)?
+    let nums = [0,24000,24,25,30000,30,50,60000,60]; if rate < 1 || rate > 8 { return .ok(false) }
+    var num = nums[rate]; var den = if rate == 1 || rate == 4 || rate == 7 { 1001 } else { 1 }; var end = at+4
+    info.video.primaries = 2; info.video.transfer = 2; info.video.matrix = 2; info.video.range = 1
+    while end < b.count {
+        let code = mpeg2.start_code(b,end)
+        if code >= b.count { end = b.count; break }
+        let kind = b[code+3]
+        if kind == 0 || kind == 0xb8 { end = code; break }
+        if kind == 0xb5 && code <= b.count-10 {
+            var q = (code+4)*8; let id = codec_bits.read(b,&q,4)?
+            if id == 1 {
+                q += 11; width |= codec_bits.read(b,&q,2)?<<12; height |= codec_bits.read(b,&q,2)?<<12
+                q += 22; num *= 1+codec_bits.read(b,&q,2)?; den *= 1+codec_bits.read(b,&q,5)?
+            } else if id == 2 {
+                q += 3
+                if codec_bits.read(b,&q,1)? != 0 {
+                    info.video.primaries = codec_bits.read(b,&q,8)?; info.video.transfer = codec_bits.read(b,&q,8)?; info.video.matrix = codec_bits.read(b,&q,8)?
+                }
+            }
+        }
+        end = code+4
+    }
+    if width == 0 || height == 0 { return .ok(false) }
+    info.video.width = width; info.video.height = height; info.video.sar_num = 1; info.video.sar_den = 1
+    if aspect >= 2 && aspect <= 4 {
+        let x = [0,0,4,16,221]; let y = [0,0,3,9,100]; var a = x[aspect]*height; var c = y[aspect]*width
+        info.video.sar_num = a; info.video.sar_den = c
+        while c != 0 { let r = a%c; a = c; c = r }
+        info.video.sar_num /= a; info.video.sar_den /= a
+    }
+    info.duration = info.den*den/(num*info.num)
+    info.config.clear(); packet_stream.append(&info.config,b[at..<end])?
+    return .ok(true)
+}

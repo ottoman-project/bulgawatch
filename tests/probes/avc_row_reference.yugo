@@ -1,0 +1,137 @@
+import core
+import avc_interpolation
+import avc_rows
+
+func check_prefixes() {
+    var source = [u8(0);2048]
+    for i in 0..<2048 { source[i] = u8(truncating: i*37+i/17) }
+    for top in [0,16,48] { for size in [4,8,16] {
+        for dy in [-400,-45,-19,-8,-4,-2,-1,0,1,2,3,4,5,6,7,15,29,400] {
+            let ready = (avc_rows.needed(top+size,dy,64)+1)&~1
+            for plane in 0..<2 {
+                let div = 1<<plane; let stride = 32/div; let height = 64/div
+                let w = size/div; let shift = 2+plane; let y = top/div+(dy>>shift)
+                let fy = dy&((1<<shift)-1)
+                for x in [-3,5,stride-1] { for fx in 0..<(1<<shift) {
+                    var full = [u8(0);256]; var partial = full
+                    avc_interpolation.block(source[0..<(height*stride)],stride,height,x,y,fx,fy,core.write_span(&full),w,w,plane == 0)
+                    avc_interpolation.block(source[0..<(ready/div*stride)],stride,height,x,y,fx,fy,core.write_span(&partial),w,w,plane == 0)
+                    assert(core.bytes_equal(core.read_span(full),core.read_span(partial)))
+                    if plane == 0 && (fx|fy) != 0 {
+                        var picture = [u8(201);512]
+                        avc_interpolation.luma_into(source[0..<(ready*stride)],stride,height,x,y,fx,fy,
+                            core.write_span(&picture),32,w,w,avc_interpolation.Weights())
+                        for j in 0..<w { for i in 0..<w { assert(picture[32*j+i] == partial[w*j+i]) } }
+                    }
+                    if plane == 1 {
+                        for j in 0..<w { for i in 0..<w {
+                            let a = core.clamp(x+i,lower: 0,upper: stride-1); let b = core.clamp(x+i+1,lower: 0,upper: stride-1)
+                            let u = core.clamp(y+j,lower: 0,upper: height-1)*stride; let v = core.clamp(y+j+1,lower: 0,upper: height-1)*stride
+                            let upper = (8-fx)*Int(source[u+a])+fx*Int(source[u+b])
+                            let lower = (8-fx)*Int(source[v+a])+fx*Int(source[v+b])
+                            assert(Int(partial[j*w+i]) == (((8-fy)*upper+fy*lower+32)>>6))
+                        } }
+                    }
+                } }
+            }
+        }
+    } }
+}
+
+func half_sample(_ src: ReadSpan<u8>, _ stride: Int, _ hx: Int, _ hy: Int) -> Int {
+    let weights = [1,-5,20,20,-5,1]
+    let horizontal = (hx&1) != 0; let vertical = (hy&1) != 0
+    let shift = 5*((hx&1)+(hy&1))
+    var sum = 0
+    for j in 0..<(if vertical { 6 } else { 1 }) {
+        let y = core.clamp((hy>>1)+(if vertical { j-2 } else { 0 }),lower: 0,upper: src.count/stride-1)
+        for i in 0..<(if horizontal { 6 } else { 1 }) {
+            let x = core.clamp((hx>>1)+(if horizontal { i-2 } else { 0 }),lower: 0,upper: stride-1)
+            sum += Int(src[y*stride+x])*(if horizontal { weights[i] } else { 1 })*(if vertical { weights[j] } else { 1 })
+        }
+    }
+    return core.clamp((sum+((1<<shift)>>1))>>shift,lower: 0,upper: 255)
+}
+func quarter_sample(_ src: ReadSpan<u8>, _ stride: Int, _ x: Int, _ y: Int, _ fx: Int, _ fy: Int) -> Int {
+    let hx = 2*x+(fx>>1); let hy = 2*y+(fy>>1)
+    if (fx&fy&1) != 0 {
+        let a = half_sample(src,stride,2*x+1,2*(y+(fy>>1)))
+        let b = half_sample(src,stride,2*(x+(fx>>1)),2*y+1)
+        return (a+b+1)>>1
+    }
+    let a = half_sample(src,stride,hx,hy)
+    if ((fx|fy)&1) == 0 { return a }
+    return (a+half_sample(src,stride,hx+(fx&1),hy+(fy&1))+1)>>1
+}
+
+func check_output(_ src: ReadSpan<u8>, _ x: Int, _ fx: Int, _ fy: Int, _ w: Int, _ h: Int, _ pred: ReadSpan<u8>) {
+    let cases = [avc_interpolation.Weights(),avc_interpolation.Weights(previous: 1,shift: 1),
+        avc_interpolation.Weights(previous: 64,current: 64,shift: 7),avc_interpolation.Weights(current: 128,shift: 7),
+        avc_interpolation.Weights(current: -6,shift: 0,offset: 127),
+        avc_interpolation.Weights(current: 127,shift: 7,offset: -9),
+        avc_interpolation.Weights(previous: 13,current: 51,shift: 6),
+        avc_interpolation.Weights(previous: 128,current: 127,shift: 8,offset: 13),
+        avc_interpolation.Weights(previous: -128,current: 127,shift: 1,offset: 124)]
+    for weights in cases {
+        var pixels = [u8(0);313]
+        for i in 0..<313 { pixels[i] = u8(truncating: i*71+11) }
+        var expected = pixels
+        for j in 0..<h { for i in 0..<w {
+            let at = 3+j*19+i
+            let sum = weights.previous*Int(pixels[at])+weights.current*Int(pred[j*w+i])+((1<<weights.shift)>>1)
+            expected[at] = u8(core.clamp((sum>>weights.shift)+weights.offset,lower: 0,upper: 255))
+        } }
+        avc_interpolation.luma_into(src,29,25,x,x,fx,fy,inout pixels[3..<(3+(h-1)*19+w)],19,w,h,weights)
+        assert(core.bytes_equal(core.read_span(pixels),core.read_span(expected)))
+    }
+}
+func check_luma_samples() {
+    var storage = [u8(0);726]
+    for i in 0..<726 { storage[i] = u8(truncating: i*119+(i*i>>4)) }
+    let src = storage[1..<726]
+    for w in [4,8,16] { for h in [4,8,16] { for start in [-3,3,21] {
+        for fy in 0..<4 { for fx in 0..<4 {
+            var dst = [u8(73);258]
+            avc_interpolation.block(src,29,25,start,start,fx,fy,inout dst[1..<(1+w*h)],w,h,true)
+            for j in 0..<h { for i in 0..<w {
+                assert(Int(dst[1+j*w+i]) == quarter_sample(src,29,start+i,start+j,fx,fy))
+            } }
+            if (fx|fy) != 0 { check_output(src,start,fx,fy,w,h,dst[1..<(1+w*h)]) }
+            assert(dst[0] == 73 && dst[1+w*h] == 73)
+        } }
+    } } }
+}
+
+func check_chroma_windows() {
+    let stride = 17
+    var source = [u8(0);192]
+    for i in 0..<192 { source[i] = if i%3 == 0 { 255 } else { u8(truncating: i*71) } }
+    for w in [2,4,8] { for h in [2,4,8] {
+        for fy in 0..<8 { for fx in 0..<8 {
+            let x = 3; let y = 1
+            let right = if fx == 0 { 0 } else { 1 }; let bottom = if fy == 0 { 0 } else { 1 }
+            let end = (y+h-1+bottom)*stride+x+w+right
+            var result = [u8(137);66]
+            avc_interpolation.block(source[0..<end],stride,11,x,y,fx,fy,inout result[1..<(1+w*h)],w,h,false)
+            for j in 0..<h { for i in 0..<w {
+                let at = (y+j)*stride+x+i
+                let upper = (8-fx)*Int(source[at])+fx*Int(source[at+right])
+                let lower = (8-fx)*Int(source[at+bottom*stride])+fx*Int(source[at+bottom*stride+right])
+                assert(Int(result[1+j*w+i]) == ((upper*(8-fy)+lower*fy+32)>>6))
+            } }
+            assert(result[0] == 137 && result[1+w*h] == 137)
+            for average in 0..<2 {
+                var picture = [u8(0);177]
+                for i in 0..<177 { picture[i] = u8(truncating: i*53+9) }
+                var expected = picture; let last = 5+(h-1)*19+w
+                for j in 0..<h { for i in 0..<w {
+                    let at = 5+j*19+i; let value = Int(result[1+j*w+i])
+                    expected[at] = u8(if average != 0 { (Int(picture[at])+value+1)>>1 } else { value })
+                } }
+                assert(avc_interpolation.chroma_into(source[0..<end],stride,11,x,y,fx,fy,inout picture[5..<last],19,w,h,average != 0))
+                assert(core.bytes_equal(core.read_span(picture),core.read_span(expected)))
+            }
+        } }
+    } }
+}
+func main() { check_prefixes(); check_luma_samples(); check_chroma_windows() }

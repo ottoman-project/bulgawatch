@@ -1,0 +1,96 @@
+asm func pair(out: v, table: x, index: v, p: x, const lane: Int) {
+    umov p.w, index.s[lane]
+    add p, table, p, lsl #2
+    ldr out.d, [p]
+}
+asm func look_four(x0: v, table: x, first: v, top: v, zero: v, low: v, unit: v, i: v, a: v, b: v, c: v, d: v, p: x) {
+    sshr i.4s, x0.4s, #13
+    and x0.16b, x0.16b, low.16b
+    sub i.4s, i.4s, first.4s
+    scvtf x0.4s, x0.4s
+    smax i.4s, i.4s, zero.4s
+    smin i.4s, i.4s, top.4s
+    fmul x0.4s, x0.4s, unit.4s
+    pair(a,table,i,p,0)
+    pair(b,table,i,p,1)
+    pair(c,table,i,p,2)
+    pair(d,table,i,p,3)
+    zip1 a.2d, a.2d, b.2d
+    zip1 c.2d, c.2d, d.2d
+    uzp1 b.4s, a.4s, c.4s
+    uzp2 d.4s, a.4s, c.4s
+    fsub d.4s, d.4s, b.4s
+    fmul x0.4s, x0.4s, d.4s
+    fadd x0.4s, b.4s, x0.4s
+}
+asm func curve_block(row: x, table: x, begin: x, end: x, count: x) {
+    var p: x
+    var s, t, i, a, b, c, d, first, top, zero, low, unit: v
+    dup first.4s, begin.w
+    dup top.4s, end.w
+    movi zero.4s, #0
+    mov p, #8191
+    dup low.4s, p.w
+    mov p, #0x39000000
+    dup unit.4s, p.w
+again:
+    ldp s.q, t.q, [row]
+    look_four(s,table,first,top,zero,low,unit,i,a,b,c,d,p)
+    look_four(t,table,first,top,zero,low,unit,i,a,b,c,d,p)
+    stp s.q, t.q, [row], #32
+    subs count, count, #8
+    b.gt again
+}
+
+package unsafe func curve(_ row: *mut f32, _ table: *f32, _ begin: Int, _ end: Int, _ count: Int) {
+    asm {
+        var r, n: x
+        mov r, row
+        mov n, count
+        curve_block(r,table,begin,end,n)
+    }
+}
+
+asm func real_sums(sum: v, s: v, w: v, src: x, first: x, weights: x, taps: x, p: x, left: x) {
+    ldr p.w, [first], #4
+    add p, src, p, lsl #2
+    ldr s.q, [p], #16
+    ldr w.q, [weights], #16
+    fmul sum.4s, s.4s, w.4s
+    subs left, taps, #4
+    b.eq done
+again:
+    ldr s.q, [p], #16
+    ldr w.q, [weights], #16
+    fmul s.4s, s.4s, w.4s
+    fadd sum.4s, sum.4s, s.4s
+    subs left, left, #4
+    b.gt again
+done:
+}
+asm func across_real_block(dst: x, src: x, first: x, weights: x, taps: x, count: x) {
+    var p, left: x
+    var a, b, c, d, s, w: v
+again:
+    real_sums(a,s,w,src,first,weights,taps,p,left)
+    real_sums(b,s,w,src,first,weights,taps,p,left)
+    real_sums(c,s,w,src,first,weights,taps,p,left)
+    real_sums(d,s,w,src,first,weights,taps,p,left)
+    faddp a.4s, a.4s, b.4s
+    faddp c.4s, c.4s, d.4s
+    faddp a.4s, a.4s, c.4s
+    str a.q, [dst], #16
+    subs count, count, #4
+    b.gt again
+}
+
+package unsafe func across_real(_ dst: *mut f32, _ src: *f32, _ first: *i32, _ weights: *f32, _ taps: Int, _ count: Int) {
+    asm {
+        var d, f, w, n: x
+        mov d, dst
+        mov f, first
+        mov w, weights
+        mov n, count
+        across_real_block(d,src,f,w,taps,n)
+    }
+}

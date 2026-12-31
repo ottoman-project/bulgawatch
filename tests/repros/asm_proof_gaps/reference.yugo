@@ -1,0 +1,17 @@
+// yugoc --verify: @reference names the plain version, but this wrong kernel is still proved.
+import core
+package unsafe func fill_portable(_ dst: WriteSpan<u8>, _ v: u64) {
+    for i in 0..<16 { dst[i] = u8(v & 255) }
+}
+@verify @reference(fill_portable)
+package unsafe func fill(_ dst: WriteSpan<u8>, _ v: u64)
+    requires dst.count >= 16
+    modifies dst
+{
+    asm {
+        var x: v
+        movi x.16b, #7
+        str x.q, [dst]
+    }
+}
+func main() { }

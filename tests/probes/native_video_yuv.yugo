@@ -1,0 +1,310 @@
+unsafe module
+import avc
+import sample_avc
+import sample_cursor
+import codec_picture
+import codec_bits
+import hevc
+import hevc_picture
+import sample_hevc
+import sample_video
+import container_file
+import container_probe
+import core
+import vpx_output
+import matroska
+import matroska_feed
+import matroska_video
+import mp4
+import mp4_cursor
+import isobmff
+import system
+import media_error
+import probe_status
+
+func saved(_ bytes: ReadSpan<u8>) -> core.Buffer<u8> {
+    var out = core.buffer<u8>(capacity: bytes.count)
+    for b in bytes { out.append(b) }
+    return consume out
+}
+func open(_ path: ReadSpan<u8>) -> Result<sample_cursor.Cursor,i32> {
+    if matroska.matches(path)? {
+        var cursor = matroska.open(path)?; _ = matroska_video.select(&cursor)?
+        let index = cursor.selected()
+        return matroska_feed.select(consume cursor,index)
+    }
+    let container = container_probe.detect(path)?
+    if container_file.supports(container) { return container_file.select(path,container,.video) }
+    return mp4_cursor.select(mp4.open(path)?,isobmff.tag("vide"))
+}
+
+func benchmark(_ path: ReadSpan<u8>) -> Result<(), i32> {
+    var codec = sample_video.open(open(path)?)?
+    while true { if case .end = codec.step()? { return .ok(()) } }
+}
+func decode(_ path: ReadSpan<u8>, _ tick: Int, _ preroll: Int) -> Result<(), i32> {
+    var codec = sample_video.open(open(path)?)?
+    var remaining = preroll
+    while remaining > 0 {
+        switch codec.step()? { case .end: remaining = 0; case .again: continue; case .frame: remaining -= 1 }
+    }
+    if tick >= 0 { codec.seek(tick) }
+    while true {
+        switch codec.step()? { case .end: return .ok(()); case .again: continue; case .frame: }
+        vpx_output.emit(codec.pixels(), codec.format)?
+    }
+}
+func reject_hevc(_ decoder: inout hevc.Decoder, _ clean: borrowing hevc.Decoder, _ damaged: ReadSpan<u8>) -> Result<(),i32> {
+    switch decoder.decode(damaged) {
+    case .ok(_): return .err(probe_status.verification_failed)
+    case .err(let e): if e != media_error.invalid_input { return .err(e) }
+    }
+    return if core.bytes_equal(decoder.pixels(),clean.pixels()) { .ok(()) } else { .err(probe_status.verification_failed) }
+}
+
+func retry_rows(_ path: ReadSpan<u8>, _ variant: ReadSpan<u8>) -> Result<(),i32> {
+    var cursor = mp4_cursor.select(mp4.open(path)?,isobmff.tag("vide"))?
+    var other = mp4_cursor.select(mp4.open(variant)?,isobmff.tag("vide"))?
+    let config = saved(cursor.config(1))
+    var decoder = hevc.create(config.span())?; var clean = hevc.create(config.span())?
+    var rejected = 0
+    while let sample = cursor.next()? {
+        if sample.description != 1 { return .err(media_error.invalid_input) }
+        switch other.next()? { case .none: return .err(media_error.invalid_input); case .some(_): }
+        let packet = cursor.packet.span(); let damaged = other.packet.span()
+        if !core.bytes_equal(packet,damaged) { reject_hevc(&decoder,clean,damaged)?; rejected += 1 }
+        clean.decode(packet)?; decoder.decode(packet)?
+        if !core.bytes_equal(decoder.pixels(),clean.pixels()) { return .err(probe_status.verification_failed) }
+    }
+    switch other.next()? { case .some(_): return .err(probe_status.verification_failed); case .none: }
+    return if rejected > 0 { .ok(()) } else { .err(probe_status.verification_failed) }
+}
+
+func retry_hevc(_ path: ReadSpan<u8>) -> Result<(),i32> {
+    var cursor = mp4_cursor.select(mp4.open(path)?,isobmff.tag("vide"))?
+    let config = saved(cursor.config(1))
+    var decoder = hevc.create(config.span())?; var clean = hevc.create(config.span())?
+    let width = Int(config.span()[21]&3)+1
+    var damaged = core.buffer<u8>(capacity: 0)
+    while let sample = cursor.next()? {
+        if sample.description != 1 { return .err(media_error.invalid_input) }
+        damaged.clear()
+        if !core.try_append_bytes(&damaged,cursor.packet.span()) { return .err(media_error.out_of_memory) }
+        var pos = 0; var first = -1; var last = -1
+        let packet = cursor.packet.span()
+        while pos < packet.count {
+            let nal = codec_bits.next_nal(packet,&pos,width)?
+            if nal[0]>>1 < 32 {
+                last = pos-1
+                while last > pos-nal.count+2 && packet[last] == 0 { last -= 1 }
+                if first < 0 { first = last }
+            }
+        }
+        if first < 0 { continue }
+        for i in 0..<(if first == last { 1 } else { 2 }) {
+            let stop = if i == 0 { first } else { last }
+            damaged.at_mut(stop).pointee = 0
+            reject_hevc(&decoder,clean,damaged.span())?
+            damaged.at_mut(stop).pointee = packet[stop]
+        }
+        clean.decode(cursor.packet.span())?; decoder.decode(cursor.packet.span())?
+        if !core.bytes_equal(decoder.pixels(),clean.pixels()) { return .err(probe_status.verification_failed) }
+    }
+    return .ok(())
+}
+
+enum GroupAction: core.Equatable { case decode; case withdraw; case seek; case destroy; case skip }
+func check_window(_ path: ReadSpan<u8>, _ groups: Bool, _ action: GroupAction = .decode) -> Result<(),i32> {
+    var cursor = mp4_cursor.select(mp4.open(path)?,isobmff.tag("vide"))?
+    let config = saved(cursor.config(1))
+    var serial = hevc.create(config.span())?; var decoder = hevc.create(config.span())?
+    var window = sample_hevc.window(batch_hevc: groups); var assisted = 0; var primed = false
+    while let sample = window.next(&decoder,&cursor)? {
+        if sample.description != 1 { return .err(media_error.invalid_input) }
+        let index = cursor.position-1; let expected = serial.decode(cursor.packet.span())
+        let queued = window.has_group(index)
+        let result = window.decode(&decoder,&cursor,index,primed)
+        switch expected {
+        case .err(let code):
+            guard case .err(let actual) = result else { return .err(probe_status.verification_failed) }
+            if code != actual || (queued && !core.bytes_equal(serial.pixels(),decoder.pixels())) { return .err(probe_status.verification_failed) }
+            print("\(assisted) \(index) \(code) \(hevc_picture.worker_budget())"); return .ok(())
+        case .ok(let pic):
+            let actual = result?
+            if pic.show != actual.show || pic.discard_prior != actual.discard_prior { return .err(probe_status.verification_failed) }
+            if pic.show {
+                let pixels = if window.buffered { window.output.span() } else { decoder.pixels() }
+                if !core.bytes_equal(serial.pixels(),pixels) { return .err(probe_status.verification_failed) }; primed = true
+            }
+            if (groups && window.has_group(index+1)) || (!groups && window.has_pair(index+1)) {
+                assisted += 1
+                if assisted == 1 && action == .withdraw { window.reset() }
+                if assisted == 1 && action == .seek {
+                    window.reset(); cursor.seek(0); decoder.flush(); serial.flush(); primed = false
+                }
+                if action == .destroy { break }
+            }
+        }
+    }
+    print("\(assisted) \(cursor.position) 0 \(hevc_picture.worker_budget())"); return .ok(())
+}
+func check_reference_hold() {
+    var slot = codec_picture.storage(); var pending = codec_picture.storage()
+    var pixels = core.buffer<u8>(capacity: 1); pixels.append(17); slot.exchange(&pixels)
+    assert(slot.share_to(&pending))
+    pixels.append(91); slot.exchange(&pixels)
+    assert(slot.span()[0] == 91 && pending.span()[0] == 17)
+    pending.release()
+    assert(pending.bytes.span()[0] == 17)
+}
+
+func check_queued_reference_hold(_ path: ReadSpan<u8>) -> Result<(),i32> {
+    var held = codec_picture.storage(); var expected = core.buffer<u8>(capacity: 0)
+    var crossed_idr = false
+    {
+        var cursor = mp4_cursor.select(mp4.open(path)?,isobmff.tag("vide"))?
+        let config = saved(cursor.config(1))
+        var decoder = avc.create(config.span())?; let width = 1+Int(config.span()[4]&3)
+        var window = sample_avc.window()
+        while true {
+            let index = cursor.position
+            let next: Optional<sample_cursor.Sample> = if window.has(index) { .some(window.next(&cursor)) } else { cursor.next()? }
+            guard let sample = next else { break }
+            window.decode(&decoder,&cursor,index,index > 0)?
+            if expected.count() != 0 {
+                if sample.sync && decoder.starts_idr(cursor.packet.span())? { crossed_idr = true }
+            } else if window.has(index+1) {
+                var pos = 0; let packet = cursor.packet.span()
+                while pos < packet.count {
+                    let nal = codec_bits.next_nal(packet,&pos,width)?
+                    if (nal[0]&31) == 1 && (nal[0]&96) != 0 {
+                        if !core.try_append_bytes(&expected,decoder.pixels()) ||
+                            !decoder.hold_output(&held,268435456) { return .err(probe_status.verification_failed) }
+                        break
+                    }
+                }
+            }
+        }
+    }
+    return if crossed_idr && core.bytes_equal(held.span(),expected.span()) { .ok(()) } else { .err(probe_status.verification_failed) }
+}
+func check_avc_frames(_ path: ReadSpan<u8>, _ action: GroupAction, playback: Bool = false, group_at: Int = -1, limit: Int = 2, report_depth: Bool = false, rollover: Bool = false) -> Result<(),i32> {
+    var cursor = mp4_cursor.select(mp4.open(path)?,isobmff.tag("vide"))?
+    let config = saved(cursor.config(1))
+    var serial = avc.create(config.span())?; var decoder = avc.create(config.span())?
+    var window = sample_avc.window(playback: playback); var first = -1; var primed = false; var depth = 1
+    var consecutive = 0; var exercised = false
+    while true {
+        let index = cursor.position
+        if rollover { consecutive = if window.has(index) { consecutive+1 } else { 0 } }
+        let next: Optional<sample_cursor.Sample> = if window.has(index) { .some(window.next(&cursor)) } else { cursor.next()? }
+        if case .none = next { break }
+        let expected = serial.decode(cursor.packet.span())
+        let result = window.decode(&decoder,&cursor,index,primed && (group_at < 0 || index == group_at))
+        switch expected {
+        case .err(let error):
+            guard case .err(let actual) = result else { return .err(probe_status.verification_failed) }
+            if error != actual { return .err(probe_status.verification_failed) }
+            print("\(first) \(index) \(error) \(decoder.frame_budget())"); return .ok(())
+        case .ok(_):
+            result?
+            if !core.bytes_equal(decoder.pixels(),serial.pixels()) { return .err(probe_status.verification_failed) }
+        }
+        if report_depth { while window.has(index+depth) { depth += 1 } }
+        if playback && window.has(index+9) { return .err(probe_status.verification_failed) }
+        if group_at == index && limit == 3 && decoder.frame_budget() >= 3 && !window.has(index+2) { return .err(probe_status.verification_failed) }
+        primed = true
+        if first < 0 && window.has(index+1) {
+            first = index+1
+            if !rollover {
+                if action == .withdraw { window.reset() }
+                if action == .seek { window.reset(); cursor.seek(0); decoder.flush(); serial.flush(); primed = false }
+            }
+        }
+        if rollover && !exercised && consecutive >= 16 && window.has(index+1) {
+            exercised = true
+            if action == .destroy { return .ok(()) }
+            if action == .skip {
+                if !window.has(index+2) { return .err(probe_status.verification_failed) }
+                cursor.position += 1
+            } else {
+                window.reset()
+                if action == .seek { cursor.seek(0); decoder.flush(); serial.flush(); primed = false }
+            }
+        }
+    }
+    if rollover && !exercised { return .err(probe_status.verification_failed) }
+    let observed = if report_depth { depth } else { first }
+    print("\(observed) \(cursor.position) 0 \(decoder.frame_budget())"); return .ok(())
+}
+func run() -> Result<Int, i32> uses system.Environment {
+    let args = probe_status.arguments()?
+    if args.count() == 3 && core.bytes_equal(args[1].span(),core.static_bytes(b"--benchmark")) {
+        benchmark(args[2].span())?
+        return .ok(probe_status.success)
+    }
+    if args.count() == 3 && core.bytes_equal(args[1].span(),core.static_bytes(b"--check-avc-held-reference")) {
+        check_queued_reference_hold(args[2].span())?
+        return .ok(probe_status.success)
+    }
+    if args.count() == 3 && core.bytes_equal(args[1].span(),core.static_bytes(b"--check-avc-rollover")) {
+        for action in [GroupAction.withdraw,GroupAction.seek,GroupAction.destroy,GroupAction.skip] {
+            check_avc_frames(args[2].span(),action,rollover: true)?
+        }
+        return .ok(probe_status.success)
+    }
+    if args.count() == 3 && core.bytes_equal(args[1].span(),core.static_bytes(b"--check-avc-depth")) {
+        check_avc_frames(args[2].span(),.decode,report_depth: true)?
+        return .ok(probe_status.success)
+    }
+    if args.count() == 3 && core.bytes_equal(args[1].span(),core.static_bytes(b"--check-avc-disposable-b")) {
+        check_avc_frames(args[2].span(),.decode,playback: true,group_at: 3,limit: 3)?
+        return .ok(probe_status.success)
+    }
+    if args.count() == 3 && core.bytes_equal(args[1].span(),core.static_bytes(b"--check-avc-reference-b")) {
+        check_avc_frames(args[2].span(),.decode,playback: true,group_at: 2)?
+        return .ok(probe_status.success)
+    }
+    if args.count() == 3 && core.bytes_equal(args[1].span(),core.static_bytes(b"--check-avc-playback-pairs")) {
+        check_avc_frames(args[2].span(),.decode,playback: true)?
+        return .ok(probe_status.success)
+    }
+    if args.count() == 3 && core.bytes_equal(args[1].span(),core.static_bytes(b"--check-avc-frames")) {
+        check_reference_hold()
+        for action in [GroupAction.decode,GroupAction.withdraw,GroupAction.seek] {
+            check_avc_frames(args[2].span(),action)?
+        }
+        return .ok(probe_status.success)
+    }
+    if args.count() == 3 && core.bytes_equal(args[1].span(),core.static_bytes(b"--check-hevc-group-lifetime")) {
+        for action in [GroupAction.withdraw,GroupAction.seek,GroupAction.destroy] {
+            check_window(args[2].span(),true,action)?
+        }
+        return .ok(probe_status.success)
+    }
+    let groups = args.count() == 3 && core.bytes_equal(args[1].span(),core.static_bytes(b"--check-hevc-groups"))
+    if args.count() == 3 && (groups || core.bytes_equal(args[1].span(),core.static_bytes(b"--check-hevc-pairs"))) {
+        check_window(args[2].span(),groups)?
+        return .ok(probe_status.success)
+    }
+    if args.count() == 3 && core.bytes_equal(args[1].span(),core.static_bytes(b"--check-hevc-retry")) {
+        retry_hevc(args[2].span())?
+        return .ok(probe_status.success)
+    }
+    if args.count() == 4 && core.bytes_equal(args[1].span(),core.static_bytes(b"--check-hevc-row-retry")) {
+        retry_rows(args[2].span(),args[3].span())?
+        return .ok(probe_status.success)
+    }
+    var tick = -1; let warm = args.count() == 4 && core.bytes_equal(args[1].span(),core.static_bytes(b"--warm-seek-tick"))
+    let mid = args.count() == 4 && core.bytes_equal(args[1].span(),core.static_bytes(b"--mid-seek-tick"))
+    let group_seek = args.count() == 4 && core.bytes_equal(args[1].span(),core.static_bytes(b"--group-seek-tick"))
+    if args.count() == 4 && (warm || mid || group_seek || core.bytes_equal(args[1].span(),core.static_bytes(b"--seek-tick"))) {
+        tick = 0; let value = args[2].span()
+        if value.count == 0 || value.count > 18 { return .ok(probe_status.usage) }
+        for c in value { if c < 48 || c > 57 { return .ok(probe_status.usage) }; tick = 10*tick+Int(c)-48 }
+    } else if args.count() != 2 { return .ok(probe_status.usage) }
+    decode(args[args.count()-1].span(),tick,if warm { mp4.max_samples } else if group_seek { 8 } else if mid { 2 } else { 0 })?
+    return .ok(probe_status.success)
+}
+
+func main() -> Int { return probe_status.exit_code(run()) }

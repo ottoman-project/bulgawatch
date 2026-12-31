@@ -1,0 +1,5 @@
+unsafe module
+import raw
+@inline(.never) func by_deref(_ p: *i32, _ n: Int) -> i32 { var s = i32(0); for i in 0..<n { s = s &+ *raw.offset_const(p,by: i) }; return s }
+@inline(.never) func by_read(_ p: *i32, _ n: Int) -> i32 { var s = i32(0); for i in 0..<n { s = s &+ raw.read_unaligned(raw.offset_const(p,by: i)) }; return s }
+func main() -> Int { let x = [i32(1);64]; return Int(by_deref(&x[0],64) &- by_read(&x[0],64)) }

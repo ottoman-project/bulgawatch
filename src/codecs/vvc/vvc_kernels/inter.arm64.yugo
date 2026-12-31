@@ -1,0 +1,541 @@
+import raw
+
+asm func tap_load(s: v, at: x, const bytes: Bool, const wide: Bool) {
+    const if bytes {
+        const if wide { ldr s.d, [at] } else { ldr s.s, [at] }
+        ushll s.8h, s.8b, #0
+    } else {
+        const if wide { ldr s.q, [at] } else { ldr s.d, [at] }
+    }
+}
+asm func tap_strip(target: x, first: x, stride: x, step: x, height: x, filter: v, const taps: Int, const bytes: Bool, const shift: Int, const size: Int) {
+    var s, lo, hi: v
+    var to, from, at, rows: x
+    mov to, target
+    mov from, first
+    mov rows, height
+line:
+    mov at, from
+    tap_load(s,at,bytes,size == 8)
+    const if bytes {
+        mul lo.8h, s.8h, filter.h[0]
+        const for tap in 1..<taps {
+            add at, at, step
+            tap_load(s,at,bytes,size == 8)
+            mla lo.8h, s.8h, filter.h[tap]
+        }
+    } else {
+        smull lo.4s, s.4h, filter.h[0]
+        const if size == 8 { smull2 hi.4s, s.8h, filter.h[0] }
+        const for tap in 1..<taps {
+            add at, at, step
+            tap_load(s,at,bytes,size == 8)
+            smlal lo.4s, s.4h, filter.h[tap]
+            const if size == 8 { smlal2 hi.4s, s.8h, filter.h[tap] }
+        }
+        shrn lo.4h, lo.4s, #shift
+        const if size == 8 { shrn2 lo.8h, hi.4s, #shift }
+    }
+    const if size == 8 { str lo.q, [to] } else { const if size == 4 { str lo.d, [to] } else { str lo.s, [to] } }
+    add from, from, stride
+    add to, to, #row_bytes
+    subs rows, rows, #1
+    b.ne line
+}
+asm func tap_block(to: x, from: x, stride: x, step: x, width: x, height: x, coefficients: x, const taps: Int, const bytes: Bool, const shift: Int) {
+    var filter: v
+    var target, first, columns: x
+    mov target, to
+    mov first, from
+    mov columns, width
+    const if taps == 8 { ldr filter.d, [coefficients] } else { ldr filter.s, [coefficients] }
+    sxtl filter.8h, filter.8b
+strip:
+    cmp columns, #8
+    b.lt four
+    tap_strip(target,first,stride,step,height,filter,taps,bytes,shift,8)
+    add target, target, #16
+    const if bytes { add first, first, #8 } else { add first, first, #16 }
+    sub columns, columns, #8
+    b strip
+four:
+    tbz columns, #2, two
+    tap_strip(target,first,stride,step,height,filter,taps,bytes,shift,4)
+    add target, target, #8
+    const if bytes { add first, first, #4 } else { add first, first, #8 }
+two:
+    tbz columns, #1, done
+    tap_strip(target,first,stride,step,height,filter,taps,bytes,shift,2)
+done:
+}
+
+package unsafe func taps<const Taps: Int, const Bytes: Bool, const Shift: Int>(_ to: *mut i16, _ from: *u8, _ stride: Int, _ step: Int, _ width: Int, _ height: Int, _ filter: *i8) {
+    asm { tap_block(to,from,stride,step,width,height,filter,Taps,Bytes,Shift) }
+}
+
+asm func mix_strip(target: x, first: x, stride: x, step: x, height: x, near: v, far: v, const bytes: Bool, const wide: Bool) {
+    var s, sum: v
+    var to, from, at, rows: x
+    mov to, target
+    mov from, first
+    mov rows, height
+line:
+    tap_load(s,from,bytes,wide)
+    mul sum.8h, s.8h, near.8h
+    add at, from, step
+    tap_load(s,at,bytes,wide)
+    mla sum.8h, s.8h, far.8h
+    const if bytes { urshr sum.8h, sum.8h, #2 } else { urshr sum.8h, sum.8h, #4 }
+    const if wide { str sum.q, [to] } else { str sum.d, [to] }
+    add from, from, stride
+    add to, to, #row_bytes
+    subs rows, rows, #1
+    b.ne line
+}
+asm func mix_block(to: x, from: x, stride: x, step: x, width: x, height: x, a: x, b: x, const bytes: Bool) {
+    var near, far: v
+    var target, first, columns: x
+    mov target, to
+    mov first, from
+    mov columns, width
+    dup near.8h, a.w
+    dup far.8h, b.w
+strip:
+    cmp columns, #8
+    b.lt four
+    mix_strip(target,first,stride,step,height,near,far,bytes,true)
+    add target, target, #16
+    const if bytes { add first, first, #8 } else { add first, first, #16 }
+    sub columns, columns, #8
+    b strip
+four:
+    cbz columns, done
+    mix_strip(target,first,stride,step,height,near,far,bytes,false)
+done:
+}
+
+package unsafe func mix<const Bytes: Bool>(_ to: *mut i16, _ from: *u8, _ stride: Int, _ step: Int, _ width: Int, _ height: Int, _ a: i32, _ b: i32) {
+    let near = Int(a); let far = Int(b)
+    asm { mix_block(to,from,stride,step,width,height,near,far,Bytes) }
+}
+
+asm func distance_row(p: x, q: x, skip: x, sum0: v, sum1: v, const wide: Bool) {
+    var s, t: v
+    const if wide {
+        var u, w: v
+        ldp s.q, u.q, [p]
+        ldp t.q, w.q, [q]
+        saba sum0.8h, s.8h, t.8h
+        saba sum1.8h, u.8h, w.8h
+    } else {
+        ldr s.q, [p]
+        ldr t.q, [q]
+        saba sum0.8h, s.8h, t.8h
+    }
+    add p, p, skip
+    add q, q, skip
+}
+asm func distance_block(result: x, a: x, b: x, rows: x, const wide: Bool) {
+    var sum0, sum1, sum2, sum3: v
+    var p, q, left, skip: x
+    mov p, a
+    mov q, b
+    mov left, rows
+    mov skip, #(2*row_bytes)
+    movi sum0.8h, #0
+    movi sum1.8h, #0
+    movi sum2.8h, #0
+    movi sum3.8h, #0
+line:
+    distance_row(p,q,skip,sum0,sum1,wide)
+    distance_row(p,q,skip,sum2,sum3,wide)
+    subs left, left, #2
+    b.ne line
+    add sum0.8h, sum0.8h, sum1.8h
+    add sum2.8h, sum2.8h, sum3.8h
+    add sum0.8h, sum0.8h, sum2.8h
+    uaddlv sum0.s, sum0.8h
+    str sum0.s, [result]
+}
+
+package unsafe func distance<const Wide: Bool>(_ a: *i16, _ b: *i16, _ rows: Int) -> i32 {
+    var sum = i32(0)
+    let to: *mut i32 = &sum
+    asm { distance_block(to,a,b,rows,Wide) }
+    return sum
+}
+
+asm func distances_block(result: x, a: x, b: x, rows: x, const wide: Bool) {
+    var sum0, sum1, sum2, sum3, sum4: v
+    var p, q, left: x
+    mov p, a
+    mov q, b
+    mov left, rows
+    movi sum0.8h, #0
+    movi sum1.8h, #0
+    movi sum2.8h, #0
+    movi sum3.8h, #0
+    movi sum4.8h, #0
+line:
+    const for part in 0..<(if wide { 2 } else { 1 }) {
+        var s, t: v
+        ldur s.q, [p, #(16*part-4)]
+        ldur t.q, [q, #(16*part+4)]
+        saba sum0.8h, s.8h, t.8h
+        ldur s.q, [p, #(16*part-2)]
+        ldur t.q, [q, #(16*part+2)]
+        saba sum1.8h, s.8h, t.8h
+        ldur s.q, [p, #(16*part)]
+        ldur t.q, [q, #(16*part)]
+        saba sum2.8h, s.8h, t.8h
+        ldur s.q, [p, #(16*part+2)]
+        ldur t.q, [q, #(16*part-2)]
+        saba sum3.8h, s.8h, t.8h
+        ldur s.q, [p, #(16*part+4)]
+        ldur t.q, [q, #(16*part-4)]
+        saba sum4.8h, s.8h, t.8h
+    }
+    add p, p, #(2*row_bytes)
+    add q, q, #(2*row_bytes)
+    subs left, left, #1
+    b.ne line
+    addp sum0.8h, sum0.8h, sum1.8h
+    addp sum2.8h, sum2.8h, sum3.8h
+    addp sum0.8h, sum0.8h, sum2.8h
+    uaddlp sum0.4s, sum0.8h
+    uaddlv sum4.s, sum4.8h
+    str sum0.q, [result]
+    str sum4.s, [result, #16]
+}
+
+package unsafe func distances<const Wide: Bool>(_ to: *mut i32, _ a: *i16, _ b: *i16, _ rows: Int) {
+    asm { distances_block(to,a,b,rows,Wide) }
+}
+
+asm func copy_rows(dst: x, advance: x, src: x, stride: x, before: x, inside: x, after: x, rows: x, const bytes: Bool) {
+    var to, from, left: x
+    mov to, dst
+    mov from, src
+    mov left, rows
+line:
+    var at, p, n: x
+    var s: v
+    mov at, to
+    cbz before, middle
+    const if bytes { ld1r {s.16b}, [from] } else { ld1r {s.8h}, [from] }
+    mov n, before
+fill:
+    str s.q, [at], #16
+    subs n, n, #16
+    b.gt fill
+middle:
+    add at, to, before
+    mov p, from
+    mov n, inside
+body:
+    ldr s.q, [p], #16
+    str s.q, [at], #16
+    subs n, n, #16
+    b.gt body
+    cbz after, next
+    add p, from, inside
+    const if bytes {
+        sub p, p, #1
+        ld1r {s.16b}, [p]
+    } else {
+        sub p, p, #2
+        ld1r {s.8h}, [p]
+    }
+    add at, to, before
+    add at, at, inside
+    mov n, after
+tail:
+    str s.q, [at], #16
+    subs n, n, #16
+    b.gt tail
+next:
+    add to, to, advance
+    add from, from, stride
+    subs left, left, #1
+    b.ne line
+}
+asm func copy_short(dst: x, advance: x, src: x, stride: x, before: x, inside: x, rows: x, const bytes: Bool, const vectors: Int) {
+    var to, from, left, last, end: x
+    var s, a: v
+    mov to, dst
+    mov from, src
+    mov left, rows
+    const if bytes { sub last, inside, #1 } else { sub last, inside, #2 }
+    add end, before, inside
+line:
+    var at: x
+    const if bytes { ld1r {s.16b}, [from] } else { ld1r {s.8h}, [from] }
+    str s.q, [to]
+    add at, to, before
+    const for i in 0..<vectors {
+        ldr a.q, [from, #(16*i)]
+        str a.q, [at, #(16*i)]
+    }
+    add at, from, last
+    const if bytes { ld1r {s.16b}, [at] } else { ld1r {s.8h}, [at] }
+    str s.q, [to, end]
+    add to, to, advance
+    add from, from, stride
+    subs left, left, #1
+    b.ne line
+}
+
+package unsafe func surround_short<const Bytes: Bool>(_ dst: *mut u8, _ advance: Int, _ src: *u8, _ stride: Int, _ before: Int, _ inside: Int, _ rows: Int) {
+    if inside > 32 { asm { copy_short(dst,advance,src,stride,before,inside,rows,Bytes,3) } }
+    else if inside > 16 { asm { copy_short(dst,advance,src,stride,before,inside,rows,Bytes,2) } }
+    else { asm { copy_short(dst,advance,src,stride,before,inside,rows,Bytes,1) } }
+}
+
+package unsafe func surround<const Bytes: Bool>(_ dst: *mut u8, _ advance: Int, _ src: *u8, _ stride: Int, _ before: Int, _ inside: Int, _ after: Int, _ rows: Int) {
+    asm { copy_rows(dst,advance,src,stride,before,inside,after,rows,Bytes) }
+}
+
+asm func plain_strip(target: x, first: x, stride: x, height: x, const bytes: Bool, const shift: Int, const size: Int) {
+    var to, from, rows: x
+    var s, t: v
+    mov to, target
+    mov from, first
+    mov rows, height
+line:
+    const if size == 16 {
+        const if bytes {
+            ldr s.q, [from]
+            ushll2 t.8h, s.16b, #shift
+            ushll s.8h, s.8b, #shift
+        } else {
+            ldp s.q, t.q, [from]
+            shl s.8h, s.8h, #shift
+            shl t.8h, t.8h, #shift
+        }
+        stp s.q, t.q, [to]
+    } else {
+        const if bytes {
+            const if size == 8 { ldr s.d, [from] } else { ldr s.s, [from] }
+            ushll s.8h, s.8b, #shift
+        } else {
+            const if size == 8 { ldr s.q, [from] } else { ldr s.d, [from] }
+            shl s.8h, s.8h, #shift
+        }
+        const if size == 8 { str s.q, [to] } else { const if size == 4 { str s.d, [to] } else { str s.s, [to] } }
+    }
+    add from, from, stride
+    add to, to, #row_bytes
+    subs rows, rows, #1
+    b.ne line
+}
+asm func plain_block(to: x, from: x, stride: x, width: x, height: x, const bytes: Bool, const shift: Int) {
+    var target, first, columns: x
+    mov target, to
+    mov first, from
+    mov columns, width
+strip:
+    cmp columns, #16
+    b.lt eight
+    plain_strip(target,first,stride,height,bytes,shift,16)
+    add target, target, #32
+    const if bytes { add first, first, #16 } else { add first, first, #32 }
+    sub columns, columns, #16
+    b strip
+eight:
+    tbz columns, #3, four
+    plain_strip(target,first,stride,height,bytes,shift,8)
+    add target, target, #16
+    const if bytes { add first, first, #8 } else { add first, first, #16 }
+four:
+    tbz columns, #2, two
+    plain_strip(target,first,stride,height,bytes,shift,4)
+    add target, target, #8
+    const if bytes { add first, first, #4 } else { add first, first, #8 }
+two:
+    tbz columns, #1, done
+    plain_strip(target,first,stride,height,bytes,shift,2)
+done:
+}
+
+package unsafe func plain<const Bytes: Bool>(_ to: *mut i16, _ from: *u8, _ stride: Int, _ width: Int, _ height: Int) {
+    asm { plain_block(to,from,stride,width,height,Bytes,if Bytes { 6 } else { 4 }) }
+}
+
+asm func final_store(s: v, to: x, edge: v, const shift: Int, const bytes: Bool, const size: Int) {
+    const if bytes {
+        sqrshrun s.8b, s.8h, #shift
+        const if size == 8 { str s.d, [to] } else { const if size == 4 { str s.s, [to] } else { str s.h, [to] } }
+    } else {
+        var zero: v
+        srshr s.8h, s.8h, #shift
+        movi zero.8h, #0
+        smax s.8h, s.8h, zero.8h
+        smin s.8h, s.8h, edge.8h
+        const if size == 8 { str s.q, [to] } else { const if size == 4 { str s.d, [to] } else { str s.s, [to] } }
+    }
+}
+asm func final_strip(target: x, p: x, q: x, stride: x, height: x, edge: v, const pair: Bool, const bytes: Bool, const shift: Int, const size: Int) {
+    var to, a, b, rows: x
+    mov to, target
+    mov a, p
+    mov b, q
+    mov rows, height
+line:
+    var s: v
+    const if size == 16 {
+        var t: v
+        ldp s.q, t.q, [a]
+        const if pair {
+            // A saturated sum rounds above the largest sample, so it still clips.
+            var u, w: v
+            ldp u.q, w.q, [b]
+            sqadd s.8h, s.8h, u.8h
+            sqadd t.8h, t.8h, w.8h
+        }
+        const if bytes {
+            sqrshrun s.8b, s.8h, #shift
+            sqrshrun2 s.16b, t.8h, #shift
+            str s.q, [to]
+        } else {
+            var zero: v
+            movi zero.8h, #0
+            srshr s.8h, s.8h, #shift
+            srshr t.8h, t.8h, #shift
+            smax s.8h, s.8h, zero.8h
+            smax t.8h, t.8h, zero.8h
+            smin s.8h, s.8h, edge.8h
+            smin t.8h, t.8h, edge.8h
+            stp s.q, t.q, [to]
+        }
+    } else {
+        const if size == 8 { ldr s.q, [a] } else { const if size == 4 { ldr s.d, [a] } else { ldr s.s, [a] } }
+        const if pair {
+            var t: v
+            const if size == 8 { ldr t.q, [b] } else { const if size == 4 { ldr t.d, [b] } else { ldr t.s, [b] } }
+            sqadd s.8h, s.8h, t.8h
+        }
+        final_store(s,to,edge,shift,bytes,size)
+    }
+    add to, to, stride
+    add a, a, #row_bytes
+    add b, b, #row_bytes
+    subs rows, rows, #1
+    b.ne line
+}
+asm func final_block(dst: x, stride: x, a: x, b: x, width: x, height: x, const pair: Bool, const bytes: Bool, const shift: Int) {
+    var edge: v
+    mvni edge.8h, #252, lsl #8
+    var target, p, q, left: x
+    mov target, dst
+    mov p, a
+    mov q, b
+    mov left, width
+strip:
+    cmp left, #16
+    b.lt eight
+    final_strip(target,p,q,stride,height,edge,pair,bytes,shift,16)
+    const if bytes { add target, target, #16 } else { add target, target, #32 }
+    add p, p, #32
+    add q, q, #32
+    sub left, left, #16
+    b strip
+eight:
+    tbz left, #3, four
+    final_strip(target,p,q,stride,height,edge,pair,bytes,shift,8)
+    const if bytes { add target, target, #8 } else { add target, target, #16 }
+    add p, p, #16
+    add q, q, #16
+four:
+    tbz left, #2, two
+    final_strip(target,p,q,stride,height,edge,pair,bytes,shift,4)
+    const if bytes { add target, target, #4 } else { add target, target, #8 }
+    add p, p, #8
+    add q, q, #8
+two:
+    tbz left, #1, done
+    final_strip(target,p,q,stride,height,edge,pair,bytes,shift,2)
+done:
+}
+
+package unsafe func final<const Pair: Bool, const Bytes: Bool>(_ dst: *mut u8, _ stride: Int, _ a: *i16, _ b: *i16, _ width: Int, _ height: Int) {
+    asm { final_block(dst,stride,a,b,width,height,Pair,Bytes,(if Bytes { 6 } else { 4 })+(if Pair { 1 } else { 0 })) }
+}
+
+asm func cells_fill(to: x, stride: x, from: x, columns: x, rows: x) {
+    var a, b, c: v
+    var line, at, left, n: x
+    ldr a.q, [from]
+    ldr c.d, [from, #16]
+    ext b.16b, a.16b, a.16b, #8
+    mov b.d[1], c.d[0]
+    mov c.d[1], a.d[0]
+    mov line, to
+    mov left, rows
+row:
+    mov at, line
+    mov n, columns
+    cmp n, #1
+    b.eq one
+pair:
+    stp a.q, c.q, [at]
+    str b.q, [at, #32]
+    add at, at, #48
+    subs n, n, #2
+    b.ne pair
+    b next
+one:
+    str a.q, [at]
+    str c.d, [at, #16]
+next:
+    add line, line, stride
+    subs left, left, #1
+    b.ne row
+}
+
+package unsafe func cells(_ to: *mut u8, _ stride: Int, _ from: *u8, _ columns: Int, _ rows: Int) {
+    asm { cells_fill(to,stride,from,columns,rows) }
+}
+
+asm func copy_block(to: x, advance: x, from: x, stride: x, bytes: x, rows: x) {
+    var s, t: v
+    var out, at, p, q, left, n: x
+    mov out, to
+    mov at, from
+    mov left, rows
+row:
+    mov p, out
+    mov q, at
+    mov n, bytes
+wide:
+    cmp n, #32
+    b.lt half
+    ldp s.q, t.q, [q], #32
+    stp s.q, t.q, [p], #32
+    sub n, n, #32
+    b wide
+half:
+    tbz n, #4, quarter
+    ldr s.q, [q], #16
+    str s.q, [p], #16
+quarter:
+    tbz n, #3, eighth
+    ldr s.d, [q], #8
+    str s.d, [p], #8
+eighth:
+    tbz n, #2, last
+    ldr s.s, [q], #4
+    str s.s, [p], #4
+last:
+    tbz n, #1, next
+    ldr s.h, [q]
+    str s.h, [p]
+next:
+    add out, out, advance
+    add at, at, stride
+    subs left, left, #1
+    b.ne row
+}
+
+package unsafe func copy(_ to: *mut u8, _ advance: Int, _ from: *u8, _ stride: Int, _ bytes: Int, _ rows: Int) {
+    asm { copy_block(to,advance,from,stride,bytes,rows) }
+}

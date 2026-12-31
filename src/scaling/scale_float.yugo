@@ -1,0 +1,136 @@
+unsafe module
+import core
+import raw
+import sync
+import scale_format
+import scale_real
+import scale_rows
+import scale_run
+import scale_stage
+
+package struct Layout {
+    var rings: [[Int;4];3] = [[0;4];3]; var pitch: [[Int;4];3] = [[0;4];3]; var out: [[Int;4];3] = [[0;4];3]
+    var codes: Int = 0; var values: Int = 0; var ready: [Int;4] = [0;4]; var table: Int = 0; package var size: Int = 0
+}
+package struct Lane { package var memory: core.Buffer<Int>; var next: [[Int;4];3] = [[0;4];3] }
+package safe func lane(_ memory: core.Buffer<Int>) -> Lane { return Lane(memory: consume memory) }
+package struct Job {
+    package let plan: *scale_stage.Plan; package let layout: *Layout; package let lanes: *mut Lane
+    package let source: *u8; package let target: *mut u8; package let dither: Bool
+    package let band: Int; package let count: Int; package let next: sync.Atomic<Int>
+}
+unsafe extension Job: Sync {}
+
+package safe func arrange(_ plan: borrowing scale_stage.Plan) -> Layout {
+    var l = Layout(); var size = 0; var taps = 1; let slack = scale_real.slack; let widest = core.max(plan.source.width,plan.target.width)
+    for i in 0..<plan.stages.count() { for p in 0..<4 {
+        let f = plan.stages.at(i).pointee.filters.at(p)
+        if f.pointee.from < 0 { continue }
+        l.pitch[i][p] = scale_run.rounded(4*(f.pointee.width+slack)); l.rings[i][p] = scale_run.reserve(&size,l.pitch[i][p]*f.pointee.kept)
+        l.out[i][p] = scale_run.reserve(&size,4*(f.pointee.width+slack)); taps = core.max(taps,f.pointee.down.taps)
+    } }
+    l.codes = scale_run.reserve(&size,4*(widest+slack)); l.values = scale_run.reserve(&size,4*(widest+slack))
+    for p in 0..<4 { l.ready[p] = scale_run.reserve(&size,4*(widest+slack)) }
+    l.table = scale_run.reserve(&size,8*taps); l.size = size
+    return l
+}
+package func work(_ job: *Job, _ index: Int) {
+    let lane = raw.offset((*job).lanes,by: index); let memory: *mut u8 = raw.cast<Int,u8>(&(*lane).memory.mutable_span()[0])
+    var last = -1; var n = (*job).next.fetch_add(1,ordering: .relaxed)
+    while n < (*job).count {
+        if n != last+1 || last < 0 { (*lane).next = [[0;4];3] }
+        for y in (n*(*job).band)..<core.min((n+1)*(*job).band,(*(*job).plan).target.height) { row(job,lane,memory,y) }
+        last = n; n = (*job).next.fetch_add(1,ordering: .relaxed)
+    }
+}
+@inline(.always) func floats(_ memory: *mut u8, _ at: Int) -> *mut f32 { return raw.cast<u8,f32>(raw.offset(memory,by: at)) }
+
+func emit(_ job: *Job, _ lane: *mut Lane, _ memory: *mut u8, _ i: Int, _ y: Int) {
+    let layout = (*job).layout; let s: *scale_stage.Stage = &*(*(*job).plan).stages.at(i); var width = 0
+    if i > 0 && y%(*s).group == 0 { pull(job,lane,memory,i,y) }
+    for p in 0..<4 {
+        let f: *scale_stage.Filter = &*(*s).filters.at(p)
+        if (*f).from < 0 || y&((1<<(*f).shift_y)-1) != 0 { continue }
+        let row = y>>(*f).shift_y; let first = Int((*f).down.first[row]); let taps = (*f).down.taps; width = (*f).width
+        if i == 0 {
+            for k in core.max((*lane).next[0][p],first)..<core.max(first+taps,(*lane).next[0][p]) { filter_across(job,memory,f,0,p,k,source_row(job,memory,(*f).from,k,(*f).columns)) }
+            (*lane).next[0][p] = core.max((*lane).next[0][p],first+taps)
+        }
+        let table = raw.cast<u8,*f32>(raw.offset(memory,by: (*layout).table))
+        for k in 0..<taps { *raw.offset(table,by: k) = raw.as_const(floats(memory,(*layout).rings[i][p]+(first+k)%(*f).kept*(*layout).pitch[i][p])) }
+        let out = floats(memory,(*layout).out[i][p])
+        // Weights sum to one only within rounding, so a single one is exact.
+        if taps == 1 { scale_rows.copy(raw.cast<f32,u8>(out),raw.cast_const<f32,u8>(*raw.offset(table,by: 0)),4*(*f).width) }
+        else { scale_real.down(out,raw.as_const(table),&(*f).down.real.span()[row*taps],taps,(*f).width) }
+    }
+    for k in 0..<(*s).steps.count() {
+        let step = *(*s).steps.at(k)
+        let table: *f32 = if (*(*job).plan).tables.count() > 0 { &(*(*job).plan).tables.at(step.table).pointee.span()[0] } else { nil }
+        scale_real.apply(step,table,floats(memory,(*layout).out[i][0]),floats(memory,(*layout).out[i][1]),floats(memory,(*layout).out[i][2]),width)
+    }
+}
+
+func pull(_ job: *Job, _ lane: *mut Lane, _ memory: *mut u8, _ i: Int, _ y: Int) {
+    let s: *scale_stage.Stage = &*(*(*job).plan).stages.at(i); var first = -1
+    for p in 0..<4 {
+        let f: *scale_stage.Filter = &*(*s).filters.at(p)
+        if (*f).from < 0 { continue }
+        let at = Int((*f).down.first[y>>(*f).shift_y]); first = if first < 0 { at } else { core.min(first,at) }
+    }
+    let end = core.max(scale_stage.last_row(*s,y)+1,(*lane).next[i][0])
+    for k in core.max(first,(*lane).next[i][0])..<end {
+        emit(job,lane,memory,i-1,k)
+        for p in 0..<4 {
+            let f: *scale_stage.Filter = &*(*s).filters.at(p)
+            if (*f).from >= 0 { filter_across(job,memory,f,i,p,k,raw.as_const(floats(memory,(*(*job).layout).out[i-1][(*f).from]))) }
+        }
+    }
+    (*lane).next[i][0] = end
+}
+func filter_across(_ job: *Job, _ memory: *mut u8, _ f: *scale_stage.Filter, _ i: Int, _ p: Int, _ row: Int, _ from: *f32) {
+    let layout = (*job).layout; let out = floats(memory,(*layout).rings[i][p]+row%(*f).kept*(*layout).pitch[i][p])
+    if (*f).level { scale_rows.copy(raw.cast<f32,u8>(out),raw.cast_const<f32,u8>(from),4*(*f).width); return }
+    scale_real.across(out,from,&(*f).across.first.span()[0],&(*f).across.real.span()[0],(*f).across.taps,(*f).width)
+}
+
+func source_row(_ job: *Job, _ memory: *mut u8, _ part: Int, _ row: Int, _ n: Int) -> *f32 {
+    let plan = (*job).plan; let image: *scale_format.Image = &(*plan).source; let f: *scale_format.PixelFormat = &(*image).format; let c = (*f).parts[part]
+    let at = raw.offset_const((*job).source,by: scale_run.plane_row(image,c.plane,row)); let codes = raw.offset(memory,by: (*(*job).layout).codes); let out = floats(memory,(*(*job).layout).values)
+    if c.depth == 32 { scale_rows.load<u32>(raw.cast<f32,u32>(out),at,*f,part,n) } else if c.depth <= 8 {
+        scale_rows.load<u8>(codes,at,*f,part,n); scale_real.from_codes<u8>(out,raw.as_const(codes),(*plan).input[part],n)
+    } else {
+        let words = raw.cast<u8,u16>(codes)
+        scale_rows.load<u16>(words,at,*f,part,n)
+        if (*f).float { scale_real.from_half(out,raw.cast_const<u8,f16>(raw.as_const(codes)),n) } else { scale_real.from_codes<u16>(out,raw.as_const(words),(*plan).input[part],n) }
+    }
+    return raw.as_const(out)
+}
+func row(_ job: *Job, _ lane: *mut Lane, _ memory: *mut u8, _ y: Int) {
+    let plan = (*job).plan; let layout = (*job).layout; let image: *scale_format.Image = &(*plan).target; let f: *scale_format.PixelFormat = &(*image).format; let last = (*plan).stages.count()-1
+    emit(job,lane,memory,last,y)
+    var parts: [*u8;4] = [nil,nil,nil,nil]
+    for p in 0..<4 {
+        let c = (*f).parts[p]
+        if c.depth == 0 { continue }
+        let shift = if p == 1 || p == 2 { (*f).shift_y } else { 0 }
+        if y&((1<<shift)-1) != 0 { continue }
+        let n = (*f).columns(p,(*image).width); let values = floats(memory,(*layout).out[last][p]); let codes = raw.offset(memory,by: (*layout).ready[p]); parts[p] = raw.as_const(codes)
+        let made = !(*plan).fixed[p] && (*(*plan).stages.at(last).pointee.filters.at(p)).from >= 0
+        let from = if made { values } else { floats(memory,(*layout).values) }
+        if !made { for i in 0..<n { *raw.offset(from,by: i) = (*plan).constant[p] } }
+        if c.depth == 32 { parts[p] = raw.cast_const<f32,u8>(raw.as_const(from)); continue }
+        if (*f).float { scale_real.to_half(raw.cast<u8,f16>(codes),raw.as_const(from),n); continue }
+        let t = thresholds((*job).dither,y>>shift); let high = f32((1<<c.depth)-1)
+        let scale = (*plan).output[p]
+        if scale_rows.narrow(c) { scale_real.to_codes<u8>(codes,raw.as_const(from),scale,&t[0],high,n) } else { scale_real.to_codes<u16>(raw.cast<u8,u16>(codes),raw.as_const(from),scale,&t[0],high,n) }
+    }
+    for plane in 0..<(*f).planes {
+        if y&((1<<(*f).unit_y[plane])-1) != 0 { continue }
+        scale_rows.join(raw.offset((*job).target,by: scale_run.plane_row(image,plane,y>>(*f).unit_y[plane])),raw.as_const(&parts[0]),*f,plane,(*image).width)
+    }
+}
+func thresholds(_ dither: Bool, _ y: Int) -> [f32;8] {
+    var out: [f32;8] = [0.5,0.5,0.5,0.5,0.5,0.5,0.5,0.5]
+    if dither { for x in 0..<8 { out[x] = (f32(scale_run.rank(x,y))+0.5)/64.0 } }
+    return out
+}

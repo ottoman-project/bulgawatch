@@ -1,0 +1,148 @@
+unsafe module
+import audio_codec
+import audio_decoders
+import core
+import sample_cursor
+import timestamps
+import media_error
+
+public typealias Step = sample_cursor.AudioStep
+
+public safe func playable(_ coding: Int, _ config: ReadSpan<u8>) -> Bool {
+    switch audio_decoders.create(coding,config,config[0..<0]) {
+    case .ok(_): return true
+    case .err(let e): return e == media_error.would_block
+    }
+}
+
+public struct Stream {
+    public var cursor: sample_cursor.Cursor
+    private var codec_: audio_decoders.Any; private var description_: Int
+    private var settling_: Int = audio_decoders.settle_frames
+    private var first_: Int = 0; private var end_: Int = 0; private var target_: Int = 0
+    private var predicted_: Optional<Int> = .none
+    private var origin_: Optional<Int>
+    public var format: audio_codec.Format; public var rate: Int; private var channels_: Int
+    public var pts: Int = 0
+    private let resilient_: Bool; private var began_: Bool = false; private var attempts_: Int = 0; private var fault_: i32 = 0
+
+    public safe func channels() -> Int { return self.channels_ }
+    public func pcm() -> ReadSpan<f32> from self {
+        let p = self.codec_.pointee.pcm(); return p[(self.first_*self.channels_)..<(self.end_*self.channels_)]
+    }
+    public mutating func seek(_ seconds: f64) -> Result<(),i32> {
+        let value = seconds*f64(self.rate)
+        if !core.is_finite(value) || seconds < 0 || seconds >= 9e9 { return .err(media_error.invalid_input) }
+        return self.seek_sample(Int(core.floor(value+0.5)))
+    }
+    public mutating func seek_sample(_ sample: Int) -> Result<(),i32> {
+        self.target_ = sample
+        let start = sample-self.codec_.pointee.preroll()
+        self.cursor.seek(timestamps.rescale(start,self.cursor.timescale(),self.rate)?)
+        self.codec_.pointee.reset(); self.predicted_ = .none; self.settling_ = audio_decoders.settle_frames
+        self.first_ = 0; self.end_ = 0; self.fault_ = 0
+        return .ok(())
+    }
+    mutating func pass(_ e: i32, _ start: Int, _ duration: Int) -> Result<Step,i32> {
+        if !self.resilient_ || !media_error.passable(e,self.attempts_,limit: media_error.sound_attempts) { return .err(e) }
+        self.attempts_ += 1; if self.fault_ == 0 { self.fault_ = e }
+        if self.codec_.pointee.reservoir() {
+            self.settling_ = audio_decoders.settle_frames; self.codec_.pointee.prime(self.cursor.packet.span())
+        } else { self.codec_.pointee.reset() }
+        let length = timestamps.rescale(duration,self.rate,self.cursor.timescale())?
+        self.predicted_ = if length > 0 { .some(start+length) } else { .none }
+        return .ok(.again)
+    }
+    mutating func adapt(_ description: Int) -> Bool {
+        if self.codec_.pointee.adapt(self.cursor.packet.span()) { return true }
+        guard case .ok(var next) = audio_decoders.create(self.cursor.coding(description),self.cursor.config(description),self.cursor.packet.span()) else { return false }
+        if next.pointee.format() == self.codec_.pointee.format() || core.is_err(next.pointee.decode(self.cursor.packet.span())) { return false }
+        next.pointee.reset(); self.codec_ = consume next
+        return true
+    }
+    mutating func turn() -> Result<(),i32> {
+        let format = self.codec_.pointee.format()
+        if format.rate != self.rate {
+            self.target_ = timestamps.rescale(self.target_,format.rate,self.rate)?
+            if let p = self.predicted_ { self.predicted_ = .some(timestamps.rescale(p,format.rate,self.rate)?) }
+            self.origin_ = .none; self.rate = format.rate
+        }
+        self.format = format; self.channels_ = format.channels()
+        return .ok(())
+    }
+    public mutating func step() -> Result<Step,i32> {
+        self.first_ = 0; self.end_ = 0
+        if self.cursor.fill()? == .pending { return .ok(.again) }
+        guard let s = self.cursor.next()? else {
+            return if !self.began_ && self.fault_ != 0 { .err(self.fault_) } else { .ok(.end) }
+        }
+        if self.resilient_ && s.size == 0 {
+            self.codec_.pointee.reset(); self.settling_ = audio_decoders.settle_frames; self.predicted_ = .none
+            return .ok(.again)
+        }
+        if s.description != self.description_ {
+            switch audio_decoders.create(self.cursor.coding(s.description),self.cursor.config(s.description),self.cursor.packet.span()) {
+            case .ok(let next): self.codec_ = consume next; self.description_ = s.description
+            case .err(let e): return self.pass(e,timestamps.rescale(s.pts,self.rate,self.cursor.timescale())?,s.duration)
+            }
+        }
+        let scale = self.cursor.timescale(); var exact = self.cursor.resolution == 0 && scale%self.rate == 0
+        let stamp = timestamps.rescale(s.pts,self.rate,scale)?
+        // A container clock coarser than the sample clock gives rounded
+        // stamps. Count samples and only follow the stamps across real gaps.
+        let slack = if exact { 0 } else { 1+(core.max(1,self.cursor.resolution)*self.rate+scale-1)/scale }
+        var start = stamp
+        if let expected = self.predicted_ {
+            if stamp >= expected-slack && stamp <= expected+slack { start = expected }
+        } else {
+            if let origin = self.origin_ {
+                let unit = self.codec_.pointee.unit(); let delta = stamp-origin
+                let rounded = ((delta+unit/2)/unit)*unit
+                if delta >= 0 && 2*slack < unit && rounded >= delta-slack && rounded <= delta+slack { start = origin+rounded }
+            }
+        }
+        if self.codec_.pointee.reservoir() {
+            // Early preroll only refills the bit reservoir. The last three
+            // frames rebuild the overlap and filter history.
+            if start+4*self.codec_.pointee.unit() <= self.target_ {
+                self.codec_.pointee.prime(self.cursor.packet.span()); self.predicted_ = .some(start+self.codec_.pointee.unit())
+                return .ok(.again)
+            }
+        }
+        var count = 0
+        var result = self.codec_.pointee.decode(self.cursor.packet.span())
+        if case .err(let e) = result {
+            if e == media_error.unsupported && self.adapt(s.description) { result = self.codec_.pointee.decode(self.cursor.packet.span()) }
+        }
+        switch result {
+        case .ok(let n): count = n; self.began_ = true; self.attempts_ = 0; if self.settling_ > 0 { self.settling_ -= 1 }
+        case .err(let e):
+            if !self.codec_.pointee.reservoir() || self.settling_ == 0 { return self.pass(e,start,s.duration) }
+            self.settling_ -= 1; self.codec_.pointee.prime(self.cursor.packet.span()); count = self.codec_.pointee.unit()
+            self.predicted_ = .some(start+count)
+            return .ok(.again)
+        }
+        if self.codec_.pointee.format() != self.format {
+            // Damage can look like a change, so only a packet that was decoded makes one.
+            let old = self.rate; self.turn()?
+            start = timestamps.rescale(start,self.rate,old)?; exact = self.cursor.resolution == 0 && scale%self.rate == 0
+        }
+        let repeated = if let expected = self.predicted_ { core.max(0,expected-start) } else { 0 }
+        var valid = count-core.min(count,timestamps.rescale(s.discard,self.rate,scale)?)
+        self.predicted_ = .some(core.max(start+valid,self.predicted_ ?? start))
+        if exact && s.duration > 0 { valid = core.min(valid,timestamps.rescale(s.duration,self.rate,scale)?) }
+        self.first_ = core.min(valid,core.max(repeated,self.target_-start)); self.end_ = valid
+        self.pts = start+self.first_
+        return .ok(if self.end_ > self.first_ { .frame } else { .again })
+    }
+}
+public safe func open(_ input: sample_cursor.Cursor, resilient: Bool = false) -> Result<Stream,i32> {
+    var cursor = consume input
+    while cursor.fill()? == .pending {}
+    if cursor.samples.count() > 0 && !cursor.load(cursor.samples[0]) { return .err(media_error.invalid_input) }
+    let c = audio_decoders.create(cursor.coding(1),cursor.config(1),cursor.packet.span())?
+    let format = c.pointee.format(); let hz = format.rate
+    var origin: Optional<Int> = .none
+    if cursor.samples.count() > 0 { origin = .some(timestamps.rescale(cursor.samples[0].pts,hz,cursor.timescale())?) }
+    return .ok(Stream(cursor: consume cursor,codec_: consume c,description_: 1,origin_: origin,format: format,rate: hz,channels_: format.channels(),resilient_: resilient))
+}

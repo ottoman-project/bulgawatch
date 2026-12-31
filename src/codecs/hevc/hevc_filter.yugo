@@ -1,0 +1,560 @@
+import codec_kernels
+import core
+import hevc_row_reference
+import raw
+import hevc_kernels
+import simd
+import hevc_samples
+import hevc_residual
+import hevc_tables
+import codec_workers
+import hevc_slice
+import media_error
+
+public struct Motion {
+    public var x: i16 = 0; public var y: i16 = 0; public var ref_idx: i8 = -1
+}
+public typealias Pair = [Motion;2]
+public struct Cell {
+    public var depth: u8 = 0; public var mode: u8 = 1; public var qp: i8 = 0
+    public var skip: Bool = false; public var nonzero: Bool = false
+    public var mv: Pair = [Motion();2]
+    public func inter() -> Bool { return self.mv[0].ref_idx >= 0 || self.mv[1].ref_idx >= 0 }
+    public var edges: u8 = 0; public var bypass: Bool = false
+}
+public struct Sao {
+    package var kind: [Int;3] = [0;3]; package var class_: [Int;3] = [0;3]
+    package var offsets: [Int;12] = [0;12]
+}
+public func read_sao(_ r: inout hevc_residual.Reader, _ entries: WriteSpan<Sao>, _ i: Int, _ cols: Int,
+    _ y: Bool, _ c: Bool, _ depth: Int, _ left: Bool, _ up: Bool) -> Result<(),i32> {
+    var s = Sao()
+    if y || c {
+        if left && r.bin(hevc_tables.sao_merge)? != 0 { entries[i] = entries[i-1]; return .ok(()) }
+        if up && r.bin(hevc_tables.sao_merge)? != 0 { entries[i] = entries[i-cols]; return .ok(()) }
+    }
+    for k in 0..<3 {
+        if !(if k == 0 { y } else { c }) { continue }
+        if k == 2 { s.kind[k] = s.kind[1] }
+        else if r.bin(hevc_tables.sao_type)? != 0 { s.kind[k] = 1+r.bits(1)? }
+        if s.kind[k] == 0 { continue }
+        for j in 0..<4 {
+            var v = 0; while v < (1<<(depth-5))-1 && r.bits(1)? != 0 { v += 1 }; s.offsets[4*k+j] = v
+        }
+        if s.kind[k] == 1 {
+            for j in 0..<4 { if s.offsets[4*k+j] != 0 && r.bits(1)? != 0 { s.offsets[4*k+j] *= -1 } }
+            s.class_[k] = r.bits(5)?
+        } else {
+            s.offsets[4*k+2] *= -1; s.offsets[4*k+3] *= -1
+            s.class_[k] = if k == 2 { s.class_[1] } else { r.bits(2)? }
+        }
+    }
+    entries[i] = s; return .ok(())
+}
+func sign(_ v: Int) -> Int { return if v > 0 { 1 } else if v < 0 { -1 } else { 0 } }
+func crosses(_ owners: ReadSpan<Int>, _ regions: ReadSpan<hevc_slice.Region>, _ owner: Int, _ ci: Int) -> Bool {
+    let other = owners[ci]
+    return other != owner && !regions[core.max(owner,other)].joins(regions[core.min(owner,other)])
+}
+
+typealias Offsets = simd.Vector<u8,16>
+@inline(.always) func sao_offsets(_ table: Offsets, _ indices: simd.Vector<u8,8>) -> simd.Vector<u8,8> {
+    const if hevc_kernels.has_lookup8 { return hevc_kernels.lookup8(table,indices) }
+    else {
+        var offsets: simd.Vector<u8,8> = [u8(0);8]
+        for i in 0..<8 {
+            let index = Int(indices.lanes[i])
+            if index < 16 { offsets.lanes[i] = table.lanes[index] }
+        }
+        return offsets
+    }
+}
+func offset_table(_ s: borrowing Sao, _ k: Int) -> Offsets {
+    var table: Offsets = [u8(0);16]
+    for i in 0..<4 {
+        let index = if s.kind[k] == 2 && i >= 2 { i+1 } else { i }
+        table.lanes[index] = u8(truncating: s.offsets[4*k+i])
+    }
+    return table
+}
+func edge_index<T: core.UnsignedInteger>(_ v: T, _ a: T, _ b: T) -> u8 {
+    return u8(2+sign(Int(v)-Int(a))+sign(Int(v)-Int(b)))
+}
+func band_index<T: core.UnsignedInteger, const Depth: Int>(_ v: T, _ base: u8) -> u8 {
+    return (u8(Int(v)>>(Depth-5)) &- base)&31
+}
+func adjusted<T: core.UnsignedInteger, const Depth: Int>(_ v: T, _ delta: u8) -> T {
+    return T(core.clamp(i16(v) &+ i16(i8(truncating: delta)),lower: i16(0),upper: i16((1<<Depth)-1)))
+}
+// Band offsets depend only on the current sample, so their input can be dst.
+func offset_run<T: core.UnsignedInteger, const Depth: Int, const Edge: Int, const InPlace: Int>(_ dst: WriteSpan<T>, _ src: ReadSpan<T>,
+    _ at: Int, _ step: Int, _ base: u8, _ table: Offsets) {
+    var x = 0
+    const if hevc_kernels.has_sao {
+        let count = if hevc_kernels.available() { dst.count&(-8) } else { 0 }
+        if count > 0 {
+            let reach = if Edge != 0 { abs_i(step) } else { 0 }
+            assert(InPlace != 0 || (at >= reach && at+count+reach <= src.count))
+            unsafe {
+                let out = raw.cast<T,u8>(&dst[0])
+                let from = if InPlace != 0 { raw.as_const(out) } else { raw.cast_const<T,u8>(&src[at]) }
+                if Edge != 0 { hevc_kernels.sao_run<Depth,true>(out,from,raw.size_of<T>()*step,count,0,table) }
+                else { hevc_kernels.sao_run<Depth,false>(out,from,0,count,Int(base),table) }
+            }
+            x = count
+        }
+    }
+    while x+8 <= dst.count {
+        var pixels = if InPlace != 0 { simd.load<T,8>(core.read_only(inout dst[x..<(x+8)]),at: 0) } else { simd.load<T,8>(src,at: at+x) }
+        var indices: simd.Vector<u8,8> = [u8(0);8]
+        if Edge != 0 {
+            let first = simd.load<T,8>(src,at: at+x-step)
+            let second = simd.load<T,8>(src,at: at+x+step)
+            for i in 0..<8 { indices.lanes[i] = edge_index(pixels.lanes[i],first.lanes[i],second.lanes[i]) }
+        } else {
+            for i in 0..<8 { indices.lanes[i] = band_index<T,Depth>(pixels.lanes[i],base) }
+        }
+        let deltas = sao_offsets(table,indices)
+        for i in 0..<8 { pixels.lanes[i] = adjusted<T,Depth>(pixels.lanes[i],deltas.lanes[i]) }
+        simd.store<T,8>(pixels,into: inout dst[0..<dst.count],at: x)
+        x += 8
+    }
+    while x < dst.count {
+        let v = if InPlace != 0 { dst[x] } else { src[at+x] }
+        let index = if Edge != 0 { edge_index(v,src[at+x-step],src[at+x+step]) } else { band_index<T,Depth>(v,base) }
+        if index < 16 { dst[x] = adjusted<T,Depth>(v,table.lanes[Int(index)]) }
+        x += 1
+    }
+}
+func offset_ctu<T: core.UnsignedInteger, const Depth: Int, const Edge: Int, const InPlace: Int>(_ dst: WriteSpan<T>, _ src: ReadSpan<T>,
+    _ w: Int, _ h: Int, _ size: Int, _ ci: Int, _ k: Int, _ mode: Int, _ table: Offsets,
+    _ grid: ReadSpan<Cell>, _ owners: ReadSpan<Int>, _ regions: ReadSpan<hevc_slice.Region>, _ start: Int,
+    _ bypass: Bool, _ multiple: Bool, _ pitch: Int, _ origin: Int) {
+    let dx = if Edge != 0 { [1,0,1,1][mode] } else { 0 }; let dy = if Edge != 0 { [0,1,1,-1][mode] } else { 0 }
+    let step = dy*pitch+dx; let cols = (w+size-1)/size
+    let x0 = (ci%cols)*size; let y0 = (ci/cols)*size
+    let left = core.max(x0,dx); let right = core.min(w-dx,x0+size)
+    let top = core.max(y0,abs_i(dy)); let bottom = core.min(h-abs_i(dy),y0+size)
+    let cell_size = if k == 0 { 4 } else { 2 }
+    let owner = if Edge != 0 && multiple { owners[ci] } else { 0 }
+    var slice_edge = false
+    if Edge != 0 && multiple {
+        let first = core.max(0,ci/cols-abs_i(dy))*cols+core.max(0,ci%cols-dx)
+        let last = core.min((h-1)/size,ci/cols+abs_i(dy))*cols+core.min(cols-1,ci%cols+dx)
+        slice_edge = owners[first] != owner || owners[last] != owner
+    }
+    for y in top..<bottom {
+        var x = left
+        while x < right {
+            var end = right
+            if slice_edge && dx != 0 {
+                if x == x0 { end = x+1 }
+                else if x < x0+size-1 { end = core.min(end,x0+size-1) }
+            }
+            if slice_edge {
+                let first = ((y-dy)/size)*cols+(x-dx)/size
+                let second = ((y+dy)/size)*cols+(x+dx)/size
+                if crosses(owners,regions,owner,first) || crosses(owners,regions,owner,second) { x = end; continue }
+            }
+            if bypass {
+                let row = (y/cell_size)*(w/cell_size)
+                let skip = grid[row+x/cell_size].bypass
+                var next = x/cell_size+1
+                while next*cell_size < end && grid[row+next].bypass == skip { next += 1 }
+                end = core.min(end,next*cell_size)
+                if skip { x = end; continue }
+            }
+            let at = y*w+x
+            offset_run<T,Depth,Edge,InPlace>(inout dst[(at-start)..<(y*w+end-start)],src,origin+y*pitch+x,step,u8(mode),table)
+            x = end
+        }
+    }
+}
+
+public func offset<T: core.UnsignedInteger, const Depth: Int, const Multiple: Int>(_ dst: WriteSpan<T>, _ src: ReadSpan<T>, _ w: Int, _ h: Int, _ size: Int, _ k: Int,
+    _ entries: ReadSpan<Sao>, _ grid: ReadSpan<Cell>, _ owners: ReadSpan<Int>, _ regions: ReadSpan<hevc_slice.Region>, _ start: Int = 0, _ bypass: Bool = true) {
+    let cols = (w+size-1)/size; let first = start/(w*size); let rows = (dst.count/w+size-1)/size
+    for ci in (first*cols)..<((first+rows)*cols) {
+        let s = entries[ci]; let kind = s.kind[k]
+        if kind == 0 { continue }
+        let table = offset_table(s,k)
+        if kind == 1 {
+            offset_ctu<T,Depth,0,0>(inout dst[0..<dst.count],src,w,h,size,ci,k,s.class_[k],table,grid,owners,regions,start,bypass,false,w,0)
+        } else {
+            offset_ctu<T,Depth,1,0>(inout dst[0..<dst.count],src,w,h,size,ci,k,s.class_[k],table,grid,owners,regions,start,bypass,Multiple != 0,w,0)
+        }
+    }
+}
+
+package func save_seams<T: core.UnsignedInteger>(_ saved: WriteSpan<T>, _ plane: ReadSpan<T>, _ w: Int, _ size: Int) {
+    var at = size*w; var out = 0
+    while at < plane.count {
+        hevc_samples.copy_row(inout saved[out..<(out+2*w)],plane[(at-w)..<(at+w)])
+        out += 2*w; at += size*w
+    }
+}
+func edge_tile<T: core.UnsignedInteger>(_ tile: WriteSpan<T>, _ dst: ReadSpan<T>, _ seams: ReadSpan<T>, _ prior: ReadSpan<T>,
+    _ w: Int, _ h: Int, _ size: Int, _ x: Int, _ y: Int, _ start: Int, _ saved_left: Bool) {
+    let pitch = size+2; let left = core.max(0,x-1); let right = core.min(w,x+size+1); let height = core.min(size,h-y)
+    let first = 1+left-x; let count = right-left; let row = y/size
+    if y > 0 {
+        let at = 2*(row-1)*w+left
+        hevc_samples.copy_row(inout tile[first..<(first+count)],seams[at..<(at+count)])
+    }
+    if y+height < h {
+        let at = (2*row+1)*w+left; let dest = (height+1)*pitch+first
+        hevc_samples.copy_row(inout tile[dest..<(dest+count)],seams[at..<(at+count)])
+    }
+    // Interior rows and the CTU to the right still contain deblocked pixels.
+    // A previously filtered CTU to the left supplied its original column.
+    let live = if saved_left { x } else { left }; let dest_x = 1+live-x
+    let count_x = right-live
+    var at = y*w+live-start
+    if saved_left { for j in 0..<height { tile[(j+1)*pitch] = prior[j] } }
+    const if codec_kernels.x64_enabled {
+        let size = raw.size_of<T>()
+        if height > 0 && count_x*size >= 16 {
+            let to = pitch+dest_x
+            assert(at >= 0 && at+(height-1)*w+count_x <= dst.count && to+(height-1)*pitch+count_x <= tile.count)
+            unsafe {
+                codec_kernels.copy_rectangle(raw.cast<T,u8>(&tile[to]),size*pitch,raw.cast_const<T,u8>(&dst[at]),size*w,size*count_x,height)
+            }
+            return
+        }
+    }
+    for j in 0..<height {
+        let dest = (j+1)*pitch
+        let out = dest+dest_x
+        hevc_samples.copy_row(inout tile[out..<(out+count_x)],dst[at..<(at+count_x)])
+        at += w
+    }
+}
+package func offset_band<T: core.UnsignedInteger, const Depth: Int, const Multiple: Int>(_ dst: WriteSpan<T>, _ seams: ReadSpan<T>,
+    _ w: Int, _ h: Int, _ size: Int, _ k: Int, _ entries: ReadSpan<Sao>, _ grid: ReadSpan<Cell>, _ owners: ReadSpan<Int>,
+    _ regions: ReadSpan<hevc_slice.Region>, _ start: Int, _ bypass: Bool) {
+    let cols = (w+size-1)/size; let first = start/(w*size); let rows = (dst.count/w+size-1)/size
+    // The largest luma CTU is 64x64. An edge classifier reads one more
+    // sample on each side. All workers keep these tiles private.
+    var tile = [T(0);66*66]; var prior = [T(0);64]; let pitch = size+2
+    for row in first..<(first+rows) {
+        let y = row*size; let height = core.min(size,h-y)
+        for col in 0..<cols {
+            let ci = row*cols+col; let s = entries[ci]; let kind = s.kind[k]; let x = col*size
+            if kind == 0 { continue }
+            if kind == 2 {
+                let saved_left = col > 0 && entries[ci-1].kind[k] != 0
+                edge_tile(core.write_span(&tile),core.read_only(inout dst[0..<dst.count]),seams,core.read_span(prior),
+                    w,h,size,x,y,start,saved_left)
+            }
+            if col+1 < cols && entries[ci+1].kind[k] == 2 {
+                let at = y*w+x+size-1-start
+                for j in 0..<height { prior[j] = dst[at+j*w] }
+            }
+            let table = offset_table(s,k)
+            if kind == 1 {
+                offset_ctu<T,Depth,0,1>(inout dst[0..<dst.count],seams,w,h,size,ci,k,s.class_[k],table,
+                    grid,owners,regions,start,bypass,false,w,0)
+            } else {
+                let origin = pitch+1-y*pitch-x
+                offset_ctu<T,Depth,1,0>(inout dst[0..<dst.count],core.read_span(tile),w,h,size,ci,k,s.class_[k],table,
+                    grid,owners,regions,start,bypass,Multiple != 0,pitch,origin)
+            }
+        }
+    }
+}
+package func sao_picture<T: core.UnsignedInteger, const Depth: Int, const Multiple: Int>(_ pixels: WriteSpan<T>,
+    _ seams: inout hevc_samples.Pixels, _ w: Int, _ h: Int, _ size: Int, _ entries: ReadSpan<Sao>, _ grid: ReadSpan<Cell>,
+    _ owners: ReadSpan<Int>, _ regions: ReadSpan<hevc_slice.Region>, _ bypass: Bool, _ workers: inout codec_workers.Team,
+    _ budget: Int) -> Result<(),i32> {
+    let rows = (h+size-1)/size; let luma_count = 2*(rows-1)*w
+    let chroma_end = luma_count+luma_count/2; let total = 2*luma_count
+    if !seams.resize(total*(if Depth == 8 { 1 } else { 2 })) { return .err(media_error.out_of_memory) }
+    let (y,uv) = core.split_write(consume pixels,at: w*h)
+    let (cb,cr) = core.split_write(consume uv,at: w*h/4)
+    {
+        let saved = seams.mutable_span<T>()
+        save_seams(inout saved[0..<luma_count],core.read_only(inout y[0..<y.count]),w,size)
+        save_seams(inout saved[luma_count..<chroma_end],core.read_only(inout cb[0..<cb.count]),w/2,size/2)
+        save_seams(inout saved[chroma_end..<total],core.read_only(inout cr[0..<cr.count]),w/2,size/2)
+    }
+    let saved = seams.span<T>(); let ys = saved[0..<luma_count]; let us = saved[luma_count..<chroma_end]; let vs = saved[chroma_end..<total]
+    let lanes = if w*h >= 131072 { 1+workers.prepare(core.min(rows,budget)-1) } else { 1 }
+    let rows_per_lane = (rows+lanes-1)/lanes
+    let filter = { [ys,us,vs,w,h,size,entries,grid,owners,regions,bypass] (y: WriteSpan<T>, cb: WriteSpan<T>, cr: WriteSpan<T>, start: Int) -> () in
+        offset_band<T,Depth,Multiple>(consume y,ys,w,h,size,0,entries,grid,owners,regions,start,bypass)
+        offset_band<T,Depth,Multiple>(consume cb,us,w/2,h/2,size/2,1,entries,grid,owners,regions,start/4,bypass)
+        offset_band<T,Depth,Multiple>(consume cr,vs,w/2,h/2,size/2,2,entries,grid,owners,regions,start/4,bypass)
+    }
+    workers.for_420_bands(consume y,consume cb,consume cr,size: rows_per_lane*size*w,filter)
+    return .ok(())
+}
+func abs_i(_ a: Int) -> Int { return core.max(a,-a) }
+func clip(_ d: Int, _ limit: Int) -> Int { return core.clamp(d,lower: -limit,upper: limit) }
+func pixel<T: core.UnsignedInteger, const Depth: Int>(_ v: Int) -> T { return T(core.clamp(v,lower: 0,upper: (1<<Depth)-1)) }
+func tc(_ qp: Int) -> Int {
+    let q = core.clamp(qp,lower: 0,upper: 53)
+    if q < 18 { return 0 }
+    return [1,1,1,1,1,1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,5,5,6,6,7,8,9,10,11,13,14,16,18,20,22,24][q-18]
+}
+
+struct LumaLine<T: core.UnsignedInteger> {
+    let q0: *mut T; let step: Int
+    unsafe func sample(_ tap: Int) -> Int { return Int(raw.offset(self.q0,by: tap &* self.step).pointee) }
+    unsafe func put<const Depth: Int>(_ tap: Int, _ value: Int) {
+        raw.offset(self.q0,by: tap &* self.step).pointee = pixel<T,Depth>(value)
+    }
+}
+unsafe func word_at<T, Word: core.UnsignedInteger>(_ edge: *T, _ offset: Int) -> Word {
+    return raw.read_unaligned<Word>(raw.cast_const<T,Word>(raw.offset_const(edge,by: offset)))
+}
+
+unsafe func flat_columns<T, Word: core.UnsignedInteger>(_ edge: *T, _ width: Int) -> Bool {
+    let center = word_at<T,Word>(edge,0); var diff = Word(0)
+    for i in [-4,-3,-2,-1,1,2,3] { diff |= word_at<T,Word>(edge,i &* width)^center }
+    return diff == Word(0)
+}
+unsafe func flat_edge<T: core.UnsignedInteger, const Dir: Int>(_ edge: *T, _ width: Int) -> Bool {
+    if Dir == 0 {
+        // A word is constant in sample units if rotating by one sample preserves it.
+        // At high depth the second four samples must also equal the first word.
+        for k in 0..<4 {
+            let start = k &* width &- 4; let word = word_at<T,u64>(edge,start)
+            if core.rotate_right(word,by: 8*raw.size_of<T>()) != word { return false }
+            if raw.size_of<T>() == 2 && word_at<T,u64>(edge,start &+ 4) != word { return false }
+        }
+        return true
+    }
+    if raw.size_of<T>() == 1 { return flat_columns<T,u32>(edge,width) }
+    return flat_columns<T,u64>(edge,width)
+}
+func luma<T: core.UnsignedInteger, const Depth: Int, const Dir: Int>(_ p: WriteSpan<T>, _ at: Int, _ width: Int, _ beta: Int, _ t: Int, _ write_p: Bool, _ write_q: Bool) {
+    let step = if Dir == 0 { 1 } else { width }; let along = if Dir == 0 { width } else { 1 }
+    assert(width > 0 && at >= 4*step && at+3*along+3*step < p.count)
+    unsafe {
+        let edge = &p[at]
+        if raw.size_of<T>() <= 2 && flat_edge<T,Dir>(raw.as_const(edge),width) { return }
+        const if hevc_kernels.has_deblock {
+            if hevc_kernels.available() {
+                hevc_kernels.deblock_luma<Depth,Dir>(raw.cast<T,u8>(edge),raw.size_of<T>()*width,beta,t,write_p,write_q)
+                return
+            }
+        }
+        luma_taps<T,Depth>(edge,step,along,beta,t,write_p,write_q)
+    }
+}
+@inline(.always) unsafe func luma_taps<T: core.UnsignedInteger, const Depth: Int>(_ edge: *mut T, _ step: Int, _ along: Int,
+    _ beta: Int, _ t: Int, _ write_p: Bool, _ write_q: Bool) {
+    var dp = 0; var dq = 0; var strong = true
+    for k in [0,3] {
+        let line = LumaLine<T>(q0: raw.offset(edge,by: k &* along),step: step)
+        let p0 = line.sample(-1); let q0 = line.sample(0)
+        let d0 = abs_i(line.sample(-3)-2*line.sample(-2)+p0)
+        let d1 = abs_i(line.sample(2)-2*line.sample(1)+q0)
+        dp += d0; dq += d1
+        if 2*(d0+d1) >= (beta>>2) || abs_i(line.sample(-4)-p0)+abs_i(line.sample(3)-q0) >= (beta>>3) ||
+            abs_i(p0-q0) >= ((5*t+1)>>1) { strong = false }
+    }
+    if dp+dq >= beta { return }
+    for k in 0..<4 {
+        let line = LumaLine<T>(q0: raw.offset(edge,by: k &* along),step: step)
+        let p0 = line.sample(-1); let p1 = line.sample(-2); let p2 = line.sample(-3)
+        let q0 = line.sample(0); let q1 = line.sample(1); let q2 = line.sample(2)
+        if strong {
+            if write_p {
+                line.put<Depth>(-1,p0+clip(((p2+2*p1+2*p0+2*q0+q1+4)>>3)-p0,2*t))
+                line.put<Depth>(-2,p1+clip(((p2+p1+p0+q0+2)>>2)-p1,2*t))
+                line.put<Depth>(-3,p2+clip(((2*line.sample(-4)+3*p2+p1+p0+q0+4)>>3)-p2,2*t))
+            }
+            if write_q {
+                line.put<Depth>(0,q0+clip(((q2+2*q1+2*q0+2*p0+p1+4)>>3)-q0,2*t))
+                line.put<Depth>(1,q1+clip(((q2+q1+q0+p0+2)>>2)-q1,2*t))
+                line.put<Depth>(2,q2+clip(((2*line.sample(3)+3*q2+q1+q0+p0+4)>>3)-q2,2*t))
+            }
+        } else {
+            var d = (9*(q0-p0)-3*(q1-p1)+8)>>4; if abs_i(d) >= 10*t { continue }; d = clip(d,t)
+            let threshold = (beta+(beta>>1))>>3
+            if write_p {
+                line.put<Depth>(-1,p0+d)
+                if dp < threshold { line.put<Depth>(-2,p1+clip((((p2+p0+1)>>1)-p1+d)>>1,t>>1)) }
+            }
+            if write_q {
+                line.put<Depth>(0,q0-d)
+                if dq < threshold { line.put<Depth>(1,q1+clip((((q2+q0+1)>>1)-q1-d)>>1,t>>1)) }
+            }
+        }
+    }
+}
+// Clause 8.7.2.4 compares picture identities in either list order. An unused
+// vector can pair only with another unused vector.
+func matches(_ p: Motion, _ q: Motion, _ a: borrowing [Int;15], _ b: borrowing [Int;15]) -> Bool {
+    if p.ref_idx < 0 || q.ref_idx < 0 { return p.ref_idx == q.ref_idx }
+    return a[Int(p.ref_idx)] == b[Int(q.ref_idx)] && abs_i(Int(p.x)-Int(q.x)) < 4 && abs_i(Int(p.y)-Int(q.y)) < 4
+}
+
+scoped struct BoundaryGrid {
+    let cells: ReadSpan<Cell>; let regions: ReadSpan<hevc_slice.Region>; let owners: ReadSpan<Int>
+    let stride: Int; let cols: Int; let log: Int
+}
+func chroma_edge<T: core.UnsignedInteger, const Depth: Int, const Dir: Int>(_ p: WriteSpan<T>, _ at: Int, _ step: Int, _ along: Int,
+    _ limit: Int, _ write_p: Bool, _ write_q: Bool) {
+    if limit == 0 { return }
+    const if hevc_kernels.has_deblock {
+        if hevc_kernels.available() {
+            assert(step > 0 && along > 0 && at >= 2*step && at+3*along+step < p.count)
+            let stride = raw.size_of<T>()*(if Dir == 0 { along } else { step })
+            unsafe { hevc_kernels.deblock_chroma<Depth,Dir>(raw.cast<T,u8>(&p[at]),stride,limit,write_p,write_q) }
+            return
+        }
+    }
+    for n in 0..<4 {
+        let a = at+n*along; let p0 = Int(p[a-step]); let q0 = Int(p[a])
+        let d = clip((4*(q0-p0)+Int(p[a-2*step])-Int(p[a+step])+4)>>3,limit)
+        if write_p { p[a-step] = pixel<T,Depth>(p0+d) }
+        if write_q { p[a] = pixel<T,Depth>(q0-d) }
+    }
+}
+
+func filter_edge<T: core.UnsignedInteger, const Depth: Int, const Multiple: Int, const Dir: Int>(
+    _ y: WriteSpan<T>, _ cb: WriteSpan<T>, _ cr: WriteSpan<T>, _ grid: borrowing BoundaryGrid,
+    _ i: Int, _ j: Int, _ local_y: Int, _ width: Int, _ chroma: borrowing [Int;2]) {
+    let cell = j*grid.stride+i; let q = grid.cells[cell]
+    let p = grid.cells[cell-(if Dir == 0 { 1 } else { grid.stride })]
+    if p.bypass && q.bypass { return }
+    let pos = if Dir == 0 { i } else { j }
+    var qi = 0; var pi = 0
+    if Multiple != 0 {
+        let ctu = (j>>grid.log)*grid.cols+(i>>grid.log); qi = grid.owners[ctu]
+        if grid.regions[qi].disabled { return }
+        pi = qi
+        if (pos&((1<<grid.log)-1)) == 0 {
+            pi = grid.owners[ctu-(if Dir == 0 { 1 } else { grid.cols })]
+            if pi != qi && !grid.regions[qi].joins(grid.regions[pi]) { return }
+        }
+    }
+    let inter = p.inter() && q.inter()
+    if inter && ((Int(q.edges)&(1<<Dir)) == 0 || !(p.nonzero || q.nonzero)) {
+        let a = borrow grid.regions[pi].lists; let b = borrow grid.regions[qi].lists
+        if (matches(p.mv[0],q.mv[0],a.pointee[0].slot,b.pointee[0].slot) && matches(p.mv[1],q.mv[1],a.pointee[1].slot,b.pointee[1].slot)) ||
+            (matches(p.mv[0],q.mv[1],a.pointee[0].slot,b.pointee[1].slot) && matches(p.mv[1],q.mv[0],a.pointee[1].slot,b.pointee[0].slot)) { return }
+    }
+    let qp = (Int(p.qp)+Int(q.qp)+1)>>1
+    let tc_offset = 2*grid.regions[qi].tc
+    let b = core.clamp(qp+2*grid.regions[qi].beta,lower: 0,upper: 51)
+    let beta = (if b < 16 { 0 } else if b <= 28 { b-10 } else { 2*b-38 })<<(Depth-8)
+    let t = tc(qp+(if inter { 0 } else { 2 })+tc_offset)<<(Depth-8)
+    if t > 0 && beta > 0 { luma<T,Depth,Dir>(consume y,local_y*width+4*i,width,beta,t,!p.bypass,!q.bypass) }
+    let other = if Dir == 0 { j } else { i }
+    if inter || (pos&3) != 0 || (other&1) != 0 { return }
+    let at = (local_y/2)*(width/2)+2*i
+    let cs = if Dir == 0 { 1 } else { width/2 }; let ca = if Dir == 0 { width/2 } else { 1 }
+    let u = tc(hevc_residual.chroma_qp(qp+chroma[0])+2+tc_offset)<<(Depth-8)
+    let v = tc(hevc_residual.chroma_qp(qp+chroma[1])+2+tc_offset)<<(Depth-8)
+    chroma_edge<T,Depth,Dir>(consume cb,at,cs,ca,u,!p.bypass,!q.bypass)
+    chroma_edge<T,Depth,Dir>(consume cr,at,cs,ca,v,!p.bypass,!q.bypass)
+}
+
+@inline(.always) package func collect_edges<const Dir: Int>(_ group: ReadSpan<Cell>) -> u64 {
+    var marks = u64(0)
+    var done = 0
+    const if hevc_kernels.has_deblock {
+        while hevc_kernels.available() && done+16 <= group.count {
+            assert(raw.size_of<Cell>() == 20)
+            unsafe {
+                assert(raw.offset_const(raw.cast_const<Cell,u8>(&group[done]),by: 17) == &group[done].edges)
+                marks |= hevc_kernels.edge_marks<Dir>(raw.cast_const<Cell,u8>(&group[done]))<<u64(done)
+            }
+            done += 16
+        }
+    }
+    for i in done..<group.count {
+        let edges = u64(group[i].edges)>>u64(Dir)
+        marks |= ((edges | (edges>>2))&1)<<u64(i)
+    }
+    return marks
+}
+func filter_rows<T: core.UnsignedInteger, const Depth: Int, const Multiple: Int, const Dir: Int>(
+    _ y: WriteSpan<T>, _ cb: WriteSpan<T>, _ cr: WriteSpan<T>, _ grid: borrowing BoundaryGrid, _ width: Int,
+    _ origin: Int, _ first: Int, _ end: Int, _ chroma: borrowing [Int;2]) {
+    var row = first
+    while row < end {
+        let j = (origin+row)/4; let cells = grid.cells[(j*grid.stride)..<((j+1)*grid.stride)]
+        var base = 0
+        while base < cells.count {
+            var marks = collect_edges<Dir>(cells[base..<core.min(base+64,cells.count)])
+            if Dir == 0 { marks &= if base == 0 { 0x5555555555555554 } else { 0x5555555555555555 } }
+            while marks != 0 {
+                filter_edge<T,Depth,Multiple,Dir>(inout y[0..<y.count],inout cb[0..<cb.count],inout cr[0..<cr.count],
+                    grid,base+core.trailing_zeros(marks),j,row,width,chroma)
+                marks &= marks-1
+            }
+            base += 64
+        }
+        row += if Dir == 0 { 4 } else { 8 }
+    }
+}
+package func deblock_picture<T: core.UnsignedInteger, const Depth: Int, const Multiple: Int>(_ pixels: WriteSpan<T>, _ grid: ReadSpan<Cell>, _ w: Int, _ h: Int,
+    _ chroma: [Int;2], _ ctb_log: Int, _ regions: ReadSpan<hevc_slice.Region>, _ owners: ReadSpan<Int>, _ workers: inout codec_workers.Team, _ lanes: Int) {
+    let g = BoundaryGrid(cells: grid,regions: regions,owners: owners,stride: w/4,cols: (w+(1<<ctb_log)-1)>>ctb_log,log: ctb_log-2)
+    let (y,uv) = core.split_write(inout pixels[0..<(w*h*3/2)],at: w*h)
+    let (cb,cr) = core.split_write(consume uv,at: w*h/4)
+    let groups = (h+15)/16
+    let count = if w*h >= 131072 { 1+workers.prepare(core.min(groups,lanes)-1) } else { 1 }
+    let rows = ((groups+count-1)/count)*16
+    let apply = { [g,w,chroma] (luma: WriteSpan<T>, u: WriteSpan<T>, v: WriteSpan<T>, start: Int) -> () in
+        let origin = start/w; let height = luma.count/w
+        filter_rows<T,Depth,Multiple,0>(inout luma[0..<luma.count],inout u[0..<u.count],inout v[0..<v.count],g,w,origin,0,height,chroma)
+        filter_rows<T,Depth,Multiple,1>(consume luma,consume u,consume v,g,w,origin,8,height,chroma)
+    }
+    workers.for_420_bands(inout y[0..<y.count],inout cb[0..<cb.count],inout cr[0..<cr.count],size: rows*w,apply)
+    var seam = rows
+    while seam < h {
+        filter_rows<T,Depth,Multiple,1>(inout y[0..<y.count],inout cb[0..<cb.count],inout cr[0..<cr.count],g,w,0,seam,seam+4,chroma)
+        seam += rows
+    }
+}
+public func deblock<T: core.UnsignedInteger, const Depth: Int, const Multiple: Int>(_ pixels: WriteSpan<T>, _ grid: ReadSpan<Cell>, _ w: Int, _ h: Int,
+    _ chroma: [Int;2], _ ctb_log: Int, _ regions: ReadSpan<hevc_slice.Region>, _ owners: ReadSpan<Int>) {
+    var workers = codec_workers.team()
+    deblock_picture<T,Depth,Multiple>(consume pixels,grid,w,h,chroma,ctb_log,regions,owners,&workers,1)
+}
+
+package func stream_row<T: core.UnsignedInteger, const Depth: Int, const Multiple: Int>(_ pixels: WriteSpan<T>, _ grid: ReadSpan<Cell>, _ w: Int, _ h: Int,
+    _ chroma: [Int;2], _ ctb: Int, _ regions: ReadSpan<hevc_slice.Region>, _ entries: ReadSpan<Sao>, _ owners: ReadSpan<Int>,
+    _ deblock: Bool, _ sao: Bool, _ bypass: Bool, _ gate: borrowing hevc_row_reference.Gate, _ top: Int, _ row: Int) {
+    let size = 1<<ctb; let rows = (h+size-1)/size
+    let g = BoundaryGrid(cells: grid,regions: regions,owners: owners,stride: w/4,cols: (w+size-1)/size,log: ctb-2)
+    let (y,uv) = core.split_write(consume pixels,at: w*h)
+    let (cb,cr) = core.split_write(consume uv,at: w*h/4)
+    if row < rows && deblock {
+        let begin = row*size; let end = core.min(h,begin+size)
+        filter_rows<T,Depth,Multiple,0>(inout y[0..<y.count],inout cb[0..<cb.count],inout cr[0..<cr.count],g,w,0,begin,end,chroma)
+        filter_rows<T,Depth,Multiple,1>(inout y[0..<y.count],inout cb[0..<cb.count],inout cr[0..<cr.count],g,w,0,core.max(8,begin),end,chroma)
+    }
+    if row == 0 { return }
+    assert(top == 0 || row > 1)
+    let begin = (row-1)*size; let end = core.min(h,row*size)
+    let stride = gate.motion_lists; let cols = (w+15)/16
+    var owner = 0; var distances = regions[0].temporal_distances(stride)
+    for j in (begin/16)..<((end+15)/16) { for x in 0..<cols {
+        if Multiple != 0 && ((16*x)&(size-1)) == 0 {
+            let next = owners[(16*j>>ctb)*g.cols+(16*x>>ctb)]
+            if next != owner { owner = next; distances = regions[owner].temporal_distances(stride) }
+        }
+        let cell = grid[j*w+4*x]
+        for dir in 0..<stride {
+            let mv = cell.mv[dir]
+            gate.put_motion(((top/16+j)*cols+x)*stride+dir,hevc_samples.Temporal(x: mv.x,y: mv.y,distance: distances[dir][1+Int(mv.ref_idx)]))
+        }
+    } }
+    for k in 0..<3 {
+        let src = if k == 0 { core.read_only(inout y[0..<y.count]) } else if k == 1 { core.read_only(inout cb[0..<cb.count]) } else { core.read_only(inout cr[0..<cr.count]) }
+        let sub = if k == 0 { 1 } else { 2 }; let base = (if k == 0 { 0 } else { (3+k)*w*gate.height/4 })+top*w/(sub*sub)
+        let a = begin*w/(sub*sub); let b = end*w/(sub*sub)
+        unsafe {
+            let band = raw.write_span(gate.address<T>(base+a,base+b),count: b-a)
+            hevc_samples.copy_row(inout band[0..<band.count],src[a..<b])
+            if sao { offset<T,Depth,Multiple>(consume band,src,w/sub,h/sub,size/sub,k,entries,grid,owners,regions,a,bypass) }
+        }
+    }
+    gate.publish(top+end)
+}

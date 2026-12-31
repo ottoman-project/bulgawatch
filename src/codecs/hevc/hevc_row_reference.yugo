@@ -1,0 +1,157 @@
+import codec_picture
+import core
+import codec_row_progress
+import sync
+import hevc_samples
+import raw
+
+// One producer owns the unpublished suffix of each plane and the motion grid.
+// A release publication makes their prefixes immutable. The gate owns both, so
+// a picture stays valid while a later one or the display still needs it.
+package struct Gate {
+    var planes: Optional<sync.Shared<core.Buffer<u8>>>; var samples: core.Buffer<hevc_samples.Temporal>
+    package let motion_lists: Int
+    let pixels: *u8; let target: *mut u8
+    let motion: *mut hevc_samples.Temporal
+    package let stride: Int; package let height: Int; let sample_bytes: Int; let motion_count: Int
+    let progress: codec_row_progress.Rows
+
+    package func read(_ end: Int) -> Int {
+        assert(end > 0 && end <= self.height)
+        return self.progress.read(end)
+    }
+    package func publish(_ end: Int) {
+        assert(end <= self.height)
+        self.progress.signal(end)
+    }
+    package func planes<T: core.UnsignedInteger>(_ ready: Int) -> hevc_samples.Planes<T> from self {
+        assert(ready >= 0 && ready <= self.height && raw.size_of<T>() == self.sample_bytes)
+        let at = self.stride*self.height; let n = self.stride*ready
+        unsafe {
+            let addr = raw.cast_const<u8,T>(self.pixels)
+            return hevc_samples.Planes(y: raw.anchored_read_span<T,Gate>(addr,anchor: self,count: n),
+                cb: raw.anchored_read_span<T,Gate>(raw.offset_const(addr,by: at),anchor: self,count: n/4),
+                cr: raw.anchored_read_span<T,Gate>(raw.offset_const(addr,by: at+at/4),anchor: self,count: n/4))
+        }
+    }
+    package func history(_ at: Int, _ end: Int) -> ReadSpan<hevc_samples.Temporal> from self {
+        assert(at >= 0 && end >= at && end <= self.motion_count)
+        unsafe { return raw.anchored_read_span<hevc_samples.Temporal,Gate>(raw.offset_const(raw.as_const(self.motion),by: at),anchor: self,count: end-at) }
+    }
+    package func put_motion(_ at: Int, _ v: hevc_samples.Temporal) {
+        assert(at >= 0 && at < self.motion_count)
+        unsafe { raw.offset(self.motion,by: at).pointee = v }
+    }
+    package func share_to(_ dest: inout codec_picture.PlaneBuffer, _ spare: inout core.Buffer<u8>) {
+        guard case .some(let owner) = borrow self.planes else { core.panic("an HEVC picture lost its planes") }
+        dest.install_shared(owner.pointee,&spare)
+    }
+    package func bytes() -> ReadSpan<u8> from self {
+        guard case .some(let owner) = borrow self.planes else { core.panic("an HEVC picture lost its planes") }
+        return owner.pointee.pointee.span()
+    }
+    package unsafe func address<T: core.UnsignedInteger>(_ at: Int, _ end: Int) -> *mut T {
+        assert(self.target != nil && at >= 0 && end > at && end <= self.stride*self.height*3/2 && raw.size_of<T>() == self.sample_bytes)
+        unsafe { return raw.offset(raw.cast<u8,T>(self.target),by: at) }
+    }
+}
+unsafe extension Gate: Send {}
+unsafe extension Gate: Sync {}
+package func create(_ spares: inout Spares, _ w: Int, _ h: Int, _ sample_bytes: Int, _ lists: Int) -> Optional<sync.Shared<Gate>> {
+    guard case .some(let progress) = codec_row_progress.create() else { return .none }
+    var bytes = spares.planes(); var samples = spares.motion(); let count = ((w+15)/16)*((h+15)/16)*lists
+    if !hevc_samples.renew(&bytes,w*h*3/2*sample_bytes) || !core.try_resize_buffer(&samples,count: count,fill: hevc_samples.Temporal()) { return .none }
+    unsafe {
+        let pixels = &bytes.mutable_span()[0]; let motion = &samples.mutable_span()[0]
+        guard case .ok(let owner) = sync.try_shared(consume bytes,allocator: core.allocator()) else { return .none }
+        let gate = Gate(planes: .some(consume owner),samples: consume samples,motion_lists: lists,
+            pixels: raw.as_const(pixels),target: pixels,motion: motion,stride: w,height: h,sample_bytes: sample_bytes,motion_count: count,progress: consume progress)
+        guard case .ok(let result) = sync.try_shared(consume gate,allocator: core.allocator()) else { return .none }
+        return .some(consume result)
+    }
+}
+
+package func adopt(_ pixels: inout hevc_samples.Pixels, _ motion: inout core.Buffer<hevc_samples.Temporal>,
+    _ w: Int, _ h: Int, _ sample_bytes: Int, _ lists: Int) -> Optional<sync.Shared<Gate>> {
+    guard case .some(let progress) = codec_row_progress.create() else { return .none }
+    guard case .some(let owner) = pixels.take_shared() else { return .none }
+    var spare = core.buffer<u8>(capacity: 0)
+    assert(owner.pointee.count() == w*h*3/2*sample_bytes)
+    let count = motion.count()
+    unsafe {
+        let at: *u8 = &owner.pointee.span()[0]
+        let first: *mut hevc_samples.Temporal = if count == 0 { nil } else { &motion.mutable_span()[0] }
+        let gate = Gate(planes: .some(owner),samples: core.replace(&motion,core.buffer<hevc_samples.Temporal>(capacity: 0)),motion_lists: lists,
+            pixels: at,target: nil,motion: first,stride: w,height: h,sample_bytes: sample_bytes,motion_count: count,progress: consume progress)
+        gate.publish(h)
+        switch sync.try_shared(consume gate,allocator: core.allocator()) {
+        case .ok(let result): return .some(consume result)
+        case .err(var back): core.swap(&motion,&back.samples); pixels.install(owner,&spare); return .none
+        }
+    }
+}
+
+package struct Spares {
+    var planes_: core.Buffer<core.Buffer<u8>>; var motion_: core.Buffer<core.Buffer<hevc_samples.Temporal>>
+    package mutating func planes() -> core.Buffer<u8> {
+        if case .some(let b) = self.planes_.pop() { return consume b }
+        return core.buffer<u8>(capacity: 0)
+    }
+    package mutating func motion() -> core.Buffer<hevc_samples.Temporal> {
+        if case .some(let b) = self.motion_.pop() { return consume b }
+        return core.buffer<hevc_samples.Temporal>(capacity: 0)
+    }
+    package mutating func put(_ bytes: core.Buffer<u8>) {
+        if bytes.capacity() > 0 && self.planes_.count() < 3 { _ = self.planes_.try_append(consume bytes) }
+    }
+    package mutating func refill(_ pixels: inout hevc_samples.Pixels) { if pixels.vacant() { pixels.supply(self.planes()) } }
+    package mutating func drop_gate(_ gate: inout Optional<sync.Shared<Gate>>) { if !self.drop_last(&gate) { gate = .none } }
+    package mutating func drop_last(_ gate: inout Optional<sync.Shared<Gate>>) -> Bool {
+        guard case .some(let owner) = core.replace(&gate,.none) else { return false }
+        var last: Unique<Gate>
+        switch sync.take_unique(consume owner) {
+        case .ok(let unique): last = consume unique
+        case .err(let shared): gate = .some(consume shared); return false
+        }
+        if self.motion_.count() < 3 {
+            _ = self.motion_.try_append(core.replace(&last.pointee.samples,core.buffer<hevc_samples.Temporal>(capacity: 0)))
+        }
+        guard case .some(let planes) = core.replace(&last.pointee.planes,.none) else { return true }
+        if case .ok(var bytes) = sync.take_unique(consume planes) {
+            self.put(core.replace(&bytes.pointee,core.buffer<u8>(capacity: 0)))
+        }
+        return true
+    }
+    package mutating func settle(_ gate: inout Optional<sync.Shared<Gate>>, _ pixels: inout hevc_samples.Pixels,
+        _ motion: inout core.Buffer<hevc_samples.Temporal>) -> Int {
+        guard case .some(let owner) = core.replace(&gate,.none) else { core.panic("no HEVC picture to settle") }
+        guard case .ok(var last) = sync.take_unique(consume owner) else { core.panic("an HEVC picture is still in use") }
+        guard case .some(let planes) = core.replace(&last.pointee.planes,.none) else { core.panic("an HEVC picture lost its planes") }
+        var old = core.buffer<u8>(capacity: 0)
+        pixels.install(consume planes,&old); self.put(consume old)
+        core.swap(&motion,&last.pointee.samples)
+        return last.pointee.motion_lists
+    }
+}
+package func spares() -> Spares {
+    return Spares(planes_: core.buffer<core.Buffer<u8>>(capacity: 0),motion_: core.buffer<core.Buffer<hevc_samples.Temporal>>(capacity: 0))
+}
+// Exclusive luma-row watermark for the luma eight-tap and 4:2:0 chroma
+// four-tap filters. A clamped read above the frame still needs row zero.
+package func needed(_ bottom: Int, _ dy: Int, _ height: Int) -> Int {
+    let y = bottom+(dy>>2)+(if (dy&3) != 0 { 4 } else { 0 })
+    let c = 2*(bottom/2+(dy>>3)+(if (dy&7) != 0 { 2 } else { 0 }))
+    return core.clamp(core.max(y,c),lower: 2,upper: height)
+}
+
+package struct Inputs {
+    package var gates: [Optional<sync.Shared<Gate>>;16]
+    package var map: [Int;16] = [-1;16]
+    package var active: Bool = false
+    package func channel(_ i: Int) -> Ref<Gate> from self {
+        guard case .some(let gate) = borrow self.gates[i] else { core.panic("unavailable HEVC reference rows") }
+        return borrow gate.pointee.pointee
+    }
+}
+
+package func inputs() -> Inputs { return Inputs(gates: [.none;16]) }

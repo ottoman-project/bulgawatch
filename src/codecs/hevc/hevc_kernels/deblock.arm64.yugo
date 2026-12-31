@@ -1,0 +1,354 @@
+asm func edge_transpose(a: v, b: v, c: v, d: v) {
+    var t0, t1, t2, t3: v
+    trn1 t0.8h, a.8h, b.8h
+    trn2 t1.8h, a.8h, b.8h
+    trn1 t2.8h, c.8h, d.8h
+    trn2 t3.8h, c.8h, d.8h
+    trn1 a.4s, t0.4s, t2.4s
+    trn1 b.4s, t1.4s, t3.4s
+    trn2 c.4s, t0.4s, t2.4s
+    trn2 d.4s, t1.4s, t3.4s
+}
+asm func edge_row(s: v, at: x, step: x, const bytes: Bool) {
+    const if bytes {
+        ldr s.d, [at]
+        ushll s.8h, s.8b, #0
+    } else { ldr s.q, [at] }
+    add at, at, step
+}
+asm func edge_put_row(s: v, at: x, step: x, const bytes: Bool) {
+    const if bytes {
+        xtn s.8b, s.8h
+        str s.d, [at]
+    } else { str s.q, [at] }
+    add at, at, step
+}
+asm func edge_pair(s: v, up: x, down: x, const bytes: Bool) {
+    const if bytes {
+        ldr s.s, [up]
+        ld1 {s.s}[1], [down]
+        ushll s.8h, s.8b, #0
+    } else {
+        ldr s.d, [up]
+        ld1 {s.d}[1], [down]
+    }
+}
+asm func edge_put_pair(s: v, up: x, down: x, const bytes: Bool) {
+    const if bytes {
+        xtn s.8b, s.8h
+        str s.s, [up]
+        st1 {s.s}[1], [down]
+    } else {
+        str s.d, [up]
+        st1 {s.d}[1], [down]
+    }
+}
+
+asm func edge_exchange(a: v, b: v) {
+    var t: v
+    mov t.16b, a.16b
+    ins a.d[1], b.d[1]
+    ins b.d[1], t.d[1]
+}
+
+asm func edge_limit(s: v, center: v, reach: v) {
+    var bound: v
+    sub bound.8h, center.8h, reach.8h
+    smax s.8h, s.8h, bound.8h
+    add bound.8h, center.8h, reach.8h
+    smin s.8h, s.8h, bound.8h
+}
+asm func edge_filter(edge: x, stride: x, beta: x, tc: x, sides: v, const bytes: Bool, const columns: Bool, const limit: Int) {
+    var a0, a1, a2, a3: v
+    var up, down: x
+    const if columns {
+        const if bytes { sub up, edge, #4 } else { sub up, edge, #8 }
+        mov down, up
+        edge_row(a3,down,stride,bytes)
+        edge_row(a2,down,stride,bytes)
+        edge_row(a1,down,stride,bytes)
+        edge_row(a0,down,stride,bytes)
+        edge_transpose(a3,a2,a1,a0)
+        edge_exchange(a3,a0)
+        edge_exchange(a2,a1)
+    } else {
+        mov down, edge
+        sub up, edge, stride
+        edge_pair(a0,up,down,bytes)
+        sub up, up, stride
+        add down, down, stride
+        edge_pair(a1,up,down,bytes)
+        sub up, up, stride
+        add down, down, stride
+        edge_pair(a2,up,down,bytes)
+        sub up, up, stride
+        add down, down, stride
+        edge_pair(a3,up,down,bytes)
+    }
+    var b0, d, sum, t, u, m: v
+    var first, last, value: x
+    ext b0.16b, a0.16b, a0.16b, #8
+    add d.8h, a2.8h, a0.8h
+    shl t.8h, a1.8h, #1
+    sabd d.8h, d.8h, t.8h
+    ext sum.16b, d.16b, d.16b, #8
+    add sum.8h, sum.8h, d.8h
+    umov first.w, sum.h[0]
+    umov last.w, sum.h[3]
+    add first, first, last
+    cmp first, beta
+    b.ge done
+    shl sum.8h, sum.8h, #1
+    lsr value, beta, #2
+    dup t.8h, value.w
+    cmhi m.8h, t.8h, sum.8h
+    uabd u.8h, a3.8h, a0.8h
+    ext t.16b, u.16b, u.16b, #8
+    add u.8h, u.8h, t.8h
+    lsr value, beta, #3
+    dup t.8h, value.w
+    cmhi t.8h, t.8h, u.8h
+    and m.16b, m.16b, t.16b
+    uabd u.8h, a0.8h, b0.8h
+    add value, tc, tc, lsl #2
+    add value, value, #1
+    lsr value, value, #1
+    dup t.8h, value.w
+    cmhi t.8h, t.8h, u.8h
+    and m.16b, m.16b, t.16b
+    umov first.w, m.h[0]
+    umov last.w, m.h[3]
+    tst first, last
+    var n0, n1, n2, reach: v
+    b.eq normal
+    ext t.16b, a1.16b, a1.16b, #8
+    add sum.8h, a0.8h, b0.8h
+    add sum.8h, sum.8h, a1.8h
+    add u.8h, sum.8h, a0.8h
+    add u.8h, u.8h, b0.8h
+    add u.8h, u.8h, t.8h
+    add sum.8h, sum.8h, a2.8h
+    add n0.8h, u.8h, a1.8h
+    add n0.8h, n0.8h, a2.8h
+    urshr n0.8h, n0.8h, #3
+    urshr n1.8h, sum.8h, #2
+    add n2.8h, a3.8h, a2.8h
+    shl n2.8h, n2.8h, #1
+    add n2.8h, n2.8h, sum.8h
+    urshr n2.8h, n2.8h, #3
+    lsl value, tc, #1
+    dup reach.8h, value.w
+    edge_limit(n0,a0,reach)
+    edge_limit(n1,a1,reach)
+    edge_limit(n2,a2,reach)
+    bit a0.16b, n0.16b, sides.16b
+    bit a1.16b, n1.16b, sides.16b
+    bit a2.16b, n2.16b, sides.16b
+    b store
+normal:
+    sub t.8h, b0.8h, a0.8h
+    ext u.16b, a1.16b, a1.16b, #8
+    sub u.8h, u.8h, a1.8h
+    shl n0.8h, t.8h, #3
+    add n0.8h, n0.8h, t.8h
+    sub n0.8h, n0.8h, u.8h
+    sub n0.8h, n0.8h, u.8h
+    sub n0.8h, n0.8h, u.8h
+    srshr n0.8h, n0.8h, #4
+    neg n1.8h, n0.8h
+    ins n0.d[1], n1.d[0]
+    add value, tc, tc, lsl #2
+    lsl value, value, #1
+    dup t.8h, value.w
+    abs u.8h, n0.8h
+    cmhi m.8h, t.8h, u.8h
+    and m.16b, m.16b, sides.16b
+    dup reach.8h, tc.w
+    neg t.8h, reach.8h
+    smin n0.8h, n0.8h, reach.8h
+    smax n0.8h, n0.8h, t.8h
+    add value, beta, beta, lsr #1
+    lsr value, value, #3
+    dup u.8h, value.w
+    dup t.4h, d.h[0]
+    dup n2.4h, d.h[3]
+    add t.4h, t.4h, n2.4h
+    dup n1.4h, d.h[4]
+    dup n2.4h, d.h[7]
+    add n1.4h, n1.4h, n2.4h
+    ins t.d[1], n1.d[0]
+    cmhi d.8h, u.8h, t.8h
+    and d.16b, d.16b, m.16b
+    urhadd n1.8h, a2.8h, a0.8h
+    sub n1.8h, n1.8h, a1.8h
+    add n1.8h, n1.8h, n0.8h
+    sshr n1.8h, n1.8h, #1
+    ushr reach.8h, reach.8h, #1
+    neg t.8h, reach.8h
+    smin n1.8h, n1.8h, reach.8h
+    smax n1.8h, n1.8h, t.8h
+    and n0.16b, n0.16b, m.16b
+    and n1.16b, n1.16b, d.16b
+    add a0.8h, a0.8h, n0.8h
+    add a1.8h, a1.8h, n1.8h
+    movi t.8h, #0
+    const if bytes { movi u.8h, #255 } else { mvni u.8h, #(256-((limit+1)>>8)), lsl #8 }
+    smax a0.8h, a0.8h, t.8h
+    smax a1.8h, a1.8h, t.8h
+    smin a0.8h, a0.8h, u.8h
+    smin a1.8h, a1.8h, u.8h
+store:
+    const if columns {
+        edge_exchange(a2,a1)
+        edge_exchange(a3,a0)
+        edge_transpose(a3,a2,a1,a0)
+        edge_put_row(a3,up,stride,bytes)
+        edge_put_row(a2,up,stride,bytes)
+        edge_put_row(a1,up,stride,bytes)
+        edge_put_row(a0,up,stride,bytes)
+    } else {
+        add up, up, stride
+        sub down, down, stride
+        edge_put_pair(a2,up,down,bytes)
+        add up, up, stride
+        sub down, down, stride
+        edge_put_pair(a1,up,down,bytes)
+        add up, up, stride
+        sub down, down, stride
+        edge_put_pair(a0,up,down,bytes)
+    }
+done:
+}
+
+package unsafe func deblock_luma<const Depth: Int, const Dir: Int>(_ edge: *mut u8, _ stride: Int, _ beta: Int, _ tc: Int,
+    _ write_p: Bool, _ write_q: Bool) {
+    let p = if write_p { ~u64(0) } else { u64(0) }; let q = if write_q { ~u64(0) } else { u64(0) }
+    asm {
+        var sides: v
+        fmov sides.d, p
+        ins sides.d[1], q
+        edge_filter(edge,stride,beta,tc,sides,Depth == 8,Dir == 0,(1<<Depth)-1)
+    }
+}
+
+asm func chroma_filter(edge: x, stride: x, tc: x, keep_p: x, keep_q: x, const bytes: Bool, const columns: Bool, const limit: Int) {
+    var p1, p0, q0, q1, t0, t1, delta, bound: v
+    var at: x
+    const if columns {
+        const if bytes { sub at, edge, #2 } else { sub at, edge, #4 }
+    } else { sub at, edge, stride, lsl #1 }
+    const if bytes {
+        ldr p1.s, [at]
+        add at, at, stride
+        ldr p0.s, [at]
+        add at, at, stride
+        ldr q0.s, [at]
+        add at, at, stride
+        ldr q1.s, [at]
+        ushll p1.8h, p1.8b, #0
+        ushll p0.8h, p0.8b, #0
+        ushll q0.8h, q0.8b, #0
+        ushll q1.8h, q1.8b, #0
+    } else {
+        ldr p1.d, [at]
+        add at, at, stride
+        ldr p0.d, [at]
+        add at, at, stride
+        ldr q0.d, [at]
+        add at, at, stride
+        ldr q1.d, [at]
+    }
+    const if columns { edge_transpose(p1, p0, q0, q1) }
+    sub delta.4h, q0.4h, p0.4h
+    shl delta.4h, delta.4h, #2
+    add delta.4h, delta.4h, p1.4h
+    sub delta.4h, delta.4h, q1.4h
+    srshr delta.4h, delta.4h, #3
+    dup bound.4h, tc.w
+    smin delta.4h, delta.4h, bound.4h
+    neg bound.4h, bound.4h
+    smax delta.4h, delta.4h, bound.4h
+    dup t0.4h, keep_p.w
+    dup t1.4h, keep_q.w
+    and t0.8b, t0.8b, delta.8b
+    and t1.8b, t1.8b, delta.8b
+    add p0.4h, p0.4h, t0.4h
+    sub q0.4h, q0.4h, t1.4h
+    const if bytes {
+        sqxtun p0.8b, p0.8h
+        sqxtun q0.8b, q0.8h
+    } else {
+        movi t0.4h, #0
+        mvni t1.4h, #252, lsl #8
+        const if limit == 511 { ushr t1.4h, t1.4h, #1 }
+        smax p0.4h, p0.4h, t0.4h
+        smax q0.4h, q0.4h, t0.4h
+        smin p0.4h, p0.4h, t1.4h
+        smin q0.4h, q0.4h, t1.4h
+    }
+    const if columns {
+        const if bytes {
+            zip1 p0.8b, p0.8b, q0.8b
+            sub at, edge, #1
+            const for i in 0..<4 {
+                st1 {p0.h}[i], [at]
+                add at, at, stride
+            }
+        } else {
+            zip1 p0.8h, p0.8h, q0.8h
+            sub at, edge, #2
+            const for i in 0..<4 {
+                st1 {p0.s}[i], [at]
+                add at, at, stride
+            }
+        }
+    } else {
+        sub at, edge, stride
+        const if bytes {
+            str p0.s, [at]
+            str q0.s, [edge]
+        } else {
+            str p0.d, [at]
+            str q0.d, [edge]
+        }
+    }
+}
+package unsafe func deblock_chroma<const Depth: Int, const Dir: Int>(_ edge: *mut u8, _ stride: Int, _ tc: Int, _ write_p: Bool, _ write_q: Bool) {
+    let p = if write_p { -1 } else { 0 }; let q = if write_q { -1 } else { 0 }
+    asm { chroma_filter(edge,stride,tc,p,q,Depth == 8,Dir == 0,(1<<Depth)-1) }
+}
+
+asm func cell_words(out: v, at: x) {
+    var b, c, d: v
+    ldp out.q, b.q, [at, #16]
+    ldp c.q, d.q, [at, #48]
+    mov out.s[1], b.s[1]
+    mov c.s[3], d.s[3]
+    mov out.d[1], c.d[1]
+}
+
+@inline(.always) package unsafe func edge_marks<const Dir: Int>(_ cells: *u8) -> u64 {
+    let weights: u64 = 0x8040201008040201
+    return asm -> (marks: u64) {
+        var a, b, c, d: v
+        var at: x
+        cell_words(a, cells)
+        add at, cells, #80
+        cell_words(b, at)
+        add at, at, #80
+        cell_words(c, at)
+        add at, at, #80
+        cell_words(d, at)
+        uzp1 a.8h, a.8h, b.8h
+        uzp1 c.8h, c.8h, d.8h
+        uzp2 a.16b, a.16b, c.16b
+        const if Dir == 0 { movi b.16b, #5 } else { movi b.16b, #10 }
+        dup c.2d, weights
+        cmtst a.16b, a.16b, b.16b
+        and a.16b, a.16b, c.16b
+        addp a.16b, a.16b, a.16b
+        addp a.16b, a.16b, a.16b
+        addp a.16b, a.16b, a.16b
+        umov marks.w, a.h[0]
+    }
+}

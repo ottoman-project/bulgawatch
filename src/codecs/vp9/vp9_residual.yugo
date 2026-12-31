@@ -1,0 +1,223 @@
+import codec_kernels
+import vp9_rows
+import vp9_kernels
+import core
+import vp9_entropy
+import vp9_transform
+import vp9_tables
+import vp8_bits
+import bits
+import raw
+
+let extras: [u8;33] = [159,165,145,173,148,140,176,155,140,135,180,157,141,134,130,
+    255,255,255,255,254,254,254,252,249,243,230,196,177,153,140,133,130,129]
+let cat_base: [Int;6] = [5,7,11,19,35,67]
+let scan_base: [Int;4] = [0,48,240,1008]
+public let tx_for_mode: [Int;10] = [0,1,2,0,3,1,2,2,1,3]
+typealias ScanEntry = vp9_kernels.VP9Scan
+const func coefficient_scans(_ scans: borrowing [u16;2032], _ small: borrowing [u8;16], _ large: borrowing [u8;1024]) -> [ScanEntry;2032] {
+    var table = [ScanEntry();2032]; var index = 0
+    for tx in 0..<4 {
+        let n = 4<<tx
+        for kind in 0..<(if tx == 3 { 1 } else { 3 }) {
+            for c in 0..<(n*n) {
+                let band = if tx == 0 { small[c] } else { large[c] }
+                table[index] = vp9_kernels.vp9_scan_entry(n,kind,c,Int(scans[index]),band)
+                index += 1
+            }
+        }
+    }
+    return table
+}
+let scan_entries: [ScanEntry;2032] = coefficient_scans(vp9_tables.scans,vp9_tables.coefband_4x4,vp9_tables.coefband_8x8plus)
+
+package const model_count = if vp9_kernels.has_vp9_tokens { 16*72 } else { 0 }
+package func token_models(_ p: borrowing vp9_entropy.Probs, _ uncounted: Bool) -> [u32;model_count] {
+    var models = [u32(0);model_count]
+    const if vp9_kernels.has_vp9_tokens {
+        if uncounted {
+            for ctx in 0..<(16*6*6) {
+                let at = vp9_tables.coef_probs+3*ctx
+                let model = u32(p[at]) | (u32(p[at+1])<<8) | (u32(p[at+2])<<16)
+                models[2*ctx] = model; models[2*ctx+1] = model
+            }
+        }
+    }
+    return models
+}
+
+const func token_probabilities(_ source: borrowing [u8;1024]) -> [u8;2048] {
+    var table = [u8(0);2048]
+    for p in 1..<256 { for node in 0..<8 {
+        let k = ((p-1)>>1)*8+node
+        table[p*8+node] = if (p&1) != 0 { source[k] } else { u8((Int(source[k])+Int(source[k+8]))>>1) }
+    } }
+    return table
+}
+let pareto: [u8;2048] = token_probabilities(vp9_tables.pareto_table)
+@inline(.always) func magnitude<const N: Int>(_ reader: inout vp8_bits.Reader, _ b: ReadSpan<u8>) -> Int {
+    const base = (N*(N-1))/2
+    var value = 0
+    const for i in 0..<N { value = (value<<1) | reader.bit(b,extras[base+i]) }
+    return cat_base[N-1]+value
+}
+func category(_ reader: inout vp8_bits.Reader, _ b: ReadSpan<u8>, _ base: Int, _ depth: Int) -> Int {
+    if reader.bit(b,pareto[base+3]) == 0 {
+        return if reader.bit(b,pareto[base+4]) == 0 { magnitude<1>(&reader,b) } else { magnitude<2>(&reader,b) }
+    }
+    if reader.bit(b,pareto[base+5]) == 0 {
+        return if reader.bit(b,pareto[base+6]) == 0 { magnitude<3>(&reader,b) } else { magnitude<4>(&reader,b) }
+    }
+    if reader.bit(b,pareto[base+7]) == 0 { return magnitude<5>(&reader,b) }
+    var value = 0
+    for i in (27-depth)..<33 { value = (value<<1) | reader.bit(b,extras[i]) }
+    return cat_base[5]+value
+}
+
+package unsafe func add_pixels<const TX: Int, const DC: Bool>(_ dst: inout vp9_rows.Rows<u8>, _ x: Int, _ y: Int,
+    _ depth: Int, _ values: ReadSpan<i32>, _ constant: Int) {
+    const N = 4<<TX
+    let bytes = (depth+7)>>3; let maximum = i32((1<<depth)-1)
+    let first = dst.rectangle(x*bytes,y,N*bytes,N)
+    // A larger delta already saturates for every possible prediction.
+    let dc = i32(core.clamp(constant,lower: -Int(maximum),upper: Int(maximum)))
+    assert(DC || values.count >= N*N)
+    const if codec_kernels.x64_enabled {
+        let from: *u8 = raw.cast_const<i32,u8>(&values[0])
+        if depth == 8 { vp9_kernels.add_block<N,DC,false>(first,dst.pitch,from,Int(dc),255) }
+        else { vp9_kernels.add_block<N,DC,true>(first,dst.pitch,from,Int(dc),Int(maximum)) }
+        return
+    }
+    for j in 0..<N {
+        let row = raw.offset(first,by: j*dst.pitch)
+        if depth == 8 {
+            let ptr = raw.cast<u8,[u8;N]>(row); var pixels = raw.read_unaligned(raw.as_const(ptr))
+            for i in 0..<N {
+                let delta = if DC { dc } else { core.clamp(values[j*N+i],lower: -maximum,upper: maximum) }
+                pixels[i] = u8(truncating: core.clamp(i32(pixels[i]) &+ delta,lower: i32(0),upper: maximum))
+            }
+            raw.write_unaligned(ptr,value: pixels)
+        } else {
+            let ptr = raw.cast<u8,[u16;N]>(row); var pixels = raw.read_unaligned(raw.as_const(ptr))
+            for i in 0..<N {
+                let delta = if DC { dc } else { core.clamp(values[j*N+i],lower: -maximum,upper: maximum) }
+                let v = i32(bits.from_little(pixels[i])) &+ delta
+                pixels[i] = bits.to_little(u16(truncating: core.clamp(v,lower: i32(0),upper: maximum)))
+            }
+            raw.write_unaligned(ptr,value: pixels)
+        }
+    }
+}
+// A tile column owns its coefficient scratch through reconstruction. Values
+// are zero on entry to each transform. The energy cache only reads neighbors
+// already visited in the current scan, including explicitly written zeroes.
+package struct Scratch {
+    package var values: [i32;1024] = [i32(0);1024]
+    package var energy: [u8;1024] = [u8(0);1024]
+}
+
+@inline(.always) func coefficient_bit<const COUNT: Bool>(_ reader: inout vp8_bits.Reader, _ counts: inout vp9_entropy.Counts, _ b: ReadSpan<u8>,
+    _ p: borrowing vp9_entropy.Probs, _ at: Int) -> Int {
+    let bit = reader.bit(b,p[at])
+    if COUNT { counts[at][bit] &+= 1 }
+    return bit
+}
+@inline(.always) func probability_offset(_ entry: ScanEntry, _ cache: ReadSpan<u8>, _ start: Int) -> Int {
+    let ctx = (1+Int(cache[Int(entry.first)])+Int(cache[Int(entry.second)]))>>1
+    return start+Int(entry.band_offset)+3*ctx
+}
+func tokens<const COUNT: Bool>(_ reader: inout vp8_bits.Reader, _ counts: inout vp9_entropy.Counts, _ b: ReadSpan<u8>, _ p: borrowing vp9_entropy.Probs,
+    _ entries: ReadSpan<ScanEntry>, _ values: WriteSpan<i32>, _ cache: WriteSpan<u8>, _ start: Int,
+    _ context: Int, _ dc: Int, _ ac: Int, _ shift: Int, _ depth: Int) -> Int {
+    extent positions of (entries, inout values, inout cache) {
+        guard var c = positions.first() else { core.panic("empty coefficient scan") }
+        var last = 0; var prob = start+3*context
+        while true {
+            while coefficient_bit<COUNT>(&reader,&counts,b,p,prob+1) == 0 {
+                cache[Int(entries[c].pos)] = 0
+                guard let next = positions.index_after(c) else { return last }
+                c = next
+                prob = probability_offset(entries[c],cache[0..<cache.count],start)
+            }
+            var value = 1; var energy = u8(1)
+            if coefficient_bit<COUNT>(&reader,&counts,b,p,prob+2) != 0 {
+                let base = 8*Int(p[prob+2])
+                if reader.bit(b,pareto[base]) == 0 {
+                    if reader.bit(b,pareto[base+1]) == 0 { value = 2; energy = 2 }
+                    else { value = 3+reader.bit(b,pareto[base+2]); energy = 3 }
+                } else {
+                    value = category(&reader,b,base,depth)
+                    energy = if value <= 10 { 4 } else { 5 }
+                }
+            }
+            guard let pos = positions.index(Int(entries[c].pos)) else { core.panic("invalid coefficient scan position") }
+            cache[pos] = energy
+            let q = (value * (if c.value == 0 { dc } else { ac }))>>shift
+            values[pos] = i32(truncating: if reader.half(b) != 0 { -q } else { q })
+            last = c.value
+            guard let next = positions.index_after(c) else { return last }
+            c = next
+            prob = probability_offset(entries[c],cache[0..<cache.count],start)
+            if coefficient_bit<COUNT>(&reader,&counts,b,p,prob) == 0 { return last }
+        }
+    }
+}
+func coefficients<const TX: Int>(_ tile: inout vp9_entropy.Tile, _ b: ReadSpan<u8>, _ p: borrowing vp9_entropy.Probs, _ models: ReadSpan<u32>,
+    _ dst: inout vp9_rows.Rows<u8>, _ px: Int, _ py: Int, _ depth: Int, _ kind: Int,
+    _ chroma: Bool, _ inter: Bool, _ lossless: Bool, _ context: Int, _ dc: Int, _ ac: Int, _ scratch: inout Scratch) -> Bool {
+    let tx = TX
+    let group = 4*tx+(if chroma { 2 } else { 0 })+(if inter { 1 } else { 0 })
+    let start = vp9_tables.coef_probs+108*group
+    if tile.decision(b,p,start+3*context) == 0 { return false }
+    let n = 4<<tx; let size = n*n
+    let default_scan = kind != 1 && kind != 2
+    let scan = scan_base[tx]+(if default_scan { 0 } else { kind*size })
+    let entries = scan_entries[scan..<(scan+size)]; let shift = if TX == 3 { 1 } else { 0 }
+    let cache = inout scratch.energy[0..<size]; let values = inout scratch.values[0..<size]
+    var reader = tile.r
+    let last: Int
+    if tile.adapting {
+        last = tokens<true>(&reader,&tile.counts,b,p,entries,inout values[0..<size],inout cache[0..<size],start,context,dc,ac,shift,depth)
+    } else {
+        const if vp9_kernels.has_vp9_tokens {
+            var state = reader.registers()
+            unsafe { last = vp9_kernels.vp9_uncounted_tokens<TX>(&state,b,reader.end,models[(72*group)..<(72*(group+1))],entries,
+                inout values[0..<size],inout cache[0..<size],core.read_span(pareto),core.read_span(extras),context,dc,ac,depth,default_scan && depth == 12) }
+            reader.resume(state)
+        } else {
+            last = tokens<false>(&reader,&tile.counts,b,p,entries,inout values[0..<size],inout cache[0..<size],start,context,dc,ac,shift,depth)
+        }
+    }
+    tile.r = reader
+    let dc_only = last == 0 && kind == 0 && !lossless
+    var constant = 0
+    if dc_only {
+        let a = (Int(values[0])*11585+8192)>>14; let v = (a*11585+8192)>>14
+        let shift = core.min(6,tx+4); constant = (v+(1<<(shift-1)))>>shift
+        values[0] = 0
+        if constant == 0 { return true }
+    } else if TX == 1 && kind == 0 && vp9_transform.try_add_eight(values[0..<size],&dst,px,py,depth,last+1) {
+        let end = if last < 12 { 32 } else { size }
+        for i in 0..<end { values[i] = 0 }
+        return true
+    } else { vp9_transform.inverse(inout values[0..<size],tx,kind,lossless,last+1) }
+    unsafe {
+        if dc_only { add_pixels<TX,true>(&dst,px,py,depth,core.read_only(inout values[0..<size]),constant) }
+        else {
+            add_pixels<TX,false>(&dst,px,py,depth,core.read_only(inout values[0..<size]),0)
+            for i in 0..<size { values[i] = 0 }
+        }
+    }
+    return true
+}
+
+public func add(_ tile: inout vp9_entropy.Tile, _ b: ReadSpan<u8>, _ p: borrowing vp9_entropy.Probs, _ models: ReadSpan<u32>,
+    _ dst: inout vp9_rows.Rows<u8>, _ px: Int, _ py: Int, _ depth: Int, _ tx: Int, _ kind: Int,
+    _ chroma: Bool, _ inter: Bool, _ lossless: Bool, _ context: Int, _ dc: Int, _ ac: Int, _ scratch: inout Scratch) -> Bool {
+    switch tx {
+    case 0: return coefficients<0>(&tile,b,p,models,&dst,px,py,depth,kind,chroma,inter,lossless,context,dc,ac,&scratch)
+    case 1: return coefficients<1>(&tile,b,p,models,&dst,px,py,depth,kind,chroma,inter,lossless,context,dc,ac,&scratch)
+    case 2: return coefficients<2>(&tile,b,p,models,&dst,px,py,depth,kind,chroma,inter,lossless,context,dc,ac,&scratch)
+    default: return coefficients<3>(&tile,b,p,models,&dst,px,py,depth,kind,chroma,inter,lossless,context,dc,ac,&scratch)
+    }
+}

@@ -1,0 +1,130 @@
+asm func load(v: xmm, at: r, const n: Int) { const if n == 16 { movdqu v, [at] } else { movq v, [at] } }
+asm func store(v: xmm, at: r, const n: Int) { const if n == 16 { movdqu [at], v } else { movq [at], v } }
+asm func fill_words(v: xmm, value: r) {
+    movd v, value.d
+    pshuflw v, v, #0
+    punpcklqdq v, v
+}
+
+@inline(.never) package unsafe func interior_rows<const N: Int>(_ tile: *mut u8, _ stride: Int, _ mode: Int) {
+    asm {
+        var top, high, row, sum, zero: xmm
+        var edge, out, left, pixel, total: r
+        lea edge, [tile + stride]
+        lea out, [edge + 1]
+        mov left, #N
+        pxor zero, zero
+        cmp mode, #2
+        je horizontal
+        lea pixel, [tile + 1]
+        load(top,pixel,N)
+        cmp mode, #1
+        je fill
+        ja true_motion
+        movdqa sum, top
+        psadbw sum, zero
+        const if N == 16 {
+            movdqa row, sum
+            punpckhqdq row, row
+            paddw sum, row
+        }
+        movd total.d, sum
+    add_left:
+        movzx pixel.d, [edge].b
+        add total, pixel
+        add edge, stride
+        sub left, #1
+        jne add_left
+        mov left, #N
+        add total, #N
+        const if N == 16 { shr total, #5 } else { shr total, #4 }
+        fill_words(top,total)
+        packuswb top, top
+    fill:
+        store(top,out,N)
+        add out, stride
+        sub left, #1
+        jne fill
+        jmp done
+    horizontal:
+        movzx pixel.d, [edge].b
+        fill_words(row,pixel)
+        packuswb row, row
+        store(row,out,N)
+        add edge, stride
+        add out, stride
+        sub left, #1
+        jne horizontal
+        jmp done
+    true_motion:
+        movzx pixel.d, [tile].b
+        fill_words(sum,pixel)
+        const if N == 16 {
+            movdqa high, top
+            punpckhbw high, zero
+            psubw high, sum
+        }
+        punpcklbw top, zero
+        psubw top, sum
+    gradient:
+        movzx pixel.d, [edge].b
+        fill_words(sum,pixel)
+        movdqa row, top
+        paddw row, sum
+        const if N == 16 {
+            paddw sum, high
+            packuswb row, sum
+        } else { packuswb row, row }
+        store(row,out,N)
+        add edge, stride
+        add out, stride
+        sub left, #1
+        jne gradient
+    done:
+    }
+}
+package unsafe func vp8_interior_sse2(_ tile: WriteSpan<u8>, _ stride: Int, _ n: Int, _ mode: Int) {
+    let at = &tile[0]
+    if n == 16 { interior_rows<16>(at,stride,mode) } else { interior_rows<8>(at,stride,mode) }
+}
+
+@inline(.always) package unsafe func add4_sse2(_ dst: *mut u8, _ stride: Int, _ values: *u8) {
+    asm {
+        var delta, row, next, zero: xmm
+        var at: r
+        pxor zero, zero
+        mov at, dst
+        const for pair in 0..<2 {
+            movdqu delta, [values + #(16*pair)]
+            movd row, [at]
+            movd next, [at + stride]
+            punpckldq row, next
+            punpcklbw row, zero
+            paddsw row, delta
+            packuswb row, row
+            movd [at], row
+            psrldq row, #4
+            movd [at + stride], row
+            const if pair == 0 { lea at, [at + stride*2] }
+        }
+    }
+}
+@inline(.always) package unsafe func add4_constant_sse2(_ dst: *mut u8, _ stride: Int, _ dc: Int) {
+    asm {
+        var up, down, row: xmm
+        var at: r
+        fill_words(up,dc)
+        pxor down, down
+        psubw down, up
+        packuswb up, up
+        packuswb down, down
+        mov at, dst
+        const for y in 0..<4 {
+            movd row, [at]
+            paddusb row, up
+            psubusb row, down
+            movd [at], row
+            const if y != 3 { add at, stride }
+        }
+    }
+}

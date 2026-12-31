@@ -1,0 +1,250 @@
+import raw
+
+safe const func slope_weights() -> [[u8;16];32] {
+    var t = [[u8(0);16];32]
+    for k in 0..<32 { for i in 0..<8 { t[k][2*i] = u8(32-k); t[k][2*i+1] = u8(k) } }
+    return t
+}
+let slope_table: [[u8;16];32] = slope_weights()
+@target_features(.avx2) @inline(.never)
+package unsafe func slope_line<const Bytes: Bool, const Up: Bool>(_ dst: *mut u8, _ edge: *u8, _ width: Int, _ shift: Int) {
+    asm {
+        var a: ymm("ymm15")
+        var a_x: xmm("xmm15")
+        var b: ymm("ymm14")
+        var b_x: xmm("xmm14")
+        var k: ymm("ymm13")
+        var k_x: xmm("xmm13")
+        var round: ymm
+        var to: r = dst
+        var from: r = edge
+        var left: r = width
+        var t: r = shift
+        const if Bytes {
+            imul t.d, t.d, #255
+            add t.d, #32
+            vmovd k_x, t.d
+            vpbroadcastw k, k_x
+            vpcmpeqw round, round, round
+            vpsrlw round, round, #15
+            vpsllw round, round, #10
+        } else {
+            imul t.d, t.d, #65535
+            add t.d, #32
+            vmovd k_x, t.d
+            vpbroadcastd k, k_x
+            vpcmpeqd round, round, round
+            vpsrld round, round, #31
+            vpslld round, round, #4
+        }
+    next:
+        const if Bytes {
+            cmp left, #16
+            jl eight
+            const if Up { vmovdqu a, [from] } else {
+                vpmovzxbw a, [from]
+                vpmovzxbw b, [from + 1]
+                vpsllw b, b, #8
+                vpor a, a, b
+            }
+            vpmaddubsw a, a, k
+            vpmulhrsw a, a, round
+            vpackuswb a, a, a
+            vpermq a, a, #0x08
+            vmovdqu [to], a_x
+            add to, #16
+            add from, #(if Up { 32 } else { 16 })
+            sub left, #16
+            jne next
+            jmp done
+        eight:
+            const if Up { vmovdqu a_x, [from] } else {
+                vmovq a_x, [from]
+                vmovq b_x, [from + 1]
+                vpunpcklbw a, a, b
+            }
+            vpmaddubsw a, a, k
+            vpmulhrsw a, a, round
+            vpackuswb a, a, a
+            cmp left, #8
+            jl four
+            vmovq [to], a_x
+            jmp done
+        four:
+            vmovd [to], a_x
+        done:
+        } else {
+            const if Up {
+                vpmaddwd a, k, [from]
+                vpaddd a, a, round
+                vpsrld a, a, #5
+                vpackusdw a, a, a
+                vpermq a, a, #0x08
+            } else {
+                vmovdqu a_x, [from]
+                vmovdqu b_x, [from + 2]
+                vpunpckhwd round, a, b
+                vpunpcklwd a, a, b
+                vpmaddwd a, a, k
+                vpmaddwd b, round, k
+                vpcmpeqd round, round, round
+                vpsrld round, round, #31
+                vpslld round, round, #4
+                vpaddd a, a, round
+                vpaddd b, b, round
+                vpsrld a, a, #5
+                vpsrld b, b, #5
+                vpackusdw a, a, b
+            }
+            cmp left, #8
+            jl four
+            vmovdqu [to], a_x
+            add to, #16
+            add from, #(if Up { 32 } else { 16 })
+            sub left, #8
+            jne next
+            jmp done
+        four:
+            vmovq [to], a_x
+        done:
+        }
+        vzeroupper
+    }
+}
+
+asm func slope_column(v: xmm, b: xmm, k: xmm, edge: r, table: r, at: r, step: r, start: r, t: r, low: r, const bytes: Bool, const up: Bool) {
+    mov start, at
+    sar start, #(if up { 5 } else { 6 })
+    cmp start, low
+    cmovl start, low
+    mov t, at
+    const if !up { shr t, #1 }
+    and t.d, #31
+    shl t.d, #4
+    add at, step
+    const if bytes {
+        const if up { vmovdqu v, [edge + start] } else {
+            vmovq v, [edge + start]
+            vmovq b, [edge + start + 1]
+            vpunpcklbw v, v, b
+        }
+        vpmaddubsw v, v, [table + t]
+    } else {
+        const if up {
+            vmovdqu v, [edge + start*2]
+            vmovdqu b, [edge + start*2 + 16]
+            vpshuflw v, v, #0xd8
+            vpshufhw v, v, #0xd8
+            vpshuflw b, b, #0xd8
+            vpshufhw b, b, #0xd8
+            vpshufd v, v, #0xd8
+            vpshufd b, b, #0xd8
+            vpunpckhqdq k, v, b
+            vpunpcklqdq v, v, b
+            vmovdqa b, k
+        } else {
+            vmovdqu v, [edge + start*2]
+            vmovdqu b, [edge + start*2 + 2]
+        }
+        vpsubw b, b, v
+        vpmovzxbw k, [table + t]
+        vpshufd k, k, #0
+        vpsrld k, k, #16
+        vpackusdw k, k, k
+        vpmullw b, b, k
+        vpsllw v, v, #5
+        vpaddw v, v, b
+    }
+}
+
+asm func slope_turn(a: ymm, b: ymm, c: ymm, d: ymm, t: ymm, u: ymm) {
+    vpunpcklwd t, a, b
+    vpunpckhwd a, a, b
+    vpunpcklwd u, c, d
+    vpunpckhwd c, c, d
+    vpunpckhdq b, t, u
+    vpunpckldq t, t, u
+    vpunpckhdq d, a, c
+    vpunpckldq c, a, c
+    vpermq a, t, #0xd8
+    vpermq b, b, #0xd8
+    vpermq c, c, #0xd8
+    vpermq d, d, #0xd8
+}
+asm func slope_put(rows: ymm, x: xmm, to: r, stride: r, narrow: r, const bytes: Bool) {
+    const if bytes { vpackuswb rows, rows, rows }
+    vextracti128 x, rows, #0
+    test narrow, narrow
+    jne four
+    const if bytes { vmovq [to], x } else { vmovdqu [to], x }
+    vextracti128 x, rows, #1
+    const if bytes { vmovq [to + stride], x } else { vmovdqu [to + stride], x }
+    jmp stored
+four:
+    const if bytes { vmovd [to], x } else { vmovq [to], x }
+    vextracti128 x, rows, #1
+    const if bytes { vmovd [to + stride], x } else { vmovq [to + stride], x }
+stored:
+    lea to, [to + stride*2]
+}
+@repr("C") struct Slope { var at: Int; var step: Int; var low: Int; var narrow: Int; var rows: Int; var stride: Int }
+@target_features(.avx2) @inline(.never)
+unsafe func slope_block<const Bytes: Bool, const Up: Bool>(_ dst: *mut u8, _ first: *u8, _ weights: *u8, _ work: *Slope) {
+    asm {
+        var a: ymm("ymm15")
+        var a_x: xmm("xmm15")
+        var b: ymm("ymm14")
+        var b_x: xmm("xmm14")
+        var c: ymm("ymm13")
+        var c_x: xmm("xmm13")
+        var d: ymm("ymm12")
+        var d_x: xmm("xmm12")
+        var e: ymm("ymm11")
+        var e_x: xmm("xmm11")
+        var round, u: ymm
+        var s, k: xmm
+        var to: r = dst
+        var edge: r = first
+        var table: r = weights
+        var at, step, start, t, low, stride, narrow: r
+        mov at, [work]
+        mov step, [work + 8]
+        mov low, [work + 16]
+        mov narrow, [work + 24]
+        mov stride, [work + 40]
+        slope_column(a_x,s,k,edge,table,at,step,start,t,low,Bytes,Up)
+        slope_column(b_x,s,k,edge,table,at,step,start,t,low,Bytes,Up)
+        slope_column(c_x,s,k,edge,table,at,step,start,t,low,Bytes,Up)
+        slope_column(d_x,s,k,edge,table,at,step,start,t,low,Bytes,Up)
+        slope_column(e_x,s,k,edge,table,at,step,start,t,low,Bytes,Up)
+        vinserti128 a, a, e_x, #1
+        slope_column(e_x,s,k,edge,table,at,step,start,t,low,Bytes,Up)
+        vinserti128 b, b, e_x, #1
+        slope_column(e_x,s,k,edge,table,at,step,start,t,low,Bytes,Up)
+        vinserti128 c, c, e_x, #1
+        slope_column(e_x,s,k,edge,table,at,step,start,t,low,Bytes,Up)
+        vinserti128 d, d, e_x, #1
+        vpcmpeqw round, round, round
+        vpsrlw round, round, #15
+        vpsllw round, round, #10
+        vpmulhrsw a, a, round
+        vpmulhrsw b, b, round
+        vpmulhrsw c, c, round
+        vpmulhrsw d, d, round
+        slope_turn(a,b,c,d,e,u)
+        slope_put(a,e_x,to,stride,narrow,Bytes)
+        slope_put(b,e_x,to,stride,narrow,Bytes)
+        mov t, [work + 32]
+        cmp t, #4
+        je done
+        slope_put(c,e_x,to,stride,narrow,Bytes)
+        slope_put(d,e_x,to,stride,narrow,Bytes)
+    done:
+        vzeroupper
+    }
+}
+
+package unsafe func slope_columns<const Bytes: Bool, const Up: Bool>(_ dst: *mut u8, _ stride: Int, _ edge: *u8, _ at: Int, _ step: Int, _ low: Int, _ width: Int, _ rows: Int) {
+    let work = Slope(at: at,step: step,low: low,narrow: if width == 4 { 1 } else { 0 },rows: rows,stride: stride)
+    slope_block<Bytes,Up>(dst,edge,&slope_table[0][0],&work)
+}

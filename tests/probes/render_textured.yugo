@@ -1,0 +1,77 @@
+import gpu
+import render
+import simd
+
+const tiles = 8
+const side = 32
+
+struct Shaded {
+    @position var clip: simd.Vector<f32, 4>
+    @no_perspective var uv: simd.Vector<f32, 2>
+}
+
+@vertex
+func kayseri_corner(_ info: render.VertexInfo) -> Shaded {
+    let right = info.vertex_index % 2 == 1
+    let top = info.vertex_index >= 2
+    let x: f32 = if right { 1.0 } else { -1.0 }
+    let y: f32 = if top { 1.0 } else { -1.0 }
+    let u: f32 = if right { 1.0 } else { 0.0 }
+    let v: f32 = if top { 0.0 } else { 1.0 }
+    return Shaded(clip: [x, y, 0.5, 1.0], uv: [u, v])
+}
+@fragment
+func kayseri_texel(_ info: render.FragmentInfo, _ v: Shaded,
+    _ image: render.TextureRead<render.Rgba8Unorm>) -> simd.Vector<f32, 4> {
+    return image.sample(render.NearestClampToEdge(), at: v.uv)
+}
+
+func texel(_ i: Int, _ j: Int) -> simd.Vector<u8, 4> {
+    let blue: u8 = if (i + j) % 2 == 0 { 40 } else { 220 }
+    return [u8(i * 30), u8(j * 30), blue, 255]
+}
+
+func kayseri() -> Result<Bool, gpu.Error> {
+    let device = gpu.Device.system()?
+    var pattern = device.buffer<simd.Vector<u8, 4>>(count: tiles * tiles)?
+    let w = pattern.write()
+    for j in 0..<tiles {
+        for i in 0..<tiles { w[j * tiles + i] = texel(i, j) }
+    }
+    var source = render.texture<render.Rgba8Unorm>(device, width: tiles, height: tiles)?
+    render.upload_and_wait(device, from: pattern.read(), into: source.write())?
+    let pipeline = render.pipeline(device, vertex: kayseri_corner, fragment: kayseri_texel,
+        format: render.Rgba8Unorm(), state: render.State.triangle_strip())?
+    var image = render.texture<render.Rgba8Unorm>(device, width: side, height: side)?
+    render.draw_and_wait(device, pipeline, into: render.clear(image.write(), to: [0.0, 0.0, 0.0, 0.0]),
+        vertices: 4, instances: 1, (), source.read())?
+    var texels = device.buffer<simd.Vector<u8, 4>>(count: side * side)?
+    render.download_and_wait(device, from: image.read(), into: texels.write())?
+    let t = texels.read()
+    var hash: u64 = 0
+    var same = true
+    let scale = side / tiles
+    for y in 0..<side {
+        for x in 0..<side {
+            let expected = texel(x / scale, y / scale)
+            for ch in 0..<4 {
+                same = same && t[y * side + x][ch] == expected[ch]
+                hash = (hash * 31 + u64(t[y * side + x][ch])) % 1000000007
+            }
+        }
+    }
+    print(hash)
+    return .ok(same)
+}
+
+const pixel_mismatch = 1
+const render_failed = 2
+
+func main() -> Int {
+    switch kayseri() {
+    case .ok(let same):
+        print(same)
+        return if same { 0 } else { pixel_mismatch }
+    case .err(_): return render_failed
+    }
+}

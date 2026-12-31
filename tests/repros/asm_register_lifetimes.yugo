@@ -1,0 +1,67 @@
+// The first fourteen registers are dead when the helper runs, so fifteen
+// would do. The compiler counts both sets at once.
+unsafe module
+asm func helper(sum: x) {
+    var b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13: x
+    mov b0, #0
+    mov b1, #1
+    mov b2, #2
+    mov b3, #3
+    mov b4, #4
+    mov b5, #5
+    mov b6, #6
+    mov b7, #7
+    mov b8, #8
+    mov b9, #9
+    mov b10, #10
+    mov b11, #11
+    mov b12, #12
+    mov b13, #13
+    add b0, b0, b1
+    add b0, b0, b2
+    add b0, b0, b3
+    add b0, b0, b4
+    add b0, b0, b5
+    add b0, b0, b6
+    add b0, b0, b7
+    add b0, b0, b8
+    add b0, b0, b9
+    add b0, b0, b10
+    add b0, b0, b11
+    add b0, b0, b12
+    add b0, b0, b13
+    add sum, sum, b0
+}
+asm func total(out: x) {
+    var a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13: x
+    mov a0, #0
+    mov a1, #1
+    mov a2, #2
+    mov a3, #3
+    mov a4, #4
+    mov a5, #5
+    mov a6, #6
+    mov a7, #7
+    mov a8, #8
+    mov a9, #9
+    mov a10, #10
+    mov a11, #11
+    mov a12, #12
+    mov a13, #13
+    add a0, a0, a1
+    add a0, a0, a2
+    add a0, a0, a3
+    add a0, a0, a4
+    add a0, a0, a5
+    add a0, a0, a6
+    add a0, a0, a7
+    add a0, a0, a8
+    add a0, a0, a9
+    add a0, a0, a10
+    add a0, a0, a11
+    add a0, a0, a12
+    add a0, a0, a13
+    mov out, a0
+    helper(out)
+}
+func main() -> i32 { let v = asm -> (r: Int) { total(r) }; return if v == 182 { 0 } else { 1 } }

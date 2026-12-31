@@ -1,0 +1,72 @@
+import core
+import media_error
+import scale_format
+
+typealias Color = scale_format.Color
+typealias Image = scale_format.Image
+package func yuv(_ m: scale_format.Model) -> Bool { if case .yuv = m { return true }; return false }
+package func rgb(_ m: scale_format.Model) -> Bool { if case .rgb = m { return true }; return false }
+package func unspecified(_ r: scale_format.Range) -> Bool { if case .unspecified = r { return true }; return false }
+package func full(_ r: scale_format.Range) -> Bool { if case .full = r { return true }; return false }
+func either(_ value: Int, _ otherwise: Int, _ none: Int) -> Int { return if value == none { otherwise } else { value } }
+
+package func source(_ i: Image) -> Result<Color,i32> {
+    var c = i.color
+    c.primaries = either(c.primaries,1,2); c.transfer = either(c.transfer,1,2); c.chroma = either(c.chroma,1,0)
+    c.matrix = matrix_for(c.matrix,i,c.primaries,2)
+    if unspecified(c.range) { c.range = if yuv(i.format.model) { .limited } else { .full } }
+    check(c,i)?
+    return .ok(c)
+}
+
+package func target(_ i: Image, _ from: Color) -> Result<Color,i32> {
+    var c = i.color
+    c.primaries = either(c.primaries,from.primaries,2); c.transfer = either(c.transfer,from.transfer,2); c.chroma = either(c.chroma,from.chroma,0)
+    c.matrix = matrix_for(c.matrix,i,c.primaries,from.matrix)
+    if unspecified(c.range) { c.range = if yuv(i.format.model) { if from.matrix == 0 { .limited } else { from.range } } else { .full } }
+    check(c,i)?
+    return .ok(c)
+}
+
+func matrix_for(_ tag: Int, _ i: Image, _ primaries: Int, _ inherited: Int) -> Int {
+    if rgb(i.format.model) { return 0 }
+    if tag != 2 { return tag }
+    if inherited != 2 && inherited != 0 { return inherited }
+    return if primaries == 9 { 9 } else if i.height <= 576 { 6 } else { 1 }
+}
+func check(_ c: Color, _ i: Image) -> Result<(),i32> {
+    if c.chroma < 1 || c.chroma > 6 { return .err(media_error.invalid_input) }
+    if rgb(i.format.model) { if !full(c.range) { return .err(media_error.unsupported) } } else if c.matrix == 0 { return .err(media_error.unsupported) }
+    return .ok(())
+}
+
+package func weights(_ matrix: Int) -> Result<(f64,f64),i32> {
+    if matrix == 1 { return .ok((0.2126,0.0722)) }
+    if matrix == 5 || matrix == 6 { return .ok((0.299,0.114)) }
+    if matrix == 7 { return .ok((0.212,0.087)) }
+    if matrix == 9 { return .ok((0.2627,0.0593)) }
+    return .err(media_error.unsupported)
+}
+package func same_matrix(_ a: Int, _ b: Int) -> Bool { return a == b || (a == 5 && b == 6) || (a == 6 && b == 5) }
+// BT.709, SMPTE 170M and BT.2020 define one curve with different rounding.
+func curve(_ t: Int) -> Int { return if t == 6 || t == 14 || t == 15 { 1 } else { t } }
+package func same_transfer(_ a: Int, _ b: Int) -> Bool { return curve(a) == curve(b) }
+package func same_primaries(_ a: Int, _ b: Int) -> Bool { return a == b || (a == 6 && b == 7) || (a == 7 && b == 6) }
+
+package struct Codes { package let offset: Int; package let span: Int }
+package func codes(_ depth: Int, _ range: scale_format.Range, _ chroma: Bool) -> Codes {
+    let top = (1<<depth)-1
+    if full(range) { return Codes(offset: if chroma { 1<<(depth-1) } else { 0 },span: top) }
+    let unit = 1<<(depth-8)
+    return if chroma { Codes(offset: 128*unit,span: 224*unit) } else { Codes(offset: 16*unit,span: 219*unit) }
+}
+
+package func to_rgb(_ kr: f64, _ kb: f64) -> [[f64;3];3] {
+    let kg = 1.0-kr-kb; let r = 2.0-2.0*kr; let b = 2.0-2.0*kb
+    return [[1.0,0.0,r],[1.0,-kb*b/kg,-kr*r/kg],[1.0,b,0.0]]
+}
+
+package func to_yuv(_ kr: f64, _ kb: f64) -> [[f64;3];3] {
+    let kg = 1.0-kr-kb; let r = 2.0-2.0*kr; let b = 2.0-2.0*kb
+    return [[kr,kg,kb],[-kr/b,-kg/b,(1.0-kb)/b],[(1.0-kr)/r,-kg/r,-kb/r]]
+}

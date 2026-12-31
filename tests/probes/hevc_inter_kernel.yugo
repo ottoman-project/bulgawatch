@@ -1,0 +1,178 @@
+import core
+import hevc_filter
+import hevc_motion
+
+func interpolation() {
+    var src = [u8(0);384]; var dst = [u8(0);384]
+    for i in 0..<384 { src[i] = u8((37*i+13*(i/7))&255) }
+    let block = hevc_motion.Block(x: 0,y: 0,w: 16,h: 16)
+    let weights = [hevc_motion.Weight(),hevc_motion.Weight(scale: 3,denom: 2,offset: 10),
+                   hevc_motion.Weight(scale: -1,denom: 1,offset: 100)]
+    var hashes = [u32(2166136261);3]
+    for dy in -4..<4 { for dx in -4..<4 {
+        hevc_motion.compensate<u8,8>(core.write_span(&dst),core.read_span(src),16,16,block,hevc_filter.Motion(x: i16(dx),y: i16(dy)),weights)
+        for i in 0..<384 {
+            let k = if i < 256 { 0 } else if i < 320 { 1 } else { 2 }
+            hashes[k] = (hashes[k]^u32(dst[i])) &* 16777619
+        }
+    } }
+    // The half-pel luma interpolator overshoots 255: its four positive
+    // coefficients sum to 88. Combining before clipping gives 175 at x=6.
+    var bright = [u8(0);384]; let black = [u8(0);384]
+    for x in [4,6,7,9] { bright[x] = 255 }
+    let pair = [hevc_filter.Motion(x: 2,ref_idx: 0),hevc_filter.Motion(ref_idx: 0)]
+    let plain = [hevc_motion.Weight();3]; var scratch = [i32(0);256]
+    hevc_motion.bipredict<u8,8>(core.write_span(&dst),core.read_span(bright),core.read_span(black),16,16,block,pair,plain,plain,core.write_span(&scratch))
+    assert(dst[6] == 175)
+    let weight0 = [hevc_motion.Weight(scale: 3,denom: 1,offset: -12);3]
+    let weight1 = [hevc_motion.Weight(scale: -1,denom: 1,offset: 4);3]
+    hevc_motion.bipredict<u8,8>(core.write_span(&dst),core.read_span(bright),core.read_span(black),16,16,block,pair,weight0,weight1,core.write_span(&scratch))
+    assert(dst[6] == 255 && dst[5] == 47)
+    assert(hashes[0] == 2295724760 && hashes[1] == 1015471314 && hashes[2] == 472540585)
+}
+
+func prediction_depth<T: core.UnsignedInteger, const Depth: Int>() -> u32 {
+    let mask = (1<<Depth)-1
+    var a = [T(0);1152]; var b = [T(0);1152]
+    for i in 0..<1152 {
+        a[i] = T((97*i+17*(i/11)+251)&mask)
+        b[i] = T((113*i+91*(i/3)+510)&mask)
+    }
+    let first = [hevc_motion.Weight(scale: 7,denom: 2,offset: -19<<(Depth-8));3]
+    let second = [hevc_motion.Weight(scale: -3,denom: 2,offset: 31<<(Depth-8));3]
+    let plain = [hevc_motion.Weight();3]; var scratch = [i32(0);192]
+    var hash: u32 = 2166136261
+    for c in 0..<20 {
+        let w = [4,12,16,24][c&3]; let x = if (c&4) != 0 { 32-w } else { 0 }
+        let y = if (c&8) != 0 { 0 } else { 8 }; let origin = y
+        let block = hevc_motion.Block(x: x,y: y,w: w,h: 8)
+        let mx = if c < 4 { 0 } else { (if x == 0 { -8 } else { 8 })+(c&7) }
+        let my = if c < 4 { 0 } else { (if y == 0 { -8 } else { 8 })+((3*c)&7) }
+        let mv = [hevc_filter.Motion(x: i16(mx),y: i16(my)),hevc_filter.Motion(x: i16(-mx),y: i16(-my))]
+        for mode in 0..<3 {
+            var dst = [T(7);768]
+            if mode == 0 {
+                hevc_motion.compensate<T,Depth>(core.write_span(&dst),core.read_span(a),32,24,block,mv[0],first,origin)
+            } else {
+                hevc_motion.bipredict<T,Depth>(core.write_span(&dst),core.read_span(a),core.read_span(b),32,24,block,mv,
+                    if mode == 1 { plain } else { first },if mode == 1 { plain } else { second },core.write_span(&scratch),origin)
+            }
+            for sample in dst { hash = (hash^u32(sample)) &* 16777619 }
+        }
+    }
+    return hash
+}
+
+func reference_sample<T: core.UnsignedInteger, const Depth: Int>(_ src: ReadSpan<T>, _ k: Int, _ x: Int, _ y: Int,
+    _ mx: Int, _ my: Int) -> Int {
+    let luma = [0,0,0,64,0,0,0,0, -1,4,-10,58,17,-5,1,0, -1,4,-11,40,40,-11,4,-1, 0,1,-5,17,58,-10,4,-1]
+    let chroma = [0,64,0,0, -2,58,10,-2, -4,54,16,-2, -6,46,28,-4, -4,36,36,-4, -4,28,46,-6, -2,16,54,-4, -2,10,58,-2]
+    let bits = if k == 0 { 2 } else { 3 }; let taps = if k == 0 { 8 } else { 4 }
+    let table = if k == 0 { core.read_span(luma) } else { core.read_span(chroma) }
+    let row = if k == 0 { 96 } else { 48 }; let base = if k == 0 { 0 } else { (3+k)*2304 }
+    let mask = (1<<bits)-1; let bias = taps/2-1; var sum = 0
+    for j in 0..<taps {
+        let cy = table[(my&mask)*taps+j]; if cy == 0 { continue }
+        let sy = core.clamp(y+(my>>bits)+j-bias,lower: 0,upper: row-1); var horizontal = 0
+        for i in 0..<taps {
+            let sx = core.clamp(x+(mx>>bits)+i-bias,lower: 0,upper: row-1)
+            horizontal += table[(mx&mask)*taps+i]*Int(src[base+sy*row+sx])
+        }
+        sum += cy*(horizontal>>(Depth-8))
+    }
+    return sum>>6
+}
+func fractional_predictions<T: core.UnsignedInteger, const Depth: Int>() {
+    var a = [T(0);13824]; var b = [T(0);13824]; let limit = (1<<Depth)-1
+    for i in 0..<13824 {
+        a[i] = T((91*i+137*(i/17)+41)&limit); b[i] = T((67*i+109*(i/13)+179)&limit)
+    }
+    let offset = 1<<(Depth-8); let shift = 14-Depth+2
+    let wa = [hevc_motion.Weight(scale: 7,denom: 2,offset: -19*offset);3]
+    let wb = [hevc_motion.Weight(scale: -3,denom: 2,offset: 31*offset);3]
+    let widths = [2,4,6,8,12,14,16,20,24,32,48,64]
+    var scratch = [i32(0);4096]
+    for c in 0..<64 {
+        let bw = widths[c%12]; let bh = [4,8,12,16,32,64][c%6]
+        let x = [0,8,96-bw][c%3]; let y = if (c&1) == 0 { 0 } else { 64-bh }
+        let origin = [0,16,32][(c/3)%3]
+        let mx = (c&7)+(if c%3 == 0 { -16 } else { 8 }); let my = (c>>3)+(if c%3 == 1 { 8 } else { -8 })
+        let block = hevc_motion.Block(x: x,y: y,w: bw,h: bh)
+        let pair = [hevc_filter.Motion(x: i16(mx),y: i16(my)),hevc_filter.Motion(x: i16(-my),y: i16(mx))]
+        var uni = [T(7);9216]; var bi = [T(7);9216]
+        hevc_motion.compensate<T,Depth>(core.write_span(&uni),core.read_span(a),96,96,block,pair[0],wa,origin)
+        hevc_motion.bipredict<T,Depth>(core.write_span(&bi),core.read_span(a),core.read_span(b),96,96,block,pair,wa,wb,core.write_span(&scratch),origin)
+        for k in 0..<3 {
+            let sub = if k == 0 { 1 } else { 2 }; let stride = 96/sub; let base = if k == 0 { 0 } else { (3+k)*1536 }
+            for j in 0..<(64/sub) { for i in 0..<stride {
+                let at = base+j*stride+i
+                if i < x/sub || i >= (x+bw)/sub || j < y/sub || j >= (y+bh)/sub {
+                    assert(uni[at] == 7 && bi[at] == 7); continue
+                }
+                let p = reference_sample<T,Depth>(core.read_span(a),k,i,j+origin/sub,mx,my)
+                let q = reference_sample<T,Depth>(core.read_span(b),k,i,j+origin/sub,-my,mx)
+                assert(Int(uni[at]) == core.clamp(((7*p+(1<<(shift-1)))>>shift)-19*offset,lower: 0,upper: limit))
+                assert(Int(bi[at]) == core.clamp((7*p-3*q+((12*offset+1)<<shift))>>(shift+1),lower: 0,upper: limit))
+            } }
+        }
+    }
+}
+
+func whole_pixel_predictions<T: core.UnsignedInteger, const Depth: Int>() {
+    let stride = 96; let height = 96; let band = 64; let limit = (1<<Depth)-1
+    var src = [T(0);13824]; var other = [T(0);13824]; var scratch = [i32(0);4096]
+    for i in 0..<13824 {
+        src[i] = T((53*i+97*(i/17)+19*(i/96))&limit)
+        other[i] = T((77*i+21*(i/29)+51*(i/96)+1)&limit)
+    }
+    let widths = [4,8,8,12,16,24,32,48,64,64,16,20]
+    let heights = [8,4,8,16,16,32,32,64,64,16,64,12]
+    for shape in 0..<core.read_span(widths).count { for scene in 0..<8 {
+        let w = widths[shape]; let h = heights[shape]
+        let x = if (scene&1) == 0 { 4 } else { stride-w }
+        let y = if (scene&1) == 0 { 0 } else { band-h }
+        let origin = if scene == 1 { 32 } else { 16 }
+        let dx = [2,0,-8,8,0,-2,2,0][scene]; let dy = [2,0,0,0,-32,32,-2,0][scene]
+        let dx1 = [0,-2,2,-2,-2,0,0,-4][scene]; let dy1 = [-2,0,0,0,0,0,-4,-2][scene]
+        let block = hevc_motion.Block(x: x,y: y,w: w,h: h)
+        let mv = hevc_filter.Motion(x: i16(4*dx),y: i16(4*dy))
+        var weights = [hevc_motion.Weight(scale: 8,denom: 3);3]
+        if scene == 6 { weights[1] = hevc_motion.Weight(scale: 5,denom: 2,offset: -13) }
+        var dst = [T(7);9216]
+        hevc_motion.compensate<T,Depth>(core.write_span(&dst),core.read_span(src),stride,height,block,mv,weights,origin)
+        var wa = weights; wa[2].offset = 7
+        var wb = [hevc_motion.Weight(scale: 8,denom: 3);3]; wb[2].offset = -7
+        if scene == 6 { wb[1] = hevc_motion.Weight(scale: 3,denom: 2,offset: 2) }
+        let second = if scene == 7 { core.read_span(src) } else { core.read_span(other) }
+        let pair = [mv,hevc_filter.Motion(x: i16(4*dx1),y: i16(4*dy1))]
+        var blend = [T(7);9216]
+        hevc_motion.bipredict<T,Depth>(core.write_span(&blend),core.read_span(src),second,stride,height,block,pair,wa,wb,core.write_span(&scratch),origin)
+        for k in 0..<3 {
+            let sub = if k == 0 { 1 } else { 2 }; let row = stride/sub
+            let a = if k == 0 { 0 } else { (3+k)*stride*height/4 }; let d = if k == 0 { 0 } else { (3+k)*stride*band/4 }
+            for j in 0..<(band/sub) { for i in 0..<row {
+                var expected = 7; var average = 7
+                if i >= x/sub && i < (x+w)/sub && j >= y/sub && j < (y+h)/sub {
+                    let sx = core.clamp(i+dx/sub,lower: 0,upper: row-1)
+                    let sy = core.clamp(j+(origin+dy)/sub,lower: 0,upper: height/sub-1)
+                    let sample = Int(src[a+sy*row+sx])
+                    expected = if scene == 6 && k == 1 { core.clamp(((5*sample+2)>>2)-13,lower: 0,upper: limit) } else { sample }
+                    let sx1 = core.clamp(i+dx1/sub,lower: 0,upper: row-1)
+                    let sy1 = core.clamp(j+(origin+dy1)/sub,lower: 0,upper: height/sub-1)
+                    let sample1 = Int(second[a+sy1*row+sx1])
+                    average = if scene == 6 && k == 1 { core.clamp((5*sample+3*sample1-40)>>3,lower: 0,upper: limit) }
+                        else { (sample+sample1+1)/2 }
+                }
+                assert(Int(dst[d+j*row+i]) == expected)
+                assert(Int(blend[d+j*row+i]) == average)
+            } }
+        }
+    } }
+}
+func main() -> Int {
+    fractional_predictions<u8,8>(); fractional_predictions<u16,9>(); fractional_predictions<u16,10>()
+    whole_pixel_predictions<u8,8>(); whole_pixel_predictions<u16,9>(); whole_pixel_predictions<u16,10>()
+    assert(prediction_depth<u8,8>() == 2765934095 && prediction_depth<u16,9>() == 3212393300 && prediction_depth<u16,10>() == 3497167322)
+    interpolation()
+    return 0
+}

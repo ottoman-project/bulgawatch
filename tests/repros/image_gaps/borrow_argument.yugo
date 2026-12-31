@@ -1,0 +1,14 @@
+// E0211 on `f.size` inside the call. The same argument in a `let` is accepted.
+struct File { var size: Int }
+func index(_ f: inout File, _ at: Int, _ n: Int, _ nested: Bool, _ out: inout Int) -> Result<(),i32> {
+    if nested { out += n; return .ok(()) }
+    for i in 0..<2 {
+        index(&f,i+8,f.size-i,true,&out)?
+    }
+    return .ok(())
+}
+func main() -> Int {
+    var f = File(size: 40); var n = 0
+    _ = index(&f,16,1,false,&n)
+    return n
+}

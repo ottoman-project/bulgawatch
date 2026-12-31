@@ -1,0 +1,370 @@
+unsafe module
+import core
+import audio_rate
+import channel_layout
+import media
+import raw
+import media_error
+
+public typealias Frame = media.AVFrame
+public typealias Base = media.AVRational
+public const ended = media.AVERROR_EOF
+public const again = media.BW_AVERROR_AGAIN
+
+public func allocate() -> *mut Frame { return media.av_frame_alloc() }
+public func free(_ frame: inout *mut Frame) { media.av_frame_free(&frame) }
+
+public func pcm_frame(
+    _ frame: *mut media.AVFrame,
+    _ pcm: ReadSpan<f32>,
+    _ layout: channel_layout.Layout,
+    _ rate: Int,
+    _ pts: Int
+) -> Result<Bool, i32> {
+    let channels = layout.channels()
+    media.av_frame_unref(frame)
+    frame.pointee.format = media.AV_SAMPLE_FMT_FLT
+    frame.pointee.sample_rate = i32(rate)
+    frame.pointee.nb_samples = i32(pcm.count / channels)
+    frame.pointee.pts = pts
+    frame.pointee.duration = pcm.count / channels
+    let described = media.av_channel_layout_from_mask(&frame.pointee.ch_layout, UInt(layout.mask))
+    if described < 0 {
+        return .err(described)
+    }
+    let result = media.av_frame_get_buffer(frame, 0)
+    if result < 0 {
+        return .err(result)
+    }
+    let dst = raw.cast<u8, f32>(frame.pointee.data[0])
+    raw.copy_elements(dst, from: &pcm[0], count: pcm.count)
+    return .ok(true)
+}
+
+func c(_ value: StaticString) -> *i8 {
+    return raw.cast_const<u8, i8>(raw.c_string(value))
+}
+
+public struct Converter {
+    private var graph_: *mut media.AVFilterGraph
+    private var source_: *mut media.AVFilterContext
+    private var sink_: *mut media.AVFilterContext
+    private var parameters_: *mut media.AVBufferSrcParameters
+    private var output_: *mut media.AVFrame
+    private var next_: *mut media.AVFrame = nil
+    private let base_: media.AVRational
+    private let layout_: channel_layout.Layout
+    private var start_: Optional<f64>
+    private var given_: Int = 0
+    public var sample_rate: i32
+    private var rate_: audio_rate.Processor
+    private var offset_: Int
+    private var ended_: Bool
+    public var speed: f64
+    public let channels: Int
+
+    public mutating func push(_ frame: *media.AVFrame) -> Result<(), i32> {
+        if frame != nil {
+            if frame.pointee.format != self.parameters_.pointee.format ||
+                frame.pointee.sample_rate != self.parameters_.pointee.sample_rate ||
+                media.av_channel_layout_compare(
+                    &frame.pointee.ch_layout,
+                    raw.as_const(&self.parameters_.pointee.ch_layout)
+                ) != 0 {
+                self.next_ = media.av_frame_clone(frame)
+                if self.next_ == nil {
+                    return .err(media_error.out_of_memory)
+                }
+                let ended = media.av_buffersrc_write_frame(self.source_, nil)
+                return if ended < 0 { .err(ended) } else { .ok(()) }
+            }
+        }
+        let result = media.av_buffersrc_write_frame(self.source_, frame)
+        return if result < 0 { .err(result) } else { .ok(()) }
+    }
+
+    public mutating func next() -> i32 {
+        while true {
+            if self.rate_.next() {
+                return 0
+            }
+            if self.ended_ {
+                return media.AVERROR_EOF
+            }
+            let count = Int(self.output_.pointee.nb_samples)
+            if self.offset_ < count {
+                let samples = raw.cast_const<u8,
+                    f32>(raw.as_const(self.output_.pointee.data[0]))
+                let accepted = self.rate_.write(
+                    raw.read_span(
+                        raw.offset_const(samples, by: self.offset_ * self.channels),
+                        count: (count - self.offset_) * self.channels
+                    )
+                )
+                if accepted == 0 {
+                    return media_error.invalid_input
+                }
+                self.offset_ += accepted
+                continue
+            }
+            media.av_frame_unref(self.output_)
+            self.offset_ = 0
+            let result = media.av_buffersink_get_frame(self.sink_, self.output_)
+            if result == media.AVERROR_EOF && self.next_ != nil {
+                if case .err(let code) = self.change() {
+                    return code
+                }
+                continue
+            }
+            if result == media.AVERROR_EOF {
+                self.ended_ = true
+                self.rate_.finish()
+                continue
+            }
+            if result < 0 {
+                return result
+            }
+            if self.output_.pointee.format != media.AV_SAMPLE_FMT_FLT ||
+                self.output_.pointee.ch_layout.nb_channels != i32(self.channels) ||
+                self.output_.pointee.sample_rate != self.sample_rate ||
+                self.output_.pointee.nb_samples < 0 || self.output_.pointee.data[0] == nil {
+                return media_error.invalid_input
+            }
+            self.given_ += Int(self.output_.pointee.nb_samples)
+        }
+    }
+
+    private mutating func change() -> Result<(), i32> {
+        let frame = raw.as_const(self.next_)
+        if let start = self.start_ {
+            self.start_ = .some(start + f64(self.given_) / f64(self.sample_rate))
+        }
+        self.given_ = 0
+        media.avfilter_graph_free(&self.graph_)
+        media.av_channel_layout_uninit(&self.parameters_.pointee.ch_layout)
+        self.connect(frame)?
+        let result = media.av_buffersrc_write_frame(self.source_, frame)
+        media.av_frame_free(&self.next_)
+        return if result < 0 { .err(result) } else { .ok(()) }
+    }
+
+    public func count() -> Int {
+        return self.rate_.count()
+    }
+    public func samples() -> *f32 {
+        let values = self.rate_.samples()
+        return &values[0]
+    }
+
+    mutating func connect(_ frame: *media.AVFrame) -> Result<(), i32> {
+        self.graph_ = media.avfilter_graph_alloc()
+        if self.graph_ == nil {
+            return .err(media_error.out_of_memory)
+        }
+        let abuffer = media.avfilter_get_by_name(c("abuffer"))
+        let aformat = media.avfilter_get_by_name(c("aformat"))
+        let abuffersink = media.avfilter_get_by_name(c("abuffersink"))
+        let aresample = media.avfilter_get_by_name(c("aresample"))
+        if abuffer == nil || aformat == nil || abuffersink == nil || aresample == nil {
+            return .err(media_error.unsupported)
+        }
+        self.source_ = media.avfilter_graph_alloc_filter(self.graph_, abuffer, c("input"))
+        let format = media.avfilter_graph_alloc_filter(self.graph_, aformat, c("output_format"))
+        self.sink_ = media.avfilter_graph_alloc_filter(
+            self.graph_,
+            abuffersink,
+            c("output")
+        )
+        if self.source_ == nil || format == nil || self.sink_ == nil {
+            return .err(media_error.out_of_memory)
+        }
+        let parameters = self.parameters_
+        parameters.pointee.format = frame.pointee.format
+        parameters.pointee.time_base = self.base_
+        parameters.pointee.sample_rate = frame.pointee.sample_rate
+        let copied = media.av_channel_layout_copy(
+            &parameters.pointee.ch_layout,
+            &frame.pointee.ch_layout
+        )
+        if copied < 0 {
+            return .err(copied)
+        }
+        let configured = media.av_buffersrc_parameters_set(self.source_, parameters)
+        if configured < 0 {
+            return .err(configured)
+        }
+        let initialized = media.avfilter_init_str(self.source_, nil)
+        if initialized < 0 {
+            return .err(initialized)
+        }
+        var digits = [i8(0); 16]
+        var index = 14
+        var rate = self.sample_rate
+        while rate > 0 {
+            digits[index] = i8(rate % 10 + 48)
+            rate /= 10
+            index -= 1
+        }
+        var mask = [i8(0); 12]
+        mask[0] = 48
+        mask[1] = 120
+        for i in 0..<8 {
+            let digit = i8((self.layout_.mask >> u32(28 - i * 4)) & 15)
+            mask[2 + i] = digit + (if digit < 10 { 48 } else { 87 })
+        }
+        let rate_result = media.av_opt_set(
+            raw.erase(format),
+            c("sample_rates"),
+            raw.as_const(&digits[index + 1]),
+            media.AV_OPT_SEARCH_CHILDREN
+        )
+        // Both spellings of the sample format option share the short alias "f".
+        let format_result = media.av_opt_set(
+            raw.erase(format),
+            c("f"),
+            c("flt"),
+            media.AV_OPT_SEARCH_CHILDREN
+        )
+        let layout_result = media.av_opt_set(
+            raw.erase(format),
+            c("channel_layouts"),
+            raw.as_const(&mask[0]),
+            media.AV_OPT_SEARCH_CHILDREN
+        )
+        if rate_result < 0 {
+            return .err(rate_result)
+        }
+        if format_result < 0 {
+            return .err(format_result)
+        }
+        if layout_result < 0 {
+            return .err(layout_result)
+        }
+        let format_init = media.avfilter_init_str(format, nil)
+        if format_init < 0 {
+            return .err(format_init)
+        }
+        let sink_init = media.avfilter_init_str(self.sink_, nil)
+        if sink_init < 0 {
+            return .err(sink_init)
+        }
+        // Automatic filter selection can change remix gain and intermediate precision.
+        let resample = media.avfilter_graph_alloc_filter(self.graph_, aresample, c("resample"))
+        if resample == nil {
+            return .err(media_error.out_of_memory)
+        }
+        if let target = self.start_ {
+            let samples = target * f64(frame.pointee.sample_rate)
+            if !core.is_finite(samples) || core.abs(samples) > 9000000000000000000.0 /
+                f64(self.sample_rate) {
+                return .err(media_error.invalid_input)
+            }
+            // Resolve seek preroll, timestamp gaps and overlaps before time stretching.
+            // first_pts counts input samples. Playback counts output samples from the last seek.
+            set_int(resample, "osr", Int(self.sample_rate))?
+            set_int(resample, "first_pts", Int(core.floor(samples + 0.5)))?
+            set_double(resample, "async", 1.0)?
+            set_double(resample, "min_hard_comp", 0.001)?
+        }
+        let resample_init = media.avfilter_init_str(resample, nil)
+        if resample_init < 0 {
+            return .err(resample_init)
+        }
+        let source_link = media.avfilter_link(self.source_, 0, resample, 0)
+        if source_link < 0 {
+            return .err(source_link)
+        }
+        let first_link = media.avfilter_link(resample, 0, format, 0)
+        if first_link < 0 {
+            return .err(first_link)
+        }
+        let second_link = media.avfilter_link(format, 0, self.sink_, 0)
+        if second_link < 0 {
+            return .err(second_link)
+        }
+        let ready = media.avfilter_graph_config(self.graph_, nil)
+        if ready < 0 {
+            return .err(ready)
+        }
+        return .ok(())
+    }
+
+    deinit {
+        unsafe {
+            media.av_frame_free(&self.output_)
+            media.av_frame_free(&self.next_)
+            media.avfilter_graph_free(&self.graph_)
+            if self.parameters_ != nil {
+                media.av_channel_layout_uninit(&self.parameters_.pointee.ch_layout)
+                media.av_free(raw.erase(self.parameters_))
+            }
+        }
+    }
+}
+
+public func create(
+    _ frame: *media.AVFrame,
+    _ base: media.AVRational,
+    sample_rate: i32,
+    speed: f64 = 1.0,
+    preserve_pitch: Bool = true,
+    start: Optional<f64> = .none,
+    layout: channel_layout.Layout = channel_layout.Layout(mask: 3)
+) -> Result<Converter, i32> {
+    if sample_rate < 8000 || sample_rate > 384000 || frame == nil {
+        return .err(media_error.invalid_input)
+    }
+    if !audio_rate.valid(speed) {
+        return .err(media_error.invalid_input)
+    }
+    var converter = Converter(
+        graph_: nil,
+        source_: nil,
+        sink_: nil,
+        parameters_: nil,
+        output_: nil,
+        base_: base,
+        layout_: layout,
+        start_: start,
+        sample_rate: sample_rate,
+        rate_: audio_rate.create(
+            sample_rate: Int(sample_rate),
+            speed: speed,
+            preserve_pitch: preserve_pitch,
+            layout: layout
+        ),
+        offset_: 0,
+        ended_: false,
+        speed: speed,
+        channels: layout.channels()
+    )
+    converter.parameters_ = media.av_buffersrc_parameters_alloc()
+    converter.output_ = media.av_frame_alloc()
+    if converter.parameters_ == nil || converter.output_ == nil {
+        return .err(media_error.out_of_memory)
+    }
+    converter.connect(frame)?
+    return .ok(consume converter)
+}
+
+func set_int(_ context: *mut media.AVFilterContext, _ name: StaticString, _ value: Int)
+    -> Result<(), i32> {
+    let result = media.av_opt_set_int(
+        raw.erase(context),
+        c(name),
+        value,
+        media.AV_OPT_SEARCH_CHILDREN
+    )
+    return if result < 0 { .err(result) } else { .ok(()) }
+}
+
+func set_double(_ context: *mut media.AVFilterContext, _ name: StaticString, _ value: f64)
+    -> Result<(), i32> {
+    let result = media.av_opt_set_double(
+        raw.erase(context),
+        c(name),
+        value,
+        media.AV_OPT_SEARCH_CHILDREN
+    )
+    return if result < 0 { .err(result) } else { .ok(()) }
+}

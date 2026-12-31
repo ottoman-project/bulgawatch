@@ -1,0 +1,130 @@
+import core
+import sync
+import codec_workers
+import media_error
+
+@extern("C") unsafe func pthread_self() -> u64
+func thread_id() -> u64 { unsafe { return pthread_self() } }
+unsafe func refuse(_ context: *mut Void, _ size: UInt, _ alignment: UInt) -> *mut Void { return nil }
+unsafe func deallocate(_ context: *mut Void, _ p: *mut Void, _ size: UInt, _ alignment: UInt) {}
+unsafe func destroy(_ context: *mut Void) {}
+func can_allocate() -> Bool {
+    switch core.try_buffer<u8>(capacity: 32,allocator: core.allocator()) {
+    case .some(_): return true
+    case .none: return false
+    }
+}
+struct Record {
+    var thread: u64 = 0
+    var visits: Int = 0
+}
+func batch(_ team: inout codec_workers.Team, _ records: WriteSpan<Record>, _ count: Int, _ memory: Bool) {
+    let entered = sync.atomic(u32(0)); let release = sync.atomic(u32(0))
+    let helper = { [entered = borrow entered,release = borrow release,memory] (record: inout Record,index: Int) -> () in
+        let id = thread_id()
+        if record.thread != 0 { assert(record.thread == id) }
+        record.thread = id; record.visits += index+1
+        assert(can_allocate() == memory)
+        entered.pointee.fetch_add(1,ordering: .releasing)
+        sync.wake_one(entered.pointee)
+        while release.pointee.load(ordering: .acquiring) == 0 {
+            sync.wait(release.pointee,expected: 0,timeout_nanoseconds: -1)
+        }
+    }
+    let result = team.run(inout records[0..<count],helper,
+        { [count,entered = borrow entered,release = borrow release] consuming () -> Int in
+            var ready = entered.pointee.load(ordering: .acquiring)
+            while ready < u32(count) {
+                sync.wait(entered.pointee,expected: ready,timeout_nanoseconds: -1)
+                ready = entered.pointee.load(ordering: .acquiring)
+            }
+            release.pointee.store(1,ordering: .releasing)
+            sync.wake_all(release.pointee)
+            return Int(media_error.invalid_input)
+        })
+    assert(result == Int(media_error.invalid_input))
+}
+func failing_allocator() -> Optional<Allocator> {
+    unsafe { return core.make_allocator(nil,allocate: refuse,deallocate: deallocate,destroy: destroy) }
+}
+func visit(_ chunk: WriteSpan<Int>, _ start: Int) -> () {
+    for j in 0..<chunk.count { chunk[j] += 1+start+j }
+    return ()
+}
+func visit_planes(_ y: WriteSpan<Int>, _ cb: WriteSpan<Int>, _ cr: WriteSpan<Int>, _ start: Int) -> () {
+    assert(cb.count*4 == y.count && cr.count == cb.count)
+    for i in 0..<y.count { y[i] += start+i+1 }
+    for i in 0..<cb.count {
+        cb[i] += start/4+i+2
+        cr[i] += start/4+i+3
+    }
+    return ()
+}
+func visit_row(_ y: WriteSpan<Int>, _ cb: WriteSpan<Int>, _ cr: WriteSpan<Int>, _ start: Int) -> () {
+    assert(y.count == 4 && start%4 == 0)
+    return visit_planes(consume y,consume cb,consume cr,start)
+}
+func planar_bands(_ workers: inout codec_workers.Team) {
+    for queued in [false,true] {
+        for n in [0,1,3,4,5,12,14,16] {
+            var y = [0;64]; var cb = [0;16]; var cr = [0;16]
+            if queued {
+                workers.for_420_rows(inout y[0..<(4*n)],inout cb[0..<n],inout cr[0..<n],size: 4,visit_row)
+            } else {
+                workers.for_420_bands(inout y[0..<(4*n)],inout cb[0..<n],inout cr[0..<n],size: 16,visit_planes)
+            }
+            for i in 0..<64 { assert(y[i] == (if i < 4*n { i+1 } else { 0 })) }
+            for i in 0..<16 {
+                assert(cb[i] == (if i < n { i+2 } else { 0 }))
+                assert(cr[i] == (if i < n { i+3 } else { 0 }))
+            }
+        }
+    }
+}
+
+const allocator_unavailable = 1
+
+func main() -> Int {
+    guard case .some(let allocator) = failing_allocator() else { return allocator_unavailable }
+    provide core.Alloc = allocator {
+        var empty = codec_workers.team()
+        assert(empty.prepare(3) == 0)
+    }
+    var workers = codec_workers.team()
+    var records = [Record();3]
+    var limited = [0;7]
+    provide core.Alloc = allocator {
+        assert(workers.prepare(2) == 0)
+        batch(&workers,core.write_span(&records),0,false)
+        workers.for_chunks(core.write_span(&limited),size: 2,visit)
+        planar_bands(&workers)
+    }
+    assert(workers.prepare(1) == 1)
+    provide core.Alloc = allocator {
+        assert(workers.prepare(3) == 1)
+        batch(&workers,core.write_span(&records),1,false)
+        workers.for_chunks(core.write_span(&limited),size: 2,visit)
+        planar_bands(&workers)
+    }
+    for i in 0..<7 { assert(limited[i] == 2*(1+i)) }
+    assert(workers.prepare(3) == 3)
+    planar_bands(&workers)
+    for _ in 0..<24 {
+        for n in 0..<4 {
+            assert(workers.prepare(n) == n)
+            batch(&workers,core.write_span(&records),n,true)
+        }
+    }
+    for length in [0,1,5,6,9,10,11,12] {
+        var values = [0;12]
+        workers.for_chunks(inout values[0..<length],size: 3,visit)
+        for i in 0..<12 { assert(values[i] == (if i < length { 1+i } else { 0 })) }
+    }
+    let caller = thread_id()
+    for i in 0..<3 {
+        assert(records[i].thread != 0 && records[i].thread != caller)
+        assert(records[i].visits == 24*(3-i)*(i+1)+(if i == 0 { 1 } else { 0 }))
+        for j in 0..<i { assert(records[i].thread != records[j].thread) }
+    }
+    return 0
+}

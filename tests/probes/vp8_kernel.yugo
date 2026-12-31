@@ -1,0 +1,199 @@
+import core
+import vp8_kernels
+import vp8_bits
+import vp8_filter
+import vp8_header
+import vp8_modes
+import vp8_residual
+
+func boolean_reader() {
+    var bytes = [u8(0);40]; var seed = u32(731)
+    for i in 0..<40 { seed = seed &* 1664525 &+ 1013904223; bytes[i] = u8(seed>>24) }
+    let packet = bytes[0..<40]
+    for length in [0,1,2,3,4,5,6,7,8,9,15,16,17,31,32] {
+        let start = 3; let end = start+length
+        var r = vp8_bits.reader(packet,start,end)
+        var next = start+2; var used = 0; var range = 255
+        var value = if length > 0 { Int(packet[start])<<8 } else { 0 }
+        if length > 1 { value |= Int(packet[start+1]) }
+        for i in 0..<1024 {
+            assert(r.valid() == (next <= end+1))
+            if !r.valid() { break }
+            seed = seed &* 1664525 &+ 1013904223
+            let probability = [0,1,128,254,255,Int(seed>>24)][i%6]
+            let split = 1+((range-1)*probability>>8)
+            let one = value >= (split<<8)
+            let bit = if probability == 128 { r.half(packet) } else { r.bit(packet,u8(probability)) }
+            assert(bit == (if one { 1 } else { 0 }))
+            if one { range -= split; value -= split<<8 } else { range = split }
+            while range < 128 {
+                range <<= 1; value <<= 1; used += 1
+                if used == 8 {
+                    used = 0
+                    if next < end { value |= Int(packet[next]) }
+                    next += 1
+                }
+            }
+        }
+        assert(!r.valid())
+    }
+}
+
+func scalar_line(_ a: Int, _ b: Int, _ c: Int, _ d: Int, _ walsh: Bool) -> [Int;4] {
+    if walsh { return [a+b+c+d,a+b-c-d,a-b-c+d,a-b+c-d] }
+    let s = ((b*35468)>>16)-d-((d*20091)>>16)
+    let t = b+((b*20091)>>16)+((d*35468)>>16)
+    return [a+c+t,a-c+s,a-c-s,a+c-t]
+}
+func residuals() {
+    var seed = u32(11)
+    for sample in 0..<64 {
+        var input = [i16(0);16]
+        for i in 0..<16 {
+            seed = seed &* 1664525 &+ 1013904223
+            if sample < 32 {
+                if i == sample/2 { input[i] = if sample%2 == 0 { -32768 } else { 32767 } }
+            } else { input[i] = i16(truncating: seed>>16) }
+        }
+        for walsh in [false,true] {
+            var expected = [0;16]
+            for x in 0..<4 {
+                let v = scalar_line(Int(input[x]),Int(input[4+x]),Int(input[8+x]),Int(input[12+x]),walsh)
+                for y in 0..<4 { expected[4*y+x] = Int(i16(truncating: v[y])) }
+            }
+            var actual = input
+            vp8_residual.transform(&actual,walsh)
+            for y in 0..<4 {
+                let k = y*4
+                let v = scalar_line(expected[k],expected[k+1],expected[k+2],expected[k+3],walsh)
+                for x in 0..<4 {
+                    assert(Int(actual[k+x]) == (v[x]+(if walsh { 3 } else { 4 }))>>3)
+                }
+            }
+        }
+    }
+}
+func intra_blocks() {
+    var seed = u32(517)
+    for n in [8,16] { for stride in [n+1,n+7] { for mode in 0..<4 {
+        var expected = [u8(0);432]
+        for i in 0..<432 { seed = seed &* 1664525 &+ 1013904223; expected[i] = u8(seed>>24) }
+        var actual = expected
+        let end = 3+n*stride+1+n
+        unsafe {
+            vp8_kernels.vp8_interior(inout actual[3..<end],stride,n,mode)
+            vp8_kernels.vp8_interior_portable(inout expected[3..<end],stride,n,mode)
+        }
+        assert(core.bytes_equal(actual[0..<432],expected[0..<432]))
+    } } }
+}
+
+func add_residuals() {
+    let deltas: [i16;16] = [-32768,-4096,-256,-255,-128,-1,0,1,3,16,127,128,255,256,4095,32767]
+    for stride in [4,19] { for full in [false,true] { for dc in [-4096,-1,0,1,4096] {
+        var expected = [u8(97);68]
+        for i in 0..<16 { expected[2+(i>>2)*stride+(i&3)] = u8(i*17) }
+        var actual = expected
+        let end = 2+3*stride+4
+        unsafe {
+            vp8_kernels.vp8_add4(inout actual[2..<end],stride,deltas[0..<16],dc,full)
+            vp8_kernels.vp8_add4_portable(inout expected[2..<end],stride,deltas[0..<16],dc,full)
+        }
+        assert(core.bytes_equal(actual[0..<68],expected[0..<68]))
+    } } }
+}
+
+func filter_levels() {
+    var header = vp8_header.Header(segmented: true,level: 20,sharp: 5,adjust: true)
+    var features = vp8_header.Features(level: [-50,0,15,60],ref_delta: [3,-5,8,0],mode_delta: [1,-2,4,7])
+    let levels = vp8_filter.levels(header,features,false)
+    let intra = levels.strength(0,vp8_modes.Mode(y: 4),false)
+    assert(intra.limit == 9 && intra.interior == 1 && intra.hev == 0 && intra.inner)
+    let zero = levels.strength(1,vp8_modes.Mode(reference: 1,y: 5),false)
+    assert(zero.limit == 29 && zero.interior == 3 && zero.hev == 0 && !zero.inner)
+    for mode in [6,7,8] {
+        let near = levels.strength(1,vp8_modes.Mode(reference: 2,y: mode),true)
+        assert(near.limit == 68 && near.interior == 4 && near.hev == 2 && near.inner)
+    }
+    let split = levels.strength(3,vp8_modes.Mode(reference: 1,y: 9),false)
+    assert(split.limit == 130 && split.interior == 4 && split.hev == 3 && split.inner)
+    features.absolute = true; header.adjust = false; header.sharp = 0
+    let absolute = vp8_filter.levels(header,features,true)
+    assert(absolute.strength(1,vp8_modes.Mode(),false).limit == 0)
+    let high = absolute.strength(3,vp8_modes.Mode(),false)
+    assert(high.limit == 180 && high.interior == 60 && high.hev == 2)
+}
+
+func filter_edges() {
+    var seed = u32(73)
+    for n in [8,16] { for stride in [n,n+9] { for vertical in [false,true] {
+        let extent = if vertical { (n-1)*stride+8 } else { 7*stride+n }
+        for pattern in 0..<15 {
+            var input = [u8(91);388]
+            for lane in 0..<n { for tap in 0..<8 {
+                seed = seed &* 1664525 &+ 1013904223
+                let base = [0,16,90,127,141,190,239,255][lane&7]
+                let jump = (pattern-5)*(lane-3)
+                var v = base+(if tap >= 4 { jump } else { 0 })
+                if pattern%3 == 1 { v += Int(seed>>28)-8 }
+                if pattern%3 == 2 { v = Int(seed>>24) }
+                if pattern == 12 {
+                    // ±77 pass a limit of 193 and saturate the signed delta.
+                    // ±78 cross the limit. The last lanes exercise zero and one.
+                    let p = [0,77,177,255,0,78,33,33][lane&7]
+                    let q = [77,0,254,178,78,0,33,34][lane&7]
+                    v = if tap < 4 { p } else { q }
+                }
+                if pattern >= 13 {
+                    v = 48+lane+(if (lane/8 == pattern-13) && tap >= 4 { 6 } else { 0 })
+                }
+                let at = if vertical { lane*stride+tap } else { tap*stride+lane }
+                input[2+at] = u8(core.clamp(v,lower: 0,upper: 255))
+            } }
+            for simple in [false,true] { for macro in [false,true] {
+                for limit in [5,27,193] {
+                    var actual = input; var expected = input
+                    let inner = if limit == 193 { 63 } else { 4 }; let hev = pattern%4
+                    unsafe {
+                        if n == 16 {
+                            vp8_kernels.vp8_edge16(inout actual[2..<(2+extent)],stride,vertical,limit,inner,hev,macro,simple)
+                            vp8_kernels.vp8_edge16_portable(inout expected[2..<(2+extent)],stride,vertical,limit,inner,hev,macro,simple)
+                        } else {
+                            vp8_kernels.vp8_edge8(inout actual[2..<(2+extent)],stride,vertical,limit,inner,hev,macro,simple)
+                            vp8_kernels.vp8_edge8_portable(inout expected[2..<(2+extent)],stride,vertical,limit,inner,hev,macro,simple)
+                        }
+                    }
+                    assert(core.bytes_equal(actual[0..<388],expected[0..<388]))
+                }
+            } }
+        }
+    } } }
+}
+
+func main() -> Int {
+    boolean_reader()
+    residuals()
+    add_residuals()
+    intra_blocks()
+    filter_levels()
+    filter_edges()
+    let coeffs: [[Int;6];7] = [[0,-6,123,12,-1,0],[2,-11,108,36,-8,1],[0,-9,93,50,-6,0],
+        [3,-16,77,77,-16,3],[0,-6,50,93,-9,0],[1,-8,36,108,-11,2],[0,-1,12,123,-6,0]]
+    var src = [u8(0);512]; var rng = u32(7)
+    var empty = [u8(73);1]
+    unsafe { vp8_kernels.vp8_axis(src[0..<0],0,0,inout empty[0..<0],0,0,0) }
+    assert(empty[0] == 73)
+    for i in 0..<512 { rng = rng &* 1664525 &+ 1013904223; src[i] = u8(rng>>24) }
+    for phase in 0..<7 { for step in [1,29] { for offset in [0,3] {
+        var weights = u64(0)
+        for k in 0..<6 { weights |= u64(u8(truncating: coeffs[phase][k]))<<u64(8*k) }
+        var out = [u8(73);64]; var reference = out
+        let length = 3*29+5*step+8
+        unsafe {
+            vp8_kernels.vp8_axis(src[offset..<(offset+length)],29,step,inout out[2..<49],13,4,weights)
+            vp8_kernels.vp8_axis_portable(src[offset..<(offset+length)],29,step,inout reference[2..<49],13,4,weights)
+        }
+        assert(core.bytes_equal(out[0..<64],reference[0..<64]))
+    } } }
+    return 0
+}

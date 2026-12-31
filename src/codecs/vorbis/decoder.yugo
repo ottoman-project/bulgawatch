@@ -1,0 +1,249 @@
+unsafe module
+import channel_layout
+import core
+import math
+import media_error
+
+public struct Decoder {
+    public let channels: Int
+    public let rate: Int
+    public let layout: channel_layout.Layout
+    private let place: [Int; 8]
+    private var config: Setup
+    private var small: Transform
+    private var large: Transform
+    private var spectrum: core.Buffer<f32>
+    private var curve: core.Buffer<f32>
+    private var classes: core.Buffer<u8>
+    private var fft: core.Buffer<f32>
+    private var block: core.Buffer<f32>
+    private var overlap: core.Buffer<f32>
+    private var output: core.Buffer<f32>
+    private var db: [f32; 256]
+    private var previous: Int = 0
+    private var samples: Int = 0
+
+    public safe func pcm() -> ReadSpan<f32> from self {
+        let samples = self.output.span()
+        return samples[0..<(self.samples * self.channels)]
+    }
+    public safe mutating func reset() {
+        self.samples = 0
+        self.previous = 0
+    }
+    private func mode(_ r: inout Reader) -> Result<Mode, i32> {
+        if r.take(1) != 0 {
+            return .err(media_error.invalid_input)
+        }
+        let m = r.take(ilog(self.config.modes.count() - 1))
+        if r.failed || m >= self.config.modes.count() {
+            return .err(media_error.invalid_input)
+        }
+        return .ok(self.config.modes.at(m).pointee)
+    }
+    public safe func block_size(_ data: ReadSpan<u8>) -> Result<Int, i32> {
+        unsafe {
+            var r = reader(data)
+            let m = self.mode(&r)?
+            return .ok(if m.long { self.large.size } else { self.small.size })
+        }
+    }
+    private mutating func frame(_ data: ReadSpan<u8>) -> Result<Int, i32> {
+        var r = reader(data)
+        let m = self.mode(&r)?
+        let left_long = m.long && r.take(1) != 0
+        let right_long = m.long && r.take(1) != 0
+        if r.failed {
+            return .err(media_error.invalid_input)
+        }
+        let size = if m.long { self.large.size } else { self.small.size }
+        let bins = size / 2
+        let map = self.config.mappings.at(m.map)
+        let curves = self.curve.mutable_span()
+        var used = [false; 8]
+        for c in 0..<self.channels {
+            let f = self.config.floors.at(map.pointee.floor[map.pointee.mux[c]])
+            let start = c * bins
+            if f.pointee.kind == 0 {
+                used[c] = floor_zero(
+                    f.pointee,
+                    &r,
+                    self.config.books,
+                    if m.long { self.small.size / 2 } else { 0 },
+                    inout curves[start..<(start + bins)]
+                )?
+            } else {
+                used[c] = floor_one(
+                    f.pointee,
+                    &r,
+                    self.config.books,
+                    core.read_span(self.db),
+                    inout curves[start..<(start + bins)]
+                )?
+            }
+        }
+        var active = used
+        for i in 0..<map.pointee.steps {
+            let a = Int(map.pointee.angle[i])
+            let mag = Int(map.pointee.magnitude[i])
+            if active[a] || active[mag] {
+                active[a] = true
+                active[mag] = true
+            }
+        }
+        let spectrum = self.spectrum.mutable_span()
+        for i in 0..<(bins * self.channels) {
+            spectrum[i] = 0
+        }
+        for sub in 0..<map.pointee.count {
+            var bundle = [0; 8]
+            var n = 0
+            for c in 0..<self.channels {
+                if map.pointee.mux[c] == sub {
+                    bundle[n] = c
+                    n += 1
+                }
+            }
+            residues(
+                self.config.residues.at(map.pointee.residue[sub]).pointee,
+                &r,
+                self.config.books,
+                inout spectrum[0..<(bins *
+                        self.channels)],
+                bins,
+                bundle,
+                n,
+                active,
+                self.classes.mutable_span()
+            )?
+        }
+        var step = map.pointee.steps
+        while step > 0 {
+            step -= 1
+            let mbase = Int(map.pointee.magnitude[step]) * bins
+            let abase = Int(map.pointee.angle[step]) * bins
+            for i in 0..<bins {
+                let mag = spectrum[mbase + i]
+                let angle = spectrum[abase + i]
+                let other = if (mag > 0) == (angle > 0) { mag - angle } else { mag + angle }
+                spectrum[mbase + i] = if angle > 0 { mag } else { other }
+                spectrum[abase + i] = if angle > 0 { other } else { mag }
+            }
+        }
+        let count = if self.previous == 0 { 0 } else { (size + self.previous) / 4 }
+        let overlap = self.overlap.mutable_span()
+        let output = self.output.mutable_span()
+        let block = self.block.mutable_span()
+        for c in 0..<self.channels {
+            if used[c] {
+                for i in 0..<bins {
+                    spectrum[c * bins + i] *= curves[c * bins + i]
+                }
+                let freq = core.read_only(inout spectrum[(c * bins)..<((c + 1) * bins)])
+                if m.long {
+                    inverse(self.large, freq, self.fft.mutable_span(), inout block[0..<size])
+                } else {
+                    inverse(self.small, freq, self.fft.mutable_span(), inout block[0..<size])
+                }
+                let left = if left_long {
+                    self.large.window.span()
+                } else { self.small.window.span() }
+                let right = if right_long {
+                    self.large.window.span()
+                } else { self.small.window.span() }
+                apply_window(inout block[0..<size], size, left, right)
+            } else {
+                for i in 0..<size {
+                    block[i] = 0
+                }
+            }
+            let base = c * self.large.size / 2
+            for i in 0..<count {
+                let j = bins - count + i
+                let a = if i < self.previous / 2 { overlap[base + i] } else { f32(0) }
+                let sample = a + (if j >= 0 { block[j] } else { f32(0) })
+                if !core.is_finite(sample) {
+                    return .err(media_error.invalid_input)
+                }
+                output[i * self.channels + self.place[c]] = sample
+            }
+            for i in 0..<bins {
+                overlap[base + i] = block[bins + i]
+            }
+        }
+        self.previous = size
+        self.samples = count
+        return .ok(count)
+    }
+    public safe mutating func decode(_ data: ReadSpan<u8>) -> Result<Int, i32> {
+        unsafe {
+            switch self.frame(data) {
+                case .ok(let n):
+                    return .ok(n)
+                case .err(let e):
+                    self.reset()
+                    return .err(e)
+            }
+        }
+    }
+}
+
+public safe func create(_ id: ReadSpan<u8>, _ comment: ReadSpan<u8>, _ setup_packet: ReadSpan<u8>)
+    -> Result<Decoder, i32> {
+    unsafe {
+        if !header_type(id, 1) || id.count < 30 {
+            return .err(media_error.invalid_input)
+        }
+        var r = reader(id)
+        r.pos = 56
+        if r.take(32) != 0 {
+            return .err(media_error.unsupported)
+        }
+        let channels = r.take(8)
+        let rate = r.take(32)
+        if channels == 0 || rate == 0 {
+            return .err(media_error.invalid_input)
+        }
+        if channels > 8 || rate > Int(i32.max_value) {
+            return .err(media_error.unsupported)
+        }
+        let a = Int(id[28] & 15)
+        let b = Int(id[28] >> 4)
+        if a < 6 || b > 13 || b < a || (id[29] & 1) == 0 || !comments(comment) {
+            return .err(media_error.invalid_input)
+        }
+        let short = 1 << a
+        let long = 1 << b
+        var table = [f32(0); 256]
+        for i in 0..<256 {
+            table[i] = f32(math.exp(f64(i - 255) * (140.0 / 256.0) * 0.11512925464970229))
+        }
+        guard let layout = channel_layout.usual(channels) else {
+            return .err(media_error.unsupported)
+        }
+        var place = [0; 8]
+        for c in 0..<channels {
+            place[c] = layout.position(channel_layout.vorbis_speaker(channels, c))
+        }
+        return .ok(
+            Decoder(
+                channels: channels,
+                rate: rate,
+                layout: layout,
+                place: place,
+                config: setup(setup_packet, channels, short, long)?,
+                small: transform(short)?,
+                large: transform(long)?,
+                spectrum: storage(channels * long / 2, f32(0))?,
+                curve: storage(channels * long / 2, f32(0))?,
+                classes: storage(channels * long / 2, u8(0))?,
+                fft: storage(long /
+                        2, f32(0))?,
+                block: storage(long, f32(0))?,
+                overlap: storage(channels * long / 2, f32(0))?,
+                output: storage(channels * long / 2, f32(0))?,
+                db: table
+            )
+        )
+    }
+}

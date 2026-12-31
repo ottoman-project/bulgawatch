@@ -1,0 +1,198 @@
+unsafe module
+import platform
+import media_error
+
+public struct Layout {
+    public var sub_x: Int
+    public var sub_y: Int
+    public var gbr: Bool = false
+    public var depth: Int
+    public var sample_bytes: u32
+    public var big_endian: u32
+}
+
+// Matrix, primaries and transfer codes follow ITU-T H.273.
+const chroma_topleft: u32 = 3
+const chroma_bottomleft: u32 = 5
+const chroma_bottom: u32 = 6
+const chroma_center: u32 = 2
+const chroma_left: u32 = 1
+const chroma_top: u32 = 4
+const chroma_unspecified: u32 = 0
+const pri_bt2020: u32 = 9
+const pri_bt470bg: u32 = 5
+const pri_bt709: u32 = 1
+const pri_smpte170m: u32 = 6
+const pri_smpte240m: u32 = 7
+const pri_smpte432: u32 = 12
+const pri_unspecified: u32 = 2
+public const range_full: u32 = 2
+public const range_limited: u32 = 1
+public const range_unspecified: u32 = 0
+const spc_bt2020_ncl: u32 = 9
+const spc_bt470bg: u32 = 5
+const spc_bt709: u32 = 1
+const spc_smpte170m: u32 = 6
+const spc_smpte240m: u32 = 7
+const spc_unspecified: u32 = 2
+const trc_arib_std_b67: u32 = 18
+const trc_bt2020_10: u32 = 14
+const trc_bt2020_12: u32 = 15
+const trc_bt709: u32 = 1
+const trc_gamma22: u32 = 4
+const trc_gamma28: u32 = 5
+const trc_iec61966_2_1: u32 = 13
+const trc_linear: u32 = 8
+const trc_smpte170m: u32 = 6
+const trc_smpte2084: u32 = 16
+const trc_smpte240m: u32 = 7
+const trc_unspecified: u32 = 2
+
+public func describe_planes(
+    _ width: Int,
+    _ height: Int,
+    _ layout: Layout,
+    _ range: u32,
+    _ jpeg_format: Bool,
+    _ space: u32,
+    _ source_primaries: u32,
+    _ source_transfer: u32,
+    _ location: u32,
+    _ sar_num: Int,
+    _ sar_den: Int,
+    _ planes: [*u8; 3],
+    _ strides: [i32; 3],
+    _ hdr_metadata: platform.BWHdrMetadata,
+    _ hdr: Bool
+) -> Result<platform.BWVideoFrame, i32> {
+    if width <= 0 || height <= 0 || width > 16384 || height > 16384 {
+        return .err(media_error.invalid_input)
+    }
+    let sub_x = layout.sub_x
+    let sub_y = layout.sub_y
+    let multiplier = f32(Int(1) << (layout.depth - 8))
+    let maximum = (u32(1) << u32(layout.depth)) - 1
+    if range != range_unspecified && range != range_limited && range !=
+        range_full {
+        return .err(media_error.unsupported)
+    }
+    let full = range == range_full || (
+        range == range_unspecified && jpeg_format
+    )
+    var kr: f32 = 0.2126
+    var kb: f32 = 0.0722
+    if space == spc_bt470bg || space == spc_smpte170m || (
+        space == spc_unspecified && height <= 576
+    ) {
+        kr = 0.299
+        kb = 0.114
+    } else if space == spc_bt2020_ncl {
+        kr = 0.2627
+        kb = 0.0593
+    } else if space == spc_smpte240m {
+        kr = 0.212
+        kb = 0.087
+    } else if !layout.gbr && space != spc_bt709 && space !=
+        spc_unspecified {
+        return .err(media_error.unsupported)
+    }
+    // Primaries and matrix coefficients are independent metadata. Keep the
+    // existing BT.709-primary assumption only when primaries are unspecified.
+    var primaries = source_primaries
+    if primaries == pri_unspecified {
+        primaries = pri_bt709
+    }
+    if primaries != pri_bt709 && primaries != pri_bt470bg && primaries !=
+        pri_smpte170m && primaries != pri_smpte240m && primaries !=
+        pri_bt2020 && primaries != pri_smpte432 {
+        return .err(media_error.unsupported)
+    }
+    var transfer = source_transfer
+    if transfer == trc_unspecified {
+        transfer = trc_bt709
+    }
+    if transfer != trc_bt709 && transfer != trc_smpte170m && transfer !=
+        trc_gamma22 && transfer != trc_gamma28 && transfer !=
+        trc_smpte240m && transfer != trc_bt2020_10 && transfer !=
+        trc_bt2020_12 && transfer != trc_linear && transfer !=
+        trc_iec61966_2_1 && !(
+            hdr && (
+                transfer == trc_smpte2084 || transfer ==
+                    trc_arib_std_b67
+            )
+        ) {
+        return .err(media_error.unsupported)
+    }
+    var origin_x: f32 = 0.0
+    var origin_y: f32 = if sub_y == 2 { 0.5 } else { 0.0 }
+    if location != chroma_unspecified && location != chroma_left &&
+        location != chroma_center && location != chroma_topleft &&
+        location != chroma_top && location != chroma_bottomleft &&
+        location != chroma_bottom {
+        return .err(media_error.unsupported)
+    }
+    if sub_x == 2 && (
+        location == chroma_center || location == chroma_top || location ==
+            chroma_bottom
+    ) {
+        origin_x = 0.5
+    }
+    if sub_y == 2 {
+        if location == chroma_topleft || location == chroma_top {
+            origin_y = 0.0
+        }
+        if location == chroma_bottomleft || location == chroma_bottom {
+            origin_y = 1.0
+        }
+    }
+    var aspect = f64(width) / f64(height)
+    if sar_num > 0 && sar_den > 0 {
+        aspect *= f64(sar_num) / f64(sar_den)
+    }
+    let color = platform.video_Main_ColorParameters(
+        width: width,
+        height: height,
+        chroma_width: (width + sub_x - 1) / sub_x,
+        chroma_height: (height + sub_y - 1) /
+            sub_y,
+        subsample_x: f32(sub_x),
+        subsample_y: f32(sub_y),
+        chroma_origin_x: origin_x,
+        chroma_origin_y: origin_y,
+        luma_offset: if full { 0.0 } else { 16.0 * multiplier },
+        luma_scale: if full { 1.0 / f32(maximum) } else { 1.0 / (219.0 *
+                multiplier) },
+        chroma_scale: if full { 1.0 / f32(maximum) } else { 1.0 / (224.0 *
+                multiplier) },
+        kr: kr,
+        kb: kb,
+        transfer: transfer,
+        primaries: primaries,
+        sample_bytes: layout.sample_bytes,
+        sample_mask: maximum,
+        big_endian: layout.big_endian,
+        chroma_center: 128.0 * multiplier,
+        gbr: if layout.gbr { 1 } else { 0 }
+    )
+    return .ok(
+        platform.BWVideoFrame(
+            planes: planes,
+            strides: strides,
+            color: color,
+            display_aspect: aspect,
+            hdr: hdr_metadata,
+            surface: nil,
+            left: 0,
+            top: 0
+        )
+    )
+}
+
+public func empty_hdr() -> platform.BWHdrMetadata {
+    return platform.BWHdrMetadata(
+        max_cll: 0.0,
+        max_fall: 0.0,
+        mastering_min: 0.0,
+        mastering_max: 0.0
+    )
+}

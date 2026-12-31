@@ -1,0 +1,44 @@
+import cabac_tables
+import core
+import target
+
+const func scan_models(_ widths: borrowing [u8;256], _ next: borrowing [u8;256]) -> [u64;128] {
+    var models = [u64(0);128]
+    for state in 0..<128 {
+        var model = (u64(next[2*state])<<23) | (u64(next[2*state+1])<<31)
+        model |= (u64(state&1)<<39) | (u64((state&1)^1)<<47)
+        for slot in 0..<4 {
+            let lps = u64(widths[4*(state>>1)+slot]); let at = 55+8*slot
+            model |= lps<<u64(at&63)
+            if slot == 1 { model |= lps>>1 }
+        }
+        models[state] = model
+    }
+    return models
+}
+package let rows: [u64;128] = scan_models(cabac_tables.lps_range,cabac_tables.next_state)
+const func shifted_models(_ models: borrowing [u64;128]) -> [u64;128] {
+    var out = [u64(0);128]
+    for i in 0..<128 { out[i] = core.rotate_right(models[i],by: 55) }
+    return out
+}
+let shifted: [u64;128] = shifted_models(scan_models(cabac_tables.lps_range,cabac_tables.next_state))
+@inline(.always) package unsafe func kernel_rows() -> *u64 {
+    const if target.is_x86_64 { return &shifted[0] } else { return &rows[0] }
+}
+
+// The range of a normalized interval has nine bits. A numerator below 2^55 divided by it is
+// the upper half of its product with 2^64/range rounded up, at a fraction of the cost of the
+// x86-64 division.
+const func reciprocal_table() -> [u64;256] {
+    var out = [u64(0);256]
+    for i in 0..<256 { out[i] = (~u64(0))/u64(256+i)+1 }
+    return out
+}
+let reciprocals: [u64;256] = reciprocal_table()
+@inline(.always) package func divided(_ gap: u64, _ range: u64) -> u64 {
+    const if target.is_x86_64 {
+        let (_,quotient) = core.multiply_wide(gap,reciprocals[Int(range&255)])
+        return quotient
+    } else { return gap/range }
+}

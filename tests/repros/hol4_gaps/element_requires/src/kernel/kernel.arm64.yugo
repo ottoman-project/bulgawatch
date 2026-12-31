@@ -1,0 +1,9 @@
+// `yugoc proof export --backend hol4` stops with E0408: `requires` cannot name one element of a span.
+func first_ref(_ words: ReadSpan<u64>) -> u64 { return words[0] }
+@verify @reference(first_ref)
+public func first(_ words: ReadSpan<u64>) -> u64
+    requires words.count == 1
+    requires words[0] < 128
+{
+    unsafe { return asm -> (value: u64) { let data: x = words; ldr value, [data] } }
+}

@@ -1,0 +1,95 @@
+unsafe module
+import core
+import raw
+import simd
+
+package typealias V = simd.Vector<i16,8>
+package typealias W = simd.Vector<i32,4>
+@inline(.always) package func splat(_ v: Int) -> V { let a = i16(truncating: v); return [a,a,a,a,a,a,a,a] }
+@inline(.always) package func wide(_ v: i32) -> W { return [v,v,v,v] }
+
+@inline(.always) package func load<T: core.Integer>(_ p: *T) -> V {
+    if raw.size_of<T>() == 2 { return raw.read_unaligned(raw.cast_const<T,V>(p)) }
+    let a = raw.read_unaligned(raw.cast_const<T,simd.Vector<u8,8>>(p)); var v: V = [i16(0);8]
+    for i in 0..<8 { v.lanes[i] = i16(a.lanes[i]) }
+    return v
+}
+@inline(.always) package func store<T: core.Integer>(_ p: *mut T, _ v: V) {
+    if raw.size_of<T>() == 2 { raw.write_unaligned(raw.cast<T,V>(p),value: v); return }
+    var a: simd.Vector<u8,8> = [u8(0);8]
+    for i in 0..<8 { a.lanes[i] = u8(truncating: v.lanes[i]) }
+    raw.write_unaligned(raw.cast<T,simd.Vector<u8,8>>(p),value: a)
+}
+// Two groups of four samples. Moving each group as one integer keeps the
+// compiler from splitting the vector into single lanes.
+@inline(.always) package func pair<T: core.UnsignedInteger>(_ p: *T, _ q: *T) -> V {
+    if raw.size_of<T>() == 1 {
+        let a: simd.Vector<u32,2> = [raw.read_unaligned(raw.cast_const<T,u32>(p)),raw.read_unaligned(raw.cast_const<T,u32>(q))]
+        return load<u8>(raw.cast_const<simd.Vector<u32,2>,u8>(&a))
+    }
+    let a: simd.Vector<u64,2> = [raw.read_unaligned(raw.cast_const<T,u64>(p)),raw.read_unaligned(raw.cast_const<T,u64>(q))]
+    return raw.read_unaligned(raw.cast_const<simd.Vector<u64,2>,V>(&a))
+}
+@inline(.always) package func store_pair<T: core.UnsignedInteger>(_ p: *mut T, _ q: *mut T, _ v: V) {
+    if raw.size_of<T>() == 1 {
+        var a: simd.Vector<u32,2> = [0,0]; store<u8>(raw.cast<simd.Vector<u32,2>,u8>(&a),v)
+        raw.write_unaligned(raw.cast<T,u32>(p),value: a.lanes[0]); raw.write_unaligned(raw.cast<T,u32>(q),value: a.lanes[1])
+        return
+    }
+    let a = raw.read_unaligned(raw.cast_const<V,simd.Vector<u64,2>>(&v))
+    raw.write_unaligned(raw.cast<T,u64>(p),value: a.lanes[0]); raw.write_unaligned(raw.cast<T,u64>(q),value: a.lanes[1])
+}
+@inline(.always) package func add(_ a: V, _ b: V) -> V { var r = a; for i in 0..<8 { r.lanes[i] = a.lanes[i] &+ b.lanes[i] }; return r }
+@inline(.always) package func sub(_ a: V, _ b: V) -> V { var r = a; for i in 0..<8 { r.lanes[i] = a.lanes[i] &- b.lanes[i] }; return r }
+@inline(.always) package func mul(_ a: V, _ b: V) -> V { var r = a; for i in 0..<8 { r.lanes[i] = a.lanes[i] &* b.lanes[i] }; return r }
+@inline(.always) package func low(_ a: V, _ b: V) -> V { var r = a; for i in 0..<8 { r.lanes[i] = core.min(a.lanes[i],b.lanes[i]) }; return r }
+@inline(.always) package func high(_ a: V, _ b: V) -> V { var r = a; for i in 0..<8 { r.lanes[i] = core.max(a.lanes[i],b.lanes[i]) }; return r }
+@inline(.always) package func gap(_ a: V, _ b: V) -> V { var r = a; for i in 0..<8 { r.lanes[i] = core.max(a.lanes[i],b.lanes[i]) &- core.min(a.lanes[i],b.lanes[i]) }; return r }
+@inline(.always) package func shift(_ a: V, _ n: Int) -> V { let k = i16(truncating: n)&15; var r = a; for i in 0..<8 { r.lanes[i] = a.lanes[i]>>k }; return r }
+
+@inline(.always) package func accumulate<const Both: Bool>(_ lo: inout W, _ hi: inout W, _ v: V, _ weight: i16) {
+    for i in 0..<4 { lo.lanes[i] = lo.lanes[i] &+ i32(v.lanes[i]) &* i32(weight) }
+    if Both { for i in 0..<4 { hi.lanes[i] = hi.lanes[i] &+ i32(v.lanes[i+4]) &* i32(weight) } }
+}
+
+@inline(.always) package func narrow<const Shift: Int, const Depth: Int>(_ lo: W, _ hi: W) -> V {
+    var v = splat(0)
+    for i in 0..<4 {
+        if Depth > 0 {
+            v.lanes[i] = i16(truncating: core.clamp(lo.lanes[i]>>i32(Shift),lower: 0,upper: i32((1<<Depth)-1)))
+            v.lanes[i+4] = i16(truncating: core.clamp(hi.lanes[i]>>i32(Shift),lower: 0,upper: i32((1<<Depth)-1)))
+        } else { v.lanes[i] = i16(truncating: lo.lanes[i]>>i32(Shift)); v.lanes[i+4] = i16(truncating: hi.lanes[i]>>i32(Shift)) }
+    }
+    return v
+}
+
+@inline(.always) package func store_part<T: core.Integer>(_ p: *mut T, _ v: V, _ n: Int) {
+    if n >= 8 { store<T>(p,v); return }
+    if raw.size_of<T>() == 1 {
+        var a: simd.Vector<u32,2> = [0,0]; store<u8>(raw.cast<simd.Vector<u32,2>,u8>(&a),v)
+        if n >= 4 { raw.write_unaligned(raw.cast<T,u32>(p),value: a.lanes[0]) } else { raw.write_unaligned(raw.cast<T,u16>(p),value: u16(truncating: a.lanes[0])) }
+        return
+    }
+    let a = raw.read_unaligned(raw.cast_const<V,simd.Vector<u64,2>>(&v))
+    if n >= 4 { raw.write_unaligned(raw.cast<T,u64>(p),value: a.lanes[0]) } else { raw.write_unaligned(raw.cast<T,u32>(p),value: u32(truncating: a.lanes[0])) }
+}
+@inline(.always) package func dot(_ a: V, _ b: V) -> i32 {
+    var sum = i32(0)
+    for i in 0..<8 { sum = sum &+ i32(a.lanes[i]) &* i32(b.lanes[i]) }
+    return sum
+}
+
+@inline(.always) package func at_most(_ a: V, _ b: V) -> V { var r = a; for i in 0..<8 { r.lanes[i] = if a.lanes[i] <= b.lanes[i] { -1 } else { 0 } }; return r }
+@inline(.always) package func both(_ a: V, _ b: V) -> V { var r = a; for i in 0..<8 { r.lanes[i] = a.lanes[i]&b.lanes[i] }; return r }
+@inline(.always) package func without(_ a: V, _ b: V) -> V { var r = a; for i in 0..<8 { r.lanes[i] = a.lanes[i]&(~b.lanes[i]) }; return r }
+@inline(.always) package func choose(_ m: V, _ a: V, _ b: V) -> V { var r = a; for i in 0..<8 { r.lanes[i] = (a.lanes[i]&m.lanes[i])|(b.lanes[i]&(~m.lanes[i])) }; return r }
+@inline(.always) package func any(_ m: V) -> Bool { var r = i16(0); for i in 0..<8 { r = r|m.lanes[i] }; return r != 0 }
+@inline(.always) package func clamp(_ a: V, _ lower: i16, _ upper: i16) -> V { var r = a; for i in 0..<8 { r.lanes[i] = core.clamp(a.lanes[i],lower: lower,upper: upper) }; return r }
+@inline(.always) package func read(_ p: *i32) -> W { return raw.read_unaligned(raw.cast_const<i32,W>(p)) }
+@inline(.always) package func write(_ p: *mut i32, _ v: W) { raw.write_unaligned(raw.cast<i32,W>(p),value: v) }
+@inline(.always) package func plus(_ a: W, _ b: W) -> W { var r = a; for i in 0..<4 { r.lanes[i] = a.lanes[i] &+ b.lanes[i] }; return r }
+@inline(.always) package func times(_ a: W, _ b: W) -> W { var r = a; for i in 0..<4 { r.lanes[i] = a.lanes[i] &* b.lanes[i] }; return r }
+@inline(.always) package func scale(_ a: W, _ b: i32) -> W { var r = a; for i in 0..<4 { r.lanes[i] = a.lanes[i] &* b }; return r }
+@inline(.always) package func round(_ a: W, _ n: Int) -> W { let k = i32(n&31); let half = (i32(1)<<k)>>1; var r = a; for i in 0..<4 { r.lanes[i] = (a.lanes[i] &+ half)>>k }; return r }
+@inline(.always) package func lower(_ v: V) -> W { var r = wide(0); for i in 0..<4 { r.lanes[i] = i32(v.lanes[i]) }; return r }
+@inline(.always) package func upper(_ v: V) -> W { var r = wide(0); for i in 0..<4 { r.lanes[i] = i32(v.lanes[i+4]) }; return r }

@@ -1,0 +1,28 @@
+import core
+import sync
+
+struct State {
+    var quit: Bool
+    var generation: Int
+}
+
+public struct Token {
+    private let state_: sync.Shared<Mutex<State>>
+    public func stop() {
+        core.lock_mutex(self.state_.pointee).pointee.quit = true
+    }
+    public func request(_ generation: Int) {
+        core.lock_mutex(self.state_.pointee).pointee.generation = generation
+    }
+    public func stopped() -> Bool {
+        return core.lock_mutex(self.state_.pointee).pointee.quit
+    }
+    public func interrupted(_ generation: Int) -> Bool {
+        let state = core.lock_mutex(self.state_.pointee).pointee
+        return state.quit || state.generation != generation
+    }
+}
+
+public func token() -> Token {
+    return Token(state_: sync.shared(core.mutex(State(quit: false, generation: 0))))
+}

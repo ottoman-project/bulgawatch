@@ -1,0 +1,221 @@
+import codec_image
+import core
+import low_bits
+import media_error
+import webp_codes
+
+struct Group { var green: webp_codes.Code; var red: webp_codes.Code; var blue: webp_codes.Code; var alpha: webp_codes.Code; var far: webp_codes.Code }
+struct Transform {
+    var kind: Int = -1; var bits: Int = 0; var width: Int = 0
+    var data: core.Buffer<u32>
+}
+
+let near: [u8;120] = [
+    0x18,0x07,0x17,0x19,0x28,0x06,0x27,0x29,0x16,0x1a,0x26,0x2a,0x38,0x05,0x37,0x39,0x15,0x1b,0x36,0x3a,0x25,0x2b,0x48,0x04,0x47,0x49,0x14,0x1c,0x35,0x3b,
+    0x46,0x4a,0x24,0x2c,0x58,0x45,0x4b,0x34,0x3c,0x03,0x57,0x59,0x13,0x1d,0x56,0x5a,0x23,0x2d,0x44,0x4c,0x55,0x5b,0x33,0x3d,0x68,0x02,0x67,0x69,0x12,0x1e,
+    0x66,0x6a,0x22,0x2e,0x54,0x5c,0x43,0x4d,0x65,0x6b,0x32,0x3e,0x78,0x01,0x77,0x79,0x53,0x5d,0x11,0x1f,0x64,0x6c,0x42,0x4e,0x76,0x7a,0x21,0x2f,0x75,0x7b,
+    0x31,0x3f,0x63,0x6d,0x52,0x5e,0x00,0x74,0x7c,0x41,0x4f,0x10,0x20,0x62,0x6e,0x30,0x73,0x7d,0x51,0x5f,0x40,0x72,0x7e,0x61,0x6f,0x50,0x71,0x7f,0x60,0x70]
+
+func parts(_ size: Int, _ bits: Int) -> Int { return (size+(1<<bits)-1)>>bits }
+func words(_ count: Int) -> Result<core.Buffer<u32>,i32> {
+    var out = core.buffer<u32>(capacity: 0)
+    if !core.try_resize_buffer(&out,count: count,fill: u32(0)) { return .err(media_error.out_of_memory) }
+    return .ok(consume out)
+}
+
+@inline(.always) func span_of(_ r: inout low_bits.Reader, _ s: Int) -> Int {
+    if s < 4 { return s+1 }
+    let extra = (s-2)>>1
+    return ((2+(s&1))<<extra)+r.take(extra)+1
+}
+@inline(.always) func hash(_ v: u32, _ bits: Int) -> Int { return Int((0x1e35a7bd &* v)>>u32(32-bits)) }
+
+func pixels(_ r: inout low_bits.Reader, _ b: ReadSpan<u8>, _ width: Int, _ height: Int, _ main: Bool) -> Result<core.Buffer<u32>,i32> {
+    var cache_bits = 0
+    if r.bits(b,1)? == 1 { cache_bits = r.bits(b,4)?; if cache_bits < 1 || cache_bits > 11 { return .err(media_error.invalid_input) } }
+    var map = core.buffer<u32>(capacity: 0); var map_bits = 0; var map_width = 0; var count = 1
+    if main && r.bits(b,1)? == 1 {
+        map_bits = 2+r.bits(b,3)?; map_width = parts(width,map_bits)
+        map = pixels(&r,b,map_width,parts(height,map_bits),false)?
+        for v in map.span() { count = core.max(count,Int((v>>8)&65535)+1) }
+    }
+    let mapped = map.count() > 0
+    var codes = webp_codes.empty(); var groups = core.buffer<Group>(capacity: 0); var lengths = core.buffer<u8>(capacity: 0)
+    let cached = if cache_bits > 0 { 1<<cache_bits } else { 0 }
+    for _ in 0..<count {
+        let green = codes.read(&r,b,280+cached,&lengths)?; let red = codes.read(&r,b,256,&lengths)?; let blue = codes.read(&r,b,256,&lengths)?
+        let alpha = codes.read(&r,b,256,&lengths)?; let far = codes.read(&r,b,40,&lengths)?
+        if case .err(_) = groups.try_append(Group(green: green,red: red,blue: blue,alpha: alpha,far: far)) { return .err(media_error.out_of_memory) }
+    }
+    var cache = words(cached)?; var out = words(width*height)?
+    let all = codes.span(); let recent = cache.mutable_span(); let to = out.mutable_span(); let places = map.span()
+    var at = 0; var x = 0; var y = 0; var group = 0
+    var kept = 0
+    let mask = if mapped { (1<<map_bits)-1 } else { -1 }
+    while at < to.count {
+        if mapped && x&mask == 0 { group = Int((places[(y>>map_bits)*map_width+(x>>map_bits)]>>8)&65535) }
+        let g = groups.at(group)
+        r.fill(b)
+        let s = webp_codes.symbol(&r,all,g.pointee.green)
+        if s < 0 { return .err(media_error.invalid_input) }
+        if s < 256 {
+            let red = webp_codes.symbol(&r,all,g.pointee.red)
+            r.fill(b)
+            let blue = webp_codes.symbol(&r,all,g.pointee.blue); let alpha = webp_codes.symbol(&r,all,g.pointee.alpha)
+            if red < 0 || blue < 0 || alpha < 0 || r.count < 0 { return .err(media_error.invalid_input) }
+            to[at] = u32(alpha<<24 | red<<16 | s<<8 | blue)
+        } else if s < 280 {
+            let length = span_of(&r,s-256)
+            r.fill(b)
+            let d = webp_codes.symbol(&r,all,g.pointee.far)
+            if d < 0 { return .err(media_error.invalid_input) }
+            r.fill(b)
+            var distance = span_of(&r,d)
+            if distance > 120 { distance -= 120 } else {
+                let v = Int(near[distance-1])
+                distance = core.max(1,(v>>4)*width+8-(v&15))
+            }
+            if r.count < 0 || distance > at || length > to.count-at { return .err(media_error.invalid_input) }
+            for i in at..<(at+length) { to[i] = to[i-distance] }
+            at += length; x += length
+            while x >= width { x -= width; y += 1 }
+            if mapped && at < to.count { group = Int((places[(y>>map_bits)*map_width+(x>>map_bits)]>>8)&65535) }
+            continue
+        } else {
+            if r.count < 0 { return .err(media_error.invalid_input) }
+            while kept < at { let v = to[kept]; recent[hash(v,cache_bits)] = v; kept += 1 }
+            to[at] = recent[s-280]
+        }
+        at += 1; x += 1
+        if x == width { x = 0; y += 1 }
+    }
+    return .ok(consume out)
+}
+@inline(.always) func add(_ a: u32, _ b: u32) -> u32 {
+    return (((a&0xff00ff00) &+ (b&0xff00ff00))&0xff00ff00) | (((a&0x00ff00ff) &+ (b&0x00ff00ff))&0x00ff00ff)
+}
+@inline(.always) func mean(_ a: u32, _ b: u32) -> u32 { return (a&b) &+ (((a^b)&0xfefefefe)>>1) }
+@inline(.always) func part(_ v: u32, _ i: Int) -> Int { return Int((v>>u32(8*i))&255) }
+@inline(.always) func gap(_ a: Int, _ b: Int) -> Int { return if a < b { b-a } else { a-b } }
+@inline(.always) func predict(_ mode: Int, _ l: u32, _ t: u32, _ tl: u32, _ tr: u32) -> u32 {
+    switch mode {
+    case 1: return l
+    case 2: return t
+    case 3: return tr
+    case 4: return tl
+    case 5: return mean(mean(l,tr),t)
+    case 6: return mean(l,tl)
+    case 7: return mean(l,t)
+    case 8: return mean(tl,t)
+    case 9: return mean(t,tr)
+    case 10: return mean(mean(l,tl),mean(t,tr))
+    case 11:
+        var left = 0; var top = 0
+        for i in 0..<4 { left += gap(part(t,i),part(tl,i)); top += gap(part(l,i),part(tl,i)) }
+        return if left < top { l } else { t }
+    case 12:
+        var v = u32(0)
+        for i in 0..<4 { v |= u32(core.clamp(part(l,i)+part(t,i)-part(tl,i),lower: 0,upper: 255))<<u32(8*i) }
+        return v
+    case 13:
+        let m = mean(l,t); var v = u32(0)
+        for i in 0..<4 { let a = part(m,i); v |= u32(core.clamp(a+(a-part(tl,i))/2,lower: 0,upper: 255))<<u32(8*i) }
+        return v
+    default: return 0xff000000
+    }
+}
+func unpredict(_ v: WriteSpan<u32>, _ width: Int, _ height: Int, _ modes: ReadSpan<u32>, _ bits: Int) {
+    let across = parts(width,bits)
+    v[0] = add(v[0],0xff000000)
+    for x in 1..<width { v[x] = add(v[x],v[x-1]) }
+    for y in 1..<height {
+        let line = y*width; let row = (y>>bits)*across
+        v[line] = add(v[line],v[line-width])
+        var x = 1
+        while x < width {
+            let mode = Int((modes[row+(x>>bits)]>>8)&15); let end = core.min(width,((x>>bits)+1)<<bits)
+            while x < end { let at = line+x; v[at] = add(v[at],predict(mode,v[at-1],v[at-width],v[at-width-1],v[at-width+1])); x += 1 }
+        }
+    }
+}
+@inline(.always) func delta(_ a: Int, _ b: Int) -> Int { return (((a^128)-128)*((b^128)-128))>>5 }
+func uncross(_ v: WriteSpan<u32>, _ width: Int, _ height: Int, _ factors: ReadSpan<u32>, _ bits: Int) {
+    let across = parts(width,bits)
+    for y in 0..<height { for x in 0..<width {
+        let f = factors[(y>>bits)*across+(x>>bits)]; let p = v[y*width+x]
+        let green = part(p,1)
+        let red = (part(p,2)+delta(part(f,0),green))&255
+        let blue = (part(p,0)+delta(part(f,1),green)+delta(part(f,2),red))&255
+        v[y*width+x] = (p&0xff00ff00) | u32(red<<16 | blue)
+    } }
+}
+
+func body(_ r: inout low_bits.Reader, _ b: ReadSpan<u8>, _ width: Int, _ height: Int) -> Result<core.Buffer<u32>,i32> {
+    var transforms = core.buffer<Transform>(capacity: 4); var seen = 0; var inner = width
+    while r.bits(b,1)? == 1 {
+        let kind = r.bits(b,2)?
+        if seen & (1<<kind) != 0 { return .err(media_error.invalid_input) }
+        seen |= 1<<kind
+        var t = Transform(kind: kind,width: inner,data: core.buffer<u32>(capacity: 0))
+        if kind < 2 {
+            t.bits = 2+r.bits(b,3)?
+            t.data = pixels(&r,b,parts(inner,t.bits),parts(height,t.bits),false)?
+        } else if kind == 3 {
+            let n = 1+r.bits(b,8)?
+            t.data = pixels(&r,b,n,1,false)?
+            let colors = t.data.mutable_span()
+            for i in 1..<n { colors[i] = add(colors[i],colors[i-1]) }
+            t.bits = if n <= 2 { 3 } else if n <= 4 { 2 } else if n <= 16 { 1 } else { 0 }
+            inner = parts(inner,t.bits)
+        }
+        transforms.append(consume t)
+    }
+    var out = pixels(&r,b,inner,height,true)?
+    for back in 0..<transforms.count() {
+        let t = transforms.at(transforms.count()-1-back)
+        switch t.pointee.kind {
+        case 0: unpredict(out.mutable_span(),t.pointee.width,height,t.pointee.data.span(),t.pointee.bits)
+        case 1: uncross(out.mutable_span(),t.pointee.width,height,t.pointee.data.span(),t.pointee.bits)
+        case 2:
+            let v = out.mutable_span()
+            for i in 0..<v.count { let g = (v[i]>>8)&255; v[i] = add(v[i],g<<16 | g) }
+        default:
+            let wide = t.pointee.width; let colors = t.pointee.data.span()
+            let narrow = parts(wide,t.pointee.bits); let size = 8>>t.pointee.bits
+            var full = words(wide*height)?
+            let source = out.span(); let v = full.mutable_span()
+            for y in 0..<height { for x in 0..<wide {
+                let packed = part(source[y*narrow+(x>>t.pointee.bits)],1)
+                let i = (packed>>((x&((1<<t.pointee.bits)-1))*size))&((1<<size)-1)
+                v[y*wide+x] = if i < colors.count { colors[i] } else { 0 }
+            } }
+            core.swap(&out,&full)
+        }
+    }
+    return .ok(consume out)
+}
+public func decode(_ b: ReadSpan<u8>) -> Result<codec_image.Image,i32> {
+    if b.count < 5 || b[0] != 0x2f { return .err(media_error.invalid_input) }
+    var r = low_bits.reader(1)
+    let width = 1+r.bits(b,14)?; let height = 1+r.bits(b,14)?; let clear = r.bits(b,1)? == 1
+    if r.bits(b,3)? != 0 { return .err(media_error.unsupported) }
+    codec_image.check(width,height,4)?
+    let words = body(&r,b,width,height)?; let size = width*height
+    var out = codec_image.zeroed(3*size)?
+    let from = words.span(); let to = out.mutable_span()
+    for i in 0..<size {
+        let v = from[i]; let alpha = if clear { part(v,3) } else { 255 }
+        for j in 0..<3 {
+            let c = part(v,[1,0,2][j])
+            to[i+j*size] = u8(if alpha == 255 { c } else { (c*alpha+127)/255 })
+        }
+    }
+    return .ok(codec_image.Image(format: codec_image.rgb(width,height,8),pixels: consume out))
+}
+
+public func alpha(_ b: ReadSpan<u8>, _ width: Int, _ height: Int, _ out: WriteSpan<u8>) -> Result<(),i32> {
+    var r = low_bits.reader(0)
+    let words = body(&r,b,width,height)?; let from = words.span()
+    for i in 0..<out.count { out[i] = u8(part(from[i],1)) }
+    return .ok(())
+}

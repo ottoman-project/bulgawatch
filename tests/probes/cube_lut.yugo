@@ -1,0 +1,25 @@
+import core
+import probe_status
+import cube_lut
+import system
+
+func main() -> Int {
+    let allocator = core.system_allocator()
+    switch system.Environment.arguments(allocator: allocator) {
+    case .err(_): return probe_status.usage
+    case .ok(let args):
+        if args.count() != 2 { return probe_status.usage }
+        unsafe {
+            switch cube_lut.load(args[1].span()) {
+            case .err(let error): print(error.line); print(error.message); return probe_status.failure
+            case .ok(let table):
+                print(table.size)
+                for v in table.minimum { print(v) }; for v in table.maximum { print(v) }
+                let values = table.rgba.span(); print(values.count)
+                for i in 0..<core.min(values.count, 256) { print(values[i]) }
+                print(values[values.count - 4]); print(values[values.count - 3]); print(values[values.count - 2])
+            }
+        }
+    }
+    return 0
+}

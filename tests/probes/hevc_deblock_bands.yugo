@@ -1,0 +1,53 @@
+import core
+import codec_workers
+import hevc_filter
+import hevc_slice
+
+func bands<T: core.UnsignedInteger, const Depth: Int>() {
+    let w = 1032; let h = 520; let cols = (w+31)/32; let count = cols*((h+31)/32)
+    let regions = [hevc_slice.Region(end: 71),hevc_slice.Region(start: 71,end: 154,disabled: true),
+        hevc_slice.Region(start: 154,end: 291,beta: -3,tc: 2),
+        hevc_slice.Region(start: 291,end: count,beta: 1,tc: -2,across: true)]
+    var owners = core.buffer<Int>(capacity: count)
+    for i in 0..<count { owners.append(if i < 71 { 0 } else if i < 154 { 1 } else if i < 291 { 2 } else { 3 }) }
+    var grid = core.buffer<hevc_filter.Cell>(capacity: w*h/16)
+    for i in 0..<(w*h/16) {
+        let inter = if (i%7) < 3 { hevc_filter.Motion(x: i16(i%11),ref_idx: 0) } else { hevc_filter.Motion() }
+        grid.append(hevc_filter.Cell(qp: i8(30+i%22),nonzero: i%3 == 0,mv: [inter,hevc_filter.Motion()],
+            edges: u8(15-(i%5)),bypass: i%13 == 0))
+    }
+    var original = core.buffer<T>(capacity: w*h*3/2)
+    for k in 0..<3 {
+        let sub = if k == 0 { 1 } else { 2 }
+        for y in 0..<(h/sub) { for x in 0..<(w/sub) {
+            original.append(T((((x/8)*5+(y/8)*9+((x+y+k)%4))<<(Depth-8))&((1<<Depth)-1)))
+        } }
+    }
+    var workers = codec_workers.team()
+    var expected = core.buffer<T>(capacity: 0)
+    for lanes in 1..<5 {
+        guard case .some(var pixels) = core.try_copy_span_to_buffer(original.span(),allocator: core.allocator()) else { core.panic("picture allocation failed") }
+        hevc_filter.deblock_picture<T,Depth,1>(pixels.mutable_span(),grid.span(),w,h,[-3,4],5,
+            core.read_span(regions),owners.span(),&workers,lanes)
+        if lanes == 1 {
+            let golden: [[u32;3];3] = [[3663747499,3061457020,1261842803],
+                [2481004435,4272509046,2045716550],[3017223960,3768219507,559850830]]
+            let data = pixels.span()
+            for k in 0..<3 {
+                let base = if k == 0 { 0 } else { w*h+(k-1)*w*h/4 }
+                let end = base+(if k == 0 { w*h } else { w*h/4 })
+                var hash: u32 = 2166136261
+                for v in data[base..<end] { hash = (hash^u32(v)) &* 16777619 }
+                assert(hash == golden[Depth-8][k])
+            }
+            expected = consume pixels
+        } else {
+            let actual = pixels.span(); let serial = expected.span()
+            for i in 0..<actual.count { assert(actual[i] == serial[i]) }
+        }
+    }
+}
+func main() -> Int {
+    bands<u8,8>(); bands<u16,9>(); bands<u16,10>()
+    return 0
+}

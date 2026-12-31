@@ -1,0 +1,93 @@
+import core
+import raw
+import sync
+import codec_workers
+import media_error
+import scale_color
+import scale_curve
+import scale_filter
+import scale_float
+import scale_format
+import scale_plan
+import scale_run
+import scale_stage
+
+public enum Dither { case none; case ordered }
+public struct Options {
+    public var filter: scale_filter.Filter = .cubic(0.0,0.5)
+    public var dither: Dither = .none
+    public var linear: Bool = false
+    public var tone: scale_curve.Tone = .bt2390; public var peak: f64 = 0.0
+    public var compress: Bool = false
+    public var threads: Int = 1
+}
+
+enum Work {
+    case whole(scale_plan.Plan, scale_run.Layout, core.Buffer<scale_run.Lane>)
+    case real(scale_stage.Plan, scale_float.Layout, core.Buffer<scale_float.Lane>)
+}
+public struct Scaler {
+    private var work_: Work; private var team_: codec_workers.Team; private var helpers_: Int
+    private let dither_: Bool; private let input_: Int; private let output_: Int; private let height_: Int; private let step_: Int
+}
+
+public func create(_ source: scale_format.Image, _ target: scale_format.Image, _ options: Options = Options()) -> Result<Scaler,i32> {
+    var curves = scale_curve.curves()
+    return create_again(source,target,options,&curves)
+}
+
+public func create_again(_ source: scale_format.Image, _ target: scale_format.Image, _ options: Options, _ curves: inout scale_curve.Curves) -> Result<Scaler,i32> {
+    let input = source.extent()?; let output = target.extent()?
+    if options.threads < 1 || options.threads > 8 { return .err(media_error.invalid_input) }
+    let from = scale_color.source(source)?; let to = scale_color.target(target,from)?
+    var team = codec_workers.team()
+    // Small pictures are done before helpers wake up.
+    let useful = core.min(options.threads,1+target.height*target.width/65536)
+    let helpers = if useful > 1 { team.extend(useful-1) } else { 0 }
+    let direct = scale_color.rgb(source.format.model) || scale_color.rgb(target.format.model) || scale_color.same_matrix(from.matrix,to.matrix)
+    let integer = !options.linear && direct && scale_color.same_transfer(from.transfer,to.transfer) && scale_color.same_primaries(from.primaries,to.primaries) &&
+        scale_plan.fits(source.format) && scale_plan.fits(target.format)
+    let work = if integer { whole(scale_plan.create(source,target,from,to,options.filter)?,helpers+1)? } else {
+        real(scale_stage.create(source,target,from,to,scale_stage.Request(filter: options.filter,linear: options.linear,tone: options.tone,peak: options.peak,compress: options.compress),&curves)?,helpers+1)?
+    }
+    let dither = switch options.dither { case .ordered: true; case .none: false }
+    return .ok(Scaler(work_: consume work,team_: consume team,helpers_: helpers,dither_: dither,input_: input,output_: output,height_: target.height,step_: 1<<target.format.shift_y))
+}
+func memory(_ size: Int) -> Result<core.Buffer<Int>,i32> {
+    guard case .some(let m) = core.try_buffer_zeroed<Int>(count: size/8,allocator: core.allocator()) else { return .err(media_error.out_of_memory) }
+    return .ok(consume m)
+}
+func whole(_ plan: scale_plan.Plan, _ count: Int) -> Result<Work,i32> {
+    let layout = scale_run.arrange(plan); var lanes = core.buffer<scale_run.Lane>(capacity: count)
+    for _ in 0..<count { lanes.append(scale_run.Lane(memory: memory(layout.size)?)) }
+    return .ok(.whole(consume plan,layout,consume lanes))
+}
+func real(_ plan: scale_stage.Plan, _ count: Int) -> Result<Work,i32> {
+    var shared = consume plan; scale_stage.share_rows(&shared)
+    let layout = scale_float.arrange(shared); var lanes = core.buffer<scale_float.Lane>(capacity: count)
+    for _ in 0..<count { lanes.append(scale_float.lane(memory(layout.size)?)) }
+    return .ok(.real(consume shared,layout,consume lanes))
+}
+extension Scaler {
+    public mutating func scale(_ input: ReadSpan<u8>, _ output: WriteSpan<u8>) -> Result<(),i32> {
+        if input.count < self.input_ || output.count < self.output_ { return .err(media_error.invalid_input) }
+        unsafe { self.run(&input[0],&output[0]) }
+        return .ok(())
+    }
+    unsafe mutating func run(_ input: *u8, _ output: *mut u8) {
+        // More bands than threads even out cores of different speed.
+        let height = self.height_; let bands = if self.helpers_ == 0 { 1 } else { core.min(3*(self.helpers_+1),core.max(1,height/16)) }
+        let band = ((height+bands-1)/bands+self.step_-1)/self.step_*self.step_; let count = (height+band-1)/band
+        let helpers = core.min(self.helpers_,count-1); var caller = [0]
+        switch inout self.work_ {
+        case .whole(let p, let l, let m):
+            let job = scale_run.Job(plan: raw.as_const(&p.pointee),layout: raw.as_const(&l.pointee),lanes: &m.pointee.mutable_span()[0],source: input,target: output,dither: self.dither_,band: band,count: count,next: sync.atomic<Int>(0))
+            if helpers <= 0 { scale_run.work(&job,0); return }
+            self.team_.for_lanes(core.write_span(&caller),helpers: helpers,{ [j = borrow job] (_: WriteSpan<Int>, lane: Int) -> () in unsafe { scale_run.work(&j.pointee,lane) } })
+        case .real(let p, let l, let m):
+            let job = scale_float.Job(plan: raw.as_const(&p.pointee),layout: raw.as_const(&l.pointee),lanes: &m.pointee.mutable_span()[0],source: input,target: output,dither: self.dither_,band: band,count: count,next: sync.atomic<Int>(0))
+            if helpers <= 0 { scale_float.work(&job,0); return }
+            self.team_.for_lanes(core.write_span(&caller),helpers: helpers,{ [j = borrow job] (_: WriteSpan<Int>, lane: Int) -> () in unsafe { scale_float.work(&j.pointee,lane) } })
+        }
+    }
+}

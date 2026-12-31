@@ -1,0 +1,466 @@
+diff --git a/src/codecs/avc/avc.yugo b/src/codecs/avc/avc.yugo
+--- a/src/codecs/avc/avc.yugo
++++ b/src/codecs/avc/avc.yugo
+@@ -311,6 +311,26 @@
+         let bytes_per_mb = 4*(1024+384)+512*depth+2*512*refs
+         return bytes_per_mb*self.cols_*self.rows_ <= 134217728
+     }
++    // Four recyclable picture planes, four worker grids and filter columns, and the small
++    // per-worker neighbour rings. The 256 KiB allowance covers the ring itself,
++    // synchronization objects, buffer headers and alignment.
++    package func compact_window(_ first: borrowing FrameJob, reuse: Bool) -> CompactWindow {
++        let mbs = self.cols_*self.rows_
++        var slots = 1; while slots < core.min(mbs,self.cols_+2) { slots *= 2 }
++        let band = mbs*(384+32*raw.stride_of<avc_motion.Vector>()+4)+slots*raw.stride_of<avc_macro.Info>()
++        var bytes = 4*band+262144
++        var frozen = [0;16]
++        for i in 0..<16 {
++            if self.refs_.numbers[i] >= 0 {
++                // A retained picture from a larger format can exceed the current plane estimate.
++                if self.pictures_.at(i).pointee.capacity() > 384*mbs { bytes = compact_budget+1 }
++                frozen[i] = self.refs_.identity[i]
++                bytes += self.colocated_.at(i).pointee.count()*raw.stride_of<avc_motion.Colocated>()
++            }
++        }
++        return CompactWindow(base: bytes,pixels: 384*mbs,history: mbs*first.slices.at(0).pointee.slice.sps.history_blocks()*raw.stride_of<avc_motion.Colocated>(),
++            frozen: frozen,committed: frozen,reuse: reuse,spare: core.buffer<u8>(capacity: 0))
++    }
+     package mutating func freeze() -> Optional<Frozen> {
+         var f = Frozen(pictures: core.buffer<codec_picture.PlaneBuffer>(capacity: 0),history: core.buffer<core.Buffer<avc_motion.Colocated>>(capacity: 0))
+         for i in 0..<16 {
+@@ -324,13 +344,19 @@
+         }
+         return .some(consume f)
+     }
+-    package mutating func finish_rolling(_ job: inout FrameJob) -> Result<(),i32> {
++    package mutating func finish_rolling(_ job: inout FrameJob, _ compact: Bool, _ evicted: inout core.Buffer<u8>) -> Result<(),i32> {
+         job.result?
+-        guard case .some(let gate) = borrow job.links.output else { return self.finish_frame(&job,false) }
++        guard case .some(let gate) = borrow job.links.output else {
++            self.finish_frame(&job,false)?
++            if compact { job.trim_compact_pixels() }
++            return .ok(())
++        }
+         let slice = borrow job.slices.at(0).pointee.slice; let slot = slice.pointee.marking.slot
+         guard case .some(let owner) = gate.pointee.pointee.shared_pixels else { core.panic("missing rolling AVC picture") }
+         if !gate.pointee.pointee.copy_history(&self.colocated_.at_mut(slot).pointee) { return .err(media_error.out_of_memory) }
+-        self.pictures_.at_mut(slot).pointee.install_shared(owner,&job.band.pixels)
++        if compact {
++            self.pictures_.at_mut(slot).pointee.install_shared(owner,&evicted)
++        } else { self.pictures_.at_mut(slot).pointee.install_shared(owner,&job.band.pixels) }
+         self.shown_ = slot; self.refs_ = slice.pointee.marking.state; self.format = slice.pointee.sps.format
+         return .ok(())
+     }
+@@ -479,6 +505,81 @@
+     package var producers: Int = 0; package var bidir: Bool = false
+     var count: Int = 0; var writers: [Int;16] = [-1;16]
+ }
++let compact_budget: Int = 128*1024*1024
++struct CompactClaim {
++    var reads: [Int;16] = [0;16]; var slot: Int = -1; var output: Int = 0
++}
++// Count distinct picture versions per DPB slot. The MP4 foreground alone
++// changes these claims. Workers can drop input references sooner than retirement.
++package struct CompactWindow {
++    let base: Int; let pixels: Int; let history: Int; let frozen: [Int;16]
++    var committed: [Int;16]; var claims: [CompactClaim;5] = [CompactClaim();5]
++    let reuse: Bool; var spare: core.Buffer<u8>
++    package var tight: Bool = false; var live: Int = 0
++    package mutating func admit(_ job: borrowing FrameJob, _ index: Int) -> Bool {
++        self.tight = false
++        if !job.chain || job.slice_count != 1 { return false }
++        let slice = borrow job.slices.at(0).pointee.slice
++        let h = slice.pointee.sps.cols*slice.pointee.sps.rows*slice.pointee.sps.history_blocks()*raw.stride_of<avc_motion.Colocated>()
++        if h != self.history { return false }
++        assert(index >= 0 && index < 5 && (self.live & (1<<index)) == 0)
++        var claim = CompactClaim(slot: slice.pointee.marking.slot)
++        if claim.slot >= 0 { claim.output = slice.pointee.marking.state.identity[claim.slot] }
++        for i in 0..<16 { if (job.input_slots & (1<<i)) != 0 { claim.reads[i] = job.before.identity[i] } }
++        self.claims[index] = claim
++        let mask = self.live | (1<<index)
++        var bytes = self.estimate(mask)
++        // A producer consumes the spare as its already charged published picture.
++        // A disposable job may keep it only in the space left by this admission.
++        if self.spare.capacity() != 0 && claim.slot < 0 {
++            if bytes+self.pixels <= compact_budget { bytes += self.pixels }
++            else { self.spare = core.buffer<u8>(capacity: 0) }
++        }
++        if bytes > compact_budget { self.tight = true; return false }
++        self.live = mask; return true
++    }
++    package mutating func supply(_ job: inout FrameJob) {
++        if !job.disposable() && self.spare.capacity() != 0 {
++            assert(job.row_pixels.capacity() == 0)
++            core.swap(&job.row_pixels,&self.spare)
++        }
++    }
++    func estimate(_ mask: Int) -> Int {
++        var bytes = self.base
++        for i in 0..<16 {
++            // One frozen version, one installed version and two versions per job.
++            var versions = [0;12]; var count = 0
++            self.add(&versions,&count,self.frozen[i]); self.add(&versions,&count,self.committed[i])
++            for j in 0..<5 {
++                if (mask & (1<<j)) == 0 { continue }
++                self.add(&versions,&count,self.claims[j].reads[i])
++                if self.claims[j].slot == i { self.add(&versions,&count,self.claims[j].output) }
++            }
++            // One installed surface belongs to the normal DPB; its frozen
++            // predecessor still counts if it differs. Charge every gate history.
++            bytes += self.pixels*(count-(if self.committed[i] != 0 { 1 } else { 0 }))
++            bytes += self.history*(count-(if self.frozen[i] != 0 { 1 } else { 0 }))
++        }
++        return bytes
++    }
++    func add(_ values: inout [Int;12], _ count: inout Int, _ id: Int) {
++        if id == 0 { return }
++        for i in 0..<count { if values[i] == id { return } }
++        values[count] = id; count += 1
++    }
++    package mutating func retire(_ index: Int, _ evicted: inout core.Buffer<u8>) {
++        assert((self.live & (1<<index)) != 0)
++        let claim = borrow self.claims[index]
++        if claim.pointee.slot >= 0 { self.committed[claim.pointee.slot] = claim.pointee.output }
++        self.live &= ~(1<<index)
++        // install_shared recovers shared pixels only after the last borrower lets go.
++        // Keep at most one matching allocation within the remaining workspace.
++        if self.reuse && self.spare.capacity() == 0 && evicted.capacity() == self.pixels &&
++            self.estimate(self.live)+self.pixels <= compact_budget {
++            core.swap(&self.spare,&evicted)
++        }
++    }
++}
+ package struct Frozen {
+     var pictures: core.Buffer<codec_picture.PlaneBuffer>; var history: core.Buffer<core.Buffer<avc_motion.Colocated>>
+ }
+@@ -517,7 +618,17 @@
+         self.helper = avc_band.storage()
+     }
+     package func next_plan() -> FramePlan { return FramePlan(state: self.slices.at(0).pointee.slice.marking.state,chain: true) }
+-    package mutating func wire_rolling(_ refs: inout RollingRefs) -> Bool {
++    mutating func trim_compact_pixels() {
++        let sps = borrow self.slices.at(0).pointee.slice.sps
++        if self.band.pixels.capacity() != 0 && self.band.pixels.capacity() != 384*sps.pointee.cols*sps.pointee.rows {
++            self.band.pixels = core.buffer<u8>(capacity: 0)
++        }
++    }
++    package mutating func trim_compact() {
++        self.trim_compact_pixels()
++        self.row_pixels = core.buffer<u8>(capacity: 0); self.history = core.buffer<avc_motion.Colocated>(capacity: 0)
++    }
++    package mutating func wire_rolling(_ refs: inout RollingRefs, _ compact: Bool) -> Bool {
+         let slice = borrow self.slices.at(0).pointee.slice
+         var inputs = self.input_slots
+         while inputs != 0 {
+@@ -526,7 +637,8 @@
+         }
+         let slot = slice.pointee.marking.slot
+         if slot >= 0 {
+-            guard let gate = avc_rows.gate(&self.band.pixels,&self.history,slice.pointee.sps.cols*16,slice.pointee.sps.rows*16,
++            let dest = if compact { inout self.row_pixels } else { inout self.band.pixels }
++            guard let gate = avc_rows.gate(&dest.pointee,&self.history,slice.pointee.sps.cols*16,slice.pointee.sps.rows*16,
+                 slice.pointee.sps.history_blocks(),share_pixels: true) else { self.links.inputs = [.none;16]; return false }
+             self.links.output = .some(gate); refs[slot] = .some(gate)
+             for i in 0..<16 { if slice.pointee.marking.state.numbers[i] < 0 { refs[i] = .none } }
+@@ -534,12 +646,14 @@
+         return true
+     }
+     package mutating func clear_rolling() { self.links = avc_rows.links() }
++    package mutating func exchange_pixels(_ plane: inout core.Buffer<u8>) { core.swap(&self.band.pixels,&plane) }
++    package mutating func exchange_grids(_ work: inout avc_band.Band) { self.band.swap_work(&work) }
+     package mutating func exchange_work(_ work: inout avc_band.Band) {
+         self.band.swap_work(&work); core.swap(&self.row_pixels,&work.pixels)
+     }
+-    package mutating func run_rolling(_ refs: borrowing Frozen, _ work: inout avc_band.Band) {
++    package mutating func run_rolling(_ refs: borrowing Frozen, _ work: inout avc_band.Band, _ compact: Bool) {
+         let producer = !self.disposable()
+-        if producer { core.swap(&self.band.pixels,&work.pixels) }
++        if compact || producer { core.swap(&self.band.pixels,&work.pixels) }
+         self.band.swap_work(&work)
+         self.run(refs.pictures,refs.history)
+         self.band.swap_work(&work)
+diff --git a/src/codecs/avc/avc_rolling.yugo b/src/codecs/avc/avc_rolling.yugo
+--- a/src/codecs/avc/avc_rolling.yugo
++++ b/src/codecs/avc/avc_rolling.yugo
+@@ -15,19 +15,34 @@
+ package func cache() -> Cache { return Cache(jobs: core.buffer<avc.FrameJob>(capacity: 0),workers: codec_workers.team()) }
+
+ struct Queue {
++    var planes: core.Buffer<core.Buffer<u8>>; var free: Int
++    mutating func put(_ pixels: inout core.Buffer<u8>) {
++        assert(self.free >= 0 && self.free < self.planes.count())
++        core.swap(&pixels,&self.planes.at_mut(self.free).pointee); self.free += 1
++    }
+     var next: Int = 0; var end: Int; var stop: Bool = false; var done: Int = 0
+ }
+ struct Control {
+-    let queue: Mutex<Queue>; let work: sync.Condvar; let completed: sync.Condvar
+-    func claim() -> Int {
+-        var empty = { [] mutating (q: borrowing Queue) -> Bool in return !q.stop && q.next == q.end }
++    let depth: Int; let queue: Mutex<Queue>; let work: sync.Condvar; let completed: sync.Condvar
++    func claim(_ pixels: inout core.Buffer<u8>) -> Int {
++        var empty = { [] mutating (q: borrowing Queue) -> Bool in return !q.stop && (q.next == q.end || q.free == 0) }
+         let q = self.work.wait_while(core.lock_mutex(self.queue),self.queue,&empty)
+         if q.pointee.stop { return -1 }
+-        let i = q.pointee.next; q.pointee.next += 1; return i%capacity
+-    }
+-    func finish(_ slot: Int) {
++        if q.pointee.free > 0 {
++            q.pointee.free -= 1; let top = q.pointee.free
++            core.swap(&pixels,&q.pointee.planes.at_mut(top).pointee)
++        }
++        let i = q.pointee.next; q.pointee.next += 1; return i%self.depth
++    }
++    func release_plane(_ pixels: inout core.Buffer<u8>) {
++        let q = core.lock_mutex(self.queue); q.pointee.put(&pixels)
++        drop(q); self.work.notify_one()
++    }
++    func finish(_ slot: Int, _ reusable: Bool, _ pixels: inout core.Buffer<u8>) {
+         let q = core.lock_mutex(self.queue); q.pointee.done |= 1<<slot
++        if reusable { q.pointee.put(&pixels) }
+         drop(q); self.completed.notify_one()
++        if reusable { self.work.notify_one() }
+     }
+     func wait_for(_ slot: Int) {
+         var busy = { [slot] mutating (q: borrowing Queue) -> Bool in return (q.done & (1<<slot)) == 0 }
+@@ -35,7 +50,7 @@
+         drop(held)
+     }
+     func submit(_ slot: Int) {
+-        let q = core.lock_mutex(self.queue); assert(slot == q.pointee.end%capacity)
++        let q = core.lock_mutex(self.queue); assert(slot == q.pointee.end%self.depth)
+         q.pointee.done &= ~(1<<slot); q.pointee.end += 1
+         drop(q); self.work.notify_one()
+     }
+@@ -44,10 +59,15 @@
+     let first: *mut avc.FrameJob; let control: sync.Shared<Control>
+     func serve(_ refs: borrowing avc.Frozen, _ band: inout avc_band.Band) {
+         while true {
+-            let slot = self.control.pointee.claim()
++            let slot = self.control.pointee.claim(&band.pixels)
+             if slot < 0 { return }
+-            unsafe { raw.offset(self.first,by: slot).pointee.run_rolling(refs,&band) }
+-            self.control.pointee.finish(slot)
++            unsafe {
++                let job = raw.offset(self.first,by: slot)
++                let compact = self.control.pointee.depth != capacity
++                let reusable = compact && !job.pointee.disposable()
++                job.pointee.run_rolling(refs,&band,compact)
++                self.control.pointee.finish(slot,reusable,&band.pixels)
++            }
+         }
+     }
+ }
+@@ -67,45 +87,61 @@
+             w.pointee.serve(r.pointee,&b.pointee)
+         })
+     }
+-    for i in 0..<4 { cache.jobs.at_mut(i).pointee.exchange_work(&bands.at_mut(i).pointee) }
++    for i in 0..<4 {
++        if control.pointee.depth == capacity { cache.jobs.at_mut(i).pointee.exchange_work(&bands.at_mut(i).pointee) }
++        else { cache.jobs.at_mut(i).pointee.exchange_grids(&bands.at_mut(i).pointee) }
++    }
+     return consume cache
+ }
+
+ package struct Active {
+     let jobs: *mut avc.FrameJob; let control: sync.Shared<Control>; var thread: Optional<Thread<Cache>>
+-    let first: Int; package var head: Int; package var end: Int; package var bytes: Int
++    package let depth: Int; var compact_window: Optional<avc.CompactWindow>; let first: Int; package var head: Int; package var end: Int; package var bytes: Int
+     package var closed: Bool = false
+     var refs: avc.RollingRefs; package var plan: avc.FramePlan
+     // The cache allocation is fixed until join. The foreground can read a
+     // completed packet at its cursor position, but only retire the head.
+     package mutating func completed(_ index: Int) -> MutRef<avc.FrameJob> from self {
+         assert(index >= self.head && index < self.end)
+-        let slot = (index-self.first)%capacity; self.control.pointee.wait_for(slot)
++        let slot = (index-self.first)%self.depth; self.control.pointee.wait_for(slot)
+         unsafe { return inout raw.anchored_write_span<avc.FrameJob,Active>(raw.offset(self.jobs,by: slot),anchor: &self,count: 1)[0] }
+     }
+     package mutating func vacant() -> MutRef<avc.FrameJob> from self {
+-        assert(self.end-self.head < capacity)
+-        let slot = (self.end-self.first)%capacity
++        assert(self.end-self.head < self.depth)
++        let slot = (self.end-self.first)%self.depth
+         unsafe { return inout raw.anchored_write_span<avc.FrameJob,Active>(raw.offset(self.jobs,by: slot),anchor: &self,count: 1)[0] }
+     }
++    package func budget_limited() -> Bool {
++        if case .some(let w) = borrow self.compact_window { return w.pointee.tight }; return false
++    }
+     package mutating func admit() -> Bool {
+-        assert(self.end-self.head < capacity)
+-        let slot = (self.end-self.first)%capacity
++        assert(self.end-self.head < self.depth)
++        let slot = (self.end-self.first)%self.depth
+         unsafe {
+             let job = raw.offset(self.jobs,by: slot)
+-            if !job.pointee.wire_rolling(&self.refs) { return false }
++            if case .some(let window) = inout self.compact_window {
++                if !window.pointee.admit(job.pointee,slot) { return false }
++                window.pointee.supply(&job.pointee)
++            }
++            if !job.pointee.wire_rolling(&self.refs,self.depth != capacity) { return false }
+             self.plan = job.pointee.next_plan(); self.bytes += job.pointee.packet_bytes
+         }
+         self.end += 1; self.control.pointee.submit(slot); return true
+     }
+     package mutating func retire(_ decoder: inout avc.Decoder, _ input_cache: Int) -> Result<(),i32> {
+-        let job = self.completed(self.head)
+-        decoder.finish_rolling(&job.pointee)?
++        let depth = self.depth; let control = self.control; let job = self.completed(self.head)
++        var evicted = core.buffer<u8>(capacity: 0)
++        decoder.finish_rolling(&job.pointee,depth != capacity,&evicted)?
++        if depth != capacity && job.pointee.disposable() {
++            var spare = core.buffer<u8>(capacity: 0); job.pointee.exchange_pixels(&spare)
++            control.pointee.release_plane(&spare)
++        }
+         let size = job.pointee.packet_bytes
+         job.pointee.clear_rolling()
+         // A large access unit may temporarily use the whole compressed lookahead.
+         // Retire its packet and RBSP capacities before reusing this slot.
+-        if job.pointee.input_capacity() > input_cache/capacity { job.pointee.release_input() }
++        if job.pointee.input_capacity() > input_cache/depth { job.pointee.release_input() }
++        if case .some(let window) = inout self.compact_window { window.pointee.retire((self.head-self.first)%depth,&evicted) }
+         self.bytes -= size; self.head += 1
+         return .ok(())
+     }
+@@ -114,6 +150,12 @@
+         drop(q); self.control.pointee.work.notify_all()
+         guard let thread = core.replace(&self.thread,.none) else { core.panic("AVC ring already joined") }
+         var saved = core.join(consume thread)
++        if self.depth != capacity {
++            let state = core.lock_mutex(self.control.pointee.queue)
++            if state.pointee.free == 4 {
++                for i in 0..<4 { saved.jobs.at_mut(i).pointee.exchange_pixels(&state.pointee.planes.at_mut(i).pointee) }
++            }
++        }
+         for i in 0..<saved.jobs.count() { saved.jobs.at_mut(i).pointee.clear_rolling() }
+         return consume saved
+     }
+@@ -121,39 +163,63 @@
+ }
+ unsafe extension Active: Send {}
+
+-package func start(_ saved: inout Cache, _ decoder: inout avc.Decoder, _ index: Int) -> Optional<Active> {
+-    for i in 0..<capacity {
+-        if !decoder.fits_rolling(saved.jobs.at(i).pointee,capacity) { return .none }
++package func start(_ saved: inout Cache, _ decoder: inout avc.Decoder, _ index: Int, _ count: Int, reuse: Bool) -> Optional<Active> {
++    let compact = count == 4; let slots = if compact { 5 } else { count }
++    var compact_window: Optional<avc.CompactWindow> = .none
++    if compact { compact_window = .some(decoder.compact_window(saved.jobs.at(0).pointee,reuse: reuse)) }
++    for i in 0..<count {
++        let job = saved.jobs.at(i)
++        if case .some(let window) = inout compact_window {
++            if !window.pointee.admit(job.pointee,i) { return .none }
++        } else if !decoder.fits_rolling(job.pointee,count) { return .none }
+     }
+     guard let frozen = decoder.freeze() else { return .none }
+-    guard case .ok(let queue) = core.try_mutex(Queue(end: capacity),allocator: core.allocator()) else { return .none }
+-    let control = Control(queue: consume queue,work: sync.condvar(),completed: sync.condvar())
++    var planes = core.buffer<core.Buffer<u8>>(capacity: 0)
++    if compact {
++        for i in 0..<4 {
++            var pixels = core.buffer<u8>(capacity: 0); let job = saved.jobs.at_mut(i)
++            job.pointee.trim_compact(); job.pointee.exchange_pixels(&pixels)
++            if case .err(_) = planes.try_append(consume pixels) { return .none }
++        }
++    }
++    guard case .ok(let queue) = core.try_mutex(Queue(planes: consume planes,free: if compact { 4 } else { -1 },end: count),allocator: core.allocator()) else { return .none }
++    let control = Control(depth: slots,queue: consume queue,work: sync.condvar(),completed: sync.condvar())
+     guard case .ok(let shared) = sync.try_shared(consume control,allocator: core.allocator()) else { return .none }
+     var works = core.buffer<avc_band.Band>(capacity: 0)
+     for _ in 0..<4 { if case .err(_) = works.try_append(avc_band.storage()) { return .none } }
+-    saved.jobs.truncate(count: capacity)
++    if saved.jobs.count() < slots {
++        if case .err(_) = saved.jobs.try_append(avc.frame_job()) { return .none }
++    }
++    saved.jobs.truncate(count: slots)
++    if compact { saved.jobs.at_mut(4).pointee = avc.frame_job() }
+     var refs: avc.RollingRefs = [.none;16]; var bytes = 0
+-    for i in 0..<capacity {
++    for i in 0..<count {
+         let job = saved.jobs.at_mut(i)
+         job.pointee.trim_to_single_slice()
+-        if !job.pointee.wire_rolling(&refs) {
++        if !job.pointee.wire_rolling(&refs,compact) {
+             for j in 0..<i { saved.jobs.at_mut(j).pointee.clear_rolling() }
+             return .none
+         }
+         bytes += job.pointee.packet_bytes
+     }
+-    for i in 0..<4 { saved.jobs.at_mut(i).pointee.exchange_work(&works.at_mut(i).pointee) }
+-    let plan = saved.jobs.at(capacity-1).pointee.next_plan()
++    for i in 0..<4 {
++        if compact { saved.jobs.at_mut(i).pointee.exchange_grids(&works.at_mut(i).pointee) }
++        else { saved.jobs.at_mut(i).pointee.exchange_work(&works.at_mut(i).pointee) }
++    }
++    let plan = saved.jobs.at(count-1).pointee.next_plan()
+     unsafe {
+         let jobs = &saved.jobs.mutable_span()[0]
+         let task = (core.replace(&saved,cache()),consume frozen,shared,consume works)
+         switch core.try_spawn(run,consume task) {
+         case .ok(let worker): return .some(Active(jobs: jobs,control: shared,thread: .some(consume worker),
+-            first: index,head: index,end: index+capacity,bytes: bytes,refs: refs,plan: plan))
++            depth: slots,compact_window: consume compact_window,first: index,head: index,end: index+count,bytes: bytes,refs: refs,plan: plan))
+         case .err(let returned):
+             let (old,_,_,bands) = consume returned; saved = consume old; var work = consume bands
+-            for i in 0..<4 { saved.jobs.at_mut(i).pointee.exchange_work(&work.at_mut(i).pointee) }
+-            for i in 0..<capacity { saved.jobs.at_mut(i).pointee.clear_rolling() }
++            for i in 0..<4 {
++                if compact { saved.jobs.at_mut(i).pointee.exchange_grids(&work.at_mut(i).pointee) }
++                else { saved.jobs.at_mut(i).pointee.exchange_work(&work.at_mut(i).pointee) }
++            }
++            for i in 0..<count { saved.jobs.at_mut(i).pointee.clear_rolling() }
+             return .none
+         }
+     }
+diff --git a/src/containers/mp4/mp4_avc.yugo b/src/containers/mp4/mp4_avc.yugo
+--- a/src/containers/mp4/mp4_avc.yugo
++++ b/src/containers/mp4/mp4_avc.yugo
+@@ -4,6 +4,9 @@
+ import avc_rolling
+ import mp4_cursor
+ import mp4_tables
++
++@extern("C") unsafe func bw_compact() -> Int
++func compact_mode() -> Int { unsafe { return bw_compact() } }
+
+ let lookahead_bytes: Int = 8*1024*1024
+
+@@ -92,8 +95,9 @@
+             self.count = self.plan(&d,&cursor,index)
+             if self.count > 1 {
+                 self.first = index
+-                if !self.playback && self.count == avc_rolling.capacity {
+-                    if let active = avc_rolling.start(&self.cache,&d,index) {
++                if !self.playback && (self.count == avc_rolling.capacity ||
++                    (self.count == 4 && compact_mode() != 0 && d.frame_budget() == 4 && !d.fits_rolling(self.cache.jobs.at(0).pointee,avc_rolling.capacity))) {
++                    if let active = avc_rolling.start(&self.cache,&d,index,self.count,reuse: compact_mode() == 2) {
+                         self.rolling = .some(consume active); self.count = 0
+                         return self.take_rolling(&d,&cursor,index)
+                     }
+@@ -117,7 +121,7 @@
+             return d.decode(cursor.packet.span())
+         }
+         let samples = cursor.movie.tracks.at(cursor.track).pointee.samples.columns()
+-        while !r.pointee.closed && r.pointee.end-r.pointee.head < avc_rolling.capacity {
++        while !r.pointee.closed && r.pointee.end-r.pointee.head < r.pointee.depth {
+             let at = r.pointee.end
+             if at >= samples.size.count || samples.sync[at] || samples.description[at] != samples.description[index] {
+                 r.pointee.closed = true; break
+@@ -126,9 +130,13 @@
+             if size < 1 || size > lookahead_bytes { r.pointee.closed = true; break }
+             if size > lookahead_bytes-r.pointee.bytes { break }
+             var plan = r.pointee.plan
+-            let job = r.pointee.vacant()
+-            if !read_job(&job.pointee,d,&cursor,at,size,&plan) || !d.fits_rolling(job.pointee,avc_rolling.capacity) || !r.pointee.admit() {
++            let depth = r.pointee.depth; let job = r.pointee.vacant()
++            if !read_job(&job.pointee,d,&cursor,at,size,&plan) || (depth == avc_rolling.capacity && !d.fits_rolling(job.pointee,depth)) {
+                 r.pointee.closed = true; break
++            }
++            if !r.pointee.admit() {
++                if !r.pointee.budget_limited() { r.pointee.closed = true }
++                break
+             }
+         }
+         if r.pointee.head == r.pointee.end { self.cache = r.pointee.join(); self.rolling = .none }

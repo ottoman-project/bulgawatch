@@ -1,0 +1,15 @@
+import core
+import raw
+import target
+
+// Ask Linux for pages of 2 MB behind storage that gets filled completely. Lines
+// of a large picture lie in different small pages, and looking up so many of
+// them takes time. It is only advice, so a refusal does not matter. Call this
+// before the first use of the storage.
+package unsafe func large_pages(_ p: *mut u8, _ bytes: Int) {
+    const if target.is_linux && x64_enabled {
+        let first = (Int(raw.address(raw.as_const(p)))+4095)& ~4095; let last = (Int(raw.address(raw.as_const(p)))+bytes)& ~4095
+        if last-first < 1<<22 { return }
+        let _ = asm("syscall",number: in("rax") 28,start: in("rdi") first,length: in("rsi") last-first,advice: in("rdx") 14,result: lateout("rax") Int,clobbers: ["rcx","r11"])
+    }
+}

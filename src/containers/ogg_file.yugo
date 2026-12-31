@@ -1,0 +1,385 @@
+import core
+import crc_msb
+import flac_frame
+import media_file
+import opus_packet
+import packet_stream
+import stream_config
+import tag_text
+import timestamps
+import vorbis_setup
+import media_error
+
+let max_packet: Int = 67108864
+struct Page {
+    let at: Int; let end: Int; let body: Int; let flags: Int
+    let granule: Int; let serial: Int; let sequence: Int; let segments: Int
+    func continued() -> Bool { return (self.flags&1) != 0 }
+    func first() -> Bool { return (self.flags&2) != 0 }
+    func last() -> Bool { return (self.flags&4) != 0 }
+}
+struct Input {
+    var file: media_file.File; let crc: crc_msb.Table; var page: core.Buffer<u8>
+    mutating func read(_ at: Int) -> Result<Optional<Page>,i32> {
+        if at < 0 || at > self.file.size-27 || self.file.byte(at)? != 79 || self.file.byte(at+1)? != 103 { return .ok(.none) }
+        var head = [u8(0);27]
+        for i in 0..<27 { head[i] = u8(self.file.byte(at+i)?) }
+        let h = core.read_span(head)
+        if h[2] != 103 || h[3] != 83 || h[4] != 0 { return .ok(.none) }
+        let segments = Int(h[26])
+        if at > self.file.size-27-segments { return .ok(.none) }
+        var size = 27+segments
+        for i in 0..<segments { size += self.file.byte(at+27+i)? }
+        if size > self.file.size-at { return .ok(.none) }
+        self.file.packet(at,size,&self.page)?
+        for i in 22..<26 { self.page.at_mut(i).pointee = 0 }
+        if self.crc.update(0,self.page.span()) != u32(tag_text.little(h,22,4)) { return .ok(.none) }
+        return .ok(.some(Page(at: at,end: at+size,body: 27+segments,flags: Int(h[5]),granule: Int(i64(truncating: tag_text.little(h,6,8))),
+            serial: tag_text.little(h,14,4),sequence: tag_text.little(h,18,4),segments: segments)))
+    }
+    mutating func find(_ from: Int, _ limit: Int) -> Result<Optional<Page>,i32> {
+        var at = from
+        while at < core.min(limit,self.file.size-26) {
+            if self.file.byte(at)? == 79 { if let p = self.read(at)? { return .ok(.some(p)) } }
+            at += 1
+        }
+        return .ok(.none)
+    }
+}
+struct Stream {
+    let serial: Int; let codec: packet_stream.Codec
+    var index: Int = -1
+    var headers: Int = 0; let expected: Int
+    var modes: Optional<vorbis_setup.Modes> = .none; var skip: Int = 0; var rate: Int = 1
+    var parts: core.Buffer<core.Buffer<u8>>
+    var origin: Int = 0
+    var partial: core.Buffer<u8>; var joining: Bool = false
+    var sequence: Int = -1; var block: Int = 0; var next: Optional<Int> = .none
+    mutating func restart() {
+        self.partial.clear(); self.joining = false; self.sequence = -1; self.block = 0; self.next = .none
+    }
+    mutating func duration(_ b: ReadSpan<u8>) -> Result<Int,i32> {
+        if self.codec == .opus { return opus_packet.duration(b) }
+        if self.codec == .flac {
+            if b.count == 0 || b[0] != 0xff { return .ok(0) }
+            return .ok(flac_frame.parse(b)?.samples)
+        }
+        guard let m = self.modes else { return .ok(0) }
+        if b.count == 0 || (b[0]&1) != 0 { return .ok(0) }
+        let size = m.block(b[0]); let count = if self.block == 0 { 0 } else { (self.block+size)/4 }
+        self.block = size
+        return .ok(count)
+    }
+}
+struct Item { let stream: Int; let pts: Int; let duration: Int; let discard: Int; var data: core.Buffer<u8> }
+struct Link { let start: Int; var base: Int }
+
+func identify(_ b: ReadSpan<u8>, _ serial: Int) -> Stream {
+    var codec: packet_stream.Codec = .unknown; var expected = 0
+    if starts(b,"OpusHead") { codec = .opus; expected = 2 } else if marked(b,1,"vorbis") { codec = .vorbis; expected = 3 }
+    else if marked(b,0x7f,"FLAC") && b.count >= 13+4+flac_frame.info_bytes && b[5] == 1 {
+        codec = .flac; expected = 1+(Int(b[7])<<8 | Int(b[8]))
+    }
+    return Stream(serial: serial,codec: codec,expected: expected,parts: core.buffer<core.Buffer<u8>>(capacity: 0),partial: core.buffer<u8>(capacity: 0))
+}
+func starts(_ b: ReadSpan<u8>, _ name: StaticString) -> Bool {
+    let t = core.string_bytes(name)
+    return b.count >= t.count && core.bytes_equal(b[0..<t.count],t)
+}
+func marked(_ b: ReadSpan<u8>, _ mark: u8, _ name: StaticString) -> Bool {
+    return b.count > 0 && b[0] == mark && starts(b[1..<b.count],name)
+}
+func describe(_ first: ReadSpan<u8>) -> packet_stream.StreamInfo {
+    var info = packet_stream.info(.unknown,1,1000000000)
+    var name: StaticString = ""
+    if marked(first,0x80,"theora") { info.kind = .video; name = "theora" }
+    else if starts(first,"Speex   ") { info.kind = .audio; name = "speex" }
+    else if starts(first,"fishead") { name = "skeleton" }
+    _ = packet_stream.append(&info.source_id,core.string_bytes(name))
+    return consume info
+}
+struct Reader: packet_stream.Reader {
+    var input: Input; var streams_: core.Buffer<Stream>
+    var info: core.Buffer<packet_stream.StreamInfo>
+    var links: core.Buffer<Link>; var link: Int = 0
+    var pos: Int = 0; var queue: core.Deque<Item>; var data: core.Buffer<u8>
+    var wanted: Int = -1; var length: f64 = 0; var version: Int = 0
+    var clock: Int = 0; var reached: Int = 0
+    func streams() -> ReadSpan<packet_stream.StreamInfo> from self { return self.info.span() }
+    func bytes() -> ReadSpan<u8> from self { return self.data.span() }
+    func duration() -> f64 { return self.length }
+    func configuration() -> Int { return self.version }
+    mutating func select(_ stream: Int) { self.wanted = stream }
+
+    mutating func headers() -> Result<(),i32> {
+        let start = self.pos; self.streams_.clear(); self.queue.clear()
+        var opening = true; var missing = 0
+        while opening || missing > 0 {
+            guard let p = self.input.read(self.pos)? else {
+                if self.pos >= self.input.file.size-27 { return .err(media_error.invalid_input) }
+                guard let q = self.input.find(self.pos+1,self.input.file.size)? else { return .err(media_error.invalid_input) }
+                self.pos = q.at; continue
+            }
+            if p.first() {
+                if !opening { return .err(media_error.invalid_input) }
+                let b = self.input.page.span(); var s = identify(b[p.body..<b.count],p.serial)
+                missing += s.expected
+                if self.links.count() == 0 {
+                    var info = describe(b[p.body..<b.count])
+                    if s.codec != .unknown { info = packet_stream.info(s.codec,1,48000) }
+                    info.id = p.serial; s.index = self.info.count()
+                    if case .err(_) = self.info.try_append(consume info) { return .err(media_error.out_of_memory) }
+                } else { s.index = self.matching(s.codec) }
+                if case .err(_) = self.streams_.try_append(consume s) { return .err(media_error.out_of_memory) }
+            } else if opening && self.streams_.count() == 0 { return .err(media_error.invalid_input) } else { opening = false }
+            if missing > 0 { missing -= self.collect(p)? }
+            self.pos = p.end
+            if self.pos-start > 2*max_packet { return .err(media_error.too_large) }
+            if opening && missing == 0 { if let q = self.input.read(self.pos)? { opening = q.first() } else { opening = false } }
+        }
+        for i in 0..<self.streams_.count() { self.finish(i)? }
+        return .ok(())
+    }
+    func matching(_ codec: packet_stream.Codec) -> Int {
+        if codec == .unknown { return -1 }
+        for i in 0..<self.info.count() {
+            if self.info.at(i).pointee.codec != codec { continue }
+            var taken = false
+            for j in 0..<self.streams_.count() { if self.streams_.at(j).pointee.index == i { taken = true } }
+            if !taken { return i }
+        }
+        return -1
+    }
+    mutating func collect(_ p: Page) -> Result<Int,i32> {
+        var at = -1
+        for i in 0..<self.streams_.count() { if self.streams_.at(i).pointee.serial == p.serial { at = i } }
+        if at < 0 { return .ok(0) }
+        let s = self.streams_.at_mut(at); let b = self.input.page.span(); var from = p.body; var size = 0; var done = 0
+        for i in 0..<p.segments {
+            let n = Int(b[27+i]); size += n
+            if n == 255 && i < p.segments-1 { continue }
+            packet_stream.append(&s.pointee.partial,b[from..<(from+size)])?
+            if s.pointee.partial.count() > max_packet { return .err(media_error.too_large) }
+            from += size; size = 0
+            if n == 255 || s.pointee.parts.count() == s.pointee.expected { continue }
+            let whole = core.replace(&s.pointee.partial,core.buffer<u8>(capacity: 0))
+            if case .err(_) = s.pointee.parts.try_append(consume whole) { return .err(media_error.out_of_memory) }
+            done += 1
+        }
+        return .ok(done)
+    }
+    mutating func finish(_ at: Int) -> Result<(),i32> {
+        let s = self.streams_.at_mut(at)
+        s.pointee.partial.clear()
+        if s.pointee.codec == .unknown { return .ok(()) }
+        var config = core.buffer<u8>(capacity: 0)
+        let first = s.pointee.parts.at(0).pointee.span(); var channels = 0
+        if s.pointee.codec == .opus {
+            if first.count < 19 { return .err(media_error.invalid_input) }
+            packet_stream.append(&config,first)?
+            channels = Int(first[9]); s.pointee.skip = tag_text.little(first,10,2); s.pointee.rate = 48000
+        } else if s.pointee.codec == .flac {
+            var blocks = core.buffer<u8>(capacity: 0); packet_stream.append(&blocks,first[13..<first.count])?
+            blocks.at_mut(0).pointee &= 127
+            for i in 1..<s.pointee.parts.count() { packet_stream.append(&blocks,s.pointee.parts.at(i).pointee.span())? }
+            config = flac_frame.configuration(blocks.span())?
+            let c = flac_frame.info(config.span())?; channels = c.layout.channels(); s.pointee.rate = c.rate
+        } else {
+            vorbis_setup.join(first,s.pointee.parts.at(1).pointee.span(),s.pointee.parts.at(2).pointee.span(),&config)?
+            let m = vorbis_setup.modes(config.span())?
+            channels = m.channels; s.pointee.rate = m.rate; s.pointee.modes = .some(m)
+        }
+        if s.pointee.index < 0 { return .ok(()) }
+        let info = self.info.at_mut(s.pointee.index)
+        if self.links.count() == 0 { info.pointee.den = s.pointee.rate }
+        else if core.bytes_equal(info.pointee.config.span(),config.span()) { return .ok(()) }
+        info.pointee.config = consume config; self.version += 1
+        info.pointee.audio.channels = channels; info.pointee.audio.rate = s.pointee.rate; info.pointee.audio.delay = s.pointee.skip
+        if s.pointee.codec == .opus { info.pointee.audio.preroll_ns = 80000000 }
+        if s.pointee.codec == .flac {
+            let none = core.buffer<u8>(capacity: 0); stream_config.complete(&info.pointee,none.span())
+            for i in 1..<s.pointee.parts.count() {
+                let part = s.pointee.parts.at(i).pointee.span()
+                if part.count > 4 && (part[0]&127) == 4 { tag_text.comments(part,4,&info.pointee)? }
+            }
+            return .ok(())
+        }
+        return tag_text.comments(s.pointee.parts.at(1).pointee.span(),if s.pointee.codec == .opus { 8 } else { 7 },&info.pointee)
+    }
+    mutating func packets(_ p: Page) -> Result<(),i32> {
+        var at = -1
+        for i in 0..<self.streams_.count() { if self.streams_.at(i).pointee.serial == p.serial { at = i } }
+        if at < 0 { return .ok(()) }
+        let s = self.streams_.at_mut(at); let index = s.pointee.index
+        if s.pointee.codec == .unknown || index < 0 || (self.wanted >= 0 && index != self.wanted) { return .ok(()) }
+        if s.pointee.sequence >= 0 && p.sequence != s.pointee.sequence+1 {
+            s.pointee.partial.clear(); s.pointee.joining = false; s.pointee.block = 0; s.pointee.next = .none
+        }
+        s.pointee.sequence = p.sequence
+        var skipping = p.continued() && !s.pointee.joining
+        if !p.continued() { s.pointee.partial.clear() }
+        s.pointee.joining = false
+        let b = self.input.page.span(); var from = p.body; var size = 0; let before = self.queue.count(); var total = 0
+        for i in 0..<p.segments {
+            let n = Int(b[27+i]); size += n
+            if n == 255 && i < p.segments-1 { continue }
+            let part = b[from..<(from+size)]; from += size; size = 0
+            if !skipping {
+                packet_stream.append(&s.pointee.partial,part)?
+                if s.pointee.partial.count() > max_packet { return .err(media_error.too_large) }
+            }
+            if n == 255 { s.pointee.joining = !skipping; continue }
+            if skipping { skipping = false; continue }
+            let whole = core.replace(&s.pointee.partial,core.buffer<u8>(capacity: 0))
+            if whole.count() == 0 { continue }
+            // A damaged packet cannot be timed. Leave it to the granule position.
+            guard case .ok(let count) = s.pointee.duration(whole.span()) else { continue }
+            if s.pointee.codec == .flac && count == 0 { continue }
+            total += count
+            if case .err(_) = self.queue.try_push_back(Item(stream: index,pts: 0,duration: count,discard: 0,data: consume whole)) { return .err(media_error.out_of_memory) }
+        }
+        let added = self.queue.count()-before
+        if added == 0 { return .ok(()) }
+        var start = p.granule-total; var excess = 0
+        if let next = s.pointee.next {
+            if p.granule < 0 || (p.last() && p.granule < next+total) { start = next }
+        } else if p.granule < 0 { start = s.pointee.origin }
+        else if p.last() && start < s.pointee.origin { start = s.pointee.origin }
+        if p.last() && p.granule >= 0 { excess = core.max(0,start+total-p.granule) }
+        s.pointee.next = .some(start+total)
+        let base = if self.links.count() == 0 { 0 } else { self.links.at(self.link).pointee.base }
+        let shift = timestamps.rescale(base,s.pointee.rate,self.info.at(self.clock).pointee.den)?-s.pointee.origin-s.pointee.skip
+        let scale = self.info.at(index).pointee.den; var time = start
+        let tail = start+total-excess
+        for i in before..<self.queue.count() {
+            let item = self.queue.at_mut(i); let count = item.pointee.duration
+            let drop = core.min(count,core.max(0,time+count-tail))
+            item.pointee = Item(stream: index,pts: timestamps.rescale(time+shift,scale,s.pointee.rate)?,duration: timestamps.rescale(count,scale,s.pointee.rate)?,
+                discard: timestamps.rescale(drop,1000000000,s.pointee.rate)?,data: core.replace(&item.pointee.data,core.buffer<u8>(capacity: 0)))
+            time += count
+        }
+        return .ok(())
+    }
+    mutating func advance() -> Result<Bool,i32> {
+        var page = self.input.read(self.pos)?
+        if case .none = page { page = self.input.find(self.pos+1,self.input.file.size)? }
+        guard let p = page else { return .ok(false) }
+        if p.first() {
+            var known = false
+            for i in 0..<self.links.count() { if self.links.at(i).pointee.start == p.at { self.link = i; known = true } }
+            if !known {
+                let base = self.links.at(self.link).pointee.base+self.reached
+                if case .err(_) = self.links.try_append(Link(start: p.at,base: base)) { return .err(media_error.out_of_memory) }
+                self.link = self.links.count()-1
+            }
+            self.reached = 0
+            self.pos = p.at; self.headers()?; self.locate()?
+            return .ok(true)
+        }
+        if let n = self.elapsed(p) { self.reached = core.max(self.reached,n) }
+        self.pos = p.end; self.packets(p)?
+        return .ok(true)
+    }
+    mutating func next() -> Result<Optional<packet_stream.Packet>,i32> {
+        while self.queue.count() == 0 { if !self.advance()? { return .ok(.none) } }
+        guard var item = self.queue.pop_front() else { return .ok(.none) }
+        self.data = core.replace(&item.data,core.buffer<u8>(capacity: 0))
+        return .ok(.some(packet_stream.Packet(stream: item.stream,pts: item.pts,dts: .some(item.pts),duration: item.duration,key: true,discard_ns: item.discard)))
+    }
+    mutating func locate() -> Result<(),i32> {
+        let start = self.pos; let keep = self.wanted; self.wanted = -1; var left = 0; var pages = 0
+        for i in 0..<self.streams_.count() { if self.streams_.at(i).pointee.codec != .unknown { left += 1 } }
+        while left > 0 && pages < 256 {
+            guard let p = self.input.read(self.pos)? else { break }
+            if p.first() { break }
+            self.pos = p.end; pages += 1
+            for i in 0..<self.streams_.count() {
+                let s = self.streams_.at(i)
+                if s.pointee.serial != p.serial || s.pointee.codec == .unknown || s.pointee.index < 0 { continue }
+                if s.pointee.next != .none { continue }
+                self.packets(p)?
+                if let next = self.streams_.at(i).pointee.next {
+                    var total = 0
+                    while let item = self.queue.pop_front() { total += item.duration }
+                    let rate = self.streams_.at(i).pointee.rate; let scale = self.info.at(self.streams_.at(i).pointee.index).pointee.den
+                    self.streams_.at_mut(i).pointee.origin = if p.last() { 0 } else { core.max(0,next-timestamps.rescale(total,rate,scale)?) }
+                    left -= 1
+                }
+            }
+        }
+        for i in 0..<self.streams_.count() { self.streams_.at_mut(i).pointee.restart() }
+        self.queue.clear(); self.pos = start; self.wanted = keep
+        return .ok(())
+    }
+    func elapsed(_ p: Page) -> Optional<Int> {
+        if p.granule < 0 { return .none }
+        for i in 0..<self.streams_.count() {
+            let s = self.streams_.at(i)
+            if s.pointee.serial == p.serial && s.pointee.index == self.clock { return .some(p.granule-s.pointee.origin-s.pointee.skip) }
+        }
+        return .none
+    }
+    mutating func measure() -> Result<(),i32> {
+        let start = self.links.at(0).pointee.start; let size = self.input.file.size; var from = core.max(start,size-131072)
+        var last: Optional<Int> = .none; var foreign = false
+        while let p = self.input.find(from,size)? {
+            from = p.end
+            if let n = self.elapsed(p) { last = .some(n) }
+            var known = false
+            for i in 0..<self.streams_.count() { if self.streams_.at(i).pointee.serial == p.serial { known = true } }
+            if !known { foreign = true }
+        }
+        let rate = f64(self.info.at(self.clock).pointee.den)
+        if !foreign { self.length = f64(core.max(0,last ?? 0))/rate; return .ok(()) }
+        let first = self.pos; var base = 0; var end = 0; var inside = false
+        while let p = self.input.find(self.pos,size)? {
+            if p.first() && inside {
+                base += end; end = 0; inside = false
+                if case .err(_) = self.links.try_append(Link(start: p.at,base: base)) { return .err(media_error.out_of_memory) }
+                self.pos = p.at; self.headers()?; self.locate()?
+                continue
+            }
+            inside = inside || !p.first()
+            if let n = self.elapsed(p) { end = core.max(end,n) }
+            self.pos = p.end
+        }
+        self.length = f64(base+end)/rate
+        self.pos = start; self.headers()?; self.locate()?
+        self.pos = first
+        return .ok(())
+    }
+    mutating func seek(_ seconds: f64) -> Result<(),i32> {
+        if !core.is_finite(seconds) || seconds < 0 || seconds >= 9e9 { return .err(media_error.invalid_input) }
+        let target = Int(seconds*f64(self.info.at(self.clock).pointee.den)); var link = 0
+        for i in 0..<self.links.count() { if self.links.at(i).pointee.base <= target { link = i } }
+        self.reached = 0; self.link = link; self.pos = self.links.at(link).pointee.start; self.headers()?; self.locate()?
+        let goal = target-self.links.at(link).pointee.base
+        var lo = self.pos; var hi = if link+1 < self.links.count() { self.links.at(link+1).pointee.start } else { self.input.file.size }
+        var best = self.pos
+        while hi-lo > 0 {
+            let mid = if hi-lo > 131072 { lo+(hi-lo)/2 } else { lo }
+            var at = mid; var found: Optional<Page> = .none; var ended = 0
+            while let p = self.input.find(at,hi)? {
+                at = p.end
+                if let n = self.elapsed(p) { found = .some(p); ended = n; break }
+            }
+            guard let p = found else { if mid == lo { break }; hi = mid; continue }
+            if ended <= goal { best = p.at; lo = p.end } else { if mid == lo { break }; hi = mid }
+        }
+        self.pos = best
+        return .ok(())
+    }
+}
+public func matches(_ f: inout media_file.File) -> Result<Bool,i32> {
+    return .ok(f.size >= 27 && f.byte(0)? == 79 && f.byte(1)? == 103 && f.byte(2)? == 103 && f.byte(3)? == 83)
+}
+public func open(_ input: media_file.File) -> Result<Unique<any packet_stream.Reader & Send>,i32> {
+    let source = Input(file: consume input,crc: crc_msb.table(),page: core.buffer<u8>(capacity: 0))
+    var out = Reader(input: consume source,streams_: core.buffer<Stream>(capacity: 1),info: core.buffer<packet_stream.StreamInfo>(capacity: 1),
+        links: core.buffer<Link>(capacity: 1),queue: core.deque<Item>(capacity: 0),data: core.buffer<u8>(capacity: 0))
+    out.headers()?
+    out.links.append(Link(start: 0,base: 0))
+    for i in 0..<out.info.count() { if out.info.at(i).pointee.codec != .unknown { out.clock = i; break } }
+    out.locate()?; out.measure()?
+    return .ok(Unique<any packet_stream.Reader & Send>(core.unique(consume out)))
+}

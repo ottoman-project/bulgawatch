@@ -1,0 +1,95 @@
+import core
+
+public struct Policy {
+    public var active: Bool
+    public var acknowledged: Bool
+    public var target: f64
+    public var started_at: f64
+    private var observed_at: f64
+    private var candidate_at: f64
+    private var candidate_lag: f64
+    private var not_before: f64
+
+    public mutating func observe(
+        _ time: f64,
+        _ position: f64,
+        _ frontier: f64,
+        _ queued: Int,
+        _ capacity_wait: Bool,
+        _ eligible: Bool,
+        _ deferred: Bool
+    ) -> Bool {
+        let gap = self.observed_at >= 0.0 && time - self.observed_at > 0.1
+        self.observed_at = time
+        if self.active {
+            return false
+        }
+        if gap || deferred {
+            self.not_before = time + 0.75
+            self.candidate_at = -1.0
+        }
+        let lag = position - frontier
+        if !eligible || time < self.not_before || queued > 1 || capacity_wait ||
+            !core.is_finite(lag) || frontier < 0.0 || lag < 0.25 {
+            self.candidate_at = -1.0
+            return false
+        }
+        if self.candidate_at < 0.0 || lag < self.candidate_lag - 0.03 {
+            self.candidate_at = time
+            self.candidate_lag = lag
+            return false
+        }
+        if time - self.candidate_at < 0.5 {
+            return false
+        }
+        self.active = true
+        self.acknowledged = false
+        self.target = position
+        self.started_at = time
+        self.candidate_at = -1.0
+        return true
+    }
+    public mutating func acknowledge(_ position: f64) {
+        // Samples already submitted to a device can finish after the hold is
+        // applied. Follow that tail without moving the trim target backwards.
+        if !self.acknowledged || position > self.target {
+            self.target = position
+        }
+        self.acknowledged = true
+    }
+    public mutating func retimed(_ position: f64) {
+        self.target = position
+        self.acknowledged = false
+    }
+    public mutating func finish(_ time: f64) -> f64 {
+        let elapsed = core.max(0.0, time - self.started_at)
+        self.active = false
+        self.acknowledged = false
+        self.candidate_at = -1.0
+        self.not_before = time + 1.5
+        self.observed_at = time
+        return elapsed
+    }
+    public mutating func cancel() -> Bool {
+        let was_active = self.active
+        self.active = false
+        self.acknowledged = false
+        self.candidate_at = -1.0
+        self.observed_at = -1.0
+        self.not_before = 0.0
+        return was_active
+    }
+}
+
+public func create() -> Policy {
+    return Policy(
+        active: false,
+        acknowledged: false,
+        target: 0.0,
+        started_at: 0.0,
+        observed_at: -1.0,
+        candidate_at: -1.0,
+        candidate_lag: 0.0,
+        not_before: 0.0
+    )
+}

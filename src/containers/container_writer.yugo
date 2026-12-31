@@ -1,0 +1,54 @@
+import core
+import interleave
+import matroska_writer
+import media_output
+import mp4_writer
+import mpegts
+import ogg_writer
+import packet_stream
+import media_error
+
+public enum Format: core.Equatable { case matroska; case webm; case mp4; case fragmented; case mpegts; case ogg }
+public func named(_ name: ReadSpan<u8>) -> Optional<Format> {
+    if core.bytes_equal(name,core.string_bytes("matroska")) { return .some(.matroska) }
+    if core.bytes_equal(name,core.string_bytes("webm")) { return .some(.webm) }
+    if core.bytes_equal(name,core.string_bytes("mp4")) { return .some(.mp4) }
+    if core.bytes_equal(name,core.string_bytes("fragmented")) { return .some(.fragmented) }
+    if core.bytes_equal(name,core.string_bytes("mpegts")) { return .some(.mpegts) }
+    if core.bytes_equal(name,core.string_bytes("ogg")) { return .some(.ogg) }
+    return .none
+}
+public func open(_ format: Format, _ sink: Unique<any media_output.Sink & Send>) -> Unique<any packet_stream.Writer & Send> {
+    switch format {
+    case .matroska: return matroska_writer.create(consume sink)
+    case .webm: return matroska_writer.create(consume sink,webm: true)
+    case .mp4: return mp4_writer.create(consume sink)
+    case .fragmented: return mp4_writer.create(consume sink,fragmented: true)
+    case .mpegts: return mpegts.create(consume sink)
+    case .ogg: return ogg_writer.create(consume sink)
+    }
+}
+
+public func copy(_ reader: inout Unique<any packet_stream.Reader & Send>, _ writer: inout Unique<any packet_stream.Writer & Send>, skip: Bool = false) -> Result<Int,i32> {
+    var map = core.buffer<Int>(capacity: 2); var count = 0; var order = interleave.interleaver(); let total = reader.pointee.streams().count
+    for i in 0..<total {
+        let streams = reader.pointee.streams()
+        switch writer.pointee.add_stream(streams[i]) {
+        case .ok(let index): map.append(index); order.add(streams[i])?; count += 1
+        case .err(let e): if !skip || e != media_error.unsupported { return .err(e) }; map.append(-1)
+        }
+    }
+    if count == 0 { return .err(media_error.unsupported) }
+    writer.pointee.begin()?
+    var more = true
+    while more {
+        if let packet = reader.pointee.next()? {
+            var p = packet; p.stream = map.at(packet.stream).pointee
+            if p.stream < 0 { continue }
+            order.push(p,reader.pointee.bytes())?
+        } else { order.end()?; more = false }
+        while let p = order.next()? { writer.pointee.write(p,order.bytes())? }
+    }
+    writer.pointee.finish()?
+    return .ok(count)
+}

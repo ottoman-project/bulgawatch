@@ -1,0 +1,62 @@
+unsafe module
+import core
+import cli
+import platform
+import raw
+
+public func load(
+    _ window: *mut platform.BWWindow,
+    _ options: cli.Options,
+    _ arguments: borrowing core.Array<core.Array<u8>>
+) -> Bool {
+    for hook in 0..<options.shader_count {
+        let source = arguments[options.shader_paths[hook]].span()
+        var path = core.buffer<u8>(capacity: source.count + 1)
+        for value in source {
+            if value == 0 {
+                return false
+            }
+            path.append(value)
+        }
+        path.append(0)
+        let bytes = path.span()
+        let index = hook * 4
+        if platform.bw_window_shader(
+            window,
+            raw.cast_const<u8,
+                i8>(&bytes[0]),
+            options.shader_params[index],
+            options.shader_params[index + 1],
+            options.shader_params[index + 2],
+            options.shader_params[index + 3]
+        ) < 0 {
+            return false
+        }
+    }
+    return true
+}
+
+public func command(_ window: *mut platform.BWWindow, _ event: i32) -> Optional<StaticString> {
+    if event == i32(platform.BW_EVENT_SHADER_TOGGLE) {
+        let status = platform.bw_window_shader_toggle(window)
+        return .some(
+            if status == 1 {
+                "Shaders: on"
+            } else if status == 2 { "Shaders: off" } else { "No shaders loaded" }
+        )
+    }
+    if event == i32(platform.BW_EVENT_SHADER_RELOAD) {
+        let status = platform.bw_window_shader_reload(window)
+        return .some(
+            if status == 0 {
+                "No shaders loaded"
+            } else if status ==
+                2 { "Shader reload already in progress" } else { "Reloading shaders..." }
+        )
+    }
+    return .none
+}
+
+public func completion(_ status: i32) -> StaticString {
+    return if status < 0 { "Shader reload failed; see terminal" } else { "Shaders reloaded" }
+}

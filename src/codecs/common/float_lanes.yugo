@@ -1,0 +1,65 @@
+// Four 32-bit floats at a time for the audio decoders. Constructors list each
+// lane, because repeat expressions can become calls to memset.
+unsafe module
+import core
+import raw
+import simd
+
+package typealias V = simd.Vector<f32,4>
+package struct Pair { package var a: V; package var b: V }
+@inline(.always) package safe func splat(_ x: f32) -> V { return [x,x,x,x] }
+@inline(.always) package func load(_ p: *f32, _ at: Int) -> V { return raw.read_unaligned(raw.cast_const<f32,V>(raw.offset_const(p,by: at))) }
+@inline(.always) package func store(_ p: *mut f32, _ at: Int, _ v: V) { raw.write_unaligned(raw.cast<f32,V>(raw.offset(p,by: at)),value: v) }
+@inline(.always) package safe func reversed(_ v: V) -> V { return [v.lanes[3],v.lanes[2],v.lanes[1],v.lanes[0]] }
+
+@inline(.always) package safe func zipped(_ a: V, _ b: V) -> Pair {
+    return Pair(a: [a.lanes[0],b.lanes[0],a.lanes[1],b.lanes[1]],b: [a.lanes[2],b.lanes[2],a.lanes[3],b.lanes[3]])
+}
+
+@inline(.always) package safe func parted(_ a: V, _ b: V) -> Pair {
+    return Pair(a: [a.lanes[0],a.lanes[2],b.lanes[0],b.lanes[2]],b: [a.lanes[1],a.lanes[3],b.lanes[1],b.lanes[3]])
+}
+
+@inline(.always) package func store_columns(_ p: *mut f32, _ r0: Int, _ r1: Int, _ r2: Int, _ r3: Int, _ a: V, _ b: V, _ c: V, _ d: V) {
+    let x = zipped(a,c); let y = zipped(b,d); let lo = zipped(x.a,y.a); let hi = zipped(x.b,y.b)
+    store(p,r0,lo.a); store(p,r1,lo.b); store(p,r2,hi.a); store(p,r3,hi.b)
+}
+
+@inline(.always) func store_half(_ p: *mut f32, _ at: Int, _ a: f32, _ b: f32) {
+    let v: simd.Vector<f32,2> = [a,b]; raw.write_unaligned(raw.cast<f32,simd.Vector<f32,2>>(raw.offset(p,by: at)),value: v)
+}
+
+package safe func interleave(_ planes: ReadSpan<f32>, _ stride: Int, _ channels: Int, _ count: Int, _ out: WriteSpan<f32>) {
+    assert(channels >= 1 && count >= 0 && (count&3) == 0 && count <= stride)
+    assert(planes.count >= channels*stride && out.count >= channels*count)
+    if count == 0 { return }
+    unsafe {
+        let from = &planes[0]; let to = &out[0]; var c = 0
+        if channels == 2 {
+            var i = 0
+            while i < count { let z = zipped(load(from,i),load(from,stride+i)); store(to,2*i,z.a); store(to,2*i+4,z.b); i += 4 }
+            return
+        }
+        while c+4 <= channels {
+            let p = raw.offset_const(from,by: c*stride); let q = raw.offset(to,by: c); var i = 0
+            while i < count {
+                store_columns(q,i*channels,(i+1)*channels,(i+2)*channels,(i+3)*channels,load(p,i),load(p,stride+i),load(p,2*stride+i),load(p,3*stride+i)); i += 4
+            }
+            c += 4
+        }
+        while c+2 <= channels {
+            let p = raw.offset_const(from,by: c*stride); let q = raw.offset(to,by: c); var i = 0
+            while i < count {
+                let z = zipped(load(p,i),load(p,stride+i))
+                store_half(q,i*channels,z.a.lanes[0],z.a.lanes[1]); store_half(q,(i+1)*channels,z.a.lanes[2],z.a.lanes[3])
+                store_half(q,(i+2)*channels,z.b.lanes[0],z.b.lanes[1]); store_half(q,(i+3)*channels,z.b.lanes[2],z.b.lanes[3]); i += 4
+            }
+            c += 2
+        }
+        while c < channels {
+            let p = raw.offset_const(from,by: c*stride); let q = raw.offset(to,by: c)
+            for i in 0..<count { raw.write_unaligned(raw.offset(q,by: i*channels),value: raw.read_unaligned(raw.offset_const(p,by: i))) }
+            c += 1
+        }
+    }
+}

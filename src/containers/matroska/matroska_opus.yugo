@@ -1,0 +1,53 @@
+import core
+import opus_packet
+import opus_streams
+import media_file
+import matroska
+import matroska_ebml
+import media_error
+public typealias Head = opus_streams.Head
+
+public func samples(_ ns: Int) -> Int {
+    let remainder = ns % 1000000000
+    return (ns / 1000000000) * 48000 + (
+        remainder * 48000 + (if remainder < 0 { -500000000 } else { 500000000 })
+    ) / 1000000000
+}
+
+public func header(_ cursor: inout matroska.Cursor, _ index: Int) -> Result<Optional<Head>, i32> {
+    if index < 0 || index >= cursor.tracks.count() {
+        return .err(media_error.invalid_input)
+    }
+    let track = cursor.tracks.at(index).pointee
+    if track.kind != 2 || !track.enabled || track.encoded() || !track.is_codec("opus") {
+        return .ok(.none)
+    }
+    guard let e = track.private_data else {
+        return .ok(.none)
+    }
+    let size = e.end - e.body
+    if size < 19 {
+        return .ok(.none)
+    }
+    var bytes = [u8(0); 29]
+    let count = core.min(size, 29)
+    cursor.read_data(matroska_ebml.Element(id: e.id, body: e.body, end: e.body + count), inout bytes[0..<count])?
+    let b = bytes[0..<count]
+    guard case .ok(let head) = opus_streams.head(b) else {
+        return .ok(.none)
+    }
+    if b[8] == 0 || track.channels != head.channels || (
+        track.codec_delay >= 0 && samples(track.codec_delay) != head.pre_skip
+    ) {
+        return .ok(.none)
+    }
+    return .ok(.some(head))
+}
+
+public func packet_duration(_ file: inout media_file.File, _ at: Int, _ length: Int) -> Result<Int,
+    i32> {
+    var prefix = [u8(0); 2]
+    let count = core.min(2, length)
+    file.read(at, inout prefix[0..<count])?
+    return .ok(opus_packet.duration(prefix[0..<count])? * 1000000 / 48)
+}

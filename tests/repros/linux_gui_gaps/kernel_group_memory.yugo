@@ -1,0 +1,12 @@
+// Workgroup memory passes the Metal check but fails Vulkan code generation with E0608.
+import gpu
+
+@kernel
+func count(_ t: gpu.ThreadInfo, _ values: ReadSpan<u32>, _ local: gpu.GroupAtomics<u32, 256>, _ bins: gpu.AtomicSpan<u32>) {
+    let _ = local.fetch_add(Int(values[Int(t.global_index.value)] & 255), 1)
+    let sums = gpu.barrier(consume local)
+    let k = Int(t.local_index.value)
+    let _ = bins.fetch_add(k, sums.read(k))
+}
+
+func main() -> Int { return 0 }

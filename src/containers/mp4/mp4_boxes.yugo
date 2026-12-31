@@ -1,0 +1,125 @@
+import adts
+import alac
+import core
+import flac_frame
+import mp3_frame
+import packet_stream
+import media_error
+
+public func open(_ out: inout core.Buffer<u8>, _ name: StaticString) -> Result<Int,i32> {
+    let at = out.count(); packet_stream.put(&out,0,4)?
+    packet_stream.append(&out,core.string_bytes(name))?
+    return .ok(at)
+}
+public func open_full(_ out: inout core.Buffer<u8>, _ name: StaticString, _ version: Int = 0, _ flags: Int = 0) -> Result<Int,i32> {
+    let at = open(&out,name)?; packet_stream.put(&out,version<<24 | flags,4)?
+    return .ok(at)
+}
+public func close(_ out: inout core.Buffer<u8>, _ at: Int) -> Result<(),i32> {
+    let size = out.count()-at
+    if size >= 1<<32 { return .err(media_error.too_large) }
+    store(&out,at,size,4); return .ok(())
+}
+public func store(_ out: inout core.Buffer<u8>, _ at: Int, _ value: Int, _ width: Int) {
+    let b = out.mutable_span()
+    for i in 0..<width { b[at+i] = u8((value>>(8*(width-1-i)))&255) }
+}
+public func zeros(_ out: inout core.Buffer<u8>, _ count: Int) -> Result<(),i32> {
+    for _ in 0..<count { packet_stream.put(&out,0,1)? }
+    return .ok(())
+}
+public func matrix(_ out: inout core.Buffer<u8>) -> Result<(),i32> {
+    for v in [0x10000,0,0,0,0x10000,0,0,0,0x40000000] { packet_stream.put(&out,v,4)? }
+    return .ok(())
+}
+
+func entry_name(_ codec: packet_stream.Codec) -> Result<StaticString,i32> {
+    switch codec {
+    case .h264: return .ok("avc1")
+    case .hevc: return .ok("hvc1")
+    case .vvc: return .ok("vvc1")
+    case .av1: return .ok("av01")
+    case .vp9: return .ok("vp09")
+    case .aac, .mp3, .mp1, .mp2: return .ok("mp4a")
+    case .ac3: return .ok("ac-3")
+    case .eac3: return .ok("ec-3")
+    case .opus: return .ok("Opus")
+    case .flac: return .ok("fLaC")
+    case .alac: return .ok("alac")
+    default: return .err(media_error.unsupported)
+    }
+}
+public func check(_ s: borrowing packet_stream.StreamInfo) -> Result<(),i32> {
+    _ = entry_name(s.codec)?
+    if s.codec != .mp3 && s.codec != .mp1 && s.codec != .mp2 && s.config.count() == 0 { return .err(media_error.invalid_input) }
+    if s.codec == .vp9 && s.config.count() < 8 { return .err(media_error.invalid_input) }
+    if s.codec == .opus && s.config.count() < 19 { return .err(media_error.invalid_input) }
+    if s.codec == .flac { _ = flac_frame.info(s.config.span())? }
+    if s.codec == .alac { _ = alac.config(s.config.span())? }
+    if s.codec == .aac { _ = adts.read_config(s.config.span())? }
+    if s.kind == .video && (s.video.width < 1 || s.video.width > 65535 || s.video.height < 1 || s.video.height > 65535) { return .err(media_error.invalid_input) }
+    if s.kind == .audio && (s.audio.rate <= 0 || s.audio.channels < 1) { return .err(media_error.invalid_input) }
+    return .ok(())
+}
+func visual(_ out: inout core.Buffer<u8>, _ s: borrowing packet_stream.StreamInfo) -> Result<(),i32> {
+    let v = s.video
+    zeros(&out,16)?; packet_stream.put(&out,v.width,2)?; packet_stream.put(&out,v.height,2)?
+    packet_stream.put(&out,0x480000,4)?; packet_stream.put(&out,0x480000,4)?; packet_stream.put(&out,0,4)?
+    packet_stream.put(&out,1,2)?; zeros(&out,32)?; packet_stream.put(&out,24,2)?; packet_stream.put(&out,0xffff,2)?
+    let name: StaticString = if s.codec == .h264 { "avcC" } else if s.codec == .hevc { "hvcC" } else if s.codec == .vvc { "vvcC" } else if s.codec == .av1 { "av1C" } else { "vpcC" }
+    let at = if s.codec == .vp9 || s.codec == .vvc { open_full(&out,name,if s.codec == .vp9 { 1 } else { 0 })? } else { open(&out,name)? }
+    packet_stream.append(&out,s.config.span())?; close(&out,at)?
+    if v.primaries != 2 || v.transfer != 2 || v.matrix != 2 || v.range == 2 {
+        let c = open(&out,"colr")?; packet_stream.append(&out,core.string_bytes("nclx"))?
+        for n in [v.primaries,v.transfer,v.matrix] { packet_stream.put(&out,n,2)? }
+        packet_stream.put(&out,if v.range == 2 { 128 } else { 0 },1)?; close(&out,c)?
+    }
+    if v.sar_num != v.sar_den && v.sar_num > 0 && v.sar_den > 0 {
+        let p = open(&out,"pasp")?; packet_stream.put(&out,v.sar_num,4)?; packet_stream.put(&out,v.sar_den,4)?; close(&out,p)?
+    }
+    return .ok(())
+}
+func descriptor(_ out: inout core.Buffer<u8>, _ kind: Int, _ size: Int) -> Result<(),i32> {
+    packet_stream.put(&out,kind,1)?
+    for shift in [21,14,7] { packet_stream.put(&out,128|((size>>shift)&127),1)? }
+    return packet_stream.put(&out,size&127,1)
+}
+func sound(_ out: inout core.Buffer<u8>, _ s: borrowing packet_stream.StreamInfo) -> Result<(),i32> {
+    zeros(&out,8)?; packet_stream.put(&out,s.audio.channels,2)?; let lossless = s.codec == .flac || s.codec == .alac
+    packet_stream.put(&out,if lossless && s.audio.bits > 0 { s.audio.bits } else { 16 },2)?; packet_stream.put(&out,0,4)?
+    // The rate has 16 whole bits. The codec configuration has the real one,
+    // and FLAC asks for the largest fraction of it that fits.
+    var rate = s.audio.rate
+    while s.codec == .flac && rate > 65535 && rate%2 == 0 { rate /= 2 }
+    packet_stream.put(&out,if rate < 65536 { rate<<16 } else { 0 },4)?
+    let b = s.config.span()
+    if s.codec == .opus {
+        let at = open(&out,"dOps")?; packet_stream.put(&out,0,1)?; packet_stream.append(&out,b[9..<10])?
+        for field in [(10,2),(12,4),(16,2)] { for i in 0..<field.1 { packet_stream.put(&out,Int(b[field.0+field.1-1-i]),1)? } }
+        packet_stream.append(&out,b[18..<b.count])?
+        return close(&out,at)
+    }
+    if lossless {
+        let at = open_full(&out,if s.codec == .flac { "dfLa" } else { "alac" })?; packet_stream.append(&out,b)?
+        return close(&out,at)
+    }
+    if s.codec == .ac3 || s.codec == .eac3 {
+        let at = open(&out,if s.codec == .ac3 { "dac3" } else { "dec3" })?; packet_stream.append(&out,b)?
+        return close(&out,at)
+    }
+    let extra = if s.codec == .aac { 5+b.count } else { 0 }
+    let object = if s.codec == .aac { 0x40 } else if s.audio.rate < 32000 { 0x69 } else { 0x6b }
+    let at = open_full(&out,"esds")?
+    descriptor(&out,3,3+5+13+extra+5+1)?; packet_stream.put(&out,0,3)?
+    descriptor(&out,4,13+extra)?; packet_stream.put(&out,object,1)?; packet_stream.put(&out,0x15,1)?; zeros(&out,11)?
+    if extra > 0 { descriptor(&out,5,b.count)?; packet_stream.append(&out,b)? }
+    descriptor(&out,6,1)?; packet_stream.put(&out,2,1)?
+    return close(&out,at)
+}
+public func description(_ out: inout core.Buffer<u8>, _ s: borrowing packet_stream.StreamInfo) -> Result<(),i32> {
+    let table = open_full(&out,"stsd")?; packet_stream.put(&out,1,4)?
+    let entry = open(&out,entry_name(s.codec)?)?; zeros(&out,6)?; packet_stream.put(&out,1,2)?
+    if s.kind == .video { visual(&out,s)? } else { sound(&out,s)? }
+    close(&out,entry)?
+    return close(&out,table)
+}

@@ -1,0 +1,1160 @@
+import core
+import matroska_ebml
+import matroska_tracks
+import media_file
+import sample_cursor
+import media_error
+
+let cluster_id: Int = 0x1f43b675
+const misplaced: Int = 5000000000
+struct Point {
+    let tick: Int
+    var cluster: Int
+}
+
+struct Position {
+    var pos: Int
+    var cluster: Int = -1
+    var end: Int = 0
+    var unknown: Bool = false
+    var time: Int = -1
+}
+
+public struct BlockPosition { private let pos: Position }
+
+public typealias AudioStep = sample_cursor.AudioStep
+
+public struct Packet {
+    public var track_index: Int = -1
+    public var track_number: Int = 0
+    public var offset: Int = 0
+    public var size: Int = 0
+    public var pts: Int = 0
+    public var duration: Int = 0
+    public var timestamp_known: Bool = true
+    public var block_ns: Int = 0
+    public var lace_offset_ns: Int = 0
+    public var block_duration_ns: Int = 0
+    public var lace_index: Int = 0
+    public var lace_count: Int = 1
+    public var discard_padding_ns: Int = 0
+    public var key: Bool = false
+    public var invisible: Bool = false
+    public var discardable: Bool = false
+    public var group: Optional<matroska_ebml.Element> = .none
+    public var lost: Bool = false
+}
+
+public struct VideoPacket {
+    public let pts: Int
+    public let duration: Int = 0
+    public let invisible: Bool = false
+    public let fault: i32 = 0
+}
+
+public struct FrameFlags {
+    public let key: Bool
+    public let show: Bool
+    public let fault: i32 = 0
+}
+
+public typealias Inspect = (inout media_file.File, Int, Int) -> Result<FrameFlags, i32>
+public typealias FrameDuration = (inout media_file.File, Int, Int) -> Result<Int, i32>
+struct Lace {
+    var sizes: [Int; 256] = [0; 256]
+    var times: [Int; 257] = [0; 257]
+    var index: Int = 0
+    var count: Int = 0
+    var offset: Int = 0
+    var packet: Packet = Packet()
+    var timed: Bool = false
+    mutating func pop() -> Packet {
+        let i = self.index
+        var p = self.packet
+        p.offset = self.offset
+        p.size = self.sizes[i]
+        p.lace_index = i
+        p.lace_count = self.count
+        p.lace_offset_ns = self.times[i]
+        p.pts += self.times[i]
+        p.duration = self.times[i + 1] - self.times[i]
+        p.block_duration_ns = self.times[self.count]
+        p.timestamp_known = self.timed || i == 0
+        self.index += 1
+        self.offset += p.size
+        return p
+    }
+}
+
+func track_ns(_ ticks: Int, _ scale: Int, _ multiplier: f64) -> Result<Int, i32> {
+    if multiplier == 1.0 {
+        guard let value = core.checked_multiply(ticks, scale) else {
+            return .err(media_error.too_large)
+        }
+        return .ok(value)
+    }
+    let ns = core.floor(f64(ticks) * multiplier * f64(scale) + 0.5)
+    if !core.is_finite(ns) || ns < f64(Int.min_value) || ns >= f64(Int.max_value) {
+        return .err(media_error.too_large)
+    }
+    return .ok(Int(ns))
+}
+
+public struct Cursor {
+    private var file_: media_file.File
+    private let resilient: Bool
+    private var start_: Int = 0
+    private var search_: Int = -1
+    private let segment_: matroska_ebml.Element
+    public var tracks: core.Buffer<matroska_tracks.Track>
+    private var selected_: Int = -1
+    public var scale: Int = 1000000
+    public var duration: f64 = 0.0
+    private var first_track_cluster_: Int = -1
+    private var lace_: Lace = Lace()
+    private var previous_duration_: Int = 0
+    private var scan_target_: Int = -1
+    private var scan_cluster_: Int = 0
+    private var first_: Int = 0
+    private var pos_: Position
+    private var cues_: Int = -1
+    private var points_: core.Buffer<Point>
+    private var scanned_: core.Buffer<Point>
+    public var bytes: core.Buffer<u8>
+    public let profile: StaticString
+    public var sections: core.Buffer<matroska_ebml.Element>
+    private var directory_: Int
+    private var have_info_: Bool = false
+    private var clock_: Optional<FrameDuration> = .none
+    private var loaded_cues_: Bool = false
+    public func selected() -> Int {
+        return self.selected_
+    }
+    public mutating func select_track(_ index: Int, clock: Optional<FrameDuration> = .none)
+        -> Result<(), i32> {
+        if index < 0 || index >= self.tracks.count() {
+            return .err(media_error.invalid_input)
+        }
+        self.rewind(index, clock)
+        return .ok(())
+    }
+    public mutating func select_all() {
+        self.rewind(-1, .none)
+    }
+    private mutating func rewind(_ index: Int, _ clock: Optional<FrameDuration>) {
+        self.selected_ = index
+        self.clock_ = clock
+        self.pos_ = Position(pos: self.first_)
+        self.lace_.count = 0
+        self.lace_.index = 0
+        self.search_ = -1
+        self.points_.clear()
+        self.scanned_.clear()
+        self.loaded_cues_ = false
+        self.scan_target_ = -1
+        self.first_track_cluster_ = -1
+        self.previous_duration_ = 0
+        self.bytes.clear()
+    }
+    public mutating func child(_ parent: matroska_ebml.Element, _ at: Int)
+        -> Result<matroska_ebml.Element, i32> {
+        if at < parent.body || parent.end > self.file_.size {
+            return .err(media_error.invalid_input)
+        }
+        return matroska_ebml.next(&self.file_, at, parent.end)
+    }
+    public mutating func unsigned(_ e: matroska_ebml.Element) -> Result<u64, i32> {
+        return matroska_ebml.unsigned(&self.file_, e)
+    }
+    public mutating func read_data(_ e: matroska_ebml.Element, _ out: WriteSpan<u8>, at: Int = 0)
+        -> Result<(), i32> {
+        if at < 0 || e.body < 0 || e.end > self.file_.size || e.end < e.body || at > e.end -
+            e.body || out.count > e.end - e.body - at {
+            return .err(media_error.invalid_input)
+        }
+        return self.file_.read(e.body + at, consume out)
+    }
+    mutating func scan_directory(_ complete: Bool) -> Result<(), i32> {
+        while self.directory_ < self.segment_.end {
+            let start = self.directory_
+            let e = matroska_ebml.next(&self.file_, start, self.segment_.end, cut: self.resilient)?
+            if e.id == cluster_id {
+                if self.first_ == 0 {
+                    self.first_ = start
+                }
+                if !complete && self.have_info_ && self.tracks.count() > 0 {
+                    break
+                }
+                var end = e.end
+                if e.unknown {
+                    end = e.body
+                    while end < self.segment_.end {
+                        let child = matroska_ebml.next(&self.file_, end, self.segment_.end)?
+                        if level_one(child.id) {
+                            break
+                        }
+                        end = child.end
+                    }
+                }
+                self.directory_ = end
+                continue
+            }
+            if e.id == 0x114d9b74 {
+                self.seek_head(e)?
+            } else if e.id == 0x1c53bb6b {
+                self.cues_ = start
+            } else if e.id == 0x1549a966 {
+                self.read_info(e)?
+                self.have_info_ = true
+            } else if e.id == 0x1654ae6b {
+                var at = e.body
+                while at < e.end {
+                    let k = matroska_ebml.next(&self.file_, at, e.end)?
+                    at = k.end
+                    if k.id != 0xae {
+                        continue
+                    }
+                    if self.tracks.count() >= 256 {
+                        return .err(media_error.too_large)
+                    }
+                    let t = matroska_tracks.parse(&self.file_, k)?
+                    for old in self.tracks.span() {
+                        if old.number == t.number {
+                            return .err(media_error.invalid_input)
+                        }
+                    }
+                    if core.is_err(self.tracks.try_append(t)) {
+                        return .err(media_error.out_of_memory)
+                    }
+                }
+            }
+            if level_one(e.id) {
+                if self.sections.count() >= 65536 {
+                    return .err(media_error.too_large)
+                }
+                if core.is_err(self.sections.try_append(e)) {
+                    return .err(media_error.out_of_memory)
+                }
+            }
+            self.directory_ = e.end
+        }
+        return .ok(())
+    }
+    public mutating func index_metadata() -> Result<(), i32> {
+        return self.scan_directory(true)
+    }
+    mutating func read_info(_ g: matroska_ebml.Element) -> Result<(), i32> {
+        var pos = g.body
+        var length = 0.0
+        while pos < g.end {
+            let e = matroska_ebml.next(&self.file_, pos, g.end)?
+            pos = e.end
+            if e.id == 0x2ad7b1 {
+                self.scale = matroska_ebml.uint(&self.file_, e)?
+            }
+            if e.id == 0x4489 {
+                length = matroska_ebml.floating(&self.file_, e)?
+            }
+        }
+        if self.scale <= 0 || self.scale > 1000000000 {
+            return .err(media_error.invalid_input)
+        }
+        self.duration = length * f64(self.scale) * 1e-9
+        if self.duration > 9e9 {
+            return .err(media_error.too_large)
+        }
+        return .ok(())
+    }
+    mutating func seek_head(_ g: matroska_ebml.Element) -> Result<(), i32> {
+        var pos = g.body
+        while pos < g.end {
+            let e = matroska_ebml.next(&self.file_, pos, g.end)?
+            pos = e.end
+            if e.id != 0x4dbb {
+                continue
+            }
+            var at = e.body
+            var id = 0
+            var off = -1
+            while at < e.end {
+                let k = matroska_ebml.next(&self.file_, at, e.end)?
+                at = k.end
+                if k.id == 0x53ab {
+                    id = matroska_ebml.uint(&self.file_, k)?
+                }
+                if k.id == 0x53ac {
+                    off = matroska_ebml.uint(&self.file_, k)?
+                }
+            }
+            if id == 0x1c53bb6b && off >= 0 && off < self.segment_.end - self.segment_.body {
+                self.cues_ = self.segment_.body + off
+            }
+        }
+        return .ok(())
+    }
+    mutating func read_cues() -> Result<(), i32> {
+        let offset = self.cues_
+        let g = matroska_ebml.next(&self.file_, offset, self.segment_.end)?
+        if g.id != 0x1c53bb6b {
+            self.loaded_cues_ = true
+            return .ok(())
+        }
+        var points = core.buffer<Point>(capacity: 0)
+        if g.end - g.body > 67108864 {
+            return .err(media_error.too_large)
+        }
+        let number = self.tracks.at(self.selected_).pointee.number
+        var pos = g.body
+        while pos < g.end {
+            let point = matroska_ebml.next(&self.file_, pos, g.end)?
+            pos = point.end
+            if point.id != 0xbb {
+                continue
+            }
+            var at = point.body
+            var tick = -1
+            var offset = -1
+            while at < point.end {
+                let e = matroska_ebml.next(&self.file_, at, point.end)?
+                at = e.end
+                if e.id == 0xb3 {
+                    tick = matroska_ebml.uint(&self.file_, e)?
+                }
+                if e.id == 0xb7 {
+                    var i = e.body
+                    var track = 0
+                    var cluster = -1
+                    while i < e.end {
+                        let k = matroska_ebml.next(&self.file_, i, e.end)?
+                        i = k.end
+                        if k.id == 0xf7 {
+                            track = matroska_ebml.uint(&self.file_, k)?
+                        }
+                        if k.id == 0xf1 {
+                            cluster = matroska_ebml.uint(&self.file_, k)?
+                        }
+                    }
+                    if track == number {
+                        offset = cluster
+                    }
+                }
+            }
+            if tick >= 0 && offset >= 0 && offset < self.segment_.end - self.segment_.body {
+                record(&points, Point(tick: tick, cluster: self.segment_.body + offset))?
+            }
+        }
+        self.points_ = consume points
+        self.loaded_cues_ = true
+        return .ok(())
+    }
+    public func at_start() -> Bool {
+        return self.pos_.cluster < 0 && self.pos_.pos == self.first_
+    }
+    public func at_track_start() -> Bool {
+        return self.pos_.cluster < 0 && self.pos_.pos <= self.first_track_cluster_
+    }
+    public mutating func seek(_ seconds: f64, verify_cues: Bool = false) -> Result<(), i32> {
+        if self.selected_ < 0 || !core.is_finite(seconds) || seconds < 0 || seconds >= 9e9 {
+            return .err(media_error.invalid_input)
+        }
+        let target = Int(seconds * 1e9 / f64(self.scale))
+        if self.cues_ >= 0 && !self.loaded_cues_ {
+            if case .err(let e) = self.read_cues() {
+                if !self.resilient || e == media_error.io_error || e == media_error.out_of_memory {
+                    return .err(e)
+                }
+                self.loaded_cues_ = true
+            }
+        }
+        var best = Point(tick: -1, cluster: self.first_)
+        var verified = self.first_
+        for index in 0..<2 {
+            let points = if index == 0 { self.points_.span() } else { self.scanned_.span() }
+            var lo = 0
+            var hi = points.count
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2
+                if points[mid].tick <= target {
+                    lo = mid + 1
+                } else {
+                    hi = mid
+                }
+            }
+            if index == 1 && lo > 0 {
+                verified = points[lo - 1].cluster
+            }
+            if lo > 0 && points[lo - 1].tick > best.tick {
+                best = points[lo - 1]
+            }
+        }
+        if best.cluster != self.first_ && best.cluster != verified {
+            switch matroska_ebml.next(&self.file_, best.cluster, self.segment_.end) {
+                case .ok(let e):
+                    if e.id != cluster_id {
+                        best.cluster = verified
+                    }
+                case .err(_):
+                    best.cluster = verified
+            }
+        }
+        self.scan_target_ = if verify_cues || self.points_.count() == 0 { target } else { -1 }
+        // A VP9 cue can point at an intra-only or show-existing packet that
+        // still needs older references. Fall back to a known restart position.
+        self.scan_cluster_ = if verify_cues { verified } else { best.cluster }
+        self.pos_ = Position(pos: best.cluster)
+        self.previous_duration_ = 0
+        self.lace_.count = 0
+        self.lace_.index = 0
+        self.search_ = -1
+        return .ok(())
+    }
+    public mutating func seeking(_ inspect: Inspect) -> Result<Bool, i32> {
+        if self.scan_target_ < 0 {
+            return .ok(false)
+        }
+        for i in 0..<64 {
+            guard let b = self.next_block()? else {
+                break
+            }
+            if b.lost {
+                if i == 63 {
+                    return .ok(true)
+                }
+                continue
+            }
+            if b.block_ns / self.scale > self.scan_target_ {
+                break
+            }
+            if look(inspect, &self.file_, b)?.key {
+                self.scan_cluster_ = self.pos_.cluster
+                record(
+                    &self.scanned_,
+                    Point(tick: b.block_ns / self.scale, cluster: self.pos_.cluster)
+                )?
+            }
+            if i == 63 {
+                return .ok(true)
+            }
+        }
+        self.pos_ = Position(pos: self.scan_cluster_)
+        self.lace_.count = 0
+        self.lace_.index = 0
+        self.scan_target_ = -1
+        return .ok(false)
+    }
+    mutating func block(
+        _ e: matroska_ebml.Element,
+        _ duration_ticks: Int,
+        _ group: Optional<matroska_ebml.Element>,
+        _ independent: Bool,
+        _ discard_ns: Int
+    ) -> Result<Optional<Packet>, i32> {
+        let n = matroska_ebml.vint(&self.file_, e.body, e.end)?
+        var index = self.selected_
+        if index >= 0 {
+            if n.value != self.tracks.at(index).pointee.number {
+                if self.resilient && !self.known(n.value) {
+                    return .err(media_error.invalid_input)
+                }
+                return .ok(.none)
+            }
+        } else {
+            for i in 0..<self.tracks.count() {
+                if self.tracks.at(i).pointee.number == n.value {
+                    index = i
+                    break
+                }
+            }
+            if index < 0 {
+                return .err(media_error.invalid_input)
+            }
+        }
+        let track = self.tracks.at(index)
+        let at = e.body + n.width
+        if e.end - at < 3 || self.pos_.time < 0 {
+            return .err(media_error.invalid_input)
+        }
+        let relative = (self.file_.byte(at)? << 8) | self.file_.byte(at + 1)?
+        let flags = self.file_.byte(at + 2)?
+        if self.resilient && self.strays(Int(i16(truncating: relative)), if let g = group { g.end } else { e.end })? {
+            return .err(media_error.invalid_input)
+        }
+        let delta = track_ns(
+            Int(i16(truncating: relative)),
+            self.scale,
+            track.pointee.timestamp_scale
+        )?
+        guard let cluster = core.checked_multiply(self.pos_.time, self.scale),
+            let base = core.checked_add(cluster, delta),
+            let pts = core.checked_subtract(base, core.max(0, track.pointee.codec_delay)) else {
+            return .err(media_error.too_large)
+        }
+        let duration = track_ns(duration_ticks, self.scale, track.pointee.timestamp_scale)?
+        let simple = if let _ = group { false } else { true }
+        var packet = Packet(
+            track_index: index,
+            track_number: n.value,
+            pts: pts,
+            block_ns: base,
+            discard_padding_ns: discard_ns,
+            key: if simple { (flags & 128) != 0 } else { independent },
+            invisible: (flags & 8) != 0,
+            discardable: simple && (flags & 1) != 0,
+            group: group
+        )
+        let method = (flags >> 1) & 3
+        if method == 0 {
+            packet.offset = at + 3
+            packet.size = e.end - packet.offset
+            packet.duration = if duration > 0 { duration } else { track.pointee.duration }
+            packet.block_duration_ns = packet.duration
+            return .ok(.some(packet))
+        }
+        if at + 3 >= e.end {
+            return .err(media_error.invalid_input)
+        }
+        var pos = at + 4
+        let count = self.file_.byte(at + 3)? + 1
+        if count < 2 {
+            return .err(media_error.invalid_input)
+        }
+        var sum = 0
+        var previous = 0
+        for i in 0..<(count - 1) {
+            var size = 0
+            if method == 1 {
+                while true {
+                    if pos >= e.end {
+                        return .err(media_error.invalid_input)
+                    }
+                    let v = self.file_.byte(pos)?
+                    pos += 1
+                    size += v
+                    if size > 67108864 {
+                        return .err(media_error.too_large)
+                    }
+                    if v < 255 {
+                        break
+                    }
+                }
+            } else if method == 2 {
+                if (e.end - pos) % count != 0 {
+                    return .err(media_error.invalid_input)
+                }
+                size = (e.end - pos) / count
+            } else {
+                let v = matroska_ebml.vint(&self.file_, pos, e.end)?
+                pos += v.width
+                size = if i == 0 {
+                    v.value
+                } else { previous + v.value - ((1 << (7 * v.width - 1)) - 1) }
+            }
+            if size <= 0 || size > 67108864 || size > e.end - pos - sum {
+                return .err(media_error.invalid_input)
+            }
+            self.lace_.sizes[i] = size
+            sum += size
+            previous = size
+        }
+        let last = e.end - pos - sum
+        if last <= 0 || last > 67108864 {
+            return .err(media_error.invalid_input)
+        }
+        self.lace_.sizes[count - 1] = last
+        self.lace_.packet = packet
+        self.lace_.offset = pos
+        self.lace_.times[0] = 0
+        self.lace_.timed = track.pointee.duration > 0
+        var payload = pos
+        for i in 0..<count {
+            var length = track.pointee.duration
+            if let clock = self.clock_ {
+                switch clock(&self.file_, payload, self.lace_.sizes[i]) {
+                    case .ok(let n):
+                        length = n
+                    case .err(let e):
+                        if e != media_error.invalid_input && e != media_error.unsupported {
+                            return .err(e)
+                        }
+                }
+                self.lace_.timed = true
+            } else if duration > 0 {
+                let remainder = duration % count
+                length = duration / count + (
+                    (i + 1) * remainder / count - i * remainder / count
+                )
+            }
+            guard length >= 0, let end = core.checked_add(self.lace_.times[i], length) else {
+                return .err(media_error.too_large)
+            }
+            self.lace_.times[i + 1] = end
+            payload += self.lace_.sizes[i]
+        }
+        if pts > Int.max_value - self.lace_.times[count] || base > Int.max_value -
+            self.lace_.times[count] {
+            return .err(media_error.too_large)
+        }
+        self.lace_.index = 0
+        self.lace_.count = count
+        return .ok(.some(self.lace_.pop()))
+    }
+    mutating func next_block() -> Result<Optional<Packet>, i32> {
+        if self.lace_.index < self.lace_.count {
+            return .ok(.some(self.lace_.pop()))
+        }
+        if self.search_ < 0 {
+            switch self.parse_block() {
+                case .ok(let block):
+                    return .ok(block)
+                case .err(let e):
+                    if !self.resilient || (e != media_error.invalid_input && e != media_error.unsupported &&
+                        e != media_error.too_large) {
+                        return .err(e)
+                    }
+            }
+            self.lace_.count = 0
+            self.lace_.index = 0
+            let limit = if self.pos_.cluster >= 0 { self.pos_.end } else { self.segment_.end }
+            if self.pos_.pos <= self.start_ || !self.stands(self.pos_.pos, limit)? {
+                self.search_ = self.start_ + 1
+            }
+        }
+        if self.search_ >= 0 {
+            self.search()?
+        }
+        return .ok(.some(Packet(track_index: self.selected_, offset: self.pos_.pos, lost: true)))
+    }
+    mutating func search() -> Result<(), i32> {
+        let stop = core.min(self.segment_.end, self.search_ + 1048576)
+        let inside = self.pos_.cluster >= 0 && self.pos_.time >= 0
+        for at in self.search_..<stop {
+            let b = self.file_.byte(at)?
+            if b == 0x1f {
+                if at + 4 < self.segment_.end && self.file_.byte(at + 1)? == 0x43 && self.file_.byte(at + 2)? == 0xb6 &&
+                    self.file_.byte(at + 3)? == 0x75 && self.stands(at, self.segment_.end)? {
+                    self.pos_ = Position(pos: at)
+                    self.search_ = -1
+                    return .ok(())
+                }
+            } else if b == 0xe7 {
+                if self.dates(at)? {
+                    self.pos_ = Position(pos: at, cluster: at, end: self.segment_.end, unknown: true)
+                    self.search_ = -1
+                    return .ok(())
+                }
+            } else if (b == 0xa3 || b == 0xa0) && inside && at < self.pos_.end {
+                // Its time counts from the cluster, so it must be in the same one.
+                if self.holds(at, self.pos_.end)? {
+                    self.pos_.pos = at
+                    self.search_ = -1
+                    return .ok(())
+                }
+            }
+        }
+        self.search_ = stop
+        if stop >= self.segment_.end {
+            self.pos_ = Position(pos: self.segment_.end)
+            self.search_ = -1
+        }
+        return .ok(())
+    }
+    mutating func element(_ at: Int, _ limit: Int) -> Result<Optional<matroska_ebml.Element>, i32> {
+        switch matroska_ebml.next(&self.file_, at, limit, cut: true) {
+            case .ok(let e):
+                return .ok(if familiar(e.id) { .some(e) } else { .none })
+            case .err(let e):
+                return if e == media_error.io_error { .err(e) } else { .ok(.none) }
+        }
+    }
+    mutating func stands(_ at: Int, _ limit: Int) -> Result<Bool, i32> {
+        if at == limit {
+            return .ok(true)
+        }
+        if let _ = self.element(at, limit)? {
+            return .ok(true)
+        }
+        return .ok(false)
+    }
+    mutating func holds(_ at: Int, _ limit: Int) -> Result<Bool, i32> {
+        guard let e = self.element(at, limit)? else {
+            return .ok(false)
+        }
+        var body = e.body
+        if e.id == 0xa0 {
+            guard case .ok(let k) = matroska_ebml.next(&self.file_, body, e.end) else {
+                return .ok(false)
+            }
+            if k.id != 0xa1 {
+                return .ok(false)
+            }
+            body = k.body
+        } else if e.id != 0xa3 {
+            return .ok(false)
+        }
+        guard case .ok(let n) = matroska_ebml.vint(&self.file_, body, e.end) else {
+            return .ok(false)
+        }
+        if !self.known(n.value) || body + n.width + 3 >= e.end || (self.file_.byte(body + n.width + 2)? & 0x70) != 0 {
+            return .ok(false)
+        }
+        return self.stands(e.end, limit)
+    }
+    mutating func dates(_ at: Int) -> Result<Bool, i32> {
+        guard let e = self.element(at, self.segment_.end)? else {
+            return .ok(false)
+        }
+        if e.end - e.body < 1 || e.end - e.body > 8 {
+            return .ok(false)
+        }
+        return self.holds(e.end, self.segment_.end)
+    }
+    mutating func cluster_time(_ at: Int) -> Result<Optional<Int>, i32> {
+        guard let c = self.element(at, self.segment_.end)? else {
+            return .ok(.none)
+        }
+        if c.id != cluster_id {
+            return .ok(.none)
+        }
+        guard let e = self.element(c.body, c.end)? else {
+            return .ok(.none)
+        }
+        if e.id != 0xe7 {
+            return .ok(.none)
+        }
+        if case .ok(let time) = matroska_ebml.uint(&self.file_, e) {
+            return .ok(.some(time))
+        }
+        return .ok(.none)
+    }
+    mutating func strays(_ relative: Int, _ behind: Int) -> Result<Bool, i32> {
+        if behind >= self.pos_.end {
+            return .ok(false)
+        }
+        guard let e = self.element(behind, self.pos_.end)? else {
+            return .ok(false)
+        }
+        if e.id != 0xa3 {
+            return .ok(false)
+        }
+        guard case .ok(let n) = matroska_ebml.vint(&self.file_, e.body, e.end) else {
+            return .ok(false)
+        }
+        let at = e.body + n.width
+        if at + 3 >= e.end {
+            return .ok(false)
+        }
+        let later = Int(i16(truncating: (self.file_.byte(at)? << 8) | self.file_.byte(at + 1)?))
+        return .ok(relative - later > misplaced / self.scale)
+    }
+    func known(_ number: Int) -> Bool {
+        for t in self.tracks.span() {
+            if t.number == number {
+                return true
+            }
+        }
+        return false
+    }
+    // A block with a wrong size covers the ones behind it. Without an element
+    // where it ends, look for one inside. If there is none, only what follows
+    // is damaged.
+    mutating func confirm(_ e: matroska_ebml.Element, _ limit: Int) -> Result<(), i32> {
+        if !self.resilient || self.stands(e.end, limit)? {
+            return .ok(())
+        }
+        for at in (e.body + 4)..<core.max(e.body + 4, e.end) {
+            let b = self.file_.byte(at)?
+            if (b == 0xa3 || b == 0xa0) && self.holds(at, limit)? {
+                self.pos_.pos = at
+                return .err(media_error.invalid_input)
+            }
+        }
+        return .ok(())
+    }
+    mutating func parse_block() -> Result<Optional<Packet>, i32> {
+        while self.pos_.pos < self.segment_.end {
+            let pos = self.pos_.pos
+            if pos >= self.pos_.end {
+                self.pos_.cluster = -1
+            }
+            let limit = if self.pos_.cluster >= 0 { self.pos_.end } else { self.segment_.end }
+            self.start_ = pos
+            let e = matroska_ebml.next(&self.file_, pos, limit, cut: self.resilient)?
+            if self.resilient && !familiar(e.id) && !self.stands(e.end, limit)? {
+                return .err(media_error.invalid_input)
+            }
+            self.pos_.pos = e.end
+            if self.pos_.unknown && level_one(e.id) {
+                self.pos_.cluster = -1
+                self.pos_.unknown = false
+            }
+            if e.id == cluster_id {
+                if self.pos_.cluster >= 0 && !self.pos_.unknown && !self.resilient {
+                    return .err(media_error.invalid_input)
+                }
+                self.pos_ = Position(pos: e.body, cluster: pos, end: e.end, unknown: e.unknown)
+                continue
+            }
+            if e.id == 0x1c53bb6b {
+                if self.points_.count() == 0 {
+                    self.cues_ = pos
+                }
+                continue
+            }
+            if self.pos_.cluster < 0 {
+                continue
+            }
+            if e.id == 0xe7 {
+                self.pos_.time = matroska_ebml.uint(&self.file_, e)?
+                if self.resilient && self.pos_.cluster >= 0 && !self.pos_.unknown && self.pos_.end < self.segment_.end {
+                    if let later = self.cluster_time(self.pos_.end)? {
+                        if self.pos_.time > later && self.pos_.time - later > misplaced / self.scale {
+                            self.pos_.pos = self.pos_.end
+                            return .err(media_error.invalid_input)
+                        }
+                    }
+                }
+            } else if e.id == 0xa3 {
+                self.confirm(e, limit)?
+                if let block = self.block(e, 0, .none, false, 0)? {
+                    return .ok(.some(block))
+                }
+            } else if e.id == 0xa0 {
+                self.confirm(e, limit)?
+                var at = e.body
+                var payload: Optional<matroska_ebml.Element> = .none
+                var duration = 0
+                var padding = 0
+                var independent = true
+                while at < e.end {
+                    let k = matroska_ebml.next(&self.file_, at, e.end)?
+                    at = k.end
+                    if k.id == 0xa1 {
+                        payload = .some(k)
+                    } else if k.id == 0xfb {
+                        independent = false
+                    } else if k.id == 0x75a2 {
+                        padding = matroska_ebml.sint(&self.file_, k)?
+                    } else if k.id == 0x9b {
+                        duration = matroska_ebml.uint(&self.file_, k)?
+                    }
+                }
+                if let k = payload {
+                    if let block = self.block(k, duration, .some(e), independent, padding)? {
+                        return .ok(.some(block))
+                    }
+                }
+            }
+        }
+        return .ok(.none)
+    }
+    public mutating func playback_origin() -> Result<f64, i32> {
+        assert(self.selected_ == -1)
+        guard let packet = self.first_packet()? else { return .ok(0.0) }
+        // An Opus block can precede an earlier raw timestamp on another track
+        // because its presentation time includes CodecDelay.
+        return .ok(f64(core.max(0, packet.pts)) / 1e9)
+    }
+    public mutating func track_origin_ns() -> Result<Int, i32> {
+        guard let packet = self.first_packet()? else { return .ok(0) }
+        return .ok(packet.block_ns)
+    }
+    mutating func first_packet() -> Result<Optional<Packet>, i32> {
+        let saved = self.pos_
+        let lace = self.lace_
+        defer {
+            self.pos_ = saved
+            self.lace_ = lace
+            self.search_ = -1
+        }
+        guard let b = self.next_block()? else {
+            return .ok(.none)
+        }
+        self.first_track_cluster_ = self.pos_.cluster
+        return .ok(.some(b))
+    }
+    public mutating func scan_packet_seek(independent_frames: Bool = false) -> Result<Bool, i32> {
+        if self.scan_target_ < 0 {
+            return .ok(false)
+        }
+        for i in 0..<64 {
+            guard let block = self.next_block()? else {
+                break
+            }
+            if block.lost {
+                if i == 63 {
+                    return .ok(true)
+                }
+                continue
+            }
+            if block.block_ns / self.scale > self.scan_target_ {
+                break
+            }
+            if independent_frames || block.key {
+                self.scan_cluster_ = self.pos_.cluster
+                self.record_cluster(block.block_ns / self.scale)?
+            }
+            if i == 63 {
+                return .ok(true)
+            }
+        }
+        self.pos_ = Position(pos: self.scan_cluster_)
+        self.lace_.count = 0
+        self.lace_.index = 0
+        self.scan_target_ = -1
+        return .ok(false)
+    }
+    mutating func record_cluster(_ tick: Int) -> Result<(), i32> {
+        let n = self.scanned_.count()
+        if n > 0 && self.scanned_.at(n - 1).pointee.cluster >= self.pos_.cluster {
+            return .ok(())
+        }
+        return record(&self.scanned_, Point(tick: tick, cluster: self.pos_.cluster))
+    }
+    public func block_position() -> Optional<BlockPosition> {
+        if self.lace_.index < self.lace_.count { return .none }
+        return .some(BlockPosition(pos: self.pos_))
+    }
+    public mutating func restore_block(_ saved: BlockPosition) {
+        self.search_ = -1
+        self.pos_ = saved.pos
+        self.lace_.count = 0
+        self.lace_.index = 0
+        self.scan_target_ = -1
+    }
+    public mutating func read_at(_ offset: Int, _ out: WriteSpan<u8>) -> Result<(), i32> {
+        return self.file_.read(offset, consume out)
+    }
+    package mutating func scan_batch() -> Result<Bool, i32> {
+        return self.scan_packet_seek()
+    }
+    package mutating func release_track() {
+        self.selected_ = -1
+    }
+    package func position_offset() -> Int {
+        return self.pos_.pos
+    }
+    package mutating func go_to_start() {
+        self.search_ = -1
+        self.pos_ = Position(pos: self.first_)
+        self.lace_.count = 0
+        self.lace_.index = 0
+        self.scan_target_ = -1
+    }
+    public mutating func next_packet_header() -> Result<Optional<Packet>, i32> {
+        return self.next_block()
+    }
+    public mutating func packet_prefix(_ offset: Int) -> Result<u8,i32> {
+        return .ok(u8(self.file_.byte(offset)?))
+    }
+    public mutating func read_payload(_ packet: Packet) -> Result<(),i32> {
+        if packet.size == 0 { self.bytes.clear(); return .ok(()) }
+        return self.file_.packet(packet.offset,packet.size,&self.bytes)
+    }
+    public func lace_size(_ index: Int) -> Int {
+        assert(index >= 0 && index < self.lace_.count)
+        return self.lace_.sizes[index]
+    }
+    public mutating func next_packet() -> Result<Optional<Packet>, i32> {
+        while self.scan_packet_seek()? {
+        }
+        guard let p = self.next_block()? else {
+            return .ok(.none)
+        }
+        if self.selected_ >= 0 && p.key {
+            self.record_cluster(p.block_ns / self.scale)?
+        }
+        self.read_payload(p)?
+        return .ok(.some(p))
+    }
+    public mutating func next_video(_ inspect: Inspect) -> Result<Optional<VideoPacket>, i32> {
+        if self.selected_ < 0 {
+            return .err(media_error.unsupported)
+        }
+        guard let block = self.next_block()? else {
+            return .ok(.none)
+        }
+        if block.lost {
+            return .ok(.some(VideoPacket(pts: 0, fault: media_error.invalid_input)))
+        }
+        if block.lace_count > 1 && block.duration == 0 {
+            return .err(media_error.unsupported)
+        }
+        let tag = look(inspect, &self.file_, block)?
+        self.file_.packet(block.offset, block.size, &self.bytes)?
+        if tag.fault != 0 {
+            return .ok(.some(VideoPacket(pts: block.pts, fault: tag.fault)))
+        }
+        if tag.key {
+            record(
+                &self.scanned_,
+                Point(tick: block.block_ns / self.scale, cluster: self.pos_.cluster)
+            )?
+        }
+        var duration = if block.duration > 0 {
+            block.duration
+        } else { self.tracks.at(self.selected_).pointee.duration }
+        if !block.invisible && tag.show && duration == 0 {
+            let saved = self.pos_
+            let lace = self.lace_
+            defer {
+                self.pos_ = saved
+                self.lace_ = lace
+                self.search_ = -1
+            }
+            while let following = self.next_block()? {
+                if following.lost {
+                    break
+                }
+                if !following.invisible &&
+                    look(inspect, &self.file_, following)?.show {
+                    let later = following.pts
+                    let now = block.pts
+                    if later > now {
+                        if now < 0 && later > Int.max_value + now {
+                            return .err(media_error.too_large)
+                        }
+                        duration = later - now
+                    }
+                    break
+                }
+            }
+            if duration == 0 {
+                duration = self.previous_duration_
+            }
+        }
+        if duration > 0 && !block.invisible && tag.show {
+            self.previous_duration_ = duration
+        }
+        return .ok(
+            .some(
+                VideoPacket(
+                    pts: block.pts,
+                    duration: duration,
+                    invisible: block.invisible || !tag.show
+                )
+            )
+        )
+    }
+}
+
+func look(_ inspect: Inspect, _ file: inout media_file.File, _ b: Packet) -> Result<FrameFlags, i32> {
+    switch inspect(&file, b.offset, b.size) {
+        case .ok(let tag):
+            return .ok(tag)
+        case .err(let e):
+            if e != media_error.invalid_input && e != media_error.unsupported {
+                return .err(e)
+            }
+            return .ok(FrameFlags(key: false, show: true, fault: e))
+    }
+}
+
+func record(_ points: inout core.Buffer<Point>, _ p: Point) -> Result<(), i32> {
+    if points.count() > 0 && p.tick <= points.at(points.count() - 1).pointee.tick {
+        return .ok(())
+    }
+    if points.count() >= 2000000 {
+        return .err(media_error.too_large)
+    }
+    switch points.try_append(p) {
+        case .ok(_):
+            return .ok(())
+        case .err(_):
+            return .err(media_error.out_of_memory)
+    }
+}
+
+func familiar(_ id: Int) -> Bool {
+    return level_one(id) || id == 0xa3 || id == 0xa0 || id == 0xe7 || id == 0xab || id == 0xa7 || id == 0xec || id == 0xbf ||
+        id == 0xaf || id == 0x5854
+}
+func level_one(_ id: Int) -> Bool {
+    return id == cluster_id || id == 0x114d9b74 || id == 0x1549a966 || id == 0x1654ae6b || id ==
+        0x1c53bb6b || id == 0x1941a469 || id == 0x1043a770 || id == 0x1254c367
+}
+
+struct Header {
+    let end: Int = 0
+    let profile: StaticString = ""
+}
+
+func header(_ f: inout media_file.File) -> Result<Header, i32> {
+    if f.size < 4 || f.byte(0)? != 0x1a || f.byte(1)? != 0x45 || f.byte(2)? != 0xdf ||
+        f.byte(3)? != 0xa3 {
+        return .ok(Header())
+    }
+    let root = matroska_ebml.next(&f, 0, f.size)?
+    if root.end > 65536 {
+        return .err(media_error.invalid_input)
+    }
+    var at = root.body
+    var profile: StaticString = ""
+    var found = false
+    var read_version = 1
+    var doc_read_version = 1
+    while at < root.end {
+        let e = matroska_ebml.next(&f, at, root.end)?
+        at = e.end
+        if e.id == 0x4282 {
+            if found {
+                return .err(media_error.invalid_input)
+            }
+            found = true
+            if matroska_ebml.equals(&f, e, "webm")? {
+                profile = "webm"
+            } else if matroska_ebml.equals(&f, e, "matroska")? {
+                profile = "matroska"
+            }
+        } else if e.id == 0x42f7 {
+            read_version = matroska_ebml.uint(&f, e)?
+        } else if e.id == 0x4285 {
+            doc_read_version = matroska_ebml.uint(&f, e)?
+        }
+    }
+    if core.string_bytes(profile).count == 0 {
+        return .ok(Header())
+    }
+    if read_version != 1 || doc_read_version < 1 || doc_read_version > 4 {
+        return .err(media_error.unsupported)
+    }
+    return .ok(Header(end: root.end, profile: profile))
+}
+
+public unsafe func matches(_ path: ReadSpan<u8>) -> Result<Bool, i32> {
+    var f = media_file.open(path)?
+    return .ok(header(&f)?.end > 0)
+}
+
+public unsafe func open(_ path: ReadSpan<u8>, resilient: Bool = false) -> Result<Cursor, i32> {
+    var f = media_file.open(path)?
+    let h = header(&f)?
+    if h.end == 0 {
+        return .err(media_error.unsupported)
+    }
+    var segment = matroska_ebml.next(&f, h.end, f.size, cut: resilient)?
+    while segment.id == 0xec || segment.id == 0xbf {
+        segment = matroska_ebml.next(&f, segment.end, f.size, cut: resilient)?
+    }
+    if segment.id != 0x18538067 {
+        return .err(media_error.invalid_input)
+    }
+    var c = Cursor(
+        file_: consume f,
+        resilient: resilient,
+        segment_: segment,
+        tracks: core.buffer<matroska_tracks.Track>(capacity: 4),
+        pos_: Position(pos: segment.body),
+        points_: core.buffer<Point>(capacity: 0),
+        scanned_: core.buffer<Point>(capacity: 0),
+        bytes: core.buffer<u8>(capacity: 0),
+        profile: h.profile,
+        sections: core.buffer<matroska_ebml.Element>(capacity: 8),
+        directory_: segment.body
+    )
+    c.scan_directory(false)?
+    if c.first_ == 0 {
+        c.first_ = segment.end
+    }
+    c.pos_ = Position(pos: c.first_)
+    return .ok(consume c)
+}

@@ -1,0 +1,41 @@
+import core
+import raw
+import simd
+import system
+
+@inline(.never) func adjacent(_ pixels: ReadSpan<u8>, _ start: Int) -> u32 {
+    if pixels.count < 9 || start < 0 || start > pixels.count-9 { return 0 }
+    let left = simd.load<u8,8>(pixels,at: start)
+    let right = simd.load<u8,8>(pixels,at: start+1)
+    var sum = u32(0)
+    for i in 0..<8 { sum &+= u32(left.lanes[i]) &* u32(right.lanes[i]) }
+    return sum
+}
+
+@inline(.never) func fixed_row(_ pixels: ReadSpan<u8>, _ start: Int) -> u32 {
+    if pixels.count < 9 || start < 0 || start > pixels.count-9 { return 0 }
+    let row = raw.read_value<[u8;9]>(pixels,at: start)
+    var sum = u32(0)
+    for i in 0..<8 { sum &+= u32(row[i]) &* u32(row[i+1]) }
+    return sum
+}
+
+func run() -> Result<Int,system.Error> uses system.Environment {
+    let args = system.Environment.arguments(allocator: core.allocator())?
+    for a in 0..<args.count() {
+        let pixels = args[a].span()
+        for start in -1..<(pixels.count+1) {
+            var expected = u32(0)
+            if start >= 0 && start+8 < pixels.count {
+                for i in 0..<8 { expected += u32(pixels[start+i])*u32(pixels[start+i+1]) }
+            }
+            assert(adjacent(pixels,start) == expected)
+            assert(fixed_row(pixels,start) == expected)
+        }
+    }
+    return .ok(0)
+}
+
+func main() -> Int {
+    switch run() { case .ok(let n): return n; case .err(_): return 1 }
+}

@@ -1,0 +1,97 @@
+import core
+import hevc_filter
+import hevc_slice
+
+func expected<T: core.UnsignedInteger, const Depth: Int>(_ src: ReadSpan<T>, _ w: Int, _ h: Int, _ x: Int, _ y: Int,
+    _ size: Int, _ k: Int, _ entries: ReadSpan<hevc_filter.Sao>, _ grid: ReadSpan<hevc_filter.Cell>,
+    _ owners: ReadSpan<Int>, _ regions: ReadSpan<hevc_slice.Region>, _ bypass: Bool, _ multiple: Bool) -> T {
+    let cols = (w+size-1)/size; let ci = (y/size)*cols+x/size
+    let s = entries[ci]; let v = src[y*w+x]; let sub = if k == 0 { 1 } else { 2 }
+    if s.kind[k] == 0 || (bypass && grid[(y*sub/4)*(w*sub/4)+x*sub/4].bypass) { return v }
+    var offset = 0
+    if s.kind[k] == 1 {
+        for j in 0..<4 {
+            if Int(v)>>(Depth-5) == (s.class_[k]+j)%32 { offset = s.offsets[4*k+j] }
+        }
+    } else {
+        let direction = s.class_[k]; var category = 2
+        for side in [-1,1] {
+            let nx = x+(if direction == 1 { 0 } else { side })
+            let ny = y+(if direction == 0 { 0 } else if direction == 3 { -side } else { side })
+            if nx < 0 || nx >= w || ny < 0 || ny >= h { return v }
+            if multiple {
+                let a = owners[ci]; let b = owners[(ny/size)*cols+nx/size]
+                if a != b && !regions[core.max(a,b)].across { return v }
+            }
+            let neighbor = src[ny*w+nx]
+            if v < neighbor { category -= 1 } else if v > neighbor { category += 1 }
+        }
+        if category == 2 { return v }
+        offset = s.offsets[4*k+(if category < 2 { category } else { category-1 })]
+    }
+    return T(core.clamp(Int(v)+offset,lower: 0,upper: (1<<Depth)-1))
+}
+
+func check<T: core.UnsignedInteger, const Depth: Int, const Multiple: Int>(_ ctu: Int = 16, _ width: Int = 88, _ height: Int = 72) {
+    let rows = (height+ctu-1)/ctu; let count = rows*((width+ctu-1)/ctu)
+    let first = core.min(8,(count+2)/3); let second = core.min(16,(2*count+2)/3)
+    let regions = [hevc_slice.Region(end: first),hevc_slice.Region(start: first,end: second,across: false),
+        hevc_slice.Region(start: second,end: count,across: true)]
+    var owners = [0;30]; var grid = [hevc_filter.Cell();396]
+    for ci in 0..<count { owners[ci] = if ci < first { 0 } else if ci < second { 1 } else { 2 } }
+    for i in 0..<396 { grid[i].bypass = (i%7 == 0 || i%13 == 1) }
+    let limit = (1<<Depth)-1
+    for k in 0..<3 {
+        let sub = if k == 0 { 1 } else { 2 }; let w = width/sub; let h = height/sub; let size = ctu/sub
+        var src = [T(0);6336]
+        for y in 0..<h { for x in 0..<w {
+            let n = y*w+x
+            src[n] = T(if n%11 == 0 { 0 } else if n%13 == 0 { limit } else { ((x/2)*37+(y/2)*157+(x*y)%23)&limit })
+        } }
+        var seams = [T(0);704]; let seam_count = 2*w*(rows-1); let data = core.read_span(src)
+        hevc_filter.save_seams(inout seams[0..<seam_count],data[0..<(w*h)],w,size)
+        let saved = core.read_span(seams)
+        for phase in 0..<7 {
+            var entries = [hevc_filter.Sao();30]
+            for ci in 0..<count {
+                let mode = if phase == 6 { if ci%2 == 0 { 0 } else { 5 } } else { (phase+ci)%6 }
+                entries[ci].kind[k] = if mode == 0 { 0 } else if mode == 1 { 1 } else { 2 }
+                entries[ci].class_[k] = if mode == 1 { (31+ci+phase*7)&31 } else { core.max(0,mode-2) }
+                let delta = (1<<(Depth-5))-1
+                let offsets = if mode == 1 { [-delta,delta,1,-1] } else { [delta,1,-1,-delta] }
+                for i in 0..<4 { entries[ci].offsets[4*k+i] = offsets[i] }
+            }
+            for bypass in [false,true] {
+                var dst = src
+                var start = 0
+                while start < w*h {
+                    let end = core.min(start+2*size*w,w*h)
+                    hevc_filter.offset<T,Depth,Multiple>(inout dst[start..<end],core.read_span(src),w,h,size,k,
+                        core.read_span(entries),core.read_span(grid),core.read_span(owners),core.read_span(regions),start,bypass)
+                    start = end
+                }
+                // Run the in-place filter bottom-up, with each row in a separate
+                // call, so reads across worker boundaries must use saved samples.
+                var in_place = src
+                for i in 0..<rows {
+                    let begin = (rows-1-i)*size*w; let end = core.min(begin+size*w,w*h)
+                    hevc_filter.offset_band<T,Depth,Multiple>(inout in_place[begin..<end],saved[0..<seam_count],
+                        w,h,size,k,core.read_span(entries),core.read_span(grid),core.read_span(owners),core.read_span(regions),begin,bypass)
+                }
+                for y in 0..<h { for x in 0..<w {
+                    let value = expected<T,Depth>(core.read_span(src),w,h,x,y,size,k,core.read_span(entries),
+                        core.read_span(grid),core.read_span(owners),core.read_span(regions),bypass,Multiple != 0)
+                    assert(dst[y*w+x] == value && in_place[y*w+x] == value)
+                } }
+            }
+        }
+    }
+}
+func main() -> Int {
+    check<u8,8,0>(); check<u8,8,1>()
+    check<u16,9,0>(); check<u16,9,1>()
+    check<u16,10,0>(); check<u16,10,1>()
+    check<u8,8,1>(64,88,72); check<u16,10,1>(32,88,72)
+    check<u16,9,0>(64,8,72); check<u8,8,0>(16,24,8)
+    return 0
+}

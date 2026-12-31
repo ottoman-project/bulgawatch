@@ -1,0 +1,59 @@
+import core
+
+public enum Scaler: core.Equatable {
+    case bilinear
+    case lanczos3
+    case ewa_lanczossharp
+}
+
+public enum Dither: core.Equatable {
+    case none
+    case ordered
+    case blue_noise
+}
+
+public enum Downscale: core.Equatable {
+    case direct
+    case staged
+}
+
+public enum Gamut: core.Equatable {
+    case clip
+    case compress
+}
+
+public struct Settings {
+    public var scaler: Scaler
+    public var dither: Dither
+    public var downscale: Downscale
+    public var antiring: f32
+    public var deband: Bool
+    public var deband_strength: f32 = 3.0
+    public var deband_radius: i32 = 16
+    public var deband_grain: f32 = 0.0
+    public var chroma_cubic: Bool = false
+    public var sigmoid: Bool = false
+    public var output_float: Bool = false
+    public var native_hdr: Bool = false
+    public var tone_curve: u32 = 0
+    public var percentile: f64 = 100.0
+    public var hdr: Bool
+    public var hdr_auto: Bool = false
+    public var hdr_adaptive: Bool
+    public var hdr_peak: f64
+    public var gamut: Gamut
+}
+
+public func settings() -> Settings {
+    return Settings(
+        scaler: .bilinear,
+        dither: .ordered,
+        downscale: .direct,
+        antiring: 0.0,
+        deband: false,
+        hdr: false,
+        hdr_adaptive: false,
+        hdr_peak: 0.0,
+        gamut: .clip
+    )
+}

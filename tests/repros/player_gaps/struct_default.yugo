@@ -1,0 +1,5 @@
+import core
+struct Picture { var pixels: core.Buffer<u8> }
+func empty() -> Picture { return Picture(pixels: core.buffer<u8>(capacity: 0)) }
+func show(_ picture: Picture = empty()) -> Int { return picture.pixels.count() }
+func main() { print(show()) }

@@ -1,0 +1,80 @@
+import core
+import codec_picture
+import codec_workers
+import media_error
+
+public struct Frame {
+    public let format: codec_picture.Format
+    public let tag: Int
+    public let fields: Int
+    public let rate_num: Int
+    public let rate_den: Int
+}
+public struct Decoder {
+    package var sequence: Sequence = Sequence()
+    private var older: core.Buffer<u8>
+    private var latest: core.Buffer<u8>
+    private var scratch: core.Buffer<u8>
+    private var workers: codec_workers.Team
+    private let parallel: Bool
+    private var delayed: Optional<Frame> = .none
+    private var references: Int = 0
+    private var output: Int = -1
+    private var ended: Bool = false
+    package var leading: Bool = false
+
+    public func pixels() -> ReadSpan<u8> from self {
+        if self.output < 0 { let empty = self.scratch.span(); return empty[0..<0] }
+        if self.output == 1 { return self.older.span() }
+        if self.output == 2 { return self.latest.span() }
+        return self.scratch.span()
+    }
+    public mutating func flush() {
+        self.output = -1
+        self.sequence = Sequence()
+        self.delayed = .none
+        self.references = 0
+        self.ended = false
+        self.leading = false
+    }
+    public mutating func drain() -> Optional<Frame> {
+        self.output = if let _ = self.delayed { 2 } else { -1 }
+        return core.replace(&self.delayed,.none)
+    }
+    package func configuration() -> Sequence {
+        return if self.ended { Sequence() } else { self.sequence }
+    }
+    public mutating func decode(_ data: ReadSpan<u8>, tag: Int = 0) -> Result<Optional<Frame>,i32> {
+        self.output = -1
+        var s = self.configuration()
+        let h = parse(data,&s)?
+        return self.picture(data,s,h,tag)
+    }
+    package mutating func picture(_ data: ReadSpan<u8>, _ s: borrowing Sequence, _ h: borrowing Header,
+        _ tag: Int) -> Result<Optional<Frame>,i32> {
+        self.output = -1
+        let frame = Frame(format: s.format,tag: tag,fields: h.fields,rate_num: s.num,rate_den: s.den)
+        let changed = s.format.width != self.sequence.format.width || s.format.height != self.sequence.format.height ||
+            s.format.coded_height != self.sequence.format.coded_height || self.ended
+        if h.kind == 3 && self.leading { return .ok(.none) }
+        if h.kind != 1 && (changed || self.references < h.kind-1) { return .err(media_error.invalid_input) }
+        let past = if h.kind == 3 { self.older.span() } else { self.latest.span() }
+        let ended = reconstruct(data,s,h,&self.scratch,past,self.latest.span(),&self.workers,self.parallel)?
+        self.sequence = s
+        self.ended = ended
+        if h.kind == 3 {
+            self.output = 0
+            return .ok(.some(frame))
+        }
+        self.leading = h.kind == 1 && (h.broken || (self.leading && self.references == 0))
+        self.references = if changed || h.closed || h.broken { 1 } else { core.min(2,self.references+1) }
+        core.swap(&self.older,&self.latest)
+        core.swap(&self.latest,&self.scratch)
+        if let _ = self.delayed { self.output = 1 }
+        return .ok(core.replace(&self.delayed,.some(frame)))
+    }
+}
+public func create(parallel: Bool = true) -> Decoder {
+    return Decoder(older: core.buffer<u8>(capacity: 0),latest: core.buffer<u8>(capacity: 0),
+        scratch: core.buffer<u8>(capacity: 0),workers: codec_workers.team(),parallel: parallel)
+}

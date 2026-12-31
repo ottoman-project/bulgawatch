@@ -1,0 +1,21 @@
+// By-element multiplies of 16-bit lanes accept only v0 to v15 for the lane
+// operand. The ninth vector declared gets v16, and the assembler rejects it.
+unsafe module
+asm func sum(p: x) {
+    var a0, a1, a2, a3, a4, a5, a6, a7, lane, out: v
+    ldp a0.q, a1.q, [p]
+    ldp a2.q, a3.q, [p]
+    ldp a4.q, a5.q, [p]
+    ldp a6.q, a7.q, [p]
+    ldr lane.q, [p]
+    smull out.4s, a0.4h, lane.h[0]
+    smlal out.4s, a1.4h, lane.h[1]
+    smlal out.4s, a2.4h, lane.h[2]
+    smlal out.4s, a3.4h, lane.h[3]
+    smlal out.4s, a4.4h, lane.h[4]
+    smlal out.4s, a5.4h, lane.h[5]
+    smlal out.4s, a6.4h, lane.h[6]
+    smlal out.4s, a7.4h, lane.h[7]
+    str out.q, [p]
+}
+func main() -> i32 { var t = [i16(1);64]; let p: *mut i16 = &t[0]; asm { sum(p) }; return 0 }

@@ -1,0 +1,121 @@
+asm func cdef_fetch(row: v, at: x, pitch: x, const wide: Bool) {
+    const if wide { ldr row.q, [at] } else {
+        var next: v
+        ldr row.d, [at]
+        ldr next.d, [at, pitch]
+        zip1 row.2d, row.2d, next.2d
+    }
+}
+
+asm func cdef_constrain(sum: v, tap: v, center: v, limit: v, shift: v) {
+    var gap, room, less: v
+    uabd gap.8h, tap.8h, center.8h
+    ushl gap.8h, gap.8h, shift.8h
+    uqsub room.8h, limit.8h, gap.8h
+    neg less.8h, room.8h
+    sub gap.8h, tap.8h, center.8h
+    smin gap.8h, gap.8h, room.8h
+    smax gap.8h, gap.8h, less.8h
+    add sum.8h, sum.8h, gap.8h
+}
+asm func cdef_range(least: v, most: v, tap: v, missing: v, const edge: Bool) {
+    smin least.8h, least.8h, tap.8h
+    const if edge {
+        var absent: v
+        cmeq absent.8h, tap.8h, missing.8h
+        bic absent.16b, tap.16b, absent.16b
+        smax most.8h, most.8h, absent.8h
+    } else { smax most.8h, most.8h, tap.8h }
+}
+
+asm func cdef_pair(part: v, src: x, offset: x, pitch: x, center: v, limit: v, shift: v, least: v, most: v, missing: v,
+    const range: Bool, const edge: Bool, const wide: Bool) {
+    var a, b: v
+    var p, q: x
+    add p, src, offset
+    sub q, src, offset
+    cdef_fetch(a,p,pitch,wide)
+    cdef_fetch(b,q,pitch,wide)
+    cdef_constrain(part,a,center,limit,shift)
+    cdef_constrain(part,b,center,limit,shift)
+    const if range {
+        cdef_range(least,most,a,missing,edge)
+        cdef_range(least,most,b,missing,edge)
+    }
+}
+asm func cdef_block(out: x, stride: x, from: x, pitch: x, count: x, offsets: x, values: x,
+    const primary: Bool, const secondary: Bool, const edge: Bool, const wide: Bool, const bytes: Bool) {
+    var p0, p1, s0, s1, s2, s3, dst, src, rows: x
+    var pri, pri_shift, near, far, sec, sec_shift, missing: v
+    var center, sum, part, least, most, sign: v
+    mov dst, out
+    mov src, from
+    mov rows, count
+    ldp p0, p1, [offsets]
+    ldp s0, s1, [offsets, #16]
+    ldp s2, s3, [offsets, #32]
+    ldr part.q, [values]
+    dup pri.8h, part.h[0]
+    dup pri_shift.8h, part.h[1]
+    dup near.8h, part.h[2]
+    dup far.8h, part.h[3]
+    dup sec.8h, part.h[4]
+    dup sec_shift.8h, part.h[5]
+    dup missing.8h, part.h[6]
+line:
+    cdef_fetch(center,src,pitch,wide)
+    movi sum.8h, #0
+    mov least.16b, center.16b
+    mov most.16b, center.16b
+    const if primary {
+        movi part.8h, #0
+        cdef_pair(part,src,p0,pitch,center,pri,pri_shift,least,most,missing,secondary,edge,wide)
+        mla sum.8h, part.8h, near.8h
+        movi part.8h, #0
+        cdef_pair(part,src,p1,pitch,center,pri,pri_shift,least,most,missing,secondary,edge,wide)
+        mla sum.8h, part.8h, far.8h
+    }
+    const if secondary {
+        movi part.8h, #0
+        cdef_pair(part,src,s0,pitch,center,sec,sec_shift,least,most,missing,primary,edge,wide)
+        cdef_pair(part,src,s1,pitch,center,sec,sec_shift,least,most,missing,primary,edge,wide)
+        add sum.8h, sum.8h, part.8h
+        add sum.8h, sum.8h, part.8h
+        cdef_pair(sum,src,s2,pitch,center,sec,sec_shift,least,most,missing,primary,edge,wide)
+        cdef_pair(sum,src,s3,pitch,center,sec,sec_shift,least,most,missing,primary,edge,wide)
+    }
+    sshr sign.8h, sum.8h, #15
+    add sum.8h, sum.8h, sign.8h
+    srshr sum.8h, sum.8h, #4
+    add center.8h, center.8h, sum.8h
+    const if primary { const if secondary {
+        smax center.8h, center.8h, least.8h
+        smin center.8h, center.8h, most.8h
+    } }
+    const if bytes { xtn center.8b, center.8h }
+    const if wide {
+        const if bytes { str center.d, [dst] } else { str center.q, [dst] }
+        add dst, dst, stride
+        add src, src, pitch
+        subs rows, rows, #1
+    } else {
+        const if bytes {
+            str center.s, [dst]
+            mov sign.s[0], center.s[1]
+            str sign.s, [dst, stride]
+        } else {
+            str center.d, [dst]
+            ext sign.16b, center.16b, center.16b, #8
+            str sign.d, [dst, stride]
+        }
+        add dst, dst, stride, lsl #1
+        add src, src, pitch, lsl #1
+        subs rows, rows, #2
+    }
+    b.ne line
+}
+
+package unsafe func cdef<const Primary: Bool, const Secondary: Bool, const Edge: Bool, const Wide: Bool, const Bytes: Bool>(
+    _ dst: *mut u8, _ stride: Int, _ src: *u8, _ pitch: Int, _ rows: Int, _ offsets: *Int, _ values: *i16) {
+    asm { cdef_block(dst,stride,src,pitch,rows,offsets,values,Primary,Secondary,Edge,Wide,Bytes) }
+}

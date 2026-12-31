@@ -1,0 +1,83 @@
+import aac_tables
+import avc_tables
+import codec_bits
+import core
+import media_error
+
+scoped struct Book {
+    let index: Int
+    let prefix: ReadSpan<i16>
+    let nodes: ReadSpan<i16>
+}
+
+func check(_ book: borrowing Book, _ word: Int, _ width: Int, _ start: Int, _ bytes: Int, _ expected: Int) {
+    // Ones follow the codeword so short codes also exercise lookahead into the next symbol.
+    var data = [u8(255);4]
+    for i in 0..<width {
+        if (word & (1 << (width-1-i))) == 0 {
+            let at = start+i
+            data[at>>3] &= ~u8(1 << (7-(at&7)))
+        }
+    }
+    var p = start
+    let value = codec_bits.vlc(data[0..<bytes],&p,book.index,book.prefix,book.nodes)
+    switch value {
+    case .ok(let v): assert(v == expected && expected >= 0)
+    case .err(let e): assert(e == media_error.invalid_input && expected == -1)
+    }
+    assert(p == start+width)
+}
+
+func walk(_ book: borrowing Book, _ node: Int, _ word: Int, _ depth: Int) -> Int {
+    var end = node+2
+    for bit in 0..<2 {
+        let edge = Int(book.nodes[node+bit])
+        let code = word*2+bit; let width = depth+1
+        let tail = (8-width%8)%8
+        check(book,code,width,tail,(tail+width)/8,if edge < 0 { -1-edge } else { -1 })
+        if edge > 0 {
+            end = core.max(end,walk(book,edge,code,width))
+        } else {
+            for start in 0..<8 { check(book,code,width,start,4,-1-edge) }
+        }
+    }
+    return end
+}
+
+func books(_ prefix: ReadSpan<i16>, _ nodes: ReadSpan<i16>) {
+    var root = 0
+    for i in 0..<(prefix.count/64) {
+        let book = Book(index: i,prefix: prefix,nodes: nodes)
+        check(book,0,0,0,0,-1)
+        root = walk(book,root,0,0)
+    }
+    assert(root == nodes.count)
+}
+
+func escaped_bytes() {
+    var out = core.buffer<u8>(capacity: 0)
+    for start in 0..<8 { for prefix in 0..<24 { for value in 0..<6 { for tail in 0..<6 {
+        var data = [u8(173);64]
+        let at = start+prefix
+        data[at] = 0; data[at+1] = 0; data[at+2] = u8(value)
+        if tail != 0 { data[at+3] = u8(tail-1) }
+        let end = if tail == 0 { at+3 } else { at+19 }
+        let result = codec_bits.rbsp(data[start..<end],into: &out)
+        if value < 3 || (value == 3 && tail == 5) {
+            guard case .err(let e) = result else { core.panic("invalid escape accepted") }
+            assert(e == media_error.invalid_input && core.bytes_equal(out.span(),data[start..<(at+2)]))
+        } else {
+            guard case .ok(_) = result else { core.panic("valid escape rejected") }
+            let removed = if value == 3 { 1 } else { 0 }
+            assert(out.count() == end-start-removed)
+            for i in 0..<out.count() {
+                assert(out[i] == data[start+i+(if i >= prefix+2 { removed } else { 0 })])
+            }
+        }
+    } } } }
+}
+func main() {
+    escaped_bytes()
+    books(core.read_span(aac_tables.prefix),core.read_span(aac_tables.nodes))
+    books(core.read_span(avc_tables.prefix),core.read_span(avc_tables.nodes))
+}

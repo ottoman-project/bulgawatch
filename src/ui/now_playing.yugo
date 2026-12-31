@@ -1,0 +1,62 @@
+// Keeps the system's Now Playing panel current. The system advances the
+// position by itself, so only changes and jumps are reported.
+unsafe module
+import core
+import osd
+import platform
+import raw
+
+public struct State {
+    var position: f64
+    var rate: f64
+    var playing: Bool
+    var time: f64
+    var known: Bool
+    public mutating func update(_ view: osd.View, _ time: f64) {
+        let playing = !view.paused && !view.ended
+        let rate = if playing && view.loading == 0 { view.speed } else { 0.0 }
+        let expected = self.position + (time - self.time) * self.rate
+        if self.known && playing == self.playing && rate == self.rate &&
+            core.abs(view.position - expected) < 1.0 {
+            return
+        }
+        self = State(position: view.position, rate: rate, playing: playing, time: time, known: true)
+        platform.bw_media_state(view.position, rate, if playing { 1 } else { 0 })
+    }
+}
+
+public func state() -> State {
+    return State(position: 0.0, rate: 0.0, playing: false, time: 0.0, known: false)
+}
+
+public func title(_ path: ReadSpan<u8>) -> core.Buffer<u8> {
+    var from = path.count
+    while from > 0 && path[from - 1] != 47 {
+        from -= 1
+    }
+    var end = path.count - 1
+    while end > from && path[end] != 46 {
+        end -= 1
+    }
+    if end <= from {
+        end = path.count
+    }
+    var result = core.buffer<u8>(capacity: end - from + 1)
+    for byte in path[from..<end] {
+        result.append(byte)
+    }
+    result.append(0)
+    return consume result
+}
+
+public func start(_ path: ReadSpan<u8>, _ duration: f64, previous: Bool, next: Bool) -> State {
+    let name = title(path)
+    let bytes = name.span()
+    platform.bw_media_video(
+        raw.cast_const<u8, i8>(&bytes[0]),
+        duration,
+        if previous { 1 } else { 0 },
+        if next { 1 } else { 0 }
+    )
+    return state()
+}

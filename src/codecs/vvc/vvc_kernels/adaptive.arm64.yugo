@@ -1,0 +1,463 @@
+import raw
+
+asm func sum_pair(sum: v, a: v, b: v, twice: v) {
+    add a.8h, a.8h, b.8h
+    uabd sum.8h, a.8h, twice.8h
+}
+asm func even(out: v, first: x, second: x, const at: Int) {
+    var t: v
+    ldur out.q, [first, #at]
+    ldur t.q, [second, #(at+2)]
+    trn1 out.8h, out.8h, t.8h
+}
+asm func gradient_rows(out: x, up0: x, row0: x, down0: x, up1: x, row1: x, down1: x, count: x) {
+    var to, a, b, c, d, e, f, left: x
+    mov to, out
+    mov a, up0
+    mov b, row0
+    mov c, down0
+    mov d, up1
+    mov e, row1
+    mov f, down1
+    mov left, count
+cells:
+    var twice, x0, x1, vertical, horizontal, falling, rising: v
+    even(twice,b,e,0)
+    shl twice.8h, twice.8h, #1
+    even(x0,a,d,0)
+    even(x1,c,f,0)
+    sum_pair(vertical,x0,x1,twice)
+    even(x0,b,e,-2)
+    even(x1,b,e,2)
+    sum_pair(horizontal,x0,x1,twice)
+    even(x0,a,d,-2)
+    even(x1,c,f,2)
+    sum_pair(falling,x0,x1,twice)
+    even(x0,a,d,2)
+    even(x1,c,f,-2)
+    sum_pair(rising,x0,x1,twice)
+    addp vertical.8h, vertical.8h, horizontal.8h
+    addp falling.8h, falling.8h, rising.8h
+    str vertical.d, [to]
+    str falling.d, [to, #320]
+    ext vertical.16b, vertical.16b, vertical.16b, #8
+    ext falling.16b, falling.16b, falling.16b, #8
+    str vertical.d, [to, #160]
+    str falling.d, [to, #480]
+    add to, to, #8
+    add a, a, #16
+    add b, b, #16
+    add c, c, #16
+    add d, d, #16
+    add e, e, #16
+    add f, f, #16
+    subs left, left, #4
+    b.gt cells
+}
+
+package unsafe func gradients(_ out: *mut u16, _ up0: *i16, _ row0: *i16, _ down0: *i16, _ up1: *i16, _ row1: *i16, _ down1: *i16, _ count: Int) {
+    asm { gradient_rows(out,up0,row0,down0,up1,row1,down1,count) }
+}
+
+asm func window_sum(sum: v, at: x, const direction: Int, const rows: Int) {
+    var s, t, u, next: v
+    var p: x
+    add p, at, #(160*direction)
+    ldp s.q, t.q, [p]
+    ldr u.h, [p, #32]
+    ldr next.h, [p, #34]
+    add u.8h, u.8h, next.8h
+    const for row in 1..<rows {
+        var a, b: v
+        add p, p, #640
+        ldp a.q, b.q, [p]
+        add s.8h, s.8h, a.8h
+        add t.8h, t.8h, b.8h
+        ldr a.h, [p, #32]
+        ldr b.h, [p, #34]
+        add u.8h, u.8h, a.8h
+        add u.8h, u.8h, b.8h
+    }
+    addp s.8h, s.8h, t.8h
+    ext t.16b, s.16b, u.16b, #2
+    add sum.8h, s.8h, t.8h
+}
+asm func class_blocks(out: x, sums: x, count: x, bands: x, shift: x, const rows: Int) {
+    var to, from, left: x
+    mov to, out
+    mov from, sums
+    mov left, count
+    var table, down, scale: v
+    ldr table.q, [bands]
+    dup down.4s, shift.w
+    const if rows == 4 { movi scale.4s, #2 } else { movi scale.4s, #3 }
+blocks:
+    var v0, h0, d0, d1, high, low, major, minor, tall, slant, across, a, b, activity, strength: v
+    window_sum(v0,from,0,rows)
+    window_sum(h0,from,1,rows)
+    window_sum(d0,from,2,rows)
+    window_sum(d1,from,3,rows)
+    uaddl a.4s, v0.4h, h0.4h
+    uaddl2 b.4s, v0.8h, h0.8h
+    mul a.4s, a.4s, scale.4s
+    mul b.4s, b.4s, scale.4s
+    ushl a.4s, a.4s, down.4s
+    ushl b.4s, b.4s, down.4s
+    uqxtn activity.4h, a.4s
+    uqxtn2 activity.8h, b.4s
+    movi a.8h, #15
+    umin activity.8h, activity.8h, a.8h
+    cmhi tall.8h, v0.8h, h0.8h
+    cmhi slant.8h, d0.8h, d1.8h
+    umax high.8h, v0.8h, h0.8h
+    umin low.8h, v0.8h, h0.8h
+    umax major.8h, d0.8h, d1.8h
+    umin minor.8h, d0.8h, d1.8h
+    umull a.4s, major.4h, low.4h
+    umull b.4s, high.4h, minor.4h
+    cmhi a.4s, a.4s, b.4s
+    umull2 b.4s, major.8h, low.8h
+    umull2 v0.4s, high.8h, minor.8h
+    cmhi b.4s, b.4s, v0.4s
+    uzp1 across.8h, a.8h, b.8h
+    bit high.16b, major.16b, across.16b
+    bit low.16b, minor.16b, across.16b
+    uqshl a.8h, low.8h, #1
+    cmhi strength.8h, high.8h, a.8h
+    uqshl a.8h, low.8h, #2
+    uqsub a.8h, high.8h, a.8h
+    ushr b.8h, low.8h, #1
+    cmhi a.8h, a.8h, b.8h
+    movi b.8h, #2
+    bic b.16b, b.16b, across.16b
+    and b.16b, b.16b, strength.16b
+    sub b.8h, b.8h, strength.8h
+    sub b.8h, b.8h, a.8h
+    xtn activity.8b, activity.8h
+    tbl activity.8b, {table.16b}, activity.8b
+    movi a.8h, #5
+    uxtl activity.8h, activity.8b
+    mla activity.8h, b.8h, a.8h
+    shl activity.8h, activity.8h, #2
+    movi a.8h, #1
+    bic a.16b, a.16b, tall.16b
+    movi b.8h, #2
+    bic b.16b, b.16b, slant.16b
+    add activity.8h, activity.8h, a.8h
+    add activity.8h, activity.8h, b.8h
+    xtn activity.8b, activity.8h
+    str activity.d, [to]
+    add to, to, #8
+    add from, from, #32
+    subs left, left, #8
+    b.gt blocks
+}
+
+package unsafe func classes<const Rows: Int>(_ out: *mut u8, _ sums: *u16, _ count: Int, _ bands: *u8, _ shift: Int) {
+    asm { class_blocks(out,sums,count,bands,shift,Rows) }
+}
+
+let pair_places: [[u8;16];4] = [
+    [0,1,0,1,0,1,0,1,2,3,2,3,2,3,2,3],
+    [4,5,4,5,4,5,4,5,6,7,6,7,6,7,6,7],
+    [8,9,8,9,8,9,8,9,10,11,10,11,10,11,10,11],
+    [12,13,12,13,12,13,12,13,14,15,14,15,14,15,14,15]]
+asm func four_pairs(out0: v, out1: v, out2: v, out3: v, both: v, i0: v, i1: v, i2: v, i3: v) {
+    tbl out0.16b, {both.16b}, i0.16b
+    tbl out1.16b, {both.16b}, i1.16b
+    tbl out2.16b, {both.16b}, i2.16b
+    tbl out3.16b, {both.16b}, i3.16b
+}
+
+asm func tap_plain(lo: v, hi: v, s: v, t: v, c: v) {
+    add s.8h, s.8h, t.8h
+    smlal lo.4s, s.4h, c.4h
+    smlal2 hi.4s, s.8h, c.8h
+}
+asm func tap_clipped(lo: v, hi: v, s: v, t: v, c: v, middle: v, limits: x, const at: Int) {
+    var most, least: v
+    ldr most.q, [limits, #(16*at)]
+    neg least.8h, most.8h
+    sub s.8h, s.8h, middle.8h
+    sub t.8h, t.8h, middle.8h
+    smin s.8h, s.8h, most.8h
+    smin t.8h, t.8h, most.8h
+    smax s.8h, s.8h, least.8h
+    smax t.8h, t.8h, least.8h
+    tap_plain(lo,hi,s,t,c)
+}
+asm func tap_at(lo: v, hi: v, up: x, down: x, const column: Int, c: v, middle: v, limits: x, const at: Int, const clip: Bool) {
+    var s, t: v
+    ldur s.q, [down, #(2*column)]
+    ldur t.q, [up, #(-2*column)]
+    const if clip { tap_clipped(lo,hi,s,t,c,middle,limits,at) } else { tap_plain(lo,hi,s,t,c) }
+}
+asm func pair_values(kind: x, filters: x, limits: x, scratch: x, i0: v, i1: v, i2: v, i3: v, c0: v, c1: v, c2: v, c3: v, c4: v, c5: v, c6: v, c7: v, c8: v, c9: v, c10: v, c11: v, const clip: Bool) {
+    var i, j: x
+    var a, b: v
+    ldrb i.w, [kind], #1
+    ldrb j.w, [kind], #1
+    const if clip {
+        var p, q: x
+        add p, limits, i, lsl #5
+        add q, limits, j, lsl #5
+        ldr a.q, [p]
+        ldr b.q, [q]
+        zip1 c4.8h, a.8h, b.8h
+        zip2 c5.8h, a.8h, b.8h
+        ldr a.d, [p, #16]
+        ldr b.d, [q, #16]
+        zip1 c6.8h, a.8h, b.8h
+        four_pairs(c0,c1,c2,c3,c4,i0,i1,i2,i3)
+        stp c0.q, c1.q, [scratch]
+        stp c2.q, c3.q, [scratch, #32]
+        four_pairs(c0,c1,c2,c3,c5,i0,i1,i2,i3)
+        stp c0.q, c1.q, [scratch, #64]
+        stp c2.q, c3.q, [scratch, #96]
+        four_pairs(c0,c1,c2,c3,c6,i0,i1,i2,i3)
+        stp c0.q, c1.q, [scratch, #128]
+        stp c2.q, c3.q, [scratch, #160]
+    }
+    add i, filters, i, lsl #5
+    add j, filters, j, lsl #5
+    ldr a.q, [i]
+    ldr b.q, [j]
+    zip1 c8.8h, a.8h, b.8h
+    zip2 c9.8h, a.8h, b.8h
+    four_pairs(c0,c1,c2,c3,c8,i0,i1,i2,i3)
+    four_pairs(c4,c5,c6,c7,c9,i0,i1,i2,i3)
+    ldr a.d, [i, #16]
+    ldr b.d, [j, #16]
+    zip1 a.8h, a.8h, b.8h
+    four_pairs(c8,c9,c10,c11,a,i0,i1,i2,i3)
+}
+asm func diamond(dst: x, stride: x, src: x, kinds: x, filters: x, limits: x, scratch: x, reach: x, width: x, top: x, places: x, const clip: Bool, const bytes: Bool) {
+    var to0, from0, kind, left: x
+    mov to0, dst
+    mov from0, src
+    mov kind, kinds
+    mov left, width
+    var edge, i0, i1, i2, i3: v
+    dup edge.8h, top.w
+    ldp i0.q, i1.q, [places]
+    ldp i2.q, i3.q, [places, #32]
+blocks:
+    var c0, c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11: v
+    pair_values(kind,filters,limits,scratch,i0,i1,i2,i3,c0,c1,c2,c3,c4,c5,c6,c7,c8,c9,c10,c11,clip)
+    var to, from, row, rows: x
+    mov to, to0
+    mov from, from0
+    mov row, reach
+    mov rows, #4
+    var all: v
+    const if !clip {
+        add all.8h, c0.8h, c1.8h
+        add all.8h, all.8h, c2.8h
+        add all.8h, all.8h, c3.8h
+        add all.8h, all.8h, c4.8h
+        add all.8h, all.8h, c5.8h
+        add all.8h, all.8h, c6.8h
+        add all.8h, all.8h, c7.8h
+        add all.8h, all.8h, c8.8h
+        add all.8h, all.8h, c9.8h
+        add all.8h, all.8h, c10.8h
+        add all.8h, all.8h, c11.8h
+    }
+line:
+    var middle, lo, hi: v
+    var y, up, down: x
+    ldr middle.q, [from]
+    movi lo.4s, #0
+    movi hi.4s, #0
+    ldr y, [row, #16]
+    sub up, from, y
+    add down, from, y
+    tap_at(lo,hi,up,down,0,c0,middle,scratch,0,clip)
+    ldr y, [row, #8]
+    sub up, from, y
+    add down, from, y
+    tap_at(lo,hi,up,down,1,c1,middle,scratch,1,clip)
+    tap_at(lo,hi,up,down,0,c2,middle,scratch,2,clip)
+    tap_at(lo,hi,up,down,-1,c3,middle,scratch,3,clip)
+    ldr y, [row]
+    sub up, from, y
+    add down, from, y
+    tap_at(lo,hi,up,down,2,c4,middle,scratch,4,clip)
+    tap_at(lo,hi,up,down,1,c5,middle,scratch,5,clip)
+    tap_at(lo,hi,up,down,0,c6,middle,scratch,6,clip)
+    tap_at(lo,hi,up,down,-1,c7,middle,scratch,7,clip)
+    tap_at(lo,hi,up,down,-2,c8,middle,scratch,8,clip)
+    tap_at(lo,hi,from,from,3,c9,middle,scratch,9,clip)
+    tap_at(lo,hi,from,from,2,c10,middle,scratch,10,clip)
+    tap_at(lo,hi,from,from,1,c11,middle,scratch,11,clip)
+    const if !clip {
+        var twice: v
+        shl twice.8h, middle.8h, #1
+        smlsl lo.4s, all.4h, twice.4h
+        smlsl2 hi.4s, all.8h, twice.8h
+    }
+    var by: v
+    add y, row, #24
+    ld1r {by.4s}, [y]
+    srshl lo.4s, lo.4s, by.4s
+    srshl hi.4s, hi.4s, by.4s
+    saddw lo.4s, lo.4s, middle.4h
+    saddw2 hi.4s, hi.4s, middle.8h
+    sqxtun lo.4h, lo.4s
+    sqxtun2 lo.8h, hi.4s
+    umin lo.8h, lo.8h, edge.8h
+    const if bytes {
+        xtn lo.8b, lo.8h
+        str lo.d, [to]
+    } else { str lo.q, [to] }
+    add to, to, stride
+    add from, from, #288
+    add row, row, #32
+    subs rows, rows, #1
+    b.ne line
+    const if bytes { add to0, to0, #8 } else { add to0, to0, #16 }
+    add from0, from0, #16
+    subs left, left, #8
+    b.gt blocks
+}
+
+package unsafe func adapt_luma<const Clip: Bool, const Bytes: Bool>(_ dst: *mut u8, _ stride: Int, _ src: *i16, _ kinds: *u8, _ filters: *[i16;16], _ limits: *[i16;16], _ scratch: *mut i16, _ reach: *RowReach, _ width: Int, _ top: Int) {
+    let places: *u8 = &pair_places[0][0]
+    asm { diamond(dst,stride,src,kinds,filters,limits,scratch,reach,width,top,places,Clip,Bytes) }
+}
+
+asm func six_values(f: x, c0: v, c1: v, c2: v, c3: v, c4: v, c5: v) {
+    var a: v
+    ldr a.q, [f]
+    dup c0.8h, a.h[0]
+    dup c1.8h, a.h[1]
+    dup c2.8h, a.h[2]
+    dup c3.8h, a.h[3]
+    dup c4.8h, a.h[4]
+    dup c5.8h, a.h[5]
+}
+asm func small_diamond(dst: x, src: x, y1: x, y2: x, f: x, k: x, shift: x, width: x, top: x, const bytes: Bool) {
+    var c0, c1, c2, c3, c4, c5, by, edge: v
+    six_values(f,c0,c1,c2,c3,c4,c5)
+    dup by.4s, shift.w
+    dup edge.8h, top.w
+    var to, from, left, up, down: x
+    mov to, dst
+    mov from, src
+    mov left, width
+samples:
+    var middle, lo, hi: v
+    ldr middle.q, [from]
+    movi lo.4s, #0
+    movi hi.4s, #0
+    sub up, from, y2
+    add down, from, y2
+    tap_at(lo,hi,up,down,0,c0,middle,k,0,true)
+    sub up, from, y1
+    add down, from, y1
+    tap_at(lo,hi,up,down,1,c1,middle,k,1,true)
+    tap_at(lo,hi,up,down,0,c2,middle,k,2,true)
+    tap_at(lo,hi,up,down,-1,c3,middle,k,3,true)
+    tap_at(lo,hi,from,from,2,c4,middle,k,4,true)
+    tap_at(lo,hi,from,from,1,c5,middle,k,5,true)
+    srshl lo.4s, lo.4s, by.4s
+    srshl hi.4s, hi.4s, by.4s
+    saddw lo.4s, lo.4s, middle.4h
+    saddw2 hi.4s, hi.4s, middle.8h
+    sqxtun lo.4h, lo.4s
+    sqxtun2 lo.8h, hi.4s
+    umin lo.8h, lo.8h, edge.8h
+    const if bytes { xtn lo.8b, lo.8h }
+    cmp left, #8
+    b.lt half
+    const if bytes { str lo.d, [to], #8 } else { str lo.q, [to], #16 }
+    add from, from, #16
+    subs left, left, #8
+    b.gt samples
+    b done
+half:
+    const if bytes { str lo.s, [to] } else { str lo.d, [to] }
+done:
+}
+
+package unsafe func adapt_chroma<const Bytes: Bool>(_ dst: *mut u8, _ src: *i16, _ y1: Int, _ y2: Int, _ f: *i16, _ k: *i16, _ shift: Int, _ width: Int, _ top: Int) {
+    asm { small_diamond(dst,src,y1,y2,f,k,shift,width,top,Bytes) }
+}
+
+asm func cross_term(lo: v, hi: v, at: x, const offset: Int, c: v, const lane: Int) {
+    var s, t: v
+    ldur s.q, [at, #offset]
+    ldur t.q, [at, #(offset+16)]
+    uzp1 s.8h, s.8h, t.8h
+    smlal lo.4s, s.4h, c.h[lane]
+    smlal2 hi.4s, s.8h, c.h[lane]
+}
+asm func cross_row(dst: x, src: x, y1: x, y2: x, f: x, width: x, top: x, half: x, const bytes: Bool) {
+    var c, edge, most, least: v
+    ldr c.q, [f]
+    dup edge.8h, top.w
+    dup most.8h, half.w
+    neg least.8h, most.8h
+    var one: v
+    movi one.8h, #1
+    sub most.8h, most.8h, one.8h
+    var to, from, left, up, down, below: x
+    mov to, dst
+    mov from, src
+    mov left, width
+samples:
+    var lo, hi, s: v
+    movi lo.4s, #0
+    movi hi.4s, #0
+    sub up, from, y1
+    add down, from, y1
+    add below, from, y2
+    cross_term(lo,hi,up,0,c,0)
+    cross_term(lo,hi,from,-2,c,1)
+    cross_term(lo,hi,from,2,c,2)
+    cross_term(lo,hi,down,-2,c,3)
+    cross_term(lo,hi,down,0,c,4)
+    cross_term(lo,hi,down,2,c,5)
+    cross_term(lo,hi,below,0,c,6)
+    cross_term(lo,hi,from,0,c,7)
+    rshrn lo.4h, lo.4s, #7
+    rshrn2 lo.8h, hi.4s, #7
+    smin lo.8h, lo.8h, most.8h
+    smax lo.8h, lo.8h, least.8h
+    cmp left, #8
+    b.lt part
+    const if bytes {
+        ldr s.d, [to]
+        ushll s.8h, s.8b, #0
+    } else { ldr s.q, [to] }
+    add s.8h, s.8h, lo.8h
+    movi lo.8h, #0
+    smax s.8h, s.8h, lo.8h
+    smin s.8h, s.8h, edge.8h
+    const if bytes {
+        xtn s.8b, s.8h
+        str s.d, [to], #8
+    } else { str s.q, [to], #16 }
+    add from, from, #32
+    subs left, left, #8
+    b.gt samples
+    b done
+part:
+    const if bytes {
+        ldr s.s, [to]
+        ushll s.8h, s.8b, #0
+    } else { ldr s.d, [to] }
+    add s.8h, s.8h, lo.8h
+    movi lo.8h, #0
+    smax s.8h, s.8h, lo.8h
+    smin s.8h, s.8h, edge.8h
+    const if bytes {
+        xtn s.8b, s.8h
+        str s.s, [to]
+    } else { str s.d, [to] }
+done:
+}
+
+package unsafe func correct_chroma<const Bytes: Bool>(_ dst: *mut u8, _ src: *i16, _ y1: Int, _ y2: Int, _ f: *i16, _ width: Int, _ top: Int, _ half: Int) {
+    asm { cross_row(dst,src,y1,y2,f,width,top,half,Bytes) }
+}

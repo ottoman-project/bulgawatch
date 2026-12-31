@@ -1,0 +1,1189 @@
+import core
+import gpu
+import math
+import simd
+import target
+
+struct ScreenVertex {
+    @position var clip: simd.Vector<f32, 4>
+    @no_perspective var uv: simd.Vector<f32, 2>
+}
+
+struct ColorParameters {
+    var width: Int
+    var height: Int
+    var chroma_width: Int
+    var chroma_height: Int
+    var subsample_x: f32
+    var subsample_y: f32
+    var chroma_origin_x: f32
+    var chroma_origin_y: f32
+    var luma_offset: f32
+    var luma_scale: f32
+    var chroma_scale: f32
+    var kr: f32
+    var kb: f32
+    var transfer: u32
+    var primaries: u32
+    var sample_bytes: u32
+    var sample_mask: u32
+    var big_endian: u32 // 2: little-endian, with ten bits at the top of each word, as video hardware stores them.
+    var chroma_center: f32
+    var gbr: u32 // Planar identity-matrix RGB is stored in G, B, R order.
+}
+
+@vertex
+func video_corner(_ info: gpu.VertexInfo) -> ScreenVertex {
+    let right = info.vertex_index % 2 == 1
+    let top = info.vertex_index >= 2
+    let x: f32 = if right { 1.0 } else { -1.0 }
+    let y: f32 = if top { 1.0 } else { -1.0 }
+    let u: f32 = if right { 1.0 } else { 0.0 }
+    let v: f32 = if top { 0.0 } else { 1.0 }
+    return ScreenVertex(clip: [x, y, 0.0, 1.0], uv: [u, v])
+}
+
+func clamp_index(_ x: Int, _ size: Int) -> Int {
+    if x < 0 { return 0 }
+    return if x >= size { size - 1 } else { x }
+}
+
+// At 16384 x 16384, even two bytes per sample fit a 32-bit offset. Checked
+// multiplication would add a 64-bit division per pixel, emulated on older Intel GPUs.
+func source_sample(_ plane: ReadSpan<u8>, _ pixel: u32, _ p: ColorParameters) -> f32 {
+    if p.sample_bytes == 1 { return f32(plane[Int(pixel)]) }
+    let index = pixel &* 2
+    let a = u32(plane[Int(index)]); let b = u32(plane[Int(index + 1)])
+    let word = if p.big_endian == 1 { (a << 8) | b } else { a | (b << 8) }
+    return f32((if p.big_endian == 2 { word >> 6 } else { word }) & p.sample_mask)
+}
+
+func whole_sample(_ plane: ReadSpan<u8>, _ words: ReadSpan<u16>, _ pixel: u32, _ p: ColorParameters) -> f32 {
+    if p.sample_bytes == 1 { return f32(plane[Int(pixel)]) }
+    let word = u32(words[Int(pixel)])
+    if p.big_endian == 2 { return f32((word >> 6) & p.sample_mask) }
+    return f32((if p.big_endian == 1 { ((word & 255) << 8) | (word >> 8) } else { word }) & p.sample_mask)
+}
+
+func plane_texel(_ plane: ReadSpan<u8>, _ width: Int, _ height: Int,
+                 _ x: Int, _ y: Int, _ p: ColorParameters) -> f32 {
+    let pixel = clamp_index(y, height) &* width + clamp_index(x, width)
+    return source_sample(plane, u32(pixel), p)
+}
+
+func plane_linear(_ plane: ReadSpan<u8>, _ width: Int, _ height: Int,
+                  _ x: f32, _ y: f32, _ p: ColorParameters) -> f32 {
+    let ix = Int(core.floor(x))
+    let iy = Int(core.floor(y))
+    let fx = x - f32(ix)
+    let fy = y - f32(iy)
+    let a = plane_texel(plane, width, height, ix, iy, p)
+    let b = plane_texel(plane, width, height, ix + 1, iy, p)
+    let c = plane_texel(plane, width, height, ix, iy + 1, p)
+    let d = plane_texel(plane, width, height, ix + 1, iy + 1, p)
+    return (a + (b - a) * fx) * (1.0 - fy) + (c + (d - c) * fx) * fy
+}
+
+// The pixel at UV of an image as large as the drawing. Int has 64 bits, which many graphics
+// devices calculate slowly, and read compares both coordinates with the image's size. On Linux
+// the sampler finds the pixel instead, without interpolation.
+func pixel_at(_ image: gpu.TextureRead<gpu.Rgba16Float>, _ uv: simd.Vector<f32, 2>) -> simd.Vector<f32, 4> {
+    const if target.is_linux {
+        return image.sample(gpu.LinearClampToEdge(), at: uv)
+    } else {
+        return image.read(clamp_index(Int(uv[0] * f32(image.width())), image.width()),
+            clamp_index(Int(uv[1] * f32(image.height())), image.height()))
+    }
+}
+
+// One linear unit represents 100 nits throughout the video pipeline.
+func pq_decode(_ encoded: f32) -> f32 {
+    let v = math.fast_pow(core.max<f32>(0.0, core.min<f32>(1.0, encoded)), 1.0 / 78.84375)
+    let n = core.max(v - 0.8359375, 0.0)
+    return 100.0 * math.fast_pow(n / (18.8515625 - 18.6875 * v), 1.0 / 0.1593017578125)
+}
+func pq_encode(_ linear: f32) -> f32 {
+    let v = math.fast_pow(core.max<f32>(0.0, core.min<f32>(100.0, linear)) / 100.0, 0.1593017578125)
+    let ratio: f32 = (0.8359375 + 18.8515625 * v) / (1.0 + 18.6875 * v)
+    return math.fast_pow(ratio, 78.84375)
+}
+func hlg_scene(_ encoded: f32) -> f32 {
+    let x = core.max<f32>(0.0, core.min<f32>(1.0, encoded))
+    return if x <= 0.5 { x * x / 3.0 } else { (math.fast_exp((x - 0.55991073) / 0.17883277) + 0.28466892) / 12.0 }
+}
+
+func srgb_linear(_ x: f32) -> f32 {
+    let dark = x / 12.92; let bright = math.fast_pow((x + 0.055) / 1.055, 2.4)
+    return if x <= 0.04045 { dark } else { bright }
+}
+func bt709_linear(_ x: f32) -> f32 {
+    let dark = x / 4.5; let bright = math.fast_pow((x + 0.099) / 1.099, 1.0 / 0.45)
+    return if x < 0.081 { dark } else { bright }
+}
+func to_linear(_ value: f32, _ transfer: u32) -> f32 {
+    let x: f32 = if value < 0.0 { 0.0 } else { value }
+    if transfer == 16 { return pq_decode(x) }
+    if transfer == 18 { return hlg_scene(x) }
+    if transfer == 8 { return x }
+    if transfer == 13 { return srgb_linear(x) }
+    if transfer == 4 { return math.fast_pow(x, 2.2) }
+    if transfer == 5 { return math.fast_pow(x, 2.8) }
+    if transfer == 7 {
+        return if x < 0.0912 { x / 4.0 } else { math.fast_pow((x + 0.1115) / 1.1115, 1.0 / 0.45) }
+    }
+    if transfer == 14 || transfer == 15 {
+        return if x < 0.0812428582986315 { x / 4.5 }
+            else { math.fast_pow((x + 0.099296826809442) / 1.099296826809442, 1.0 / 0.45) }
+    }
+    assert(transfer == 1 || transfer == 6)
+    return bt709_linear(x)
+}
+
+// Out-of-gamut channels must stay signed until the final presentation pass.
+func primaries_to_709(_ rgb: simd.Vector<f32, 4>, _ primaries: u32) -> simd.Vector<f32, 4> {
+    let r = rgb[0]; let g = rgb[1]; let b = rgb[2]
+    if primaries == 1 { return rgb }
+    if primaries == 5 {
+        return [1.0440432088 * r - 0.0440432088 * g, g,
+                0.0117933783 * g + 0.9882066217 * b, rgb[3]]
+    }
+    if primaries == 6 || primaries == 7 {
+        return [0.9395420638 * r + 0.0501813569 * g + 0.0102765794 * b,
+                0.0177722231 * r + 0.9657928625 * g + 0.0164349144 * b,
+                -0.0016215999 * r - 0.0043697497 * g + 1.0059913496 * b, rgb[3]]
+    }
+    if primaries == 9 {
+        return [1.6604910021 * r - 0.5876411388 * g - 0.0728498633 * b,
+                -0.1245504745 * r + 1.1328998971 * g - 0.0083494226 * b,
+                -0.0181507634 * r - 0.1005788980 * g + 1.1187296614 * b, rgb[3]]
+    }
+    assert(primaries == 12)
+    return [1.2249401763 * r - 0.2249401763 * g,
+            -0.0420569547 * r + 1.0420569547 * g,
+            -0.0196375546 * r - 0.0786360456 * g + 1.0982736001 * b, rgb[3]]
+}
+
+func yuv_linear(_ y: f32, _ cb: f32, _ cr: f32,
+                _ p: ColorParameters) -> simd.Vector<f32, 4> {
+    if p.gbr != 0 {
+        return primaries_to_709([to_linear(cr * p.luma_scale, p.transfer), to_linear(y * p.luma_scale, p.transfer),
+            to_linear(cb * p.luma_scale, p.transfer), 1.0], p.primaries)
+    }
+    let luma = (y - p.luma_offset) * p.luma_scale
+    let blue = (cb - p.chroma_center) * p.chroma_scale
+    let red = (cr - p.chroma_center) * p.chroma_scale
+    let r = luma + (2.0 - 2.0 * p.kr) * red
+    let b = luma + (2.0 - 2.0 * p.kb) * blue
+    let g = (luma - p.kr * r - p.kb * b) / (1.0 - p.kr - p.kb)
+    if p.primaries == 1 {
+        let rr = core.max(r, 0.0); let gg = core.max(g, 0.0); let bb = core.max(b, 0.0)
+        if p.transfer == 1 || p.transfer == 6 {
+            return [bt709_linear(rr), bt709_linear(gg), bt709_linear(bb), 1.0]
+        }
+        if p.transfer == 13 { return [srgb_linear(rr), srgb_linear(gg), srgb_linear(bb), 1.0] }
+    }
+    if p.transfer == 16 {
+        return primaries_to_709([pq_decode(r), pq_decode(g), pq_decode(b), 1.0], p.primaries)
+    }
+    var rgb = primaries_to_709([to_linear(r, p.transfer), to_linear(g, p.transfer),
+        to_linear(b, p.transfer), 1.0], p.primaries)
+    if p.transfer == 18 {
+        // BT.2100 reference HLG display: 1000 nits, system gamma 1.2.
+        // Linear primaries conversion preserves Y, so the OOTF can follow it.
+        let y = core.max<f32>(0.0, 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2])
+        let gain = 10.0 * math.fast_pow(y, 0.2)
+        for c in 0..<3 { rgb[c] *= gain }
+    }
+    return rgb
+}
+
+@fragment
+func video_color(_ info: gpu.FragmentInfo, _ vertex: ScreenVertex,
+                 _ y: ReadSpan<u8>, _ cb: ReadSpan<u8>, _ cr: ReadSpan<u8>,
+                 _ p: ColorParameters) -> simd.Vector<f32, 4> {
+    let x = vertex.uv[0] * f32(p.width) - 0.5
+    let row = vertex.uv[1] * f32(p.height) - 0.5
+    let cx = (x - p.chroma_origin_x) / p.subsample_x
+    let cy = (row - p.chroma_origin_y) / p.subsample_y
+    return yuv_linear(plane_linear(y, p.width, p.height, x, row, p),
+        plane_linear(cb, p.chroma_width, p.chroma_height, cx, cy, p),
+        plane_linear(cr, p.chroma_width, p.chroma_height, cx, cy, p), p)
+}
+
+struct DebandParameters {
+    var width: Int; var height: Int; var seed: u32
+    var radius: i32; var strength: f32; var grain: f32
+    var one_round: u32
+    var levels: f32; var bias: f32
+}
+func deband_hash(_ value: u32) -> u32 {
+    var x = value ^ 0x9e3779b9
+    x ^= x << 13; x ^= x >> 17; x ^= x << 5
+    return x
+}
+
+func deband_average(_ value: f32, _ a: f32, _ b: f32, _ c: f32, _ e: f32, _ threshold: f32) -> f32 {
+    let mean = (a + b + c + e) * 0.25
+    let limit = threshold * 4.0
+    if core.abs(mean - value) < threshold && core.abs(a - value) < limit &&
+        core.abs(b - value) < limit && core.abs(c - value) < limit && core.abs(e - value) < limit {
+        return mean
+    }
+    return value
+}
+func deband_grain(_ value: f32, _ x: u32, _ y: u32, _ d: DebandParameters) -> f32 {
+    if d.grain == 0.0 { return value }
+    let hash = deband_hash(x ^ (y << 16) ^ d.seed ^ 0xa17c3721)
+    let noise = f32(deband_hash(hash) & 65535) / 32767.5 - 1.0
+    return core.min<f32>(1.0, core.max<f32>(0.0, value + noise * d.grain * 0.001))
+}
+func deband_value(_ plane: ReadSpan<u8>, _ x: Int, _ y: Int,
+                  _ p: ColorParameters, _ d: DebandParameters) -> f32 {
+    let maximum = f32(p.sample_mask)
+    var value = plane_texel(plane, d.width, d.height, x, y, p) / maximum
+    for iteration in 1..<3 {
+        let hash = deband_hash(u32(x) ^ (u32(y) << 16) ^ d.seed ^ (u32(iteration) << 24))
+        // Bounded integer offsets avoid platform-dependent trig/rounding noise.
+        let radius = Int(d.radius) &* iteration
+        let dx = Int(hash & 65535) % (radius + 1)
+        var dy = Int(hash >> 16) % (radius + 1)
+        while dx &* dx + dy &* dy > radius &* radius { dy -= 1 }
+        let a = plane_texel(plane, d.width, d.height, x + dx, y + dy, p) / maximum
+        let b = plane_texel(plane, d.width, d.height, x - dx, y - dy, p) / maximum
+        let c = plane_texel(plane, d.width, d.height, x - dy, y + dx, p) / maximum
+        let e = plane_texel(plane, d.width, d.height, x + dy, y - dx, p) / maximum
+        value = deband_average(value, a, b, c, e, d.strength * 0.001 / f32(iteration))
+    }
+    return deband_grain(value, u32(x), u32(y), d)
+}
+@fragment
+func video_deband(_ info: gpu.FragmentInfo, _ vertex: ScreenVertex,
+                  _ plane: ReadSpan<u8>, _ p: ColorParameters, _ d: DebandParameters) -> f32 {
+    return deband_value(plane, clamp_index(Int(vertex.uv[0] * f32(d.width)), d.width),
+        clamp_index(Int(vertex.uv[1] * f32(d.height)), d.height), p, d)
+}
+
+@fragment
+func video_plane(_ info: gpu.FragmentInfo, _ vertex: ScreenVertex,
+                 _ plane: ReadSpan<u8>, _ words: ReadSpan<u16>, _ p: ColorParameters, _ width: u32) -> f32 {
+    return whole_sample(plane, words, info.y &* width &+ info.x, p)
+}
+func source_texel(_ image: gpu.TextureRead<gpu.R32Float>, _ x: Int, _ y: Int) -> f32 {
+    return image.read(clamp_index(x, image.width()), clamp_index(y, image.height()))
+}
+// The hash halves are at most 65535 and span is at most 129. Bias by
+// half a unit before division so rounding cannot change the quotient
+// at a multiple of span. The integer products remain exact in f32.
+func deband_offset(_ hash: u32, _ r: f32) -> simd.Vector<f32, 2> {
+    let span = r + 1.0
+    let inverse = 1.0 / span
+    let a = f32(hash & 65535); let b = f32(hash >> 16)
+    let dx = a - core.floor((a + 0.5) * inverse) * span
+    let dy = b - core.floor((b + 0.5) * inverse) * span
+    let remaining = r * r - dx * dx
+    // Remaining is an integer in 0...16384. The same bias keeps sqrt
+    // away from integer boundaries without crossing a perfect square.
+    let limit = core.floor(core.sqrt(remaining + 0.5))
+    return [dx, core.min(dy, limit)]
+}
+
+struct DebandSampling {
+    var step_x: f32; var step_y: f32
+    var scale: f32; var correction: f32
+    var sampled: Bool
+    var levels: f32; var bias: f32
+}
+
+// For M = 2^depth - 1, x/M = hi + hi/M, where hi = x/(M+1) is exact.
+// A single multiply by the rounded reciprocal of M can move a sample
+// across a threshold. Apply that reciprocal only to the small correction.
+func deband_normalize(_ code: f32, _ scale: f32, _ correction: f32) -> f32 {
+    let hi = code * scale
+    return hi + hi * correction
+}
+// Linux draws with the CPU on devices that cannot filter R32F. Leaving their code out
+// lets a graphics driver prepare the color passes about ten times faster.
+func filters_r32f(_ flag: u32) -> Bool {
+    const if target.is_linux {
+        return true
+    } else {
+        return flag != 0
+    }
+}
+func deband_tap(_ image: gpu.TextureRead<gpu.R32Float>, _ x: f32, _ y: f32, _ s: DebandSampling) -> f32 {
+    var code = if s.sampled {
+        image.sample(gpu.LinearClampToEdge(), at: [(x + 0.5) * s.step_x, (y + 0.5) * s.step_y])
+    } else { source_texel(image, Int(x), Int(y)) }
+    const if target.is_linux { code = core.floor(code * s.levels + s.bias) }
+    return deband_normalize(code, s.scale, s.correction)
+}
+func deband_neighborhood(_ image: gpu.TextureRead<gpu.R32Float>, _ x: f32, _ y: f32,
+    _ offset: simd.Vector<f32, 2>, _ s: DebandSampling, _ value: f32, _ threshold: f32) -> f32 {
+    let dx = offset[0]; let dy = offset[1]
+    let a = deband_tap(image, x + dx, y + dy, s)
+    let b = deband_tap(image, x - dx, y - dy, s)
+    let c = deband_tap(image, x - dy, y + dx, s)
+    let e = deband_tap(image, x + dy, y - dx, s)
+    return deband_average(value, a, b, c, e, threshold)
+}
+
+func deband_plane(_ info: gpu.FragmentInfo, _ image: gpu.TextureRead<gpu.R32Float>,
+    _ p: ColorParameters, _ d: DebandParameters, _ sampled: Bool) -> f32 {
+    let x = f32(info.x); let y = f32(info.y)
+    let maximum = f32(p.sample_mask)
+    let s = DebandSampling(step_x: 1.0 / f32(d.width), step_y: 1.0 / f32(d.height),
+        scale: 1.0 / (maximum + 1.0), correction: 1.0 / maximum, sampled: sampled, levels: d.levels, bias: d.bias)
+    let seed = info.x ^ (info.y << 16) ^ d.seed
+    let radius = f32(d.radius)
+    let threshold = d.strength * 0.001
+    let center = deband_tap(image, x, y, s)
+    if d.one_round != 0 {
+        let wide = deband_offset(deband_hash(seed ^ 0x01000000), radius * 2.0)
+        return deband_grain(deband_neighborhood(image, x, y, wide, s, center, threshold), info.x, info.y, d)
+    }
+    let first = deband_offset(deband_hash(seed ^ 0x01000000), radius)
+    let second = deband_offset(deband_hash(seed ^ 0x02000000), radius * 2.0)
+    let value = deband_neighborhood(image, x, y, first, s, center, threshold)
+    let result = deband_neighborhood(image, x, y, second, s, value, threshold * 0.5)
+    return deband_grain(result, info.x, info.y, d)
+}
+
+@fragment
+func video_deband_plane(_ info: gpu.FragmentInfo, _ vertex: ScreenVertex,
+    _ image: gpu.TextureRead<gpu.R32Float>, _ p: ColorParameters, _ d: DebandParameters,
+    _ sampled: u32) -> f32 {
+    if filters_r32f(sampled) { return deband_plane(info, image, p, d, true) }
+    return deband_plane(info, image, p, d, false)
+}
+func float_plane(_ image: gpu.TextureRead<gpu.R32Float>, _ x: f32, _ y: f32) -> f32 {
+    let ix = Int(core.floor(x)); let iy = Int(core.floor(y))
+    let fx = x - f32(ix); let fy = y - f32(iy)
+    let a = image.read(clamp_index(ix, image.width()), clamp_index(iy, image.height()))
+    let b = image.read(clamp_index(ix + 1, image.width()), clamp_index(iy, image.height()))
+    let c = image.read(clamp_index(ix, image.width()), clamp_index(iy + 1, image.height()))
+    let d = image.read(clamp_index(ix + 1, image.width()), clamp_index(iy + 1, image.height()))
+    return (a + (b - a) * fx) * (1.0 - fy) + (c + (d - c) * fx) * fy
+}
+
+func cubic(_ a: f32, _ b: f32, _ c: f32, _ d: f32, _ f: f32) -> f32 {
+    return b + 0.5 * f * (c - a + f * (2.0 * a - 5.0 * b + 4.0 * c - d +
+        f * (3.0 * (b - c) + d - a)))
+}
+func cubic_row(_ image: gpu.TextureRead<gpu.R32Float>, _ i: Int, _ j: Int, _ fx: f32) -> f32 {
+    return cubic(source_texel(image, i - 1, j), source_texel(image, i, j),
+        source_texel(image, i + 1, j), source_texel(image, i + 2, j), fx)
+}
+func cubic_plane(_ image: gpu.TextureRead<gpu.R32Float>, _ x: f32, _ y: f32) -> f32 {
+    let i = Int(core.floor(x)); let j = Int(core.floor(y))
+    let fx = x - f32(i); let fy = y - f32(j)
+    if fy == 0.0 { return cubic_row(image, i, j, fx) }
+    return cubic(cubic_row(image, i, j - 1, fx), cubic_row(image, i, j, fx),
+        cubic_row(image, i, j + 1, fx), cubic_row(image, i, j + 2, fx), fy)
+}
+
+func sampled_row(_ image: gpu.TextureRead<gpu.R32Float>, _ u: f32, _ v: f32, _ fx: f32, _ step: f32) -> f32 {
+    return cubic(image.sample(gpu.LinearClampToEdge(), at: [(u - 1.0) * step, v]),
+        image.sample(gpu.LinearClampToEdge(), at: [u * step, v]),
+        image.sample(gpu.LinearClampToEdge(), at: [(u + 1.0) * step, v]),
+        image.sample(gpu.LinearClampToEdge(), at: [(u + 2.0) * step, v]), fx)
+}
+
+func chroma_sample(_ image: gpu.TextureRead<gpu.R32Float>, _ x: f32, _ y: f32, _ mode: u32,
+                   _ width: f32, _ height: f32) -> f32 {
+    if mode == 2 {
+        return image.sample(gpu.LinearClampToEdge(), at: [(x + 0.5) / width, (y + 0.5) / height])
+    }
+    if !filters_r32f(mode & 2) {
+        return if mode == 0 { float_plane(image, x, y) } else { cubic_plane(image, x, y) }
+    }
+    let i = core.floor(x); let j = core.floor(y)
+    let fx = x - i; let fy = y - j
+    let u = i + 0.5; let step = 1.0 / height; let across = 1.0 / width
+    let row = sampled_row(image, u, (j + 0.5) * step, fx, across)
+    if fy == 0.0 { return row }
+    return cubic(sampled_row(image, u, (j - 0.5) * step, fx, across), row,
+        sampled_row(image, u, (j + 1.5) * step, fx, across), sampled_row(image, u, (j + 2.5) * step, fx, across), fy)
+}
+func color_sample(_ info: gpu.FragmentInfo, _ luma: f32, _ cb: gpu.TextureRead<gpu.R32Float>,
+    _ cr: gpu.TextureRead<gpu.R32Float>, _ p: ColorParameters, _ scale: f32,
+    _ chroma: u32, _ inverse: u32) -> simd.Vector<f32, 4> {
+    let cx = (f32(info.x) - p.chroma_origin_x) / p.subsample_x
+    let cy = (f32(info.y) - p.chroma_origin_y) / p.subsample_y
+    let width = f32(p.chroma_width); let height = f32(p.chroma_height)
+    let u = chroma_sample(cb, cx, cy, chroma, width, height)
+    let v = chroma_sample(cr, cx, cy, chroma, width, height)
+    return fused_sigmoid(yuv_linear(luma * scale, u * scale, v * scale, p), inverse)
+}
+
+@fragment
+func video_pair_plane(_ info: gpu.FragmentInfo, _ vertex: ScreenVertex,
+                      _ pairs: ReadSpan<u8>, _ words: ReadSpan<u16>, _ p: ColorParameters, _ width: u32,
+                      _ channel: u32) -> f32 {
+    return whole_sample(pairs, words, (info.y &* width &+ info.x) &* 2 &+ channel, p)
+}
+
+@fragment
+func video_color_direct(_ info: gpu.FragmentInfo, _ vertex: ScreenVertex,
+    _ y: ReadSpan<u8>, _ words: ReadSpan<u16>, _ cb: gpu.TextureRead<gpu.R32Float>, _ cr: gpu.TextureRead<gpu.R32Float>,
+    _ p: ColorParameters, _ width: u32, _ chroma: u32, _ inverse: u32) -> simd.Vector<f32, 4> {
+    let luma = whole_sample(y, words, info.y &* width &+ info.x, p)
+    return color_sample(info, luma, cb, cr, p, 1.0, chroma, inverse)
+}
+
+@fragment
+func video_color_debanded(_ info: gpu.FragmentInfo, _ vertex: ScreenVertex,
+    _ y: gpu.TextureRead<gpu.R32Float>, _ cb: gpu.TextureRead<gpu.R32Float>,
+    _ cr: gpu.TextureRead<gpu.R32Float>, _ p: ColorParameters,
+    _ chroma: u32, _ inverse: u32, _ d: DebandParameters) -> simd.Vector<f32, 4> {
+    // The luma grid matches the output grid. Only Cb and Cr need to be
+    // debanded ahead of time for the surrounding interpolation taps.
+    let luma = if filters_r32f(chroma & 2) { deband_plane(info, y, p, d, true) } else { deband_plane(info, y, p, d, false) }
+    return color_sample(info, luma, cb, cr, p, f32(p.sample_mask), chroma, inverse)
+}
+
+@fragment
+func video_scale(_ info: gpu.FragmentInfo, _ vertex: ScreenVertex,
+                 _ image: gpu.TextureRead<gpu.Rgba16Float>, _ sigmoid: u32) -> simd.Vector<f32, 4> {
+    return fused_sigmoid(image.sample(gpu.LinearClampToEdge(), at: vertex.uv), sigmoid)
+}
+
+@fragment
+func video_copy(_ info: gpu.FragmentInfo, _ vertex: ScreenVertex,
+                _ image: gpu.TextureRead<gpu.Rgba16Float>) -> simd.Vector<f32, 4> {
+    return pixel_at(image, vertex.uv)
+}
+
+@fragment
+func video_copy_scaled(_ info: gpu.FragmentInfo, _ vertex: ScreenVertex,
+                       _ image: gpu.TextureRead<gpu.Rgba16Float>, _ light: f32) -> simd.Vector<f32, 4> {
+    let v = pixel_at(image, vertex.uv)
+    return [v[0] * light, v[1] * light, v[2] * light, v[3]]
+}
+
+struct ScaleParameters {
+    var axis: Int
+    var output_size: Int
+}
+struct FilterParameters {
+    var axis: u32; var size: u32; var output_size: u32
+    var row: u32; var taps: u32
+    var antiring: f32; var sigmoid: u32
+}
+func axis_sample(_ image: gpu.TextureRead<gpu.Rgba16Float>, _ vertex: ScreenVertex,
+                 _ horizontal: Bool, _ coord: f32) -> simd.Vector<f32, 4> {
+    let uv: simd.Vector<f32, 2> = if horizontal { [coord, vertex.uv[1]] } else { [vertex.uv[0], coord] }
+    return image.sample(gpu.LinearClampToEdge(), at: uv)
+}
+func limit_ringing(_ value: simd.Vector<f32, 4>, _ a: simd.Vector<f32, 4>,
+                   _ b: simd.Vector<f32, 4>, _ strength: f32) -> simd.Vector<f32, 4> {
+    var result = value
+    for channel in 0..<3 {
+        let limited = core.max(core.min(a[channel], b[channel]), core.min(core.max(a[channel], b[channel]), result[channel]))
+        result[channel] += strength * (limited - result[channel])
+    }
+    return result
+}
+
+@fragment
+func video_filter2(_ info: gpu.FragmentInfo, _ vertex: ScreenVertex,
+                   _ image: gpu.TextureRead<gpu.Rgba16Float>, _ weights: [f32; 12],
+                   _ p: FilterParameters) -> simd.Vector<f32, 4> {
+    let horizontal = p.axis == 0
+    let pixel = if horizontal { info.x } else { info.y }
+    let step = 1.0 / f32(p.size)
+    let up = p.output_size > p.size
+    let phase = pixel & 1
+    let first = if up { f32(pixel >> 1) + f32(phase) - 2.5 } else { f32(pixel) * 2.0 - 4.5 }
+    let odd = up && phase == 1
+    // Constant indices avoid dynamic array access on Metal. The middle
+    // two samples also bound antiringing on the six-tap enlargement.
+    let a = axis_sample(image, vertex, horizontal, (first + 2.0) * step)
+    let b = axis_sample(image, vertex, horizontal, (first + 3.0) * step)
+    var result = axis_sample(image, vertex, horizontal, first * step) * (if odd { weights[6] } else { weights[0] })
+    result = result + axis_sample(image, vertex, horizontal, (first + 1.0) * step) * (if odd { weights[7] } else { weights[1] })
+    result = result + a * (if odd { weights[8] } else { weights[2] })
+    result = result + b * (if odd { weights[9] } else { weights[3] })
+    result = result + axis_sample(image, vertex, horizontal, (first + 4.0) * step) * (if odd { weights[10] } else { weights[4] })
+    result = result + axis_sample(image, vertex, horizontal, (first + 5.0) * step) * (if odd { weights[11] } else { weights[5] })
+    if !up {
+        result = result + axis_sample(image, vertex, horizontal, (first + 6.0) * step) * weights[6]
+        result = result + axis_sample(image, vertex, horizontal, (first + 7.0) * step) * weights[7]
+        result = result + axis_sample(image, vertex, horizontal, (first + 8.0) * step) * weights[8]
+        result = result + axis_sample(image, vertex, horizontal, (first + 9.0) * step) * weights[9]
+        result = result + axis_sample(image, vertex, horizontal, (first + 10.0) * step) * weights[10]
+        result = result + axis_sample(image, vertex, horizontal, (first + 11.0) * step) * weights[11]
+    } else if p.antiring > 0.0 {
+        result = limit_ringing(result, a, b, p.antiring)
+    }
+    return fused_sigmoid(result, p.sigmoid)
+}
+
+@fragment
+func video_filter(_ info: gpu.FragmentInfo, _ vertex: ScreenVertex,
+                  _ image: gpu.TextureRead<gpu.Rgba16Float>, _ table: ReadSpan<simd.Vector<f32, 4>>,
+                  _ p: FilterParameters) -> simd.Vector<f32, 4> {
+    let horizontal = p.axis == 0
+    let step = 1.0 / f32(p.size)
+    var at = p.row &+ (if horizontal { info.x } else { info.y }) &* ((p.taps &+ 4) >> 2)
+    let head = table[Int(at)]
+    var x = head[0] + 0.5
+    let a = axis_sample(image, vertex, horizontal, (x + 2.0) * step)
+    var b = a
+    var result = axis_sample(image, vertex, horizontal, x * step) * head[1]
+    result = result + axis_sample(image, vertex, horizontal, (x + 1.0) * step) * head[2]
+    result = result + a * head[3]
+    x += 3.0
+    var left = p.taps &- 3
+    while left >= 4 {
+        at = at &+ 1
+        let w = table[Int(at)]
+        result = result + axis_sample(image, vertex, horizontal, x * step) * w[0]
+        result = result + axis_sample(image, vertex, horizontal, (x + 1.0) * step) * w[1]
+        result = result + axis_sample(image, vertex, horizontal, (x + 2.0) * step) * w[2]
+        result = result + axis_sample(image, vertex, horizontal, (x + 3.0) * step) * w[3]
+        x += 4.0; left = left &- 4
+    }
+    if left > 0 {
+        let w = table[Int(at &+ 1)]
+        b = axis_sample(image, vertex, horizontal, x * step)
+        result = result + b * w[0]
+        if left > 1 { result = result + axis_sample(image, vertex, horizontal, (x + 1.0) * step) * w[1] }
+        if left > 2 { result = result + axis_sample(image, vertex, horizontal, (x + 2.0) * step) * w[2] }
+    }
+    if p.antiring > 0.0 { result = limit_ringing(result, a, b, p.antiring) }
+    return fused_sigmoid(result, p.sigmoid)
+}
+
+func lanczos3(_ distance: f32) -> f32 {
+    let x = core.abs(distance)
+    if x >= 3.0 { return 0.0 }
+    if x < 0.0001 { return 1.0 }
+    let pi_x: f32 = 3.141592653589793 * x
+    return (math.fast_sin(pi_x) / pi_x) * (math.fast_sin(pi_x / 3.0) / (pi_x / 3.0))
+}
+
+@fragment
+func video_lanczos(_ info: gpu.FragmentInfo, _ vertex: ScreenVertex,
+                   _ image: gpu.TextureRead<gpu.Rgba16Float>,
+                   _ p: ScaleParameters) -> simd.Vector<f32, 4> {
+    let horizontal = p.axis == 0
+    let size = if horizontal { image.width() } else { image.height() }
+    let uv = if horizontal { vertex.uv[0] } else { vertex.uv[1] }
+    let other = if horizontal { clamp_index(Int(vertex.uv[1] * f32(image.height())), image.height()) }
+        else { clamp_index(Int(vertex.uv[0] * f32(image.width())), image.width()) }
+    let pixel = clamp_index(Int(uv * f32(p.output_size)), p.output_size)
+    // Preserve exact identity and avoid evaluating near-integer sinc zeros.
+    if size == p.output_size {
+        return if horizontal { image.read(pixel, other) } else { image.read(other, pixel) }
+    }
+    let ratio = f32(size) / f32(p.output_size)
+    let widening: f32 = if ratio > 1.0 { ratio } else { 1.0 }
+    let center = (f32(pixel) + 0.5) * ratio - 0.5
+    let first = Int(core.floor(center - 3.0 * widening)) + 1
+    let last = Int(core.floor(center + 3.0 * widening))
+    var sum: simd.Vector<f32, 4> = [0.0, 0.0, 0.0, 0.0]
+    var total: f32 = 0.0
+    for tap in first..<(last + 1) {
+        let weight = lanczos3((f32(tap) - center) / widening)
+        let index = clamp_index(tap, size)
+        let value = if horizontal { image.read(index, other) } else { image.read(other, index) }
+        sum = sum + value * weight
+        total += weight
+    }
+    return sum * (1.0 / total)
+}
+
+@test
+func edirne_limited_black_white() {
+    var p = ColorParameters(width: 48, height: 32, chroma_width: 24, chroma_height: 16,
+        subsample_x: 2.0, subsample_y: 2.0, chroma_origin_x: 0.0, chroma_origin_y: 0.5,
+        luma_offset: 16.0, luma_scale: 1.0 / 219.0, chroma_scale: 1.0 / 224.0,
+        kr: 0.2126, kb: 0.0722, transfer: 1, primaries: 1, sample_bytes: 1, sample_mask: 255, big_endian: 0, chroma_center: 128.0, gbr: 0)
+    let black = yuv_linear(16.0, 128.0, 128.0, p)
+    let white = yuv_linear(235.0, 128.0, 128.0, p)
+    for channel in 0..<3 {
+        assert(core.abs(black[channel]) < 0.00001)
+        assert(core.abs(white[channel] - 1.0) < 0.00001)
+    }
+    p.gbr = 1; p.luma_offset = 0.0; p.luma_scale = 1.0 / 4095.0; p.transfer = 13
+    let red = yuv_linear(0.0, 0.0, 4095.0, p)
+    let blue = yuv_linear(0.0, 4095.0, 0.0, p)
+    assert(red[0] == 1.0 && red[1] == 0.0 && red[2] == 0.0)
+    assert(blue[0] == 0.0 && blue[1] == 0.0 && blue[2] == 1.0)
+
+}
+
+func main() -> Int { return 0 }
+
+// libass supplies coverage masks and packed RRGGBBAA (AA is transparency).
+// Decode sRGB ink to linear light before blending over the video attachment.
+struct OverlayParameters {
+    var width: Int
+    var height: Int
+    var canvas_width: Int
+    var canvas_height: Int
+    var x: Int
+    var y: Int
+    var color: u32
+}
+
+@vertex
+func subtitle_corner(_ info: gpu.VertexInfo, _ p: OverlayParameters) -> ScreenVertex {
+    let right = info.vertex_index % 2 == 1
+    let top = info.vertex_index >= 2
+    let x = f32(p.x + if right { p.width } else { 0 })
+    let y = f32(p.y + if top { 0 } else { p.height })
+    return ScreenVertex(clip: [2.0 * x / f32(p.canvas_width) - 1.0,
+        1.0 - 2.0 * y / f32(p.canvas_height), 0.0, 1.0],
+        uv: [if right { 1.0 } else { 0.0 }, if top { 0.0 } else { 1.0 }])
+}
+
+func subtitle_ink(_ coverage: u8, _ color: u32) -> simd.Vector<f32, 4> {
+    let r = f32((color >> 24) & 255) / 255.0
+    let g = f32((color >> 16) & 255) / 255.0
+    let b = f32((color >> 8) & 255) / 255.0
+    let alpha = (1.0 - f32(color & 255) / 255.0) * f32(coverage) / 255.0
+    return [srgb_linear(r), srgb_linear(g), srgb_linear(b), alpha]
+}
+
+func mask_place(_ uv: simd.Vector<f32, 2>, _ p: OverlayParameters) -> Int {
+    let width = u32(truncating: p.width)
+    let x = core.min(u32(uv[0] * f32(width)), width &- 1)
+    let y = core.min(u32(uv[1] * f32(u32(truncating: p.height))), u32(truncating: p.height) &- 1)
+    return Int(y &* width &+ x)
+}
+
+@fragment
+func subtitle_color(_ info: gpu.FragmentInfo, _ vertex: ScreenVertex,
+                    _ mask: ReadSpan<u8>, _ p: OverlayParameters) -> simd.Vector<f32, 4> {
+    return subtitle_ink(mask[mask_place(vertex.uv, p)], p.color)
+}
+
+// Final output is explicitly sRGB-encoded into an ordinary BGRA8Unorm target.
+// Keeping this after subtitle blending avoids quantizing the video twice.
+func output_srgb(_ linear: f32) -> f32 {
+    let x = core.min<f32>(1.0, core.max<f32>(0.0, linear))
+    let dark = x * 12.92
+    let bright = 1.055 * math.fast_pow(x, 1.0 / 2.4) - 0.055
+    if x >= 1.0 { return 1.0 }
+    return if x <= 0.0031308 { dark } else { bright }
+}
+
+func output_threshold(_ x: u32, _ y: u32) -> f32 {
+    let a = x ^ y
+    let rank = ((a & 1) << 5) | ((y & 1) << 4) | ((a & 2) << 2) | ((y & 2) << 1) | ((a & 4) >> 1) | ((y & 4) >> 2)
+    return (f32(rank) + 0.5) / 64.0
+}
+
+func output_channel(_ linear: f32, _ threshold: f32) -> f32 {
+    return core.floor(output_srgb(linear) * 255.0 + threshold) / 255.0
+}
+
+@fragment
+func video_output(_ info: gpu.FragmentInfo, _ vertex: ScreenVertex,
+                  _ image: gpu.TextureRead<gpu.Rgba16Float>, _ ordered: u32) -> simd.Vector<f32, 4> {
+    let rgb = pixel_at(image, vertex.uv)
+    let ranked = output_threshold(info.x, info.y)
+    let threshold: f32 = if ordered != 0 { ranked } else { 0.5 }
+    return [output_channel(rgb[0], threshold), output_channel(rgb[1], threshold),
+            output_channel(rgb[2], threshold), 1.0]
+}
+
+struct OsdParameters {
+    var x: f32; var y: f32; var width: f32; var height: f32
+    var canvas_width: f32; var canvas_height: f32; var radius: f32
+    var kind: u32; var color: u32
+}
+@vertex
+func osd_corner(_ info: gpu.VertexInfo, _ p: OsdParameters) -> ScreenVertex {
+    let right = info.vertex_index % 2 == 1
+    let top = info.vertex_index >= 2
+    let u: f32 = if right { 1.0 } else { 0.0 }
+    let v: f32 = if top { 0.0 } else { 1.0 }
+    return ScreenVertex(clip: [2.0 * (p.x + u * p.width) / p.canvas_width - 1.0,
+        1.0 - 2.0 * (p.y + v * p.height) / p.canvas_height, 0.0, 1.0], uv: [u, v])
+}
+func osd_coverage(_ uv: simd.Vector<f32, 2>, _ p: OsdParameters) -> f32 {
+    if p.kind == 4 {
+        let ramp = uv[1] * uv[1] * (3.0 - 2.0 * uv[1])
+        return ramp * (2.0 - ramp)
+    }
+    var distance: f32 = -1.0
+    if p.kind == 2 {
+        let x = uv[0] * 2.0 - 1.0; let y = uv[1] * 2.0 - 1.0
+        distance = (core.sqrt(x * x + y * y) - 1.0) * core.min(p.width, p.height) * 0.5
+    } else if p.kind == 1 || p.kind == 3 {
+        let x = if p.kind == 1 { uv[0] } else { 1.0 - uv[0] }
+        distance = (x + core.abs(uv[1] * 2.0 - 1.0) - 1.0) * core.min(p.width, p.height) * 0.5
+    } else {
+        let radius = core.min(p.radius, core.min(p.width, p.height) * 0.5)
+        let x = core.abs((uv[0] - 0.5) * p.width) - p.width * 0.5 + radius
+        let y = core.abs((uv[1] - 0.5) * p.height) - p.height * 0.5 + radius
+        let a = core.max(x, 0.0); let b = core.max(y, 0.0)
+        distance = core.sqrt(a * a + b * b) + core.min(core.max(x, y), 0.0) - radius
+    }
+    let one: f32 = 1.0; let zero: f32 = 0.0; let half: f32 = 0.5
+    return core.min(one, core.max(zero, half - distance))
+}
+@fragment
+func osd_color(_ info: gpu.FragmentInfo, _ vertex: ScreenVertex,
+               _ p: OsdParameters, _ opacity: f32) -> simd.Vector<f32, 4> {
+    var color = subtitle_ink(255, p.color)
+    color[3] *= osd_coverage(vertex.uv, p) * opacity
+    return color
+}
+@fragment
+func osd_text_color(_ info: gpu.FragmentInfo, _ vertex: ScreenVertex,
+                    _ mask: ReadSpan<u8>, _ p: OverlayParameters, _ opacity: f32) -> simd.Vector<f32, 4> {
+    var color = subtitle_ink(mask[mask_place(vertex.uv, p)], p.color)
+    color[3] *= opacity
+    return color
+}
+
+// One spatial threshold shared by RGB. Fixed ranks keep paused frames stable.
+@fragment
+func video_output_blue(_ info: gpu.FragmentInfo, _ vertex: ScreenVertex,
+    _ image: gpu.TextureRead<gpu.Rgba16Float>, _ ranks: ReadSpan<u16>) -> simd.Vector<f32, 4> {
+    let rgb = pixel_at(image, vertex.uv)
+    let threshold = (f32(ranks[Int(((info.y & 63) << 6) | (info.x & 63))]) + 0.5) / 4096.0
+    return [output_channel(rgb[0], threshold), output_channel(rgb[1], threshold), output_channel(rgb[2], threshold), 1.0]
+}
+
+struct ToneParameters { var peak: f32; var hdr: u32; var compress: u32; var curve: u32 }
+
+func tone_luminance(_ luminance: f32, _ peak: f32, _ encoded: f32) -> f32 {
+    if peak <= 100.0 { return core.max<f32>(0.0, core.min<f32>(1.0, luminance)) }
+    let black = pq_encode(0.0)
+    let span = encoded - black
+    let maximum = (pq_encode(1.0) - black) / span
+    let knee = 1.5 * maximum - 0.5
+    let x = core.min<f32>(1.0, core.max<f32>(0.0, (pq_encode(luminance) - black) / span))
+    let t = (x - knee) / (1.0 - knee)
+    let t2 = t * t; let t3 = t2 * t
+    let bent = (2.0 * t3 - 3.0 * t2 + 1.0) * knee +
+        (t3 - 2.0 * t2 + t) * (1.0 - knee) + (-2.0 * t3 + 3.0 * t2) * maximum
+    let mapped = if x > knee { bent } else { x }
+    return core.min<f32>(1.0, pq_decode(mapped * span + black))
+}
+func tone_rgb(_ value: simd.Vector<f32, 4>, _ p: ToneParameters, _ encoded_peak: f32) -> simd.Vector<f32, 4> {
+    var rgb = value
+    var y = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]
+    if p.hdr != 0 {
+        let white = p.peak / 100.0
+        let mapped = if p.curve == 1 {
+            core.min<f32>(1.0, y * (1.0 + y / (white * white)) / (1.0 + y))
+        } else if p.curve == 2 {
+            core.min<f32>(1.0, y / white)
+        } else if p.curve == 3 {
+            core.min<f32>(1.0, y)
+        } else { tone_luminance(y, p.peak, encoded_peak) }
+        let lit = y > 0.0
+        rgb = rgb * (if lit { mapped / y } else { 0.0 })
+        y = if lit { mapped } else { 0.0 }
+    }
+    if p.compress != 0 {
+        // Intersect the ray from neutral luminance with the BT.709 unit cube.
+        // One scale for all channels preserves hue direction and luminance.
+        let neutral = core.max<f32>(0.0, core.min<f32>(1.0, y))
+        let r = rgb[0] - neutral; let g = rgb[1] - neutral; let b = rgb[2] - neutral
+        let scale = core.min(core.min<f32>(1.0, gamut_scale(r, neutral)), core.min(gamut_scale(g, neutral), gamut_scale(b, neutral)))
+        return [neutral + scale * r, neutral + scale * g, neutral + scale * b, 1.0]
+    }
+    rgb[3] = 1.0
+    return rgb
+}
+
+func gamut_scale(_ delta: f32, _ neutral: f32) -> f32 {
+    let room = if delta > 0.0 { 1.0 - neutral } else { neutral }
+    return if delta == 0.0 { 1.0 } else { room / core.abs(delta) }
+}
+@fragment
+func video_tone(_ info: gpu.FragmentInfo, _ vertex: ScreenVertex,
+                _ image: gpu.TextureRead<gpu.Rgba16Float>, _ p: ToneParameters) -> simd.Vector<f32, 4> {
+    return tone_rgb(pixel_at(image, vertex.uv), p, pq_encode(p.peak / 100.0))
+}
+
+func tile_pixels(_ tile: u32, _ size: f32, _ pixels: f32) -> simd.Vector<f32, 3> {
+    let shared = f32(tile | 1) * pixels < size
+    let first: f32 = if shared { f32(tile & 0xfffffffe) * pixels + f32(tile & 1) } else { f32(tile) * pixels }
+    let step: f32 = if shared { 2.0 } else { 1.0 }
+    return [first + 0.5, step, core.min(pixels, core.ceil((size - first) / step))]
+}
+
+func measured_row(_ image: gpu.TextureRead<gpu.Rgba16Float>, _ x: f32, _ v: f32, _ step: f32) -> simd.Vector<f32, 4> {
+    let a = image.sample(gpu.LinearClampToEdge(), at: [x, v])
+    let b = image.sample(gpu.LinearClampToEdge(), at: [x + step, v])
+    let c = image.sample(gpu.LinearClampToEdge(), at: [x + 2.0 * step, v])
+    let d = image.sample(gpu.LinearClampToEdge(), at: [x + 3.0 * step, v])
+    return [measured_light(a), measured_light(b), measured_light(c), measured_light(d)]
+}
+func measured_light(_ rgb: simd.Vector<f32, 4>) -> f32 {
+    return core.max<f32>(0.0, core.min<f32>(100.0, 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]))
+}
+func row_peak(_ v: simd.Vector<f32, 4>) -> f32 { return core.max(core.max(v[0], v[1]), core.max(v[2], v[3])) }
+// Beyond the edge the sampler repeats the last pixel, which must count only once.
+func add_row(_ sum: f32, _ v: simd.Vector<f32, 4>, _ columns: f32, _ present: Bool) -> f32 {
+    let a: f32 = if present { v[0] } else { 0.0 }
+    let b: f32 = if present && columns > 1.0 { v[1] } else { 0.0 }
+    let c: f32 = if present && columns > 2.0 { v[2] } else { 0.0 }
+    let d: f32 = if present && columns > 3.0 { v[3] } else { 0.0 }
+    return sum + a + b + c + d
+}
+@fragment
+func hdr_measure(_ info: gpu.FragmentInfo, _ vertex: ScreenVertex,
+                 _ image: gpu.TextureRead<gpu.Rgba16Float>) -> simd.Vector<f32, 4> {
+    let width = f32(image.width()); let height = f32(image.height())
+    let across = tile_pixels(info.x, width, 4.0); let down = tile_pixels(info.y, height, 4.0)
+    let x = across[0] / width; let step = across[1] / width; let columns = across[2]; let rows = down[2]
+    let a = measured_row(image, x, down[0] / height, step)
+    let b = measured_row(image, x, (down[0] + down[1]) / height, step)
+    let c = measured_row(image, x, (down[0] + 2.0 * down[1]) / height, step)
+    let d = measured_row(image, x, (down[0] + 3.0 * down[1]) / height, step)
+    let peak = core.max(core.max(row_peak(a), row_peak(b)), core.max(row_peak(c), row_peak(d)))
+    let sum = add_row(add_row(add_row(add_row(0.0, a, columns, true), b, columns, rows > 1.0), c, columns, rows > 2.0), d, columns, rows > 3.0)
+    return [peak, sum, columns * rows, 1.0]
+}
+@fragment
+func hdr_reduce(_ info: gpu.FragmentInfo, _ vertex: ScreenVertex,
+                _ image: gpu.TextureRead<gpu.Rgba32Float>) -> simd.Vector<f32, 4> {
+    const if target.is_linux {
+        let width = f32(image.width()); let height = f32(image.height())
+        let across = tile_pixels(info.x, width, 4.0); let down = tile_pixels(info.y, height, 4.0)
+        let x = across[0] / width; let step = across[1] / width; let columns = across[2]; let rows = down[2]
+        let first: simd.Vector<f32, 4> = [0.0, 0.0, 0.0, 1.0]
+        let a = reduced_row(first, image, x, down[0] / height, step, columns, true)
+        let b = reduced_row(a, image, x, (down[0] + down[1]) / height, step, columns, rows > 1.0)
+        let c = reduced_row(b, image, x, (down[0] + 2.0 * down[1]) / height, step, columns, rows > 2.0)
+        return reduced_row(c, image, x, (down[0] + 3.0 * down[1]) / height, step, columns, rows > 3.0)
+    } else {
+        let left = i32(info.x) &* 4; let top = i32(info.y) &* 4
+        let right = core.min(left + 4, i32(image.width())); let bottom = core.min(top + 4, i32(image.height()))
+        var peak: f32 = 0.0; var sum: f32 = 0.0; var count: f32 = 0.0
+        var y = top
+        while y < bottom {
+            var x = left
+            while x < right {
+                let v = image.read(Int(x), Int(y))
+                peak = core.max(peak, v[0]); sum += v[1]; count += v[2]; x += 1
+            }
+            y += 1
+        }
+        return [peak, sum, count, 1.0]
+    }
+}
+
+func reduced_row(_ start: simd.Vector<f32, 4>, _ image: gpu.TextureRead<gpu.Rgba32Float>, _ x: f32, _ v: f32,
+                 _ step: f32, _ columns: f32, _ present: Bool) -> simd.Vector<f32, 4> {
+    let a = image.sample(gpu.LinearClampToEdge(), at: [x, v])
+    let b = image.sample(gpu.LinearClampToEdge(), at: [x + step, v])
+    let c = image.sample(gpu.LinearClampToEdge(), at: [x + 2.0 * step, v])
+    let d = image.sample(gpu.LinearClampToEdge(), at: [x + 3.0 * step, v])
+    let sums = add_row(start[1], [a[1], b[1], c[1], d[1]], columns, present)
+    let counts = add_row(start[2], [a[2], b[2], c[2], d[2]], columns, present)
+    return [core.max(start[0], row_peak([a[0], b[0], c[0], d[0]])), sums, counts, 1.0]
+}
+struct HdrAdaptParameters { var elapsed: f32; var reset: u32; var reserved0: u32; var reserved1: u32 }
+@fragment
+func hdr_adapt(_ info: gpu.FragmentInfo, _ vertex: ScreenVertex,
+               _ current: gpu.TextureRead<gpu.Rgba32Float>, _ previous: gpu.TextureRead<gpu.Rgba32Float>,
+               _ p: HdrAdaptParameters) -> simd.Vector<f32, 4> {
+    return adapt_peak(current.read(0, 0), previous, p)
+}
+
+func adapt_peak(_ raw: simd.Vector<f32, 4>, _ previous: gpu.TextureRead<gpu.Rgba32Float>,
+                _ p: HdrAdaptParameters) -> simd.Vector<f32, 4> {
+    let peak = core.max<f32>(1.0, raw[0])
+    let average = pq_encode(raw[1] / core.max<f32>(1.0, raw[2]))
+    if p.reset != 0 { return [peak, average, peak, pq_encode(peak)] }
+    let prior = previous.read(0, 0)
+    if core.abs(average - prior[1]) > 0.08 { return [peak, average, peak, pq_encode(peak)] }
+    let blend = 1.0 - math.fast_exp(-core.max<f32>(0.0, p.elapsed) / 0.25)
+    let smoothed = core.max(peak, prior[0] + (peak - prior[0]) * blend)
+    return [smoothed, average, peak, pq_encode(smoothed)]
+}
+@fragment
+func video_tone_adaptive(_ info: gpu.FragmentInfo, _ vertex: ScreenVertex,
+                         _ image: gpu.TextureRead<gpu.Rgba16Float>, _ history: gpu.TextureRead<gpu.Rgba32Float>,
+                         _ p: ToneParameters) -> simd.Vector<f32, 4> {
+    var adjusted = p
+    let measured = history.read(0, 0)
+    adjusted.peak = measured[0] * 100.0
+    return tone_rgb(pixel_at(image, vertex.uv), adjusted, measured[3])
+}
+
+// A 3D cube is stored as a 2D atlas: x=red, y=green + blue*size.
+// Yugo currently exposes 2D textures. Four exact reads implement tetrahedral
+// interpolation without relying on platform texture filtering or 3D APIs.
+struct LutParameters {
+    var red_min: f32; var green_min: f32; var blue_min: f32; var strength: f32
+    var red_scale: f32; var green_scale: f32; var blue_scale: f32; var linear: u32
+}
+func lut_decode(_ value: f32) -> f32 {
+    return srgb_linear(core.max<f32>(0.0, core.min<f32>(1.0, value)))
+}
+
+func lut_point(_ table: gpu.TextureRead<gpu.Rgba32Float>, _ column: f32, _ row: f32, _ step: f32) -> simd.Vector<f32, 4> {
+    const if target.is_linux {
+        return table.sample(gpu.LinearClampToEdge(), at: [(column + 0.5) * step, (row + 0.5) * step * step])
+    } else {
+        return table.read(Int(column), Int(row))
+    }
+}
+
+func lut_place(_ value: f32, _ least: f32, _ scale: f32, _ last: f32) -> f32 {
+    return core.max<f32>(0.0, core.min(last, (value - least) * scale * last))
+}
+@fragment
+func video_lut(_ info: gpu.FragmentInfo, _ vertex: ScreenVertex,
+               _ image: gpu.TextureRead<gpu.Rgba16Float>, _ table: gpu.TextureRead<gpu.Rgba32Float>,
+               _ p: LutParameters) -> simd.Vector<f32, 4> {
+    let original = pixel_at(image, vertex.uv)
+    let size = f32(table.width()); let step = 1.0 / size; let last = size - 1.0
+    var color = original
+    if p.linear == 0 { color = [output_srgb(original[0]), output_srgb(original[1]), output_srgb(original[2]), 1.0] }
+    let x = lut_place(color[0], p.red_min, p.red_scale, last)
+    let y = lut_place(color[1], p.green_min, p.green_scale, last)
+    let z = lut_place(color[2], p.blue_min, p.blue_scale, last)
+    let column = core.min(core.floor(x), last - 1.0); let green = core.min(core.floor(y), last - 1.0); let blue = core.min(core.floor(z), last - 1.0)
+    let fx = x - column; let fy = y - green; let fz = z - blue
+    let a = core.max(core.max(fx, fy), fz); let c = core.min(core.min(fx, fy), fz)
+    let b = core.max(core.min(fx, fy), core.min(core.max(fx, fy), fz))
+    let first_red = fx >= a; let first_green = !first_red && fy >= a
+    let last_blue = fz <= c; let last_green = !last_blue && fy <= c
+    let row = green + blue * size
+    let one: f32 = 1.0; let zero: f32 = 0.0
+    let column1 = column + (if first_red { one } else { zero })
+    let row1 = row + (if first_red { zero } else if first_green { one } else { size })
+    let column2 = column + (if last_blue || last_green { one } else { zero })
+    let row2 = row + (if last_blue { one } else if last_green { size } else { one + size })
+    let v0 = lut_point(table, column, row, step)
+    let v1 = lut_point(table, column1, row1, step)
+    let v2 = lut_point(table, column2, row2, step)
+    let v3 = lut_point(table, column + 1.0, row + 1.0 + size, step)
+    let value = v0 * (1.0 - a) + v1 * (a - b) + v2 * (b - c) + v3 * c
+    var graded = value
+    if p.linear == 0 { graded = [lut_decode(value[0]), lut_decode(value[1]), lut_decode(value[2]), 1.0] }
+    else { for k in 0..<3 { graded[k] = core.max<f32>(0.0, core.min<f32>(1.0, value[k])) } }
+    return [original[0] + (graded[0] - original[0]) * p.strength, original[1] + (graded[1] - original[1]) * p.strength,
+        original[2] + (graded[2] - original[2]) * p.strength, original[3]]
+}
+
+func fused_sigmoid(_ pixel: simd.Vector<f32, 4>, _ mode: u32) -> simd.Vector<f32, 4> {
+    if mode == 0 { return pixel }
+    var v = pixel
+    for c in 0..<3 { v[c] = sigmoid_channel(f32(f16(pixel[c])), mode - 1) }
+    return v
+}
+
+func ewa2_taps(_ sum: simd.Vector<f32, 4>, _ image: gpu.TextureRead<gpu.Rgba16Float>, _ place: simd.Vector<f32, 4>,
+               _ a: simd.Vector<f32, 4>, _ b: simd.Vector<f32, 4>, _ c: simd.Vector<f32, 4>,
+               _ d: simd.Vector<f32, 4>, _ e: simd.Vector<f32, 4>) -> simd.Vector<f32, 4> {
+    var result = sum + ewa2_tap(image, place, a)
+    result = result + ewa2_tap(image, place, b)
+    result = result + ewa2_tap(image, place, c)
+    result = result + ewa2_tap(image, place, d)
+    return result + ewa2_tap(image, place, e)
+}
+func ewa2_tap(_ image: gpu.TextureRead<gpu.Rgba16Float>, _ place: simd.Vector<f32, 4>, _ tap: simd.Vector<f32, 4>) -> simd.Vector<f32, 4> {
+    return image.sample(gpu.LinearClampToEdge(), at: [place[0] + place[2] * tap[0], place[1] + place[3] * tap[1]]) * tap[2]
+}
+
+@fragment
+func video_ewa2(_ info: gpu.FragmentInfo, _ vertex: ScreenVertex,
+    _ image: gpu.TextureRead<gpu.Rgba16Float>, _ taps: [simd.Vector<f32, 4>; 30],
+    _ antiring: f32, _ sigmoid: u32) -> simd.Vector<f32, 4> {
+    let x = f32(info.x >> 1) + 0.5
+    let y = f32(info.y >> 1) + 0.5
+    let dx: f32 = if info.x & 1 == 0 { -1.0 } else { 1.0 }
+    let dy: f32 = if info.y & 1 == 0 { -1.0 } else { 1.0 }
+    let w = 1.0 / f32(image.width())
+    let h = 1.0 / f32(image.height())
+    let place: simd.Vector<f32, 4> = [x * w, y * h, dx * w, dy * h]
+    let none: simd.Vector<f32, 4> = [0.0, 0.0, 0.0, 0.0]
+    let a5 = ewa2_taps(none, image, place, taps[0], taps[1], taps[2], taps[3], taps[4])
+    let a10 = ewa2_taps(a5, image, place, taps[5], taps[6], taps[7], taps[8], taps[9])
+    let a15 = ewa2_taps(a10, image, place, taps[10], taps[11], taps[12], taps[13], taps[14])
+    let a20 = ewa2_taps(a15, image, place, taps[15], taps[16], taps[17], taps[18], taps[19])
+    let a25 = ewa2_taps(a20, image, place, taps[20], taps[21], taps[22], taps[23], taps[24])
+    var result = ewa2_taps(a25, image, place, taps[25], taps[26], taps[27], taps[28], taps[29])
+    if antiring > 0.0 {
+        let a = image.sample(gpu.LinearClampToEdge(), at: [x * w, y * h])
+        let b = image.sample(gpu.LinearClampToEdge(), at: [(x + dx) * w, y * h])
+        let c = image.sample(gpu.LinearClampToEdge(), at: [x * w, (y + dy) * h])
+        let d = image.sample(gpu.LinearClampToEdge(), at: [(x + dx) * w, (y + dy) * h])
+        result = limit_to_square(result, a, b, c, d, antiring)
+    }
+    result[3] = 1.0
+    return fused_sigmoid(result, sigmoid)
+}
+
+// Three lobes of a Jinc in the window of a Jinc's first lobe, narrowed by the Robidoux blur factor, for the
+// squared distance R2 in pixels. The weight is smooth in R2, so a polynomial of degree 10 stays within
+// 0.000002 of it up to the radius, where it ends. A table in memory would take a slow read for every pixel.
+// The sum of the weights divides the result, so they need no scale.
+const ewa_radius_squared: f32 = 10.0971351
+func ewa_weight(_ r2: f32) -> f32 {
+    let x = r2 * (2.0 / ewa_radius_squared) - 1.0
+    let high = 0.413225577 + x * (-0.220109648 + x * (0.0859866878 + x * (-0.0289139168 + x * 0.00658349496)))
+    let low = 0.00472864789 + x * (0.0840518164 + x * (-0.251085928 + x * (0.150473126 + x * (0.240561425 + x * (-0.485500165 + x * high)))))
+    return if r2 < ewa_radius_squared { low } else { 0.0 }
+}
+struct EwaSum { var color: simd.Vector<f32, 4>; var weight: f32 }
+func ewa_tap(_ sum: EwaSum, _ image: gpu.TextureRead<gpu.Rgba16Float>, _ uv: simd.Vector<f32, 2>, _ r2: f32) -> EwaSum {
+    let weight = ewa_weight(r2)
+    return EwaSum(color: sum.color + image.sample(gpu.LinearClampToEdge(), at: uv) * weight, weight: sum.weight + weight)
+}
+@fragment
+func video_ewa(_ info: gpu.FragmentInfo, _ vertex: ScreenVertex,
+    _ image: gpu.TextureRead<gpu.Rgba16Float>,
+    _ antiring: f32, _ sigmoid: u32) -> simd.Vector<f32, 4> {
+    let width = f32(image.width()); let height = f32(image.height())
+    let step_x = 1.0 / width; let step_y = 1.0 / height
+    let cx = vertex.uv[0] * width - 0.5
+    let cy = vertex.uv[1] * height - 0.5
+    let x = core.floor(cx); let y = core.floor(cy)
+    let u = x + 0.5
+    var sum = EwaSum(color: [0.0, 0.0, 0.0, 0.0], weight: 0.0)
+    var j: f32 = -3.0
+    while j < 5.0 {
+        let dy = y + j - cy; let dy2 = dy * dy
+        let v = (y + j + 0.5) * step_y
+        if dy2 < ewa_radius_squared {
+            let most = dy2 < ewa_radius_squared - 4.0; let all = dy2 < ewa_radius_squared - 9.0
+            if all { let dx = x - 3.0 - cx; sum = ewa_tap(sum, image, [(u - 3.0) * step_x, v], dx * dx + dy2) }
+            if most { let dx = x - 2.0 - cx; sum = ewa_tap(sum, image, [(u - 2.0) * step_x, v], dx * dx + dy2) }
+            let a = x - 1.0 - cx; let b = x - cx; let c = x + 1.0 - cx; let d = x + 2.0 - cx
+            sum = ewa_tap(sum, image, [(u - 1.0) * step_x, v], a * a + dy2)
+            sum = ewa_tap(sum, image, [u * step_x, v], b * b + dy2)
+            sum = ewa_tap(sum, image, [(u + 1.0) * step_x, v], c * c + dy2)
+            sum = ewa_tap(sum, image, [(u + 2.0) * step_x, v], d * d + dy2)
+            if most { let dx = x + 3.0 - cx; sum = ewa_tap(sum, image, [(u + 3.0) * step_x, v], dx * dx + dy2) }
+            if all { let dx = x + 4.0 - cx; sum = ewa_tap(sum, image, [(u + 4.0) * step_x, v], dx * dx + dy2) }
+        }
+        j += 1.0
+    }
+    var result = sum.color * (1.0 / sum.weight)
+    if antiring > 0.0 {
+        let left = u * step_x; let right = (u + 1.0) * step_x; let top = (y + 0.5) * step_y; let bottom = (y + 1.5) * step_y
+        result = limit_to_square(result, image.sample(gpu.LinearClampToEdge(), at: [left, top]), image.sample(gpu.LinearClampToEdge(), at: [right, top]),
+            image.sample(gpu.LinearClampToEdge(), at: [left, bottom]), image.sample(gpu.LinearClampToEdge(), at: [right, bottom]), antiring)
+    }
+    return fused_sigmoid([result[0], result[1], result[2], 1.0], sigmoid)
+}
+
+func limit_to_square(_ value: simd.Vector<f32, 4>, _ a: simd.Vector<f32, 4>, _ b: simd.Vector<f32, 4>,
+                     _ c: simd.Vector<f32, 4>, _ d: simd.Vector<f32, 4>, _ strength: f32) -> simd.Vector<f32, 4> {
+    var result = value
+    for k in 0..<3 {
+        let lo = core.min(core.min(a[k], b[k]), core.min(c[k], d[k]))
+        let hi = core.max(core.max(a[k], b[k]), core.max(c[k], d[k]))
+        result[k] += strength * (core.max(lo, core.min(hi, result[k])) - result[k])
+    }
+    return result
+}
+
+// Inverse normalized logistic before enlargement, forward after. Tangent
+// extensions keep signed colors and super-white HDR values invertible.
+func sigmoid_channel(_ v: f32, _ forward: u32) -> f32 {
+    let low: f32 = 0.02297736991
+    let span = 1.0 - 2.0 * low
+    let slope = 7.5 * low * (1.0 - low) / span
+    if v <= 0.0 || v >= 1.0 {
+        let edge: f32 = if v <= 0.0 { 0.0 } else { 1.0 }
+        return edge + (v - edge) * (if forward != 0 { slope } else { 1.0 / slope })
+    }
+    if forward != 0 { return (1.0 / (1.0 + math.fast_exp<f32>((0.5 - v) * 7.5)) - low) / span }
+    let p = low + v * span
+    return 0.5 + math.fast_log(p / (1.0 - p)) / 7.5
+}
+@fragment
+func video_sigmoid(_ info: gpu.FragmentInfo, _ vertex: ScreenVertex,
+    _ image: gpu.TextureRead<gpu.Rgba16Float>, _ forward: u32) -> simd.Vector<f32, 4> {
+    var v = pixel_at(image, vertex.uv)
+    for c in 0..<3 { v[c] = sigmoid_channel(v[c], forward) }
+    return v
+}
+
+@fragment
+func video_output_float(_ info: gpu.FragmentInfo, _ vertex: ScreenVertex,
+    _ image: gpu.TextureRead<gpu.Rgba16Float>, _ edr: u32) -> simd.Vector<f32, 4> {
+    var v = pixel_at(image, vertex.uv)
+    if edr == 0 {
+        for c in 0..<3 { v[c] = core.max<f32>(0.0, core.min<f32>(1.0, v[c])) }
+    }
+    v[3] = 1.0
+    return v
+}
+
+@fragment
+func video_output_pq(_ info: gpu.FragmentInfo, _ vertex: ScreenVertex,
+    _ image: gpu.TextureRead<gpu.Rgba16Float>, _ nits: f32) -> simd.Vector<f32, 4> {
+    let v = pixel_at(image, vertex.uv)
+    let light = nits / 100.0
+    return [pq_encode((0.6274039 * v[0] + 0.3292830 * v[1] + 0.0433131 * v[2]) * light),
+        pq_encode((0.0690973 * v[0] + 0.9195404 * v[1] + 0.0113623 * v[2]) * light),
+        pq_encode((0.0163914 * v[0] + 0.0880133 * v[1] + 0.8955953 * v[2]) * light), 1.0]
+}
+
+// Only fragments read images and only kernels count, so a pass turns each tile of four by two pixels into
+// eight bins of a byte each, as RGBA16Unorm, which are then copied to a buffer. Pixels beyond
+// the edge get the last bin. It is needed only when all the others together are too few.
+func light_bin(_ light: f32, _ present: Bool) -> f32 {
+    let bin = core.min<f32>(255.0, core.floor(pq_encode(light) * 256.0))
+    return if present { bin } else { 255.0 }
+}
+@fragment
+func hdr_bins(_ info: gpu.FragmentInfo, _ vertex: ScreenVertex,
+              _ image: gpu.TextureRead<gpu.Rgba16Float>) -> simd.Vector<f32, 4> {
+    let width = f32(image.width()); let height = f32(image.height())
+    let across = tile_pixels(info.x, width, 4.0); let down = tile_pixels(info.y, height, 2.0)
+    let x = across[0] / width; let step = across[1] / width; let columns = across[2]; let second = down[2] > 1.0
+    let a = measured_row(image, x, down[0] / height, step)
+    let b = measured_row(image, x, (down[0] + down[1]) / height, step)
+    let low: simd.Vector<f32, 4> = [light_bin(a[0], true), light_bin(a[1], columns > 1.0), light_bin(a[2], columns > 2.0), light_bin(a[3], columns > 3.0)]
+    let high: simd.Vector<f32, 4> = [light_bin(b[0], second), light_bin(b[1], second && columns > 1.0),
+        light_bin(b[2], second && columns > 2.0), light_bin(b[3], second && columns > 3.0)]
+    return (low + high * 256.0) * (1.0 / 65535.0)
+}
+// Every bin has 16 counters, so that threads that run together do not wait for each other on flat pictures.
+// Counting takes much longer than comparing, so equal bins of a tile are counted together, at the first of them.
+@kernel
+func hdr_histogram(_ t: gpu.ThreadInfo, _ tiles: ReadSpan<simd.Vector<u32, 2>>, _ bins: gpu.AtomicSpan<u32>) {
+    let i = t.global_index.value; let counter = i & 15
+    let tile = tiles[Int(i)]; let low = tile[0]; let high = tile[1]
+    let a = low & 255; let b = (low >> 8) & 255; let c = (low >> 16) & 255; let d = low >> 24
+    let e = high & 255; let f = (high >> 8) & 255; let g = (high >> 16) & 255; let h = high >> 24
+    let upper: simd.Vector<u32, 4> = [e, f, g, h]
+    count_bin(bins, a, counter, same(a, b) &+ same(a, c) &+ same(a, d) &+ same_of(a, upper))
+    if b != a { count_bin(bins, b, counter, same(b, c) &+ same(b, d) &+ same_of(b, upper)) }
+    if c != a && c != b { count_bin(bins, c, counter, same(c, d) &+ same_of(c, upper)) }
+    if d != a && d != b && d != c { count_bin(bins, d, counter, same_of(d, upper)) }
+    let lower: simd.Vector<u32, 4> = [a, b, c, d]
+    if same_of(e, lower) == 0 { count_bin(bins, e, counter, same(e, f) &+ same(e, g) &+ same(e, h)) }
+    if same_of(f, lower) == 0 && f != e { count_bin(bins, f, counter, same(f, g) &+ same(f, h)) }
+    if same_of(g, lower) == 0 && g != e && g != f { count_bin(bins, g, counter, same(g, h)) }
+    if same_of(h, lower) == 0 && h != e && h != f && h != g { count_bin(bins, h, counter, 0) }
+}
+func same(_ a: u32, _ b: u32) -> u32 { return if a == b { 1 } else { 0 } }
+func same_of(_ a: u32, _ four: simd.Vector<u32, 4>) -> u32 { return same(a, four[0]) &+ same(a, four[1]) &+ same(a, four[2]) &+ same(a, four[3]) }
+func count_bin(_ bins: gpu.AtomicSpan<u32>, _ bin: u32, _ counter: u32, _ more: u32) {
+    let _ = bins.fetch_add(Int((bin << 4) | counter), more &+ 1)
+}
+
+@fragment
+func hdr_percentile(_ info: gpu.FragmentInfo, _ vertex: ScreenVertex,
+    _ current: gpu.TextureRead<gpu.Rgba32Float>, _ previous: gpu.TextureRead<gpu.Rgba32Float>,
+    _ p: HdrAdaptParameters, _ bins: ReadSpan<simd.Vector<u32, 4>>, _ rank: u32) -> simd.Vector<f32, 4> {
+    var raw = current.read(0, 0)
+    var count: u32 = 0
+    for bin in 0..<256 {
+        let a = bins[bin &* 4]; let b = bins[bin &* 4 &+ 1]; let c = bins[bin &* 4 &+ 2]; let d = bins[bin &* 4 &+ 3]
+        count = count &+ a[0] &+ a[1] &+ a[2] &+ a[3] &+ b[0] &+ b[1] &+ b[2] &+ b[3]
+        count = count &+ c[0] &+ c[1] &+ c[2] &+ c[3] &+ d[0] &+ d[1] &+ d[2] &+ d[3]
+        if count >= rank {
+            raw[0] = core.min(raw[0], pq_decode(f32(bin + 1) / 256.0))
+            break
+        }
+    }
+    return adapt_peak(raw, previous, p)
+}

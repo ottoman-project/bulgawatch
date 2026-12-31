@@ -1,0 +1,226 @@
+import core
+import raw
+import sync
+
+struct Batch {
+    let call: unsafe (*Batch, Int) -> Void
+    let width: Int
+    let first: *mut Void
+    let body: *Void
+    let handlers: core.Contextual
+}
+struct Mailbox {
+    let batch: sync.Atomic<*Batch>
+    let ready: sync.Parker
+    let done: sync.Parker
+}
+typealias Helper = (sync.Shared<Mailbox>,Thread<()>)
+func serve(_ job: (sync.Shared<Mailbox>, Int)) -> () {
+    let (mailbox, index) = consume job
+    while true {
+        mailbox.pointee.ready.park()
+        let batch = mailbox.pointee.batch.exchange(nil,ordering: .acquiring)
+        if batch == nil { return () }
+        unsafe {
+            let previous = core.enter_contextual((*batch).handlers)
+            (*batch).call(batch,index)
+            core.leave_contextual(consume previous)
+        }
+        core.release_scratch()
+        mailbox.pointee.done.unpark()
+    }
+}
+unsafe func invoke<T: Send, F: ?Owned & Call<(inout T, Int) -> ()> & Sync>(_ batch: *Batch, _ index: Int) {
+    let first = raw.cast<Void,T>((*batch).first)
+    let body = raw.cast_const<Void,F>((*batch).body)
+    (*body)(&*raw.offset(first,by: index),index)
+}
+unsafe func invoke_chunk<T: Send, F: ?Owned & Call<(WriteSpan<T>, Int) -> ()> & Sync>(_ batch: *Batch, _ index: Int) {
+    let start = index*(*batch).width
+    let first = raw.offset(raw.cast<Void,T>((*batch).first),by: start)
+    let body = raw.cast_const<Void,F>((*batch).body)
+    (*body)(raw.write_span(first,count: (*batch).width),start)
+}
+
+unsafe func invoke_lane<T: Send, F: ?Owned & Call<(WriteSpan<T>, Int) -> ()> & Sync>(_ batch: *Batch, _ index: Int) {
+    let body = raw.cast_const<Void,F>((*batch).body)
+    if index < (*batch).width {
+        let first = raw.cast<Void,T>((*batch).first)
+        (*body)(raw.write_span(raw.offset(first,by: index),count: 1),index)
+    } else {
+        var empty: [T;0] = []
+        (*body)(core.write_span(&empty),index)
+    }
+}
+
+struct Planes<T> {
+    let y: *mut T; let cb: *mut T; let cr: *mut T
+}
+unsafe func visit_420<T: Send, F: ?Owned & Call<(WriteSpan<T>, WriteSpan<T>, WriteSpan<T>, Int) -> ()> & Sync>(
+    _ batch: *Batch, _ planes: *Planes<T>, _ index: Int) {
+    let width = (*batch).width; let start = index*width
+    let body = raw.cast_const<Void,F>((*batch).body)
+    (*body)(raw.write_span(raw.offset((*planes).y,by: start),count: width),
+        raw.write_span(raw.offset((*planes).cb,by: start/4),count: width/4),
+        raw.write_span(raw.offset((*planes).cr,by: start/4),count: width/4),start)
+}
+unsafe func invoke_420<T: Send, F: ?Owned & Call<(WriteSpan<T>, WriteSpan<T>, WriteSpan<T>, Int) -> ()> & Sync>(
+    _ batch: *Batch, _ index: Int) {
+    visit_420<T,F>(batch,raw.cast_const<Void,Planes<T>>(raw.as_const((*batch).first)),index)
+}
+struct RowQueue<T> {
+    let planes: Planes<T>
+    let count: Int
+    let next: sync.Atomic<Int>
+}
+unsafe func invoke_rows<T: Send, F: ?Owned & Call<(WriteSpan<T>, WriteSpan<T>, WriteSpan<T>, Int) -> ()> & Sync>(
+    _ batch: *Batch, _ index: Int) {
+    let queue = raw.cast_const<Void,RowQueue<T>>(raw.as_const((*batch).first))
+    // Each lane owns its first row. Later rows are independent, so only
+    // unique indices are needed here. The batch join publishes the pixels.
+    var row = index
+    while row < (*queue).count {
+        visit_420<T,F>(batch,&(*queue).planes,row)
+        row = (*queue).next.fetch_add(1,ordering: .relaxed)
+    }
+}
+package struct Team {
+    var helpers: [Optional<Helper>;7]
+    var count: Int = 0
+
+    package mutating func prepare(_ wanted: Int) -> Int { return self.extend(core.min(wanted,3)) }
+    package mutating func extend(_ wanted: Int) -> Int {
+        let target = core.clamp(wanted,lower: 0,upper: core.read_span(self.helpers).count)
+        while self.count < target {
+            let mailbox = Mailbox(batch: sync.atomic<*Batch>(nil),ready: sync.parker(),done: sync.parker())
+            switch sync.try_shared(consume mailbox,allocator: core.allocator()) {
+            case .err(_): return self.count
+            case .ok(let owner):
+                switch core.try_spawn(serve,(owner,self.count)) {
+                case .err(_): return self.count
+                case .ok(let thread):
+                    self.helpers[self.count] = .some((owner,consume thread))
+                    self.count += 1
+                }
+            }
+        }
+        return target
+    }
+    func mailbox(_ index: Int) -> Ref<Mailbox> from self {
+        guard case .some(let helper) = borrow self.helpers[index] else { core.panic("unstarted codec helper") }
+        return borrow helper.pointee.0.pointee
+    }
+    // Only an exclusive dispatch can signal the mailboxes. Each helper gets a
+    // distinct range. The batch and its borrows stay live until all completions.
+    unsafe func start_batch(_ batch: *Batch, _ count: Int) {
+        assert(count <= self.count)
+        for i in 0..<count {
+            let mailbox = self.mailbox(i)
+            mailbox.pointee.batch.store(batch,ordering: .releasing)
+            mailbox.pointee.ready.unpark()
+        }
+    }
+    func finish_batch(_ count: Int) {
+        for i in 0..<count { self.mailbox(i).pointee.done.park() }
+    }
+    package mutating func run<T: Send, F: ?Owned & Call<(inout T, Int) -> ()> & Sync,
+        G: ?Owned & CallOnce<() -> R>, R>(_ jobs: WriteSpan<T>, _ body: borrowing F, _ caller: G) -> R {
+        if jobs.count == 0 { return (consume caller)() }
+        unsafe {
+            let batch = Batch(call: invoke<T,F>,width: 1,first: raw.cast<T,Void>(&jobs[0]),
+                body: raw.cast_const<F,Void>(&body),handlers: core.capture_contextual())
+            self.start_batch(&batch,jobs.count)
+            let result = (consume caller)()
+            self.finish_batch(jobs.count)
+            return consume result
+        }
+    }
+    package mutating func for_chunks<T: Send, F: ?Owned & Call<(WriteSpan<T>, Int) -> ()> & Sync>(
+        _ values: WriteSpan<T>, size: Int, _ body: borrowing F) {
+        assert(size > 0)
+        if values.count == 0 { return }
+        let helpers = core.min(self.count,(values.count-1)/size)
+        if helpers == 0 { body(consume values,0); return }
+        let start = helpers*size
+        let (prefix,tail) = core.split_write(consume values,at: start)
+        unsafe {
+            let batch = Batch(call: invoke_chunk<T,F>,width: size,first: raw.cast<T,Void>(&prefix[0]),
+                body: raw.cast_const<F,Void>(&body),handlers: core.capture_contextual())
+            self.start_batch(&batch,helpers)
+            body(consume tail,start)
+            self.finish_batch(helpers)
+        }
+    }
+    package mutating func for_lanes<T: Send, F: ?Owned & Call<(WriteSpan<T>, Int) -> ()> & Sync>(
+        _ values: WriteSpan<T>, helpers: Int, _ body: borrowing F) {
+        assert(values.count > 0 && values.count <= helpers+1 && helpers <= self.count)
+        let width = values.count-1
+        let (prefix,caller) = core.split_write(consume values,at: width)
+        unsafe {
+            let first: *mut Void = if width == 0 { nil } else { raw.cast<T,Void>(&prefix[0]) }
+            let batch = Batch(call: invoke_lane<T,F>,width: width,first: first,
+                body: raw.cast_const<F,Void>(&body),handlers: core.capture_contextual())
+            self.start_batch(&batch,helpers)
+            body(consume caller,helpers)
+            self.finish_batch(helpers)
+        }
+    }
+    package mutating func for_planes<T: Send, F: ?Owned & Call<(WriteSpan<T>, Int) -> ()> & Sync>(
+        _ y: WriteSpan<T>, _ chroma: WriteSpan<T>, _ body: borrowing F) {
+        let size = chroma.count/2
+        assert(size > 0 && chroma.count == 2*size && self.count >= 2)
+        unsafe {
+            let batch = Batch(call: invoke_chunk<T,F>,width: size,first: raw.cast<T,Void>(&chroma[0]),
+                body: raw.cast_const<F,Void>(&body),handlers: core.capture_contextual())
+            self.start_batch(&batch,2)
+            body(consume y,-1)
+            self.finish_batch(2)
+        }
+    }
+    package mutating func for_420_bands<T: Send, F: ?Owned & Call<(WriteSpan<T>, WriteSpan<T>, WriteSpan<T>, Int) -> ()> & Sync>(
+        _ y: WriteSpan<T>, _ cb: WriteSpan<T>, _ cr: WriteSpan<T>, size: Int, _ body: borrowing F) {
+        assert(size > 0 && size%4 == 0 && y.count%4 == 0 && cb.count == y.count/4 && cr.count == cb.count)
+        if y.count == 0 { return }
+        let helpers = core.min(self.count,(y.count-1)/size)
+        if helpers == 0 { body(consume y,consume cb,consume cr,0); return }
+        let start = helpers*size
+        let (yp,yt) = core.split_write(consume y,at: start)
+        let (up,ut) = core.split_write(consume cb,at: start/4)
+        let (vp,vt) = core.split_write(consume cr,at: start/4)
+        unsafe {
+            // Each prefix contains exactly helpers full bands. The caller
+            // owns the three tails until all prefix borrows have joined.
+            var planes = Planes<T>(y: &yp[0],cb: &up[0],cr: &vp[0])
+            let batch = Batch(call: invoke_420<T,F>,width: size,first: raw.cast<Planes<T>,Void>(&planes),
+                body: raw.cast_const<F,Void>(&body),handlers: core.capture_contextual())
+            self.start_batch(&batch,helpers)
+            body(consume yt,consume ut,consume vt,start)
+            self.finish_batch(helpers)
+        }
+    }
+    package mutating func for_420_rows<T: Send, F: ?Owned & Call<(WriteSpan<T>, WriteSpan<T>, WriteSpan<T>, Int) -> ()> & Sync>(
+        _ y: WriteSpan<T>, _ cb: WriteSpan<T>, _ cr: WriteSpan<T>, size: Int, _ body: borrowing F) {
+        assert(size > 0 && size%4 == 0 && y.count%size == 0 && cb.count == y.count/4 && cr.count == cb.count)
+        if y.count == 0 { return }
+        let count = y.count/size
+        let helpers = core.min(self.count,count-1)
+        unsafe {
+            var queue = RowQueue<T>(planes: Planes<T>(y: &y[0],cb: &cb[0],cr: &cr[0]),
+                count: count,next: sync.atomic<Int>(helpers+1))
+            let batch = Batch(call: invoke_rows<T,F>,width: size,first: raw.cast<RowQueue<T>,Void>(&queue),
+                body: raw.cast_const<F,Void>(&body),handlers: core.capture_contextual())
+            self.start_batch(&batch,helpers)
+            invoke_rows<T,F>(&batch,helpers)
+            self.finish_batch(helpers)
+        }
+    }
+    deinit {
+        for i in 0..<self.count {
+            guard case .some(let helper) = core.replace(&self.helpers[i],.none) else { continue }
+            let (mailbox,thread) = consume helper
+            mailbox.pointee.ready.unpark()
+            core.join(consume thread)
+        }
+    }
+}
+package func team() -> Team { return Team(helpers: [.none,.none,.none,.none,.none,.none,.none]) }

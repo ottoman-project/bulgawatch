@@ -1,0 +1,2 @@
+// The portable build replaces this module because --asm-references only affects @reference functions.
+package const enabled = true

@@ -1,0 +1,681 @@
+import raw
+import simd
+
+asm func load(s: ymm, s_x: xmm, at: r, const bytes: Bool, const size: Int) {
+    const if bytes && size == 16 { vpmovzxbw s, [at] }
+    const if bytes && size == 8 { vpmovzxbw s_x, [at] }
+    const if bytes && size < 8 {
+        vmovd s_x, [at]
+        vpmovzxbw s_x, s_x
+    }
+    const if !bytes && size == 16 { vmovdqu s, [at] }
+    const if !bytes && size == 8 { vmovdqu s_x, [at] }
+    const if !bytes && size < 8 { vmovq s_x, [at] }
+}
+asm func store(s: ymm, s_x: xmm, to: r, const size: Int) {
+    const if size == 16 { vmovdqu [to], s }
+    const if size == 8 { vmovdqu [to], s_x }
+    const if size == 4 { vmovq [to], s_x }
+    const if size == 2 { vmovd [to], s_x }
+}
+asm func tap_words(lo: ymm, hi: ymm, a: ymm, a_x: xmm, b: ymm, b_x: xmm, t: ymm, c: ymm, at: r, step: r, const size: Int, const first: Bool) {
+    load(a,a_x,at,false,size)
+    add at, step
+    load(b,b_x,at,false,size)
+    add at, step
+    const if first {
+        vpunpcklwd lo, a, b
+        vpmaddwd lo, lo, c
+        const if size > 4 {
+            vpunpckhwd hi, a, b
+            vpmaddwd hi, hi, c
+        }
+    } else {
+        vpunpcklwd t, a, b
+        vpmaddwd t, t, c
+        vpaddd lo, lo, t
+        const if size > 4 {
+            vpunpckhwd t, a, b
+            vpmaddwd t, t, c
+            vpaddd hi, hi, t
+        }
+    }
+}
+// Two rows of bytes side by side. Their products fit halfwords, and so do the
+// sums, because the coefficients add up to 64.
+asm func tap_bytes(sum: ymm, a: ymm, a_x: xmm, b: ymm, b_x: xmm, c: ymm, at: r, step: r, const size: Int) {
+    load(a,a_x,at,true,size)
+    add at, step
+    load(b,b_x,at,true,size)
+    add at, step
+    vpsllw b, b, #8
+    vpor a, a, b
+    vpmaddubsw a, a, c
+    vpaddw sum, sum, a
+}
+@target_features(.avx2) @inline(.never)
+unsafe func tap_strip<const Taps: Int, const Bytes: Bool, const Shift: Int, const Size: Int>(_ to: *mut i16, _ from: *u8, _ stride: Int, _ step: Int, _ height: Int, _ filter: *i8) {
+    asm {
+        var lo: ymm("ymm15")
+        var lo_x: xmm("xmm15")
+        var a: ymm("ymm14")
+        var a_x: xmm("xmm14")
+        var b: ymm("ymm13")
+        var b_x: xmm("xmm13")
+        var c0: ymm("ymm12")
+        var c0_x: xmm("xmm12")
+        var hi, t, c1, c2, c3: ymm
+        var out: r = to
+        var line: r = from
+        var rows: r = height
+        var at: r
+        const if Bytes {
+            vpbroadcastw c0, [filter]
+            vpbroadcastw c1, [filter + 2]
+            const if Taps == 8 {
+                vpbroadcastw c2, [filter + 4]
+                vpbroadcastw c3, [filter + 6]
+            }
+        } else {
+            const if Taps == 8 { vpmovsxbw c0_x, [filter] } else {
+                vmovd c0_x, [filter]
+                vpmovsxbw c0_x, c0_x
+            }
+            vpermq c0, c0, #0x44
+            const if Taps == 8 {
+                vpshufd c2, c0, #0xaa
+                vpshufd c3, c0, #0xff
+            }
+            vpshufd c1, c0, #0x55
+            vpshufd c0, c0, #0
+        }
+    row:
+        mov at, line
+        const if Bytes {
+            vpxor lo, lo, lo
+            tap_bytes(lo,a,a_x,b,b_x,c0,at,step,Size)
+            tap_bytes(lo,a,a_x,b,b_x,c1,at,step,Size)
+            const if Taps == 8 {
+                tap_bytes(lo,a,a_x,b,b_x,c2,at,step,Size)
+                tap_bytes(lo,a,a_x,b,b_x,c3,at,step,Size)
+            }
+        } else {
+            const if Size <= 4 { vpxor hi, hi, hi }
+            tap_words(lo,hi,a,a_x,b,b_x,t,c0,at,step,Size,true)
+            tap_words(lo,hi,a,a_x,b,b_x,t,c1,at,step,Size,false)
+            const if Taps == 8 {
+                tap_words(lo,hi,a,a_x,b,b_x,t,c2,at,step,Size,false)
+                tap_words(lo,hi,a,a_x,b,b_x,t,c3,at,step,Size,false)
+            }
+            vpsrad lo, lo, #Shift
+            vpsrad hi, hi, #Shift
+            vpackssdw lo, lo, hi
+        }
+        store(lo,lo_x,out,Size)
+        add line, stride
+        add out, #row_bytes
+        sub rows, #1
+        jne row
+        vzeroupper
+    }
+}
+
+let pairs: [u8;64] = [0,1,2,3,2,3,4,5,4,5,6,7,6,7,8,9, 2,3,4,5,4,5,6,7,6,7,8,9,8,9,10,11,
+    4,5,6,7,6,7,8,9,8,9,10,11,10,11,12,13, 6,7,8,9,8,9,10,11,10,11,12,13,12,13,14,15]
+@target_features(.avx2) @inline(.never)
+unsafe func across_four<const Shift: Int>(_ to: *mut i16, _ from: *u8, _ stride: Int, _ height: Int, _ filter: *i8) {
+    let order: *u8 = &pairs[0]
+    asm {
+        var s: ymm("ymm15")
+        var s_x: xmm("xmm15")
+        var t: ymm("ymm14")
+        var t_x: xmm("xmm14")
+        var c0: ymm("ymm12")
+        var c0_x: xmm("xmm12")
+        var c1, first, last: ymm
+        var out: r = to
+        var line: r = from
+        var rows: r = height
+        vmovd c0_x, [filter]
+        vpmovsxbw c0_x, c0_x
+        vpermq c0, c0, #0x44
+        vpshufd c1, c0, #0x55
+        vpshufd c0, c0, #0
+        vmovdqu first, [order]
+        vmovdqu last, [order + 32]
+    row:
+        vmovdqu s_x, [line]
+        vinserti128 s, s, [line + 6], #1
+        vpshufb t, s, first
+        vpshufb s, s, last
+        vpmaddwd t, t, c0
+        vpmaddwd s, s, c1
+        vpaddd s, s, t
+        vpsrad s, s, #Shift
+        vextracti128 t_x, s, #1
+        vpackssdw s_x, s_x, t_x
+        vmovdqu [out], s_x
+        add line, stride
+        add out, #row_bytes
+        sub rows, #1
+        jne row
+        vzeroupper
+    }
+}
+
+asm func join(pair: ymm, pair_x: xmm, a_x: xmm, b_x: xmm, t_x: xmm, const size: Int) {
+    const if size == 8 { vpunpckhwd t_x, a_x, b_x }
+    vpunpcklwd pair_x, a_x, b_x
+    const if size == 8 { vinserti128 pair, pair, t_x, #1 }
+}
+
+@target_features(.avx2) @inline(.never)
+unsafe func down_four<const Shift: Int, const Size: Int>(_ to: *mut i16, _ from: *u8, _ stride: Int, _ height: Int, _ filter: *i8) {
+    asm {
+        var s: ymm("ymm15")
+        var s_x: xmm("xmm15")
+        var t: ymm("ymm14")
+        var t_x: xmm("xmm14")
+        var c0: ymm("ymm12")
+        var c0_x: xmm("xmm12")
+        var next: ymm("ymm11")
+        var next_x: xmm("xmm11")
+        var one: ymm("ymm10")
+        var one_x: xmm("xmm10")
+        var two: ymm("ymm9")
+        var two_x: xmm("xmm9")
+        var three: ymm("ymm8")
+        var three_x: xmm("xmm8")
+        var c1: ymm
+        var out: r = to
+        var line: r = from
+        var rows: r = height
+        vmovd c0_x, [filter]
+        vpmovsxbw c0_x, c0_x
+        vpermq c0, c0, #0x44
+        vpshufd c1, c0, #0x55
+        vpshufd c0, c0, #0
+        load(s,s_x,line,false,Size)
+        add line, stride
+        load(next,next_x,line,false,Size)
+        add line, stride
+        join(one,one_x,s_x,next_x,t_x,Size)
+        load(s,s_x,line,false,Size)
+        add line, stride
+        join(two,two_x,next_x,s_x,t_x,Size)
+    row:
+        load(next,next_x,line,false,Size)
+        add line, stride
+        join(three,three_x,s_x,next_x,t_x,Size)
+        vmovdqa s, next
+        vpmaddwd one, one, c0
+        vpmaddwd t, three, c1
+        vpaddd t, t, one
+        vpsrad t, t, #Shift
+        const if Size == 8 {
+            vextracti128 next_x, t, #1
+            vpackssdw t_x, t_x, next_x
+            vmovdqu [out], t_x
+        } else {
+            vpackssdw t_x, t_x, t_x
+            vmovq [out], t_x
+        }
+        vmovdqa one, two
+        vmovdqa two, three
+        add out, #row_bytes
+        sub rows, #1
+        jne row
+        vzeroupper
+    }
+}
+typealias Pairs = [simd.Vector<i64,4>;270]
+@target_features(.avx2) @inline(.never)
+unsafe func down_eight<const Shift: Int>(_ to: *mut i16, _ from: *u8, _ stride: Int, _ height: Int, _ filter: *i8) {
+    var kept = raw.uninit<Pairs>(); let first = raw.cast<Pairs,u8>(raw.uninit_pointer<Pairs>(&kept))
+    asm {
+        var c0: ymm("ymm12")
+        var c0_x: xmm("xmm12")
+        var last, next, lo, hi, t, c1, c2, c3: ymm
+        var out: r = to
+        var line: r = from
+        var rows: r = height
+        var keep: r = first
+        vpmovsxbw c0_x, [filter]
+        vpermq c0, c0, #0x44
+        vpshufd c1, c0, #0x55
+        vpshufd c2, c0, #0xaa
+        vpshufd c3, c0, #0xff
+        vpshufd c0, c0, #0
+        vmovdqu last, [line]
+        add line, stride
+        const for i in 0..<6 {
+            vmovdqu next, [line]
+            add line, stride
+            vpunpcklwd lo, last, next
+            vpunpckhwd hi, last, next
+            vmovdqu [keep + #(64*i)], lo
+            vmovdqu [keep + #(64*i+32)], hi
+            vmovdqa last, next
+        }
+    row:
+        vmovdqu next, [line]
+        add line, stride
+        vpunpcklwd lo, last, next
+        vpunpckhwd hi, last, next
+        vmovdqa last, next
+        vmovdqu [keep + 384], lo
+        vmovdqu [keep + 416], hi
+        vpmaddwd lo, lo, c3
+        vpmaddwd hi, hi, c3
+        vpmaddwd t, c0, [keep]
+        vpaddd lo, lo, t
+        vpmaddwd t, c0, [keep + 32]
+        vpaddd hi, hi, t
+        vpmaddwd t, c1, [keep + 128]
+        vpaddd lo, lo, t
+        vpmaddwd t, c1, [keep + 160]
+        vpaddd hi, hi, t
+        vpmaddwd t, c2, [keep + 256]
+        vpaddd lo, lo, t
+        vpmaddwd t, c2, [keep + 288]
+        vpaddd hi, hi, t
+        vpsrad lo, lo, #Shift
+        vpsrad hi, hi, #Shift
+        vpackssdw lo, lo, hi
+        vmovdqu [out], lo
+        add keep, #64
+        add out, #row_bytes
+        sub rows, #1
+        jne row
+        vzeroupper
+    }
+}
+
+package unsafe func taps<const Taps: Int, const Bytes: Bool, const Shift: Int>(_ to: *mut i16, _ from: *u8, _ stride: Int, _ step: Int, _ width: Int, _ height: Int, _ filter: *i8) {
+    let n = if Bytes { 1 } else { 2 }; var x = 0
+    const if !Bytes {
+        if step == stride && (Taps == 4 || height > 2) {
+            const if Taps == 8 { while x+16 <= width { down_eight<Shift>(raw.offset(to,by: x),raw.offset_const(from,by: x*n),stride,height,filter); x += 16 } } else {
+                while x+8 <= width { down_four<Shift,8>(raw.offset(to,by: x),raw.offset_const(from,by: x*n),stride,height,filter); x += 8 }
+                if width&4 != 0 { down_four<Shift,4>(raw.offset(to,by: x),raw.offset_const(from,by: x*n),stride,height,filter); x += 4 }
+            }
+        } else if Taps == 4 && step == 2 { while x+8 <= width { across_four<Shift>(raw.offset(to,by: x),raw.offset_const(from,by: x*n),stride,height,filter); x += 8 } }
+    }
+    while x+16 <= width { tap_strip<Taps,Bytes,Shift,16>(raw.offset(to,by: x),raw.offset_const(from,by: x*n),stride,step,height,filter); x += 16 }
+    if x+8 <= width { tap_strip<Taps,Bytes,Shift,8>(raw.offset(to,by: x),raw.offset_const(from,by: x*n),stride,step,height,filter); x += 8 }
+    if x+4 <= width { tap_strip<Taps,Bytes,Shift,4>(raw.offset(to,by: x),raw.offset_const(from,by: x*n),stride,step,height,filter); x += 4 }
+    if width&2 != 0 { tap_strip<Taps,Bytes,Shift,2>(raw.offset(to,by: x),raw.offset_const(from,by: x*n),stride,step,height,filter) }
+}
+
+@target_features(.avx2) @inline(.never)
+unsafe func mix_strip<const Bytes: Bool, const Size: Int>(_ to: *mut i16, _ from: *u8, _ stride: Int, _ step: Int, _ height: Int, _ a: Int, _ b: Int) {
+    asm {
+        var s: ymm("ymm15")
+        var s_x: xmm("xmm15")
+        var t: ymm("ymm14")
+        var t_x: xmm("xmm14")
+        var near, far, round: ymm
+        var out: r = to
+        var line: r = from
+        var rows: r = height
+        var at: r
+        vmovd s_x, a.d
+        vpbroadcastw near, s_x
+        vmovd s_x, b.d
+        vpbroadcastw far, s_x
+        // Multiplying by 1<<(15-n) with rounding is a rounding shift by n.
+        vpcmpeqd round, round, round
+        vpsrlw round, round, #15
+        vpsllw round, round, #(if Bytes { 13 } else { 11 })
+    row:
+        load(s,s_x,line,Bytes,Size)
+        lea at, [line + step]
+        load(t,t_x,at,Bytes,Size)
+        vpmullw s, s, near
+        vpmullw t, t, far
+        vpaddw s, s, t
+        vpmulhrsw s, s, round
+        store(s,s_x,out,Size)
+        add line, stride
+        add out, #row_bytes
+        sub rows, #1
+        jne row
+        vzeroupper
+    }
+}
+
+package unsafe func mix<const Bytes: Bool>(_ to: *mut i16, _ from: *u8, _ stride: Int, _ step: Int, _ width: Int, _ height: Int, _ a: i32, _ b: i32) {
+    let n = if Bytes { 1 } else { 2 }; let near = Int(a); let far = Int(b); var x = 0
+    while x+16 <= width { mix_strip<Bytes,16>(raw.offset(to,by: x),raw.offset_const(from,by: x*n),stride,step,height,near,far); x += 16 }
+    if width&8 != 0 { mix_strip<Bytes,8>(raw.offset(to,by: x),raw.offset_const(from,by: x*n),stride,step,height,near,far); x += 8 }
+    if width&4 != 0 { mix_strip<Bytes,4>(raw.offset(to,by: x),raw.offset_const(from,by: x*n),stride,step,height,near,far) }
+}
+
+@target_features(.avx2) @inline(.never)
+unsafe func mix_both_strip<const Bytes: Bool, const Size: Int>(_ to: *mut i16, _ from: *u8, _ stride: Int, _ height: Int, _ weights: *i16) {
+    const Step = if Bytes { 1 } else { 2 }
+    asm {
+        var s: ymm("ymm15")
+        var s_x: xmm("xmm15")
+        var t: ymm("ymm14")
+        var t_x: xmm("xmm14")
+        var a, b, c, d, round, more, last: ymm
+        var out: r = to
+        var line: r = from
+        var rows: r = height
+        var at: r
+        vpbroadcastw a, [weights]
+        vpbroadcastw b, [weights + 2]
+        vpbroadcastw c, [weights + 4]
+        vpbroadcastw d, [weights + 6]
+        vpcmpeqd round, round, round
+        vpsrlw round, round, #15
+        vpsllw more, round, #11
+        vpsllw round, round, #(if Bytes { 13 } else { 11 })
+        load(s,s_x,line,Bytes,Size)
+        lea at, [line + #Step]
+        load(t,t_x,at,Bytes,Size)
+        vpmullw s, s, a
+        vpmullw t, t, b
+        vpaddw s, s, t
+        vpmulhrsw last, s, round
+        add line, stride
+    row:
+        load(s,s_x,line,Bytes,Size)
+        lea at, [line + #Step]
+        load(t,t_x,at,Bytes,Size)
+        vpmullw s, s, a
+        vpmullw t, t, b
+        vpaddw s, s, t
+        vpmulhrsw s, s, round
+        vpmullw last, last, c
+        vpmullw t, s, d
+        vpaddw t, t, last
+        vmovdqa last, s
+        vpmulhrsw t, t, more
+        store(t,t_x,out,Size)
+        add line, stride
+        add out, #row_bytes
+        sub rows, #1
+        jne row
+        vzeroupper
+    }
+}
+package unsafe func mix_both<const Bytes: Bool>(_ to: *mut i16, _ from: *u8, _ stride: Int, _ width: Int, _ height: Int, _ fx: i32, _ fy: i32) {
+    let n = if Bytes { 1 } else { 2 }; var x = 0; let weights: [i16;4] = [i16(truncating: 16-fx),i16(truncating: fx),i16(truncating: 16-fy),i16(truncating: fy)]; let w: *i16 = &weights[0]
+    while x+16 <= width { mix_both_strip<Bytes,16>(raw.offset(to,by: x),raw.offset_const(from,by: x*n),stride,height,w); x += 16 }
+    if width&8 != 0 { mix_both_strip<Bytes,8>(raw.offset(to,by: x),raw.offset_const(from,by: x*n),stride,height,w); x += 8 }
+    if width&4 != 0 { mix_both_strip<Bytes,4>(raw.offset(to,by: x),raw.offset_const(from,by: x*n),stride,height,w) }
+}
+
+asm func apart(sum: ymm, s: ymm, s_x: xmm, p: r, q: r, const a: Int, const b: Int, const wide: Bool) {
+    const if wide {
+        vmovdqu s, [p + #(a)]
+        vpsubw s, s, [q + #(b)]
+    } else {
+        vmovdqu s_x, [p + #(a)]
+        vpsubw s_x, s_x, [q + #(b)]
+    }
+    vpabsw s, s
+    vpaddw sum, sum, s
+}
+
+@target_features(.avx2) @inline(.never)
+package unsafe func distance<const Wide: Bool>(_ a: *i16, _ b: *i16, _ rows: Int) -> i32 {
+    let sum = asm -> (out: u64) {
+        var s: ymm("ymm15")
+        var s_x: xmm("xmm15")
+        var sum0: ymm("ymm14")
+        var sum0_x: xmm("xmm14")
+        var ones: ymm
+        var p: r = a
+        var q: r = b
+        var left: r = rows
+        vpxor sum0, sum0, sum0
+        vpcmpeqd ones, ones, ones
+        vpsrlw ones, ones, #15
+    line:
+        apart(sum0,s,s_x,p,q,0,0,Wide)
+        apart(sum0,s,s_x,p,q,2*row_bytes,2*row_bytes,Wide)
+        add p, #(4*row_bytes)
+        add q, #(4*row_bytes)
+        sub left, #2
+        jne line
+        vpmaddwd sum0, sum0, ones
+        vextracti128 s_x, sum0, #1
+        vpaddd sum0_x, sum0_x, s_x
+        vpshufd s_x, sum0_x, #0x4e
+        vpaddd sum0_x, sum0_x, s_x
+        vpshufd s_x, sum0_x, #0xb1
+        vpaddd sum0_x, sum0_x, s_x
+        vmovd out.d, sum0_x
+        vzeroupper
+    }
+    return i32(truncating: sum)
+}
+
+@target_features(.avx2) @inline(.never)
+package unsafe func distances<const Wide: Bool>(_ to: *mut i32, _ a: *i16, _ b: *i16, _ rows: Int) {
+    asm {
+        var s: ymm("ymm15")
+        var s_x: xmm("xmm15")
+        var sum0: ymm("ymm14")
+        var sum0_x: xmm("xmm14")
+        var sum4: ymm("ymm13")
+        var sum4_x: xmm("xmm13")
+        var sum1, sum2, sum3, ones: ymm
+        var p: r = a
+        var q: r = b
+        var left: r = rows
+        vpxor sum0, sum0, sum0
+        vpxor sum1, sum1, sum1
+        vpxor sum2, sum2, sum2
+        vpxor sum3, sum3, sum3
+        vpxor sum4, sum4, sum4
+        vpcmpeqd ones, ones, ones
+        vpsrlw ones, ones, #15
+    line:
+        apart(sum0,s,s_x,p,q,-4,4,Wide)
+        apart(sum1,s,s_x,p,q,-2,2,Wide)
+        apart(sum2,s,s_x,p,q,0,0,Wide)
+        apart(sum3,s,s_x,p,q,2,-2,Wide)
+        apart(sum4,s,s_x,p,q,4,-4,Wide)
+        add p, #(2*row_bytes)
+        add q, #(2*row_bytes)
+        sub left, #1
+        jne line
+        vpmaddwd sum0, sum0, ones
+        vpmaddwd sum1, sum1, ones
+        vpmaddwd sum2, sum2, ones
+        vpmaddwd sum3, sum3, ones
+        vpmaddwd sum4, sum4, ones
+        vphaddd sum0, sum0, sum1
+        vphaddd sum2, sum2, sum3
+        vphaddd sum0, sum0, sum2
+        vphaddd sum4, sum4, sum4
+        vphaddd sum4, sum4, sum4
+        vextracti128 s_x, sum0, #1
+        vpaddd sum0_x, sum0_x, s_x
+        vmovdqu [to], sum0_x
+        vextracti128 s_x, sum4, #1
+        vpaddd sum4_x, sum4_x, s_x
+        vmovd [to + 16], sum4_x
+        vzeroupper
+    }
+}
+
+asm func spread(s: xmm, at: r, const bytes: Bool) {
+    const if bytes { vpbroadcastb s, [at] } else { vpbroadcastw s, [at] }
+}
+
+@target_features(.avx2) @inline(.never)
+unsafe func surround_few<const Bytes: Bool, const Vectors: Int>(_ dst: *mut u8, _ advance: Int, _ src: *u8, _ stride: Int, _ before: Int, _ inside: Int, _ rows: Int) {
+    const Last = if Bytes { -1 } else { -2 }
+    asm {
+        var s: xmm
+        var to: r = dst
+        var from: r = src
+        var left: r = rows
+        var at: r
+    row:
+        spread(s,from,Bytes)
+        vmovdqu [to], s
+        lea at, [to + before]
+        const for i in 0..<Vectors {
+            vmovdqu s, [from + #(16*i)]
+            vmovdqu [at + #(16*i)], s
+        }
+        add at, inside
+        const if Bytes { vpbroadcastb s, [from + inside + #(Last)] } else { vpbroadcastw s, [from + inside + #(Last)] }
+        vmovdqu [at], s
+        add to, advance
+        add from, stride
+        sub left, #1
+        jne row
+    }
+}
+package unsafe func surround_short<const Bytes: Bool>(_ dst: *mut u8, _ advance: Int, _ src: *u8, _ stride: Int, _ before: Int, _ inside: Int, _ rows: Int) {
+    if inside > 32 { surround_few<Bytes,3>(dst,advance,src,stride,before,inside,rows) }
+    else if inside > 16 { surround_few<Bytes,2>(dst,advance,src,stride,before,inside,rows) }
+    else { surround_few<Bytes,1>(dst,advance,src,stride,before,inside,rows) }
+}
+
+@target_features(.avx2) @inline(.never)
+package unsafe func surround<const Bytes: Bool>(_ dst: *mut u8, _ advance: Int, _ src: *u8, _ stride: Int, _ before: Int, _ inside: Int, _ after: Int, _ rows: Int) {
+    const Last = if Bytes { -1 } else { -2 }
+    asm {
+        var s: xmm
+        var to: r = dst
+        var from: r = src
+        var left: r = rows
+        var at, n: r
+    row:
+        mov n, before
+        test n, n
+        je middle
+        mov at, to
+        spread(s,from,Bytes)
+    fill:
+        vmovdqu [at], s
+        add at, #16
+        sub n, #16
+        jg fill
+    middle:
+        lea at, [to + before]
+        mov n.d, #0
+    body:
+        vmovdqu s, [from + n]
+        vmovdqu [at + n], s
+        add n, #16
+        cmp n, inside
+        jl body
+        mov n, after
+        test n, n
+        je next
+        add at, inside
+        const if Bytes { vpbroadcastb s, [from + inside + #(Last)] } else { vpbroadcastw s, [from + inside + #(Last)] }
+    tail:
+        vmovdqu [at], s
+        add at, #16
+        sub n, #16
+        jg tail
+    next:
+        add to, advance
+        add from, stride
+        sub left, #1
+        jne row
+    }
+}
+
+@target_features(.avx2) @inline(.never)
+unsafe func plain_strip<const Bytes: Bool, const Size: Int>(_ to: *mut i16, _ from: *u8, _ stride: Int, _ height: Int) {
+    asm {
+        var s: ymm("ymm15")
+        var s_x: xmm("xmm15")
+        var out: r = to
+        var line: r = from
+        var rows: r = height
+    row:
+        load(s,s_x,line,Bytes,Size)
+        vpsllw s, s, #(if Bytes { 6 } else { 4 })
+        store(s,s_x,out,Size)
+        add line, stride
+        add out, #row_bytes
+        sub rows, #1
+        jne row
+        vzeroupper
+    }
+}
+
+package unsafe func plain<const Bytes: Bool>(_ to: *mut i16, _ from: *u8, _ stride: Int, _ width: Int, _ height: Int) {
+    let n = if Bytes { 1 } else { 2 }; var x = 0
+    while x+16 <= width { plain_strip<Bytes,16>(raw.offset(to,by: x),raw.offset_const(from,by: x*n),stride,height); x += 16 }
+    if width&8 != 0 { plain_strip<Bytes,8>(raw.offset(to,by: x),raw.offset_const(from,by: x*n),stride,height); x += 8 }
+    if width&4 != 0 { plain_strip<Bytes,4>(raw.offset(to,by: x),raw.offset_const(from,by: x*n),stride,height); x += 4 }
+    if width&2 != 0 { plain_strip<Bytes,2>(raw.offset(to,by: x),raw.offset_const(from,by: x*n),stride,height) }
+}
+
+asm func final_load(s: ymm, s_x: xmm, at: r, const size: Int) {
+    const if size == 16 { vmovdqu s, [at] }
+    const if size == 8 { vmovdqu s_x, [at] }
+    const if size == 4 { vmovq s_x, [at] }
+    const if size == 2 { vmovd s_x, [at] }
+}
+@target_features(.avx2) @inline(.never)
+unsafe func final_strip<const Pair: Bool, const Bytes: Bool, const Size: Int>(_ dst: *mut u8, _ stride: Int, _ a: *i16, _ b: *i16, _ height: Int) {
+    const Shift = (if Bytes { 6 } else { 4 })+(if Pair { 1 } else { 0 })
+    asm {
+        var s: ymm("ymm15")
+        var s_x: xmm("xmm15")
+        var t: ymm("ymm14")
+        var t_x: xmm("xmm14")
+        var round, edge, zero: ymm
+        var to: r = dst
+        var p: r = a
+        var q: r = b
+        var rows: r = height
+        var spare: r
+        vpcmpeqd edge, edge, edge
+        vpsrlw round, edge, #15
+        vpsllw round, round, #(15-Shift)
+        vpsrlw edge, edge, #6
+        vpxor zero, zero, zero
+    row:
+        final_load(s,s_x,p,Size)
+        const if Pair {
+            // A saturated sum rounds above the largest sample, so it still clips.
+            final_load(t,t_x,q,Size)
+            vpaddsw s, s, t
+            add q, #row_bytes
+        }
+        vpmulhrsw s, s, round
+        const if Bytes {
+            const if Size == 16 { vextracti128 t_x, s, #1 }
+            vpackuswb s_x, s_x, t_x
+            const if Size == 16 { vmovdqu [to], s_x }
+            const if Size == 8 { vmovq [to], s_x }
+            const if Size == 4 { vmovd [to], s_x }
+            const if Size == 2 {
+                vmovd spare.d, s_x
+                mov [to], spare.w
+            }
+        } else {
+            vpmaxsw s, s, zero
+            vpminsw s, s, edge
+            store(s,s_x,to,Size)
+        }
+        add to, stride
+        add p, #row_bytes
+        sub rows, #1
+        jne row
+        vzeroupper
+    }
+}
+
+package unsafe func final<const Pair: Bool, const Bytes: Bool>(_ dst: *mut u8, _ stride: Int, _ a: *i16, _ b: *i16, _ width: Int, _ height: Int) {
+    let n = if Bytes { 1 } else { 2 }; var x = 0
+    while x+16 <= width { final_strip<Pair,Bytes,16>(raw.offset(dst,by: x*n),stride,raw.offset_const(a,by: x),raw.offset_const(b,by: x),height); x += 16 }
+    if width&8 != 0 { final_strip<Pair,Bytes,8>(raw.offset(dst,by: x*n),stride,raw.offset_const(a,by: x),raw.offset_const(b,by: x),height); x += 8 }
+    if width&4 != 0 { final_strip<Pair,Bytes,4>(raw.offset(dst,by: x*n),stride,raw.offset_const(a,by: x),raw.offset_const(b,by: x),height); x += 4 }
+    if width&2 != 0 { final_strip<Pair,Bytes,2>(raw.offset(dst,by: x*n),stride,raw.offset_const(a,by: x),raw.offset_const(b,by: x),height) }
+}

@@ -1,0 +1,216 @@
+import core
+import codec_picture
+import mpeg_file
+import mpeg2
+import matroska
+import matroska_tracks
+import sample_cursor
+import timestamps
+import media_error
+
+public enum Step {
+    case again
+    case frame
+    case end
+}
+
+struct Clock {
+    var next: Int = 0
+    var remainder: Int = 0
+    var divisor: Int = 0
+}
+struct Point {
+    var file: mpeg_file.Position = mpeg_file.Position()
+    var block: Optional<matroska.BlockPosition> = .none
+    var pts: Int = -1
+    var duration: Int = 0
+    var indexable: Bool = true
+    var hidden: Bool = false
+    var clock: Clock = Clock()
+    var sequence: mpeg2.Sequence = mpeg2.Sequence()
+    var header: mpeg2.Header = mpeg2.Header()
+}
+public struct Stream {
+    private var restore: Optional<Point> = .none
+    private var decoder: mpeg2.Decoder
+    private var index: core.Buffer<Point>
+    private var clock: Clock = Clock()
+    private var pending: Optional<Point> = .none
+    private var scanning: Int = -1
+    private var seen: Bool = false
+    private var through: Int = -1
+    private var complete: Bool = false
+    private let resilient: Bool; private var began: Bool = false
+    private var skipping: Bool = false; private var attempts: Int = 0
+    private var fault: i32 = 0; private var seeked: Bool = false
+    public var format: codec_picture.Format = codec_picture.Format(width: 0,height: 0)
+    public var pts: Int = 0
+    public var duration: Int = 0
+
+    public func pixels() -> ReadSpan<u8> from self { return self.decoder.pixels() }
+    private mutating func restart(_ target: Int) {
+        var lo = 0; var hi = self.index.count()
+        while lo < hi {
+            let mid = (lo+hi)/2
+            if self.index.at(mid).pointee.pts <= target { lo = mid+1 } else { hi = mid }
+        }
+        let point = if lo == 0 { Point() } else { self.index.at(lo-1).pointee }
+        self.restore = .some(point)
+        self.decoder.flush()
+        self.decoder.sequence = point.sequence
+        self.decoder.leading = lo > 0
+        self.clock = point.clock
+        self.seen = false
+        self.pending = .none
+        self.scanning = -1
+        self.skipping = false
+        self.seeked = true; self.fault = 0
+    }
+    public mutating func seek(_ seconds: f64) -> Result<(),i32> {
+        if !core.is_finite(seconds) || seconds < 0.0 || seconds > 9e9 { return .err(media_error.invalid_input) }
+        let target = Int(seconds*1e9+0.5)
+        self.restart(target)
+        if target > 0 && !self.complete && target > self.through { self.scanning = target }
+        return .ok(())
+    }
+    // Timestamp assignment happens only in presentation order. In particular,
+    // the next Matroska block can have an earlier PTS than this one.
+    private mutating func present(_ item: Point) -> Result<Step,i32> {
+        var point = item
+        let s = item.sequence
+        let h = item.header
+        let divisor = 2*s.num
+        if divisor != self.clock.divisor {
+            self.clock.remainder = 0
+            self.clock.divisor = divisor
+        }
+        if point.pts < 0 { point.pts = self.clock.next }
+        point.clock = self.clock
+        point.clock.next = point.pts
+        let ticks = h.fields*s.den*1000000000+self.clock.remainder
+        self.clock.remainder = ticks%divisor
+        let duration = if point.duration > 0 && h.fields == 2 { point.duration } else { ticks/divisor }
+        if point.pts > Int.max_value-duration { return .err(media_error.too_large) }
+        self.clock.next = point.pts+duration
+        self.through = core.max(self.through,point.pts)
+        let count = self.index.count()
+        if point.indexable && h.kind == 1 && (count == 0 || point.pts > self.index.at(count-1).pointee.pts) {
+            if count >= 262144 { return .err(media_error.too_large) }
+            if case .err(_) = self.index.try_append(point) { return .err(media_error.out_of_memory) }
+        }
+        if self.scanning >= 0 {
+            if point.pts >= self.scanning { self.restart(self.scanning) }
+            return .ok(.again)
+        }
+        if point.hidden { return .ok(.again) }
+        self.format = s.format
+        self.pts = point.pts
+        self.duration = duration
+        return .ok(.frame)
+    }
+    package mutating func step_file(_ f: inout mpeg_file.Cursor) -> Result<Step,i32> {
+        if let point = core.replace(&self.restore,.none) { f.restore(point.file) }
+        switch f.step()? {
+            case .again: return .ok(.again)
+            case .end: return self.finish()
+            case .picture: return self.decode(f.bytes(),Point(file: f.saved,pts: f.pts))
+        }
+    }
+    package mutating func step_mkv(_ cursor: inout matroska.Cursor) -> Result<Step,i32> {
+        if let point = core.replace(&self.restore,.none) {
+            if let pos = point.block { cursor.restore_block(pos) }
+            else {
+                let track = cursor.selected()
+                cursor.select_track(track)?
+            }
+        }
+        var point = Point(block: cursor.block_position())
+        if case .none = point.block { point.indexable = false }
+        let result: Step
+        if let packet = cursor.next_packet_header()? {
+            cursor.read_payload(packet)?
+            point.pts = if packet.timestamp_known { packet.pts } else { -1 }
+            point.duration = packet.duration
+            point.hidden = packet.invisible
+            result = self.decode(cursor.bytes.span(),point)?
+        } else {
+            result = self.finish()?
+        }
+        if case .frame = result {
+            let track = cursor.tracks.at(cursor.selected()).pointee
+            matroska_tracks.metadata(track,&self.format)
+        }
+        return .ok(result)
+    }
+    package mutating func seek_samples(_ cursor: inout sample_cursor.Cursor, _ seconds: f64) -> Result<(),i32> {
+        if !core.is_finite(seconds) || seconds < 0.0 || seconds > 9e9 { return .err(media_error.invalid_input) }
+        cursor.seek(Int(seconds*f64(cursor.timescale())))
+        self.restart(0); self.restore = .none
+        self.decoder.leading = true
+        return .ok(())
+    }
+    package mutating func step_samples(_ cursor: inout sample_cursor.Cursor) -> Result<Step,i32> {
+        if cursor.fill()? == .pending { return .ok(.again) }
+        guard let s = cursor.next()? else { return self.finish() }
+        let scale = cursor.timescale()
+        let result = self.decode(cursor.packet.span(),Point(pts: timestamps.rescale(s.pts,1000000000,scale)?,
+            duration: timestamps.rescale(s.duration,1000000000,scale)?,indexable: false))?
+        if case .frame = result { cursor.feed.pointee.adjust(&self.format) }
+        return .ok(result)
+    }
+    private mutating func finish() -> Result<Step,i32> {
+        if !self.seen && !(self.resilient && self.began) { return .err(if self.fault != 0 { self.fault } else { media_error.invalid_input }) }
+        if let last = core.replace(&self.pending,.none) {
+            if self.scanning < 0 { _ = self.decoder.drain() }
+            return self.present(last)
+        }
+        self.complete = true
+        if self.scanning >= 0 { self.restart(self.scanning); return .ok(.again) }
+        return .ok(.end)
+    }
+    private mutating func decode(_ bytes: ReadSpan<u8>, _ packet: Point) -> Result<Step,i32> {
+        let result = self.picture(bytes,packet)
+        if case .err(let e) = result {
+            if !self.resilient || !(self.began || self.seeked) { return .err(e) }
+            if !self.skipping {
+                if !media_error.passable(e,self.attempts) { return .err(e) }
+                self.attempts += 1; self.skipping = true
+                if self.fault == 0 { self.fault = e }
+            }
+            if let last = core.replace(&self.pending,.none) {
+                if self.scanning < 0 { _ = self.decoder.drain() }
+                return self.present(last)
+            }
+            return .ok(.again)
+        }
+        return result
+    }
+    private mutating func picture(_ bytes: ReadSpan<u8>, _ packet: Point) -> Result<Step,i32> {
+        var point = packet
+        var s = self.decoder.configuration()
+        let h = mpeg2.parse(bytes,&s)?
+        point.sequence = s
+        point.header = h
+        if self.skipping {
+            if h.kind != 1 { return .ok(.again) }
+            self.skipping = false
+            let sequence = self.decoder.sequence
+            self.decoder.flush(); self.decoder.sequence = sequence; self.decoder.leading = true
+        }
+        if h.kind == 3 && self.decoder.leading { return .ok(.again) }
+        if self.scanning >= 0 {
+            self.decoder.sequence = s
+            if h.kind != 3 { self.decoder.leading = h.kind == 1 && (h.broken || self.decoder.leading && !self.seen) }
+        } else {
+            _ = self.decoder.picture(bytes,s,h,point.pts)?
+            self.began = true; self.attempts = 0
+        }
+        self.seen = true
+        if h.kind == 3 { return self.present(point) }
+        if let previous = core.replace(&self.pending,.some(point)) { return self.present(previous) }
+        return .ok(.again)
+    }
+}
+package func create(parallel: Bool = true, resilient: Bool = false) -> Stream {
+    return Stream(decoder: mpeg2.create(parallel: parallel),index: core.buffer<Point>(capacity: 0),resilient: resilient)
+}
