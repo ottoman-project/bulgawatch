@@ -145,17 +145,23 @@ func plan(_ b: inout build.Builder) {
         allow_gpl: b.bool_option("enable-gpl", default_value: false)
     )
     let native = provider.standalone()
+    let triple = b.target_triple()
+    let macos = triple.equals(build.text_of("arm64-apple-macosx")) || triple.equals(build.text_of("arm64-macos"))
+    if macos && b.is_release() {
+        // The Mach-O debug map records absolute runtime archive paths even
+        // when Yugo has remapped the player's source locations.
+        defaults = defaults.flags(["--link-object", "-Wl,-S"])
+    }
     b.defaults(defaults.module_root(if native { "src/providers/none" } else { "src/providers/libav" }))
     for arch in ["aarch64", "x86_64"] {
         b.add_test(build.test("media_engine_\(arch)", tools.compiler).args(["--validation-cache=off", "--test", "--interpret"])
             .arg("--target=\(arch)-linux").arg("{root}/src/playback/media_engine.yugo"))
     }
-    let triple = b.target_triple()
     if triple.equals(build.text_of("x86_64-unknown-linux-gnu")) || triple.equals(build.text_of("x86_64-linux")) {
         linux_player(&b, python, provider, tools)
         return
     }
-    if !triple.equals(build.text_of("arm64-apple-macosx")) && !triple.equals(build.text_of("arm64-macos")) {
+    if !macos {
         b.error("BulgaWatch supports arm64 macOS and x86-64 Linux. Selected \(triple)")
         return
     }
